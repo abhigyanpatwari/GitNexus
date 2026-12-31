@@ -11,7 +11,7 @@ import {
   parseTypeScript,
   staticMemberName,
   staticStringValue,
-} from '../helpers/parse-typescript-source.js';
+} from '../../tools/parse-typescript-source.js';
 import { CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
 import { localizeCliHelp } from '../../src/cli/help-i18n.js';
 import { setCliLanguage, type SupportedCliLanguage } from '../../src/cli/i18n/index.js';
@@ -166,6 +166,17 @@ describe('CLI help surface', () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('gitnexus setup [options]');
     expect(result.stdout).toContain('-c, --coding-agent <agents>');
+  });
+
+  it.each([
+    ['en', 'default: localhost'],
+    ['zh-CN', '默认：localhost'],
+  ])('serve help names the real default host (%s)', (language, expected) => {
+    const result = runHelp('serve', { GITNEXUS_LANG: language });
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain(expected);
+    expect(result.stdout).not.toContain('127.0.0.1');
   });
 
   it('localizes every registered CLI command and option description in zh-CN help', () => {

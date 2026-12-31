@@ -13,7 +13,7 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  * Protobuf (.proto) tree-sitter plugin for gRPC contract extraction.
  *
  * Uses `tree-sitter-proto` (coder3101/tree-sitter-proto), loaded from
- * `vendor/` by absolute path (NEVER copied into node_modules — see
+ * `vendor/` via a package import (NEVER copied into node_modules — see
  * vendored-grammars.ts / #2111). If the grammar's binding cannot be loaded
  * (e.g. no prebuild for an unusual platform), the plugin exports `null` and the
  * orchestrator falls back to the existing manual string-sanitizing parser.

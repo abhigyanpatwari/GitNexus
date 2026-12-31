@@ -25,11 +25,11 @@ const {
 } = vi.hoisted(() => ({
   runFullAnalysisMock: vi.fn(),
   generateAIContextFilesMock: vi.fn<
-    typeof import('../../src/cli/ai-context.js').generateAIContextFiles
+    typeof import('../../src/instructions/ai-context.js').generateAIContextFiles
   >(async () => ({ files: [] as string[] })),
-  refreshBaseRefLineMock: vi.fn<typeof import('../../src/cli/ai-context.js').refreshBaseRefLine>(
-    async () => ({ files: [] as string[] }),
-  ),
+  refreshBaseRefLineMock: vi.fn<
+    typeof import('../../src/instructions/ai-context.js').refreshBaseRefLine
+  >(async () => ({ files: [] as string[] })),
   refreshStatsLineMock: vi.fn(async () => ({ files: [] as string[] })),
   generateSkillFilesMock: vi.fn(async () => ({
     skills: [{ name: 'c', label: 'Community', symbolCount: 1, fileCount: 1 }],
@@ -40,7 +40,7 @@ const {
 }));
 
 vi.mock('../../src/core/run-analyze.js', () => ({ runFullAnalysis: runFullAnalysisMock }));
-vi.mock('../../src/cli/ai-context.js', () => ({
+vi.mock('../../src/instructions/ai-context.js', () => ({
   generateAIContextFiles: generateAIContextFilesMock,
   refreshBaseRefLine: refreshBaseRefLineMock,
   refreshStatsLine: refreshStatsLineMock,

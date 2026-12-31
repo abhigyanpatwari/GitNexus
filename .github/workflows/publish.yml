@@ -190,11 +190,9 @@ jobs:
           # ── Skip when the merge commit corresponds to a release ───────────
           # A default RC request on a release-PR commit should leave that SHA
           # for the stable tag. Check the subject and the PR's label:
-          #   1. HEAD subject matches `chore: release vX.Y.Z` (the canonical
-          #      release-PR title). Anchored to require the bare title or the
-          #      squash-merge `(#NNNN)` suffix exactly. Case-insensitive so
-          #      `Chore: Release v1.2.3` (IDE auto-capitalization) still
-          #      matches — prior commit-author conventions left the door open.
+          #   1. HEAD subject matches `chore(release): vX.Y.Z` or the legacy
+          #      `chore: release vX.Y.Z`. Both accept the squash-merge
+          #      `(#NNNN)` suffix and ignore case for IDE auto-capitalization.
           #   2. Squash-merged PR carries the `release` label.
           # Either match suppresses the rc build — stable releases publish on
           # the v-tag instead.
@@ -203,7 +201,7 @@ jobs:
           # though %s strips newlines, a crafted subject containing `::error::`
           # could forge log annotations.
           HEAD_SUBJECT_SAFE="${HEAD_SUBJECT//::/__}"
-          RELEASE_SUBJECT_RE='^chore:[[:space:]]*release[[:space:]]+v[0-9]+\.[0-9]+\.[0-9]+([[:space:]]+\(#[0-9]+\))?$'
+          RELEASE_SUBJECT_RE='^chore(\(release\):|:[[:space:]]*release)[[:space:]]+v[0-9]+\.[0-9]+\.[0-9]+([[:space:]]+\(#[0-9]+\))?$'
           shopt -s nocasematch
           if [[ "$HEAD_SUBJECT" =~ $RELEASE_SUBJECT_RE ]]; then
             shopt -u nocasematch
@@ -305,7 +303,7 @@ jobs:
       - name: Mint GitHub App token (RC)
         if: needs.route.outputs.mode == 'rc'
         id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           # `client-id` is the renamed input that supersedes the deprecated
           # `app-id` in v3.x. The action accepts the App's numeric ID or
@@ -805,6 +803,24 @@ jobs:
           echo "vtag verified: ${VTAG} (mode=${MODE})"
           echo "vtag=${VTAG}" >> "$GITHUB_OUTPUT"
 
+      # Without an explicit baseline, GitHub stops finding the last stable
+      # release after about 50 RCs and lists the whole repository history.
+      # Use the previous RC of this version, or else the last stable release.
+      - name: Resolve release notes baseline
+        id: notes-baseline
+        shell: bash
+        env:
+          VTAG: ${{ steps.vtag-gate.outputs.vtag }}
+        run: |
+          set -euo pipefail
+          BASE="${VTAG%-rc.*}"
+          PREVIOUS="$(git tag --list 'v*' \
+            | grep -xE "v[0-9]+\.[0-9]+\.[0-9]+|${BASE//./\\.}-rc\.[0-9]+" \
+            | sort -V \
+            | awk -v tag="$VTAG" '$0 == tag { print previous } { previous = $0 }')"
+          echo "Release notes baseline: ${PREVIOUS:-none}"
+          echo "previous=$PREVIOUS" >> "$GITHUB_OUTPUT"
+
       # npm Trusted Publishing (GA'd 2025-07-31). OIDC authentication only
       # engages when no npm credential is configured anywhere — the absence
       # is the signal. Two upstream behaviors had to be neutralized for
@@ -860,7 +876,7 @@ jobs:
           } >> /tmp/release-notes.md
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ steps.vtag-gate.outputs.vtag }}
           name: >-
@@ -877,10 +893,11 @@ jobs:
           generate_release_notes: >-
             ${{ needs.route.outputs.mode == 'rc'
                 || steps.changelog.outputs.fallback == 'true' }}
+          previous_tag: ${{ steps.notes-baseline.outputs.previous }}
           body: >-
             ${{ needs.route.outputs.mode == 'rc' && format(
               'Automated release candidate build from `main`.{0}{0}**npm:** `npm install gitnexus@rc`{0}**Version:** `{1}`{0}**Target base:** `{2}` (rc #{3}){0}**Source commit (main):** {4}{0}**Release commit (versioned tree):** {5}{0}{0}Release candidates are pre-stable builds intended for early testing. Stable releases remain on the `latest` dist-tag.',
-              '\n',
+              fromJSON('"\n"'),
               steps.rc-version.outputs.rc_version,
               steps.rc-version.outputs.base,
               steps.rc-version.outputs.rc_n,

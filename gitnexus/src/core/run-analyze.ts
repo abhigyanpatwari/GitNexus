@@ -206,8 +206,6 @@ import {
   reconcileMetaDir,
   ensureStoragePathWritable,
   isMissingFilesystemError,
-  INDEX_METADATA_FILE,
-  CONTENT_RETENTION_SCHEMA_VERSION,
   type AnalyzerRunnerIdentity,
   type ContentRetention,
   type RepoMeta,
@@ -223,7 +221,11 @@ import {
   storeRootOfCheckoutSlot,
   type SharedStoreLayout,
 } from '../storage/shared-store.js';
-import { LBUG_DIRECTORY } from '../storage/storage-constants.js';
+import {
+  CONTENT_RETENTION_SCHEMA_VERSION,
+  INDEX_METADATA_FILE,
+  LBUG_DIRECTORY,
+} from '../storage/storage-constants.js';
 import {
   ensurePrivateSharedGraph,
   leaveSharedStore,
@@ -249,6 +251,8 @@ import { DEFAULT_PDG_MAX_FUNCTION_LINES } from './ingestion/cfg/collect.js';
 import { parseTruthyEnv, parsePositiveIntEnv } from './ingestion/utils/env.js';
 import { computeFileHashes, diffFileHashes } from '../storage/file-hash.js';
 import {
+  collectEmptiedFolders,
+  collectNewFolders,
   extractChangedSubgraph,
   computeEffectiveWriteSet,
 } from './incremental/subgraph-extract.js';
@@ -1384,7 +1388,7 @@ async function needsInstructionRefresh(
 ): Promise<boolean> {
   if (options.registryName) return true;
   if (!options.instructionFile || options.skipAgentsMd) return false;
-  const { hasInstructionBlock } = await import('../cli/ai-context.js');
+  const { hasInstructionBlock } = await import('../instructions/ai-context.js');
   return !(await hasInstructionBlock(path.join(repoPath, options.instructionFile)));
 }
 
@@ -3348,7 +3352,7 @@ async function runFullAnalysisInner(
         }
         if (!placement.branch && (await needsInstructionRefresh(repoPath, options))) {
           try {
-            const { generateAIContextFiles } = await import('../cli/ai-context.js');
+            const { generateAIContextFiles } = await import('../instructions/ai-context.js');
             await generateAIContextFiles(
               repoPath,
               storagePath,
@@ -4684,11 +4688,23 @@ async function runFullAnalysisInner(
           );
         }
       }
+      if (hashDiff.added.length > 0) {
+        const folderRows = await executeQuery('MATCH (f:Folder) RETURN f.filePath AS filePath');
+        const persistedFolders = new Set(folderRows.map(({ filePath }) => String(filePath)));
+        for (const folder of collectNewFolders(hashDiff.added, persistedFolders))
+          effectiveWriteSet.add(folder);
+      }
       // Deduped: deleted entries may already appear via importer-BFS
       // expansion (the importer BFS can return a now-deleted path), which
       // would otherwise hand deleteNodesForFiles the same path twice in one
       // batch (Bugbot LOW finding on PR #1479).
-      const filesToDelete = [...new Set([...effectiveWriteSet, ...hashDiff.deleted])];
+      const filesToDelete = [
+        ...new Set([
+          ...effectiveWriteSet,
+          ...hashDiff.deleted,
+          ...collectEmptiedFolders(pipelineResult.graph, hashDiff.deleted),
+        ]),
+      ];
       surgicalWriteSet = effectiveWriteSet;
       await saveIncrementalDirtyState('effective-write-set', {
         importerExpansion,
@@ -6755,7 +6771,7 @@ async function runFullAnalysisInner(
     // must not churn the repo's committed AGENTS.md with branch-specific stats.
     if (!placement.branch) {
       try {
-        const { generateAIContextFiles } = await import('../cli/ai-context.js');
+        const { generateAIContextFiles } = await import('../instructions/ai-context.js');
         await generateAIContextFiles(
           repoPath,
           storagePath,

@@ -2,7 +2,7 @@
  * Optional grammar availability check.
  *
  * tree-sitter-dart, -proto, -swift, -kotlin, and -zig are vendored under
- * vendor/ and loaded from there by absolute path (NEVER copied into
+ * vendor/ and loaded via package imports (NEVER copied into
  * node_modules — see core/tree-sitter/vendored-grammars.ts / #2111). Each
  * ships committed platform prebuilds activated via node-gyp-build. All can
  * be skipped via GITNEXUS_SKIP_OPTIONAL_GRAMMARS=1 (postinstall scripts), or

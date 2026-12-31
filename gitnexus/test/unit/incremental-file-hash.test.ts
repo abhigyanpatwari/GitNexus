@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest';
-import { mkdtemp, writeFile, rm } from 'fs/promises';
+import { describe, it, expect, vi } from 'vitest';
+import fs, { mkdtemp, writeFile, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import path from 'path';
 import { computeFileHash, computeFileHashes, diffFileHashes } from '../../src/storage/file-hash.js';
@@ -72,6 +72,52 @@ describe('computeFileHash', () => {
   it('returns null on missing file (caller treats as "no signature")', async () => {
     const h = await computeFileHash('/definitely/does/not/exist/here.xyz');
     expect(h).toBeNull();
+  });
+
+  it('retries a briefly locked file instead of returning null', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'gnx-fh-'));
+    try {
+      const f = path.join(dir, 'locked.txt');
+      await writeFile(f, 'hello', 'utf-8');
+      const realReadFile = fs.readFile;
+      let failures = 2;
+      const spy = vi
+        .spyOn(fs, 'readFile')
+        .mockImplementation(async (...args: Parameters<typeof fs.readFile>) => {
+          if (failures > 0) {
+            failures--;
+            const err = new Error('resource busy') as NodeJS.ErrnoException;
+            err.code = 'EBUSY';
+            throw err;
+          }
+          return realReadFile(...args);
+        });
+      try {
+        expect(await computeFileHash(f)).toMatch(/^[a-f0-9]{64}$/);
+        expect(spy).toHaveBeenCalledTimes(3);
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries Windows EACCES only briefly because it may be a permanent denial', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    const spy = vi.spyOn(fs, 'readFile').mockImplementation(async () => {
+      const err = new Error('permission denied') as NodeJS.ErrnoException;
+      err.code = 'EACCES';
+      throw err;
+    });
+    try {
+      expect(await computeFileHash('/denied/file.txt')).toBeNull();
+      expect(spy).toHaveBeenCalledTimes(3);
+    } finally {
+      spy.mockRestore();
+      Object.defineProperty(process, 'platform', platform);
+    }
   });
 
   it('different content → different hash', async () => {

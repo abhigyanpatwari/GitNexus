@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import path from 'node:path';
-import { STANDARD_SKILL_CATALOG } from '../../src/cli/standard-skills.js';
+import { STANDARD_SKILL_CATALOG } from '../../src/instructions/standard-skills.js';
 
 // Steering policy (#1939, #1945): the committed skill files route gitnexus
 // commands through the project-local runner `gitnexus analyze` drops next to the

@@ -328,7 +328,7 @@ export const zhCN = {
   'help.option.index.force': '即使缺少索引元数据也注册（统计为空）',
   'help.option.index.allowNonGit': '允许注册非 Git 仓库文件夹',
   'help.option.port': '端口号',
-  'help.option.serve.host': '绑定地址（默认：127.0.0.1；远程访问可用 0.0.0.0）',
+  'help.option.serve.host': '绑定地址（默认：localhost；远程访问可用 0.0.0.0）',
   'help.option.mcp.http': '使用 HTTP 代替 stdio 提供 MCP 服务（适合远程客户端）',
   'help.option.mcp.host':
     'HTTP 绑定地址（仅与 --http 搭配使用）。默认：127.0.0.1（回环）。使用 0.0.0.0 向所有接口开放。',
@@ -375,6 +375,8 @@ export const zhCN = {
   'help.option.context.uid': '直接符号 UID（零歧义查找）',
   'help.option.context.file': '用于消除常见名称歧义的文件路径',
   'help.option.context.limit': '最多返回的调用者/被调用者/流程数',
+  'help.option.context.compact': '预览上下文及省略数量（默认每组 3 项）。--content 优先。',
+  'tool.context.full': '省略 --compact 和 --limit 以查看完整上下文。',
   'help.option.query.flag': '搜索词（位置参数的别名）',
   'help.option.impact.kind': '用于消除常见名称歧义的类型过滤（如 Function、Class、Method）',
   'help.option.impact.direction': 'upstream（依赖它的项）或 downstream（它依赖的项）',
@@ -411,6 +413,10 @@ export const zhCN = {
     '跳过通配符服务匹配，仅按契约 ID 精确匹配建立跨仓链接（清单声明的链接仍然生效）',
   'help.option.group.sync.verbose': '显示额外的同步诊断信息',
   'help.option.status.json': '输出机器可读的索引和分析器来源信息',
+  'help.option.status.compact': '预览索引提交、搜索能力和运行器状态。--json 优先。',
+  'status.compact.select':
+    '运行 gitnexus list，再将 example 替换为已注册名称并运行 gitnexus status --compact --repo example。',
+  'status.compact.full': '在检出目录中运行 gitnexus status --json 查看工作树状态和来源信息。',
   'help.option.json': 'JSON 输出',
   'help.option.group.impact.target': '要分析的符号或文件名',
   'help.option.group.impact.repo': 'group.yaml 中的成员路径（如 app/backend），不是已索引仓库名称',

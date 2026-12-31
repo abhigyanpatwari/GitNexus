@@ -363,7 +363,7 @@ export const en = {
   'help.option.index.force': 'Register even if index metadata is missing (stats will be empty)',
   'help.option.index.allowNonGit': 'Allow registering folders that are not Git repositories',
   'help.option.port': 'Port number',
-  'help.option.serve.host': 'Bind address (default: 127.0.0.1, use 0.0.0.0 for remote access)',
+  'help.option.serve.host': 'Bind address (default: localhost, use 0.0.0.0 for remote access)',
   'help.option.mcp.http': 'Serve MCP over HTTP instead of stdio (for remote clients)',
   'help.option.mcp.host':
     'HTTP bind address (only with --http). Default: 127.0.0.1 (loopback). Use 0.0.0.0 to expose to all interfaces.',
@@ -416,6 +416,9 @@ export const en = {
   'help.option.context.uid': 'Direct symbol UID (zero-ambiguity lookup)',
   'help.option.context.file': 'File path to disambiguate common names',
   'help.option.context.limit': 'Max callers/callees/processes to return',
+  'help.option.context.compact':
+    'Preview context with omitted counts (default 3 per group). --content takes precedence.',
+  'tool.context.full': 'Omit --compact and --limit for full context.',
   'help.option.query.flag': 'Search query (alias for positional argument)',
   'help.option.impact.kind':
     'Kind filter to disambiguate common names (e.g. Function, Class, Method)',
@@ -455,6 +458,12 @@ export const en = {
     'Skip wildcard service matching; cross-link on exact contract-id match only (manifest links still apply)',
   'help.option.group.sync.verbose': 'Show additional sync diagnostics',
   'help.option.status.json': 'Emit machine-readable index and analyzer provenance',
+  'help.option.status.compact':
+    'Preview index commit, search capabilities and runner state. --json takes precedence.',
+  'status.compact.select':
+    'Run gitnexus list, then gitnexus status --compact --repo example using a registered name.',
+  'status.compact.full':
+    'Run gitnexus status --json inside the checkout for working-tree freshness and provenance.',
   'help.option.json': 'JSON output',
   'help.option.group.impact.target': 'Symbol or file name to analyze',
   'help.option.group.impact.repo':

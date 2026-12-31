@@ -337,6 +337,8 @@ gitnexus update                  # Install the latest published GitNexus (`npm i
 gitnexus query "<concept>"                                    # Process-grouped hybrid search
 gitnexus query "buffer flush" --compact -l 2                  # First two distinct files, one pointer each
 gitnexus context <symbol> [--uid <uid> | --file <path>]       # 360° symbol view; flags disambiguate a shared name
+gitnexus context FrameReader.flushBuffer --compact --file frame.ts  # Preview up to three entries per group
+gitnexus status --compact --repo example                      # Check the registered index and search capabilities
 gitnexus impact <symbol> [--uid <uid> | --file <path> | --kind <kind>]  # Blast radius; flags disambiguate a shared name
 gitnexus trace [from] [to] [--from-uid <uid>] [--to-uid <uid>]  # Shortest directed path; a UID flag replaces its name
 gitnexus detect-changes          # Map the working-tree diff to affected symbols and execution flows
@@ -347,10 +349,12 @@ gitnexus cypher "<query>"        # Run a raw Cypher query against the knowledge 
 gitnexus group create <name>                                   # Create a repository group
 gitnexus group add <group> <groupPath> <registryName>          # Add a repo to a group. <groupPath> is a hierarchy path (e.g. hr/hiring/backend); <registryName> is the repo's name from the registry (see `gitnexus list`)
 gitnexus group remove <group> <groupPath>                      # Remove a repo from a group by its hierarchy path
+                                                               # If removal would break links or socketio_servers, update group.yaml first.
 gitnexus group list [name]                                     # List groups, or show one group's config
 gitnexus group sync <name>                                     # Extract contracts and match across repos/services
 gitnexus group contracts <name>  # Inspect extracted contracts and cross-links
 gitnexus group query <name> <q>  # Search execution flows across all repos in a group
+                                 # Partial searches still print results and warnings but exit 1, including with --json.
 gitnexus group status <name>     # Check staleness of repos in a group
 gitnexus group impact <name> --target <symbol> --repo <groupPath>  # Cross-repo blast radius
 ```
@@ -897,6 +901,14 @@ runtime dependencies Windows does not ship by default:
    <https://aka.ms/vs/17/release/vc_redist.x64.exe>
 2. **OpenSSL 3** — install it as a system runtime so `libssl-3-x64.dll` and
    `libcrypto-3-x64.dll` resolve without borrowing them from another application.
+   It must be a **3.x** release: OpenSSL 4 ships `libssl-4-x64.dll` and
+   `libcrypto-4-x64.dll`, which the extension does not load. Check the package
+   version before you install it. For example, `winget install ShiningLight.OpenSSL.Light`
+   installs the latest release, which may be 4.x.
+
+To check, run `where.exe libssl-3-x64.dll libcrypto-3-x64.dll` in a new terminal:
+it should print a path for each file. `gitnexus doctor` runs the same check
+when the extension fails to load, and names any OpenSSL 3 DLL it cannot find.
 
 The redistributable alone is **not** sufficient. Do not prepend a third-party
 application directory (including Git for Windows) to `PATH` to pick up those DLLs.

@@ -35,8 +35,8 @@
  * Gates, run-level `degraded` flags (every flag goes to the report's completeness block):
  *  - `no-pdg-layer`: `pdgLayerStatus` (src/mcp/local/pdg-impact.ts) is not `ready` (no layer,
  *    unreadable meta, or a sub-layer missing); every value-differing pair is vetoed;
- *  - `checker-version`: `typescript` is not exactly 7.0.2 (checker.ts); every value-differing pair
- *    is unknown; `checker-unavailable`: the checker failed to open; same.
+ *  - `checker-version`: the installed TypeScript version differs from PINNED_TYPESCRIPT in checker.ts.
+ *    Every value-differing pair is unknown. The same applies if the checker fails to open (`checker-unavailable`).
  * Entry checks: an entry that does not resolve to a repo function of the mutated files, whose
  * parameter has no resolvable type, or whose parameter is typed `any` or `unknown`, is unknown;
  * literal-union and enum members of the entry parameter are recorded for the reviewer.

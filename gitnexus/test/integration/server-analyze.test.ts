@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { describe, it, expect, afterAll } from 'vitest';
 import { JobManager } from '../../src/server/analyze-job.js';
-import { extractRepoName, getCloneDir } from '../../src/server/git-clone.js';
+import { extractRepoName, getCloneDir } from '../../src/core/git-clone.js';
 import { getGlobalDir } from '../../src/storage/global-dir.js';
 
 describe('server-side analyze integration', () => {

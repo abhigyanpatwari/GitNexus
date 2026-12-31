@@ -47,7 +47,7 @@ describe('GITNEXUS_HOME path roots', () => {
     it('clone root follows GITNEXUS_HOME', async () => {
       process.env.GITNEXUS_HOME = customHome;
       vi.resetModules();
-      const { getCloneDir } = await import('../../src/server/git-clone.js');
+      const { getCloneDir } = await import('../../src/core/git-clone.js');
       expect(getCloneDir('my-repo')).toBe(path.resolve(customHome, 'repos', 'my-repo'));
     });
 
@@ -75,7 +75,7 @@ describe('GITNEXUS_HOME path roots', () => {
   it('falls back to ~/.gitnexus when GITNEXUS_HOME is unset', async () => {
     delete process.env.GITNEXUS_HOME;
     vi.resetModules();
-    const { getCloneDir } = await import('../../src/server/git-clone.js');
+    const { getCloneDir } = await import('../../src/core/git-clone.js');
     const { UPLOAD_ROOT } = await import('../../src/server/upload-paths.js');
     expect(getCloneDir('my-repo')).toBe(
       path.resolve(os.homedir(), '.gitnexus', 'repos', 'my-repo'),

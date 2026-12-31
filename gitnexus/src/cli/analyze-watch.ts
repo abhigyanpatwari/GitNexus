@@ -15,7 +15,7 @@ import { isIndexLockGuardTimeout } from '../storage/index-lock.js';
 import { getGitRoot, hasGitDir } from '../storage/git.js';
 import type { AnalyzerRunnerIdentity } from '../storage/repo-manager.js';
 import { ANALYZE_STORAGE_REQUIREMENTS, requireStoragePath } from '../storage/storage-resolver.js';
-import { GITNEXUS_DIR } from '../storage/repo-meta.js';
+import { GITNEXUS_DIR } from '../storage/storage-constants.js';
 import {
   GITNEXUS_RC_ENV,
   loadAnalyzeConfigStrict,
@@ -388,6 +388,7 @@ export async function startWatchFileLoop(
   );
 
   const createWatcher = (): FSWatcher => {
+    const presenceOnly = new Set<string>();
     const created: FSWatcher = watch(repoPath, {
       ignoreInitial: true,
       atomic: true,
@@ -402,9 +403,18 @@ export async function startWatchFileLoop(
         }
         // Chokidar may ask before lstat. A directory-only rule or negation
         // must not prematurely prune the other interpretation of the path.
-        return stats
+        const ignored = stats
           ? ignorePath(candidate, stats.isDirectory())
           : ignorePath(candidate, false) && ignorePath(candidate, true);
+        if (
+          ignored &&
+          relative &&
+          ignorePath.watchesDeclarationPresence(relative, stats?.isDirectory())
+        ) {
+          presenceOnly.add(relative);
+          return false;
+        }
+        return ignored;
       },
     });
     // Events from an instance being retired are kept: they overlap with the
@@ -413,6 +423,12 @@ export async function startWatchFileLoop(
       if (event !== 'add' && event !== 'change' && event !== 'unlink') return;
       const relative = repoRelativeWatchPath(repoPath, changedPath);
       if (relative && isRelevantWatchPath(relative) && !isAnalyzerOwnedWatchPath(relative)) {
+        // Only creation and removal of an ignored competitor can change coverage.
+        if (event === 'change' && presenceOnly.has(relative)) {
+          // An atomic save can replace an ignored link with a regular source.
+          if (ignorePath(changedPath, false)) return;
+          presenceOnly.delete(relative);
+        }
         queue.enqueue(relative);
       }
     });

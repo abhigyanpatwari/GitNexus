@@ -29,28 +29,12 @@
  * declaration transparently.
  */
 
-import type {
-  Callsite,
-  ParsedFile,
-  ReferenceSite,
-  ScopeId,
-  SymbolDefinition,
-  TypeRef,
-} from 'gitnexus-shared';
+import type { ParsedFile, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import {
-  narrowOverloadCandidatesOrUnknown,
-  type OverloadNarrowingHookCtx,
-} from '../../scope-resolution/passes/overload-narrowing.js';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
 import { isSemanticModelValidatorEnabled } from '../../utils/env.js';
-import { CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES, cppConversionRank } from './conversion-rank.js';
-import { preferCppConstraint } from './constraint-order.js';
-import { cppConstraintCompatibility } from './constraint-filter.js';
-import { collapseCppRedeclarations } from './callable-bindings.js';
-import { cppArityCompatibility } from './arity.js';
-import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
+import { cppHeaderVisibleBefore } from './include-closure.js';
 
 interface RangeKey {
   readonly startLine: number;
@@ -182,7 +166,7 @@ interface QualifiedNsMemberIndex {
    * Namespace simple name → the scopes declaring it, in the order the legacy
    * linear scan visited them (file-major, then `parsed.scopes` declaration
    * order). Nothing downstream observes that order — every multi-candidate
-   * path in {@link resolveCppQualifiedNamespaceMember} either narrows to a
+   * path in `resolveCppQualifiedNamespaceMember` either narrows to a
    * unique survivor or returns `'ambiguous'` — but it is free to preserve, and
    * a future tie-break should inherit the legacy order rather than Map
    * insertion happenstance.
@@ -451,31 +435,6 @@ function qualifiedNsMemberIndex(parsedFiles: readonly ParsedFile[]): QualifiedNs
   return index;
 }
 
-/** Constant narrowing hooks for the C++ qualified-receiver path — hoisted so
- *  the literal is not reallocated at every multi-candidate call site. */
-const CPP_NARROWING_HOOKS: OverloadNarrowingHookCtx = {
-  conversionRankFn: cppConversionRank,
-  constraintCompatibility: cppConstraintCompatibility,
-  conversionOnlyArgTypePrefixes: CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES,
-};
-
-/** The call targets the body, but a factory's return annotation can depend on
- * names visible only in its header. Use the caller's unique visible declaration
- * for type lookup after proving the candidates denote the same function. */
-function visibleReturnDeclaration(
-  declarations: readonly SymbolDefinition[],
-  selected: SymbolDefinition,
-  caller: ScopeId | undefined,
-  scopes: ScopeResolutionIndexes,
-): SymbolDefinition {
-  if (caller === undefined || declarations.length < 2) return selected;
-  const file = scopes.scopeTree.getScope(caller)?.filePath;
-  if (file === undefined) return selected;
-  const visible = cppIncludeClosure(scopes)(file);
-  const available = declarations.filter((def) => visible.has(def.filePath));
-  return available.length === 1 ? available[0] : selected;
-}
-
 function detachedQualifier(scope: NsScope): string | undefined {
   if (scope.kind !== 'Function') return;
   const name = scope.ownedDefs.find((def) => def.type === 'Method')?.qualifiedName;
@@ -541,16 +500,14 @@ function namespaceLookupPath(
 }
 
 /** An inline child also contributes its declarations under the enclosing namespace's name. */
-function qualifiedDeclarations(
+export function qualifiedDeclarations(
   receiverName: string,
   memberName: string,
-  index: QualifiedNsMemberIndex,
+  parsedFiles: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
   callerScope?: ScopeId,
-  rawQualifiedName?: string,
 ) {
-  const written = rawQualifiedName ? splitCppQualifiedCallee(rawQualifiedName) : undefined;
-  if (written?.member === memberName) receiverName = written.receiver;
+  const index = qualifiedNsMemberIndex(parsedFiles);
   const qualifier = receiverName
     .replace(/^::/, '')
     .split('::')
@@ -571,66 +528,10 @@ function qualifiedDeclarations(
   });
 }
 
-/** Qualified calls rank viable overloads. Return-type lookup has no argument
- * evidence and can only use a single callable after merging redeclarations. */
-export function resolveCppQualifiedNamespaceMember(
-  receiverName: string,
-  memberName: string,
-  parsedFiles: readonly ParsedFile[],
-  scopes: ScopeResolutionIndexes,
-  callsite?: Callsite &
-    Pick<OverloadNarrowingHookCtx, 'argumentTypeClasses'> &
-    Pick<ReferenceSite, 'rawQualifiedName'>,
-  callerScope?: ScopeId,
-): SymbolDefinition | 'ambiguous' | undefined {
-  const index = qualifiedNsMemberIndex(parsedFiles);
-  const declarations = qualifiedDeclarations(
-    receiverName,
-    memberName,
-    index,
-    scopes,
-    callerScope,
-    callsite?.rawQualifiedName,
-  );
-  if (declarations.length === 0) return undefined;
-  const caller = callerScope !== undefined ? scopes.scopeTree.getScope(callerScope) : undefined;
-  const allHits = collapseCppRedeclarations(declarations, scopes, caller);
-  if (!callsite) {
-    return allHits.length === 1
-      ? visibleReturnDeclaration(declarations, allHits[0], callerScope, scopes)
-      : 'ambiguous';
-  }
-  if (allHits.length === 1) {
-    const [target] = allHits;
-    if (cppArityCompatibility(target, callsite) === 'incompatible') return undefined;
-    // A single template must still satisfy its requirements. Use the same
-    // argument evidence and constraint filter as an overload set below.
-    if (!target.templateConstraints) return target;
-  }
-
-  // A tie or an unresolved conversion must suppress the qualified fallback.
-  // The string argument type can collapse long long to int. Preserve the
-  // original argument shape for constrained calls, as member lookup does.
-  const hooks =
-    callsite.argumentTypeClasses && allHits.some((def) => def.templateConstraints)
-      ? { ...CPP_NARROWING_HOOKS, argumentTypeClasses: callsite.argumentTypeClasses }
-      : CPP_NARROWING_HOOKS;
-  const narrowed = narrowOverloadCandidatesOrUnknown(
-    allHits,
-    callsite.arity,
-    callsite.argumentTypes,
-    hooks,
-  );
-  if (narrowed === undefined) return 'ambiguous';
-  if (narrowed.length === 1) return narrowed[0];
-  if (narrowed.length === 0) return undefined;
-  return preferCppConstraint(narrowed, callsite) ?? 'ambiguous';
-}
-
 /**
  * `ScopeResolver.splitQualifiedCallee` for C++: the receiver/member pair the
  * qualified-call captures produce for a callee spelling, so
- * {@link resolveCppQualifiedNamespaceMember} answers it exactly as it answers
+ * `resolveCppQualifiedNamespaceMember` answers it exactly as it answers
  * the call. The full written qualifier is retained
  * (`a::b::make()` → `a::b` / `make`) so another outer namespace cannot supply
  * the result type. Separators inside template

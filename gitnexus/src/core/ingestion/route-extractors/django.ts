@@ -34,12 +34,18 @@ function modulePathToFilePath(modulePath: string): string {
 
 export type DjangoFileReader = (relativePath: string) => string | null;
 
+function isEmptyString(node: SyntaxNode): boolean {
+  return node.namedChildren.every((c) => c.type === 'string_start' || c.type === 'string_end');
+}
+
 function extractStringArg(argsNode: SyntaxNode | null): string | null {
   if (!argsNode) return null;
   for (const child of argsNode.children ?? []) {
     if (child.type === '(' || child.type === ')' || child.type === ',') continue;
     if (child.type === 'string') {
-      return extractStringContent(child);
+      // `path('', view)` serves the prefix itself. The grammar gives an empty
+      // string no content node, and a null path would drop the route.
+      return isEmptyString(child) ? '' : extractStringContent(child);
     }
     if (child.type === 'binary_operator') {
       let concat = '';
