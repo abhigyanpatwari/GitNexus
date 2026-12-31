@@ -72,8 +72,46 @@ export function extractMiddlewareChain(
 }
 
 // ---------------------------------------------------------------------------
-// Next.js project-level middleware.ts extraction
+// Next.js project-level middleware.ts / proxy.ts extraction
 // ---------------------------------------------------------------------------
+
+/** Next.js 16 renamed `middleware` to `proxy`, both the file and the function it exports. */
+export type NextjsMiddlewareConvention = 'middleware' | 'proxy';
+
+export interface NextjsMiddlewareFile {
+  path: string;
+  convention: NextjsMiddlewareConvention;
+}
+
+/**
+ * Find the project-level middleware files among the repository's paths.
+ *
+ * `proxy` is a common name outside Next.js, so a proxy file counts only next to
+ * the `app` or `pages` folder of a Next.js route, which is where Next.js looks
+ * for it, and only in a project without a middleware file: Next.js 16 refuses
+ * to build with both.
+ */
+export function findNextjsMiddlewareFiles(
+  paths: readonly string[],
+  nextjsRouteFiles: readonly string[],
+): NextjsMiddlewareFile[] {
+  const middlewareFiles: NextjsMiddlewareFile[] = [];
+  const proxyFiles: NextjsMiddlewareFile[] = [];
+  for (const path of paths) {
+    const match = /^(src\/)?(middleware|proxy)\.[jt]sx?$/.exec(path);
+    if (!match) continue;
+    if (match[2] === 'middleware') {
+      middlewareFiles.push({ path, convention: 'middleware' });
+      continue;
+    }
+    const root = match[1] ?? '';
+    const isNextToRoutes = nextjsRouteFiles.some(
+      (file) => file.startsWith(`${root}app/`) || file.startsWith(`${root}pages/`),
+    );
+    if (isNextToRoutes) proxyFiles.push({ path, convention: 'proxy' });
+  }
+  return middlewareFiles.length > 0 ? middlewareFiles : proxyFiles;
+}
 
 export interface NextjsMiddlewareConfig {
   matchers: string[];
@@ -82,12 +120,15 @@ export interface NextjsMiddlewareConfig {
 }
 
 /**
- * Parse a Next.js project-level middleware.ts file and extract:
+ * Parse a Next.js project-level middleware.ts or proxy.ts file and extract:
  * - config.matcher patterns (string or string[])
  * - the exported middleware function name
  * - wrapper composition (e.g. chain([withAuth, withI18n]))
  */
-export function extractNextjsMiddlewareConfig(content: string): NextjsMiddlewareConfig | undefined {
+export function extractNextjsMiddlewareConfig(
+  content: string,
+  convention: NextjsMiddlewareConvention = 'middleware',
+): NextjsMiddlewareConfig | undefined {
   const matchers: string[] = [];
   const matcherArrayRe = /config\s*=\s*\{[^}]*matcher\s*:\s*\[([^\]]*)\]/s;
   const matcherStringRe = /config\s*=\s*\{[^}]*matcher\s*:\s*(['"`])([^'"`]+)\1/s;
@@ -106,9 +147,11 @@ export function extractNextjsMiddlewareConfig(content: string): NextjsMiddleware
     }
   }
 
-  let exportedName = 'middleware';
-  const isNamedMw = /export\s+(?:async\s+)?function\s+middleware\b/.test(content);
-  const isConstMw = /export\s+const\s+middleware\s*=/.test(content);
+  let exportedName: string = convention;
+  const isNamedMw = new RegExp(`export\\s+(?:async\\s+)?function\\s+${convention}\\b`).test(
+    content,
+  );
+  const isConstMw = new RegExp(`export\\s+const\\s+${convention}\\s*[:=]`).test(content);
   const defaultFunctionMatch = /export\s+default\s+(?:async\s+)?function(?:\s+(\w+))?/.exec(
     content,
   );
@@ -116,7 +159,7 @@ export function extractNextjsMiddlewareConfig(content: string): NextjsMiddleware
 
   if (!isNamedMw && !isConstMw) {
     if (defaultFunctionMatch) {
-      exportedName = defaultFunctionMatch[1] ?? 'middleware';
+      exportedName = defaultFunctionMatch[1] ?? convention;
     } else if (defaultIdentifierMatch) {
       exportedName = defaultIdentifierMatch[1];
     }
@@ -147,7 +190,11 @@ export function extractNextjsMiddlewareConfig(content: string): NextjsMiddleware
     }
   }
 
-  if (!COMPOSER_NAMES.has(exportedName) && !wrappedFunctions.includes(exportedName)) {
+  if (
+    exportedName !== convention &&
+    !COMPOSER_NAMES.has(exportedName) &&
+    !wrappedFunctions.includes(exportedName)
+  ) {
     wrappedFunctions.unshift(exportedName);
   }
 

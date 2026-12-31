@@ -80,3 +80,20 @@ describe('Next.js route mapping', () => {
     }
   });
 });
+
+describe('Next.js 16 proxy.ts route mapping', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'nextjs-proxy-route-mapping'), () => {});
+  }, 60000);
+
+  it('links proxy.ts to the routes its matcher covers and to no others', () => {
+    const routes = getNodesByLabelFull(result, 'Route');
+    const middlewareOf = (url: string) => routes.find((r) => r.name === url)?.properties.middleware;
+
+    expect(routes.map((r) => r.name).sort()).toEqual(['/api/health', '/api/orders']);
+    expect(middlewareOf('/api/orders')).toEqual(['proxy']);
+    expect(middlewareOf('/api/health') ?? []).toEqual([]);
+  });
+});
