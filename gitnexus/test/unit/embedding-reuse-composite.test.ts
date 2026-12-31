@@ -25,7 +25,13 @@ const fakeSource = (
     reads,
     options: { batchBytes: options.batchBytes ?? 1024 },
     requiresInputValidation: options.requiresInputValidation,
-    reusable: async (nodeId) => receipts.get(nodeId) ?? null,
+    reusableNodes: async (requests) =>
+      new Map(
+        requests.flatMap((request) => {
+          const found = receipts.get(request.nodeId);
+          return found ? [[request.nodeId, found] as const] : [];
+        }),
+      ),
     readChunks: async (r, start, length) => {
       reads.push(`${name}:${r.nodeId}:${start}:${length}`);
       return [];
@@ -45,18 +51,20 @@ describe('CompositeEmbeddingReuseSource (#3631)', () => {
     );
     const composite = new CompositeEmbeddingReuseSource([own, sibling]);
 
-    const first = await composite.reusable('n1', 'hash-n1', OPTS);
+    const first = (await composite.reusableNodes([{ nodeId: 'n1', contentHash: 'hash-n1', options: OPTS }])).get('n1');
     expect(first!.chunks).toBe(2);
     await composite.readChunks(first!, 0, 2);
     expect(own.reads).toEqual(['own:n1:0:2']);
     expect(sibling.reads).toEqual([]);
 
-    const second = await composite.reusable('n2', 'hash-n2', OPTS);
+    const second = (await composite.reusableNodes([{ nodeId: 'n2', contentHash: 'hash-n2', options: OPTS }])).get('n2');
     expect(second!.chunks).toBe(3);
     await composite.readChunks(second!, 1, 1);
     expect(sibling.reads).toEqual(['sibling:n2:1:1']);
 
-    await expect(composite.reusable('nope', 'hash-nope', OPTS)).resolves.toBeNull();
+    await expect(
+      composite.reusableNodes([{ nodeId: 'nope', contentHash: 'hash-nope', options: OPTS }]),
+    ).resolves.toEqual(new Map());
   });
 
   it('attributes served nodes and chunks per source', async () => {
@@ -69,9 +77,9 @@ describe('CompositeEmbeddingReuseSource (#3631)', () => {
       ]),
     );
     const composite = new CompositeEmbeddingReuseSource([own, sibling]);
-    await composite.reusable('n1', 'hash-n1', OPTS);
-    await composite.reusable('n2', 'hash-n2', OPTS);
-    await composite.reusable('n3', 'hash-n3', OPTS);
+    await composite.reusableNodes([{ nodeId: 'n1', contentHash: 'hash-n1', options: OPTS }]);
+    await composite.reusableNodes([{ nodeId: 'n2', contentHash: 'hash-n2', options: OPTS }]);
+    await composite.reusableNodes([{ nodeId: 'n3', contentHash: 'hash-n3', options: OPTS }]);
     expect(composite.statsFor(own)).toEqual({ nodes: 1, chunks: 2 });
     expect(composite.statsFor(sibling)).toEqual({ nodes: 2, chunks: 4 });
   });
