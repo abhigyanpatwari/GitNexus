@@ -8,7 +8,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import path from 'path';
-import { promisify } from 'util';
+import { promisify } from 'node:util';
 import os from 'os';
 import { logger } from '../core/logger.js';
 import { toZeroBasedLine } from '../core/ingestion/utils/line-base.js';
@@ -443,8 +443,11 @@ export const readHeadIdentity = async (
   repoPath: string,
   signal?: AbortSignal,
 ): Promise<string | null> => {
+  // Windows would run a `git.exe` from the repository before the one on PATH.
+  const gitBin = gitExecutableAbsolute();
+  if (!gitBin) return null;
   const git = (...args: string[]) =>
-    promisify(execFile)('git', args, { cwd: repoPath, windowsHide: true, timeout: 5_000, signal });
+    promisify(execFile)(gitBin, args, { cwd: repoPath, windowsHide: true, timeout: 5_000, signal });
   try {
     return (await git('rev-parse', 'HEAD', '--abbrev-ref', 'HEAD')).stdout;
   } catch {

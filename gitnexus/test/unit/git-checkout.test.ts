@@ -139,4 +139,13 @@ describe('getCurrentCheckout', () => {
     fs.appendFileSync(path.join(repo, '.git', 'config'), '[broken\n');
     expect(await readHeadIdentity(repo)).toBeNull();
   });
+
+  it.runIf(process.platform === 'win32')('does not run a git.exe from the repository', async () => {
+    const commit = init();
+    // Windows looks in the working directory first, unless this variable is set.
+    vi.stubEnv('NoDefaultCurrentDirectoryInExePath', undefined);
+    const other = path.join(process.env.SystemRoot!, 'System32', 'where.exe');
+    fs.copyFileSync(other, path.join(repo, 'git.exe'));
+    expect(await readHeadIdentity(repo)).toBe(`${commit}\nfeature/checkout\n`);
+  });
 });
