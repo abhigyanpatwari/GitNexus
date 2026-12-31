@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shlex
 import stat
 import subprocess
 from contextlib import contextmanager
@@ -208,20 +209,36 @@ class ProcessPaths:
     def arguments(self, proc, cwd):
         for raw in (proc / "cmdline").read_bytes().split(b"\0"):
             value = os.fsdecode(raw)
-            arg = value.partition("=")[2] if value.startswith("--") else value
-            if not arg:
-                continue
-            self.record(os.path.normpath(os.path.join(cwd, arg)), "queued", proc.name)
-            if re.match(r"^-[a-zA-Z].", arg):
-                attached = arg[2:].removeprefix("=")
-                self.record(os.path.normpath(os.path.join(cwd, attached)), "queued", proc.name)
-            if "/" in arg:
-                self.embedded_paths(arg, proc.name)
+            self.queued_path(value, cwd, proc.name)
+            if self.busy and ("/" in value or " " in value):
+                self.embedded_paths(value, cwd, proc.name)
 
-    def embedded_paths(self, arg, pid):
+    def queued_path(self, word, cwd, pid):
+        if not word:
+            return
+        self.record(os.path.normpath(os.path.join(cwd, word)), "queued", pid)
+        if "=" in word:
+            self.record(os.path.normpath(os.path.join(cwd, word.partition("=")[2])), "queued", pid)
+        if re.match(r"^-[a-zA-Z].", word):
+            self.record(os.path.normpath(os.path.join(cwd, word[2:].removeprefix("="))), "queued", pid)
+
+    def embedded_paths(self, arg, cwd, pid):
+        # Match literal references even in a partially quoted script. Then tokenize
+        # quoted paths without executing, expanding or retaining any shell input.
         for root, active in self.busy.items():
-            if root in arg:
+            if root in arg or (os.path.basename(root) in arg and os.path.relpath(root, cwd) in arg):
                 active.add(f"queued pid {pid}")
+        if not re.search(r"""[\s;&|'"\\]""", arg):
+            return
+        lexer = shlex.shlex(arg, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        try:
+            for word in lexer:
+                self.queued_path(word, cwd, pid)
+        except ValueError:
+            for word in arg.split():
+                self.queued_path(word, cwd, pid)
 
     def process(self, proc):
         fields = (proc / "stat").read_bytes().rsplit(b") ", 1)[1].split()

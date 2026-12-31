@@ -28,7 +28,7 @@ def send(path, entries, fingerprint, output=None):
             item = Path(path) / rel
             info = tarfile.TarInfo(str(Path("data") / rel))
             info.mtime, info.mode = expected[7] // 10**9, expected[4] & 0o777
-            info.pax_headers["mtime"] = format(Decimal(expected[7]).scaleb(-9), "f")
+            info.pax_headers = {"mtime": format(Decimal(expected[7]).scaleb(-9), "f")}
             with p.directory(item.parent) as fd:
                 s = os.stat(item.name, dir_fd=fd, follow_symlinks=False)
                 if p.stamp(s) != expected:

@@ -168,9 +168,27 @@ def private_member(parent, name):
         yield file
 
 
-def verified_copy(folder, destination=None):
-    root = os.open(owned_directory(folder), os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+@contextmanager
+def archive_root(folder):
+    base = owned_directory(folder.parent)
+    canonical = os.path.realpath(folder, strict=True)
+    if not canonical.startswith(str(base) + os.sep) or canonical != str(base / folder.name):
+        raise ValueError("Choose the original archive directory")
+    expected = folder.lstat()
+    if (not stat.S_ISDIR(expected.st_mode) or expected.st_uid != os.getuid()
+            or expected.st_mode & 0o077):
+        raise ValueError("Expected a private archive directory")
+    root = os.open(canonical, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
     try:
+        if not os.path.samestat(expected, os.fstat(root)):
+            raise ValueError("Archive directory changed")
+        yield root
+    finally:
+        os.close(root)
+
+
+def verified_copy(folder, destination=None):
+    with archive_root(folder) as root:
         with private_member(root, MANIFEST) as index:
             data = index.read(MAX_MANIFEST)
             if len(data) >= MAX_MANIFEST:
@@ -180,8 +198,6 @@ def verified_copy(folder, destination=None):
             if verify(blob, destination) != expected:
                 raise ValueError("Wrong manifest")
         return expected
-    finally:
-        os.close(root)
 
 
 def restore(folder, dest):

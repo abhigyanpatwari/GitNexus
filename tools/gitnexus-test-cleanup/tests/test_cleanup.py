@@ -311,6 +311,21 @@ sys.stdin.read()
             mac.restore(folder, dest)
         self.assertFalse(dest.exists())
 
+    def test_recovery_checks_archive_directory_before_opening_members(self):
+        folder = self.base / "gitnexus-offload-private"
+        folder.mkdir(mode=0o700)
+        folder.chmod(0o750)
+        dest = self.base / "out"
+        with self.assertRaisesRegex(ValueError, "private archive directory"):
+            mac.restore(folder, dest)
+        self.assertFalse(dest.exists())
+        folder.chmod(0o700)
+        alias = self.base / "backup-link"
+        alias.symlink_to(folder)
+        with self.assertRaisesRegex(ValueError, "archive directory"):
+            mac.restore(alias, dest)
+        self.assertFalse(dest.exists())
+
     def test_failed_archive_keeps_original(self):
         src = self.make("src")
         review = self.plan(src, archive=[src])
@@ -889,6 +904,29 @@ for _ in range(100):
                 finally:
                     worker.stdin.close()
             self.assertTrue(self.cache.exists())
+
+    def test_queued_shell_with_embedded_relative_path(self):
+        import shlex
+        for name in ("gitnexus-job", "gitnexus-worker's batch"):
+            with self.subTest(name=name):
+                job = self.base / name
+                cache = self.make(job / self.cache.name)
+                review = c.plan(self.target, [cache], [job])
+                self.assertEqual(review["items"][0]["action"], "remove")
+                relative = (cache / "01b65814").relative_to(self.base)
+                script = "echo ready; read -r token && cat " + shlex.quote(str(relative))
+                with subprocess.Popen(["sh", "-c", script], cwd=self.base,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
+                    self.visible.append(Path("/proc") / str(worker.pid))
+                    try:
+                        self.assertEqual(worker.stdout.readline(), b"ready\n")
+                        row = c.plan(self.target, [cache], [job])["items"][0]
+                        self.assertIn("queued", " ".join(row["activity"]))
+                        self.assertNotIn("token", json.dumps(row))
+                        self.assertEqual(self.apply(review)["removed_bytes"], 0)
+                    finally:
+                        worker.stdin.close()
+                self.assertTrue(cache.exists())
 
     def test_idle_flock_waiter_and_live_queue_argument(self):
         import fcntl
