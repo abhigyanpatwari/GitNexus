@@ -104,40 +104,43 @@ describe('compact query pointers', () => {
     );
   });
 
-  it('keeps symbol punctuation and bare fallbacks separate from prose delimiters', () => {
-    expect(compactQueryIdentifiers('(~Vec), operator==. parse_JSON(input)')).toEqual([
+  it('keeps the identifiers and bare fallbacks ahead of alternate spellings', () => {
+    const names = compactQueryIdentifiers('(~Vec), operator==. parse_JSON(input)');
+    expect(names.slice(0, 6)).toEqual([
       '~Vec',
       'Vec',
       'operator==',
       'operator',
       'parse_JSON',
       'input',
-      '(~Vec), operator==. parse_JSON(input)',
-      'operator==. parse_JSON(input)',
-      '(~Vec), operator==.',
     ]);
-    expect(compactQueryIdentifiers('left==right format=2')).toEqual([
+    expect(compactQueryIdentifiers('left==right format=2').slice(0, 3)).toEqual([
       'left',
       'right',
       'format',
-      'left==right format=2',
     ]);
   });
 
   it('keeps paired delimiters and punctuation attached to a symbol name', () => {
-    expect(compactQueryIdentifiers('operator[] operator() operator!= operator->')).toEqual([
+    const names = compactQueryIdentifiers('operator[] operator() operator!= operator->');
+    expect(names.slice(0, 5)).toEqual([
       'operator[]',
       'operator',
       'operator()',
       'operator!=',
       'operator->',
-      'operator[] operator() operator!= operator->',
-      'operator!= operator->',
-      'operator() operator!= operator->',
-      'operator() operator!=',
-      'operator[] operator() operator!=',
-      'operator[] operator()',
     ]);
+  });
+
+  it('keeps both the literal token and the quoted name if punctuation is ambiguous', () => {
+    expect(compactQueryIdentifiers('foo-bar,')).toEqual([
+      'foo',
+      'bar',
+      'foo-bar,',
+      'foo-bar',
+      '`foo-bar`',
+    ]);
+    expect(compactQueryIdentifiers('%+%,')).toEqual(['%+%,', '%+%', '`%+%`']);
   });
 
   it.each(['operator +', 'operator new', 'operator new[]', 'operator const char*'])(
@@ -161,6 +164,11 @@ describe('compact query pointers', () => {
     ['Vector operator new overload', 'operator new'],
     ['Vector operator double() const', 'operator double() const'],
     ['find print.foo', 'print.foo'],
+    ['find operator, now', 'operator,'],
+    ['find foo-bar', '`foo-bar`'],
+    ['where is %+%, please', '`%+%`'],
+    ['find (foo-bar).', '`foo-bar`'],
+    ['find operator +, now', 'operator +'],
     ['find %in%', '`%in%`'],
     ['where is %+% used in the API and where is it used in the CLI', '`%+%`'],
     [

@@ -49,13 +49,33 @@ function* identifierSpellings(text: string) {
   }
 }
 
-// Some symbols are written without the quotes used in their declarations.
+// Keep the literal spelling as well. A trailing comma, for example, can
+// belong to a declaration or just separate it from the surrounding prose.
+function withoutDelimiters(value: string): string {
+  let start = 0;
+  let end = value.length;
+  const open = '([{"\'`';
+  const close = ')]}"\'`';
+  while (start < end) {
+    if (',.;:!?'.includes(value[end - 1])) {
+      end--;
+      continue;
+    }
+    if (end - start < 2 || close[open.indexOf(value[start])] !== value[end - 1]) break;
+    start++;
+    end--;
+  }
+  return value.slice(start, end);
+}
+
 function* symbolicSpellings(text: string) {
   for (const [part] of text.matchAll(/[^\s:]+/gu)) {
-    if (!/^[\p{S}\p{P}]/u.test(part)) continue;
-    if (part[0] !== part.at(-1) && !/^[\p{S}\p{P}]+$/u.test(part)) continue;
+    if (!/[^\p{L}\p{M}\p{N}_$]/u.test(part)) continue;
+    const bare = withoutDelimiters(part) || part;
     yield part;
-    if (!part.includes('`')) yield '`' + part + '`';
+    yield bare;
+    // Some symbols are written without the quotes used in their declarations.
+    if (!bare.includes('`') && /[^\p{L}\p{M}\p{N}_$]/u.test(bare)) yield '`' + bare + '`';
   }
 }
 
@@ -67,7 +87,9 @@ function* compoundNames(text: string) {
   for (let end = parts.length - 1; end > 0; end--) {
     const stop = parts[end].index + parts[end][0].length;
     for (let start = end - 1; start >= Math.max(0, end - 3); start--) {
-      yield text.slice(parts[start].index, stop);
+      const phrase = text.slice(parts[start].index, stop);
+      yield phrase;
+      yield withoutDelimiters(phrase);
     }
   }
 }

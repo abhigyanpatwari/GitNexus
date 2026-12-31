@@ -155,6 +155,7 @@ describe('compact query against indexed repositories', () => {
         '  Vector operator +(Vector rhs) const { return rhs; }\n' +
         '  void* operator new(unsigned long bytes) { return nullptr; }\n' +
         '  operator double() const { return 1.0; }\n' +
+        '  Vector operator,(Vector rhs) const { return rhs; }\n' +
         '};\n',
     );
     await write(
@@ -321,7 +322,10 @@ describe('compact query against indexed repositories', () => {
     ['Vector operator +', 'operator +', 'src/vector.cpp', 1],
     ['Vector operator new', 'operator new', 'src/vector.cpp', 2],
     ['Vector operator double() const', 'operator double() const', 'src/vector.cpp', 3],
+    ['find operator, now', 'operator,', 'src/vector.cpp', 4],
     ['find print.foo', 'print.foo', 'src/helpers.R', 1],
+    ['find foo-bar', '`foo-bar`', 'src/helpers.R', 2],
+    ['where is %+%, please', '`%+%`', 'src/helpers.R', 0],
     ['find `foo-bar`', '`foo-bar`', 'src/helpers.R', 2],
     [
       'where is the function that handles all requests for our new internal api flushBuffer',
