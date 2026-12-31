@@ -70,8 +70,8 @@ import {
   clearCppInlineNamespaces,
   markCppInlineNamespaceRange,
   populateCppInlineNamespaceScopes,
-  resolveCppQualifiedNamespaceMember,
 } from '../../src/core/ingestion/languages/cpp/inline-namespaces.ts';
+import { resolveCppQualifiedNamespaceMember } from '../../src/core/ingestion/languages/cpp/qualified-namespace-call.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BASELINE_PATH = path.resolve(__dirname, 'baselines.json');

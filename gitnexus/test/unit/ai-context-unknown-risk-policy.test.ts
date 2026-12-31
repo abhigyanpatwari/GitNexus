@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { generateGitNexusContent } from '../../src/cli/ai-context.js';
+import { generateGitNexusContent } from '../../src/instructions/ai-context.js';
 
 // Regression guard for #2899. The `risk: UNKNOWN` Always-Do bullet and its
 // Never-Do clause describe `impact`'s risk semantics, which are not
@@ -15,7 +15,7 @@ import { generateGitNexusContent } from '../../src/cli/ai-context.js';
 // unrelated fetch-parsing fix and also regressed the checked-in index stats
 // 248612/565510/918 -> 42853/135955/758, itself evidence the docs had been
 // regenerated from a stale local index rather than hand-edited). Moving the
-// two lines into generateGitNexusContent (src/cli/ai-context.ts) is the
+// two lines into generateGitNexusContent (src/instructions/ai-context.ts) is the
 // actual fix; this test is what keeps them there. A second, independent
 // guard reads the committed AGENTS.md/CLAUDE.md docs directly — see
 // "root AGENTS.md / CLAUDE.md managed block keeps the risk: UNKNOWN policy

@@ -15,6 +15,7 @@ import { useAutoScroll } from '../hooks/useAutoScroll';
 import { ToolCallCard } from './ToolCallCard';
 import { isProviderConfigured } from '../core/llm/settings-service';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { decodeGroundingTarget } from '../lib/grounding-patterns';
 import { ProcessesPanel } from './ProcessesPanel';
 import { useTranslation } from 'react-i18next';
 export const RightPanel = () => {
@@ -157,10 +158,10 @@ export const RightPanel = () => {
   const handleLinkClick = useCallback(
     (href: string) => {
       if (href.startsWith('code-ref:')) {
-        const inner = decodeURIComponent(href.slice('code-ref:'.length));
+        const inner = decodeGroundingTarget(href.slice('code-ref:'.length));
         handleGroundingClick(inner);
       } else if (href.startsWith('node-ref:')) {
-        const inner = decodeURIComponent(href.slice('node-ref:'.length));
+        const inner = decodeGroundingTarget(href.slice('node-ref:'.length));
         handleNodeGroundingClick(inner);
       }
     },

@@ -27,6 +27,9 @@
     "codebase-indexing"
   ],
   "type": "module",
+  "imports": {
+    "#vendor/tree-sitter-*": "./vendor/tree-sitter-*/bindings/node/index.js"
+  },
   "bin": {
     "gitnexus": "dist/cli/index.js",
     "gitnexus-hook": "hooks/claude/gitnexus-hook.cjs"

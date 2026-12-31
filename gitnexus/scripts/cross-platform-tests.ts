@@ -128,6 +128,9 @@ const PLATFORM_LOGIC = [
   // case finds DLL files written to a temp folder and runs only on Windows.
   'test/unit/windows-openssl-probe.test.ts',
   'test/unit/doctor-openssl-check.test.ts',
+  // The FTS and VECTOR probes escape backslashes and single quotes in
+  // LOAD EXTENSION paths. On Windows, path.resolve adds backslashes.
+  'test/unit/native-check-probe.test.ts',
   // Vendored-root symlink containment uses realpathSync + path.relative; a
   // prefix-only leak follows a Windows junction / POSIX symlink out of
   // vendor/. Ubuntu-only would leave that guard unverified on the OS matrix.
@@ -418,6 +421,8 @@ const SPAWN_CLI = [
   // Spawns tsc and compares the paths it prints with the import scanner's, so
   // drive letters, separators and temp-dir forms must hold on every runner.
   'test/unit/import-layer-boundaries.test.ts',
+  // Emit the extracted module and apply a Git patch with platform-specific paths.
+  'test/unit/import-cycle-fixes.test.ts',
 ];
 
 // Worker threads tests — exercise real worker_threads which have
@@ -471,7 +476,12 @@ const FILESYSTEM = [
   // skips itself where chmod cannot block a delete, so run it everywhere.
   'test/unit/parsedfile-store.test.ts',
   'test/integration/filesystem-walker.test.ts',
+  // A repository root reached through a link (#4851): a directory junction on
+  // Windows, a directory symlink elsewhere. glob does not walk `**` into a
+  // link, so the scan starts from the real path.
+  'test/unit/filesystem-walker-linked-root.test.ts',
   'test/integration/analyze-directory-symlinks.test.ts',
+  'test/integration/analyze-linked-root.test.ts',
   'test/integration/watch-filesystem.test.ts',
   'test/unit/watch-external-config.test.ts',
   'test/integration/server-route-hook-config.test.ts',

@@ -1,4 +1,10 @@
+import csv
+import io
+import json
 from unittest.mock import Mock
+
+import pytest
+from typer.testing import CliRunner
 
 from analysis import analyze_results
 
@@ -57,3 +63,38 @@ def test_partial_trajectory_uses_summary_only_for_missing_measurements():
     assert metrics["total_cost"] == 0
     assert metrics["total_api_calls"] == 3
     assert metrics["total_gn_tool_calls"] == 2
+
+
+@pytest.mark.parametrize("output_format", ["json", "csv"])
+def test_summary_stdout_is_parseable_when_redirected(tmp_path, output_format):
+    model = "demo,[bold]model"
+    run = tmp_path / f"{model}_baseline"
+    run.mkdir()
+    (run / "preds.json").write_text(json.dumps({"case": {"model_patch": "example"}}))
+
+    result = CliRunner().invoke(analyze_results.app, ["summary", str(tmp_path), "--format", output_format])
+
+    assert result.exit_code == 0, result.output
+    if output_format == "json":
+        metrics = json.loads(result.stdout)[run.name]
+        assert metrics["model"] == model
+        assert metrics["n_with_patch"] == 1
+    else:
+        (row,) = csv.DictReader(io.StringIO(result.stdout))
+        assert None not in row
+        assert row["run_id"] == run.name
+        assert row["model"] == model
+        assert row["patch_rate"] == "1.0000"
+        assert row["avg_api_calls"] == "0.0"
+
+
+def test_empty_summary_still_emits_valid_exports(tmp_path):
+    runner = CliRunner()
+    args = ["summary", str(tmp_path), "--format"]
+    as_json = runner.invoke(analyze_results.app, [*args, "json"])
+    as_csv = runner.invoke(analyze_results.app, [*args, "csv"])
+
+    assert as_json.exit_code == as_csv.exit_code == 0
+    assert json.loads(as_json.stdout) == {}
+    (header,) = csv.reader(io.StringIO(as_csv.stdout))
+    assert header[:3] == ["run_id", "model", "mode"]

@@ -91,7 +91,7 @@ python run_eval.py matrix -m claude-sonnet -m claude-haiku --modes baseline --mo
 
 ```bash
 # Summary table
-python -m analysis.analyze_results results/
+python -m analysis.analyze_results summary results/
 
 # Compare modes for a specific model
 python -m analysis.analyze_results compare-modes results/ -m claude-sonnet
@@ -99,12 +99,42 @@ python -m analysis.analyze_results compare-modes results/ -m claude-sonnet
 # GitNexus tool usage analysis
 python -m analysis.analyze_results gitnexus-usage results/
 
-# Export as CSV for further analysis
+# Export just the data (empty runs produce a CSV header or an empty JSON object)
 python -m analysis.analyze_results summary results/ --format csv > results.csv
+python -m analysis.analyze_results summary results/ --format json > results.json
 
 # Run official SWE-bench test evaluation
 python -m analysis.analyze_results summary results/ --swebench-eval
 ```
+
+### Replay saved CLI search results (#4757)
+
+From `eval/`, pipe a JSON archive to the scorer:
+
+```bash
+python -m analysis.search_replay < tests/fixtures/search-replay.json
+```
+
+The example is synthetic. It exercises the scorer, not a performance claim.
+No index, network, model, or credentials are needed.
+
+For a comparison, freeze a repository snapshot and reference edits before
+collecting responses. For each trial, save the same query's complete stdout
+from `query` (stock JSON) and `query --compact` as strings, including trailing
+newlines. Capture English output from the repository root with POSIX paths,
+without colour. Both replies must have the same warning and staleness
+information. These notices count toward bytes but not file ranks.
+Supply the snapshot's relative file paths in `files` to
+disambiguate spaces and line numbers. Unknown or ambiguous pointers fail
+the replay. Use a unique trial ID even for repeated queries. Leave a missing
+response null or absent; the report lists it separately and excludes the
+pair from both totals.
+
+Ranks start at one and count distinct files in order (stock process symbols
+then definitions, compact as displayed). The first reference match counts
+once per trial. A null rank is a miss. Divide top-1 and top-5 counts by
+`pairs` when nonzero. Sizes are UTF-8 bytes of stdout, not model tokens.
+These metrics measure localization and output size, not task pass rates.
 
 ### List available configurations
 

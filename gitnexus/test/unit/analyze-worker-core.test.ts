@@ -18,7 +18,7 @@ import {
   type WorkerAnalysisDeps,
 } from '../../src/server/analyze-worker-core.js';
 import type { AnalyzeResult } from '../../src/core/run-analyze.js';
-import type { WorkerMessage } from '../../src/server/analyze-worker.js';
+import type { WorkerMessage } from '../../src/core/analyze-worker-protocol.js';
 import type { AnalyzerRunnerIdentity } from '../../src/storage/repo-manager.js';
 import type { AnalysisPhaseProgress } from '../../src/core/analysis-progress.js';
 import { IndexLockTimeoutError, type LockRecord } from '../../src/storage/index-lock.js';
