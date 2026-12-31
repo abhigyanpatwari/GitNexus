@@ -436,15 +436,17 @@ export const getCurrentCommit = (repoPath: string): string => {
 
 /**
  * Commit and branch of `HEAD` as one value, to notice when either changes. Empty
- * when `HEAD` has no commit, and `null` when Git could not run. Does not block.
+ * when `HEAD` has no commit, and `null` when Git could not run or did not answer
+ * in time. Does not block.
  */
 export const readHeadIdentity = async (repoPath: string): Promise<string | null> => {
   try {
     const args = ['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD'];
-    const options = { cwd: repoPath, windowsHide: true };
+    const options = { cwd: repoPath, windowsHide: true, timeout: 5_000 };
     return (await promisify(execFile)('git', args, options)).stdout;
   } catch (error) {
-    // Git reports an exit code; a failed start has a name such as `EAGAIN`.
+    // Git reports an exit code. A failed start has a name such as `EAGAIN`, and a
+    // timeout has no code.
     return typeof (error as { code?: unknown }).code === 'number' ? '' : null;
   }
 };

@@ -524,6 +524,8 @@ export async function startWatchFileLoop(
     if (configPath) watchFile(configPath, { interval: 100 }, configChanged);
     headPoll = pollHead();
     await waitUntilReady(watcher);
+    // Before the first refresh, or a commit during it would go unnoticed.
+    await headPoll;
     await queue.runInitial();
   } catch (error) {
     closed = true;
