@@ -192,11 +192,8 @@ describe('hybrid graph writes (real LadybugDB)', () => {
       await mkdir(path.join(repo.dbPath, 'src/lib'));
       await writeFile(path.join(repo.dbPath, 'src/lib/keep.ts'), 'export {};\n');
       // Rewriting `src` would count the link to each of these files.
-      await Promise.all(
-        Array.from({ length: MAX_INCREMENTAL_MUTATION_ROWS }, (_, i) =>
-          writeFile(path.join(repo.dbPath, `src/note${i}.txt`), ''),
-        ),
-      );
+      for (let i = 0; i < MAX_INCREMENTAL_MUTATION_ROWS; i++)
+        await writeFile(path.join(repo.dbPath, `src/note${i}.txt`), '');
       commitAll(repo.dbPath, 'large folder');
       await runFullAnalysis(repo.dbPath, skipFts, callbacks);
 
