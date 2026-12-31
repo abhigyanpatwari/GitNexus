@@ -98,3 +98,29 @@ def test_empty_summary_still_emits_valid_exports(tmp_path):
     assert json.loads(as_json.stdout) == {}
     (header,) = csv.reader(io.StringIO(as_csv.stdout))
     assert header[:3] == ["run_id", "model", "mode"]
+
+
+@pytest.mark.parametrize(
+    "baseline, native, expected",
+    [
+        ((0.0008, 1), (0.0016, 2), "cost +100.0%, calls +100.0%"),
+        ((0.0008, 1), (0.0004, 0), "cost -50.0%, calls -100.0%"),
+        ((0, 4), (1, 2), "cost n/a, calls -50.0%"),
+        ((1, 0), (2, 1), "cost +100.0%, calls n/a"),
+    ],
+)
+def test_compare_modes_uses_actual_baseline_averages(tmp_path, baseline, native, expected):
+    for mode, (cost, calls) in [("baseline", baseline), ("native", native)]:
+        run = tmp_path / f"demo_{mode}"
+        run.mkdir()
+        (run / "preds.json").write_text(json.dumps({"one": {}, "two": {}}))
+        results = [
+            {"instance_id": "one", "cost": cost, "n_calls": calls},
+            {"instance_id": "two", "cost": 0, "n_calls": 0},
+        ]
+        (run / "summary.json").write_text(json.dumps({"results": results}))
+
+    result = CliRunner().invoke(analyze_results.app, ["compare-modes", str(tmp_path), "-m", "demo"])
+
+    assert result.exit_code == 0, result.output
+    assert f"native vs baseline: {expected}" in result.stdout
