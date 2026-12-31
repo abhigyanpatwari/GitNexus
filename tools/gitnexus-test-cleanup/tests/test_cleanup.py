@@ -1172,6 +1172,37 @@ for _ in range(100):
                 self.assertEqual(mac.main(), 0)
             self.assertEqual((dest / "data").read_bytes(), b"x" * 10000)
 
+    def test_stalled_archive_receiver_never_authorizes_removal(self):
+        source = self.make("slow transfer/src")
+        (source / "data").write_bytes(os.urandom(1024 * 1024))
+        review = self.plan(source, archive=[source])
+        archive = self.base / "pending"
+        args = SimpleNamespace(mac_host="trusted-fixture", archive_to=self.base)
+        receiver = """import json,sys,time
+stage, folder = sys.argv[1:]
+req = json.loads(sys.stdin.buffer.readline())
+if stage != 'ready':
+    print(json.dumps({'ready': folder}), flush=True)
+    if stage != 'stream':
+        sys.stdin.buffer.read()
+        if stage == 'exit':
+            print(json.dumps([folder, json.loads(req['args'][2])['fingerprint']]), flush=True)
+if stage in ('ready', 'receipt'):
+    print('[', end='', flush=True)
+time.sleep(2)
+"""
+        for stage in ("ready", "stream", "receipt", "exit"):
+            cmd = [sys.executable, "-I", "-S", "-c", receiver, stage, str(archive)]
+            with self.subTest(stage=stage), patch.object(mac, "TRANSFER_TIMEOUT", 0.5), \
+                    patch.object(mac, "host_identity", return_value=self.target), \
+                    patch.object(mac, "mac_command", return_value=cmd), \
+                    contextlib.redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises((TimeoutError, subprocess.TimeoutExpired)):
+                    c.push_archives(self.target, args, review)
+                self.assertTrue((source / "data").exists())
+                if stage != "ready":
+                    self.assertEqual(json.loads(error.getvalue())["unconfirmed_archive"], str(archive))
+
     def test_volume_requires_host_visibility_even_when_local_processes_idle(self):
         job = self.repo / ".worktrees/deliver-evidence/4172"
         cache = self.make(job / "node-compile-cache")

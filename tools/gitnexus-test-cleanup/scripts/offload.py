@@ -9,15 +9,20 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import stat
 import subprocess
 import sys
 import tarfile
+import time
 import unicodedata
 
 import probe as p
 from receiver import Reader, archive, owned_directory, restore, verified_copy
+
+TRANSFER_TIMEOUT = 300
+MAX_REPLY = 65536
 
 
 def send(path, entries, fingerprint, output=None):
@@ -253,25 +258,70 @@ def host_identity(host, repo, destinations=()):
     return json.loads(result)
 
 
+class ArchiveWriter:
+    """Bound stalls, not the total duration of a multi-gigabyte transfer."""
+
+    def __init__(self, pipe):
+        self.fd = pipe.fileno()
+        self.aborted = False
+        os.set_blocking(self.fd, False)
+
+    def write(self, data):
+        # gzip retries its buffer while unwinding an exception. Never block
+        # again or mask the first failed write during that teardown.
+        if self.aborted:
+            return len(data)
+        remaining = memoryview(data)
+        try:
+            while remaining:
+                if not select.select([], [self.fd], [], TRANSFER_TIMEOUT)[1]:
+                    raise TimeoutError("Mac stopped accepting archive data")
+                remaining = remaining[os.write(self.fd, remaining):]
+        except BaseException:
+            self.aborted = True
+            raise
+        return len(data)
+
+
+def reply(pipe, deadline):
+    # Read the pipe directly. A readable descriptor may hold only part of a line.
+    message = bytearray()
+    while len(message) < MAX_REPLY:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([pipe], [], [], left)[0]:
+            raise TimeoutError("Mac archive acknowledgement timed out")
+        block = os.read(pipe.fileno(), MAX_REPLY - len(message))
+        if not block:
+            break
+        message.extend(block)
+        if b"\n" in block:
+            return json.loads(bytes(message))
+    raise ValueError("Incomplete archive acknowledgement")
+
+
 def push(host, base, item, entries):
     proof = {key: item[key] for key in ("path", "entries", "fingerprint")}
     request = receiver_request("receive", str(p.absolute(base)), json.dumps(proof))
     with subprocess.Popen(mac_command(host), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as peer:
-        peer.stdin.write(request)
-        peer.stdin.flush()
-        pending = str(p.absolute(json.loads(peer.stdout.readline(65536))["ready"]))
+        pending = None
         try:
-            send(item["path"], entries, item["fingerprint"], peer.stdin)
+            writer = ArchiveWriter(peer.stdin)
+            writer.write(request)
+            ready = reply(peer.stdout, time.monotonic() + TRANSFER_TIMEOUT)
+            pending = str(p.absolute(ready["ready"]))
+            send(item["path"], entries, item["fingerprint"], writer)
             peer.stdin.close()
-            response = peer.stdout.readline(65536)
-            if peer.wait(timeout=300):
+            deadline = time.monotonic() + TRANSFER_TIMEOUT
+            folder, stamp = reply(peer.stdout, deadline)
+            if peer.wait(timeout=max(0, deadline - time.monotonic())):
                 raise ValueError("Unverified transfer")
-            folder, stamp = json.loads(response)
             if folder != pending or stamp != item["fingerprint"]:
                 raise ValueError("Wrong archive receipt")
         except BaseException:
-            print(json.dumps({"unconfirmed_archive": pending, "original": item["path"]}), file=sys.stderr)
+            peer.kill()  # Reap just this SSH client without an unbounded context-manager wait.
+            if pending:
+                print(json.dumps({"unconfirmed_archive": pending, "original": item["path"]}), file=sys.stderr)
             raise
     return pending
 
