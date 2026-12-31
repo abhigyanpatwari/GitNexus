@@ -147,6 +147,8 @@ interface CapturedTypeName extends CppTemplateFacts {
   readonly startCol: number;
   readonly name: string;
   readonly specialization?: true;
+  /** The written name after template<>, as in Outer<int>::Inner. */
+  readonly specializedMember?: string;
   readonly templateForward?: true;
   readonly templatePack?: true;
   readonly templateArity?: number;
@@ -1384,6 +1386,26 @@ function inheritClassDefaults(forward: SyntaxNode, body: SyntaxNode, facts: Capt
   };
 }
 
+// Include forward and out-of-namespace specializations, even if the
+// parser emits no class definition for this scope.
+function specializationFacts(node: SyntaxNode, template: SyntaxNode) {
+  const name = node.childForFieldName('name')?.text;
+  if (!name) return;
+  // Any parameter makes this a definition for more than one instance.
+  const fixed = template.childForFieldName('parameters')?.namedChildCount === 0;
+  // With Short = Outer<int>, template<> struct Short::Inner is one too.
+  if (!name.includes('<') && !(fixed && name.includes('::'))) return;
+  return {
+    name: qualifiedTypeName(name),
+    specialization: true,
+    parameterKinds: templateParameterFacts(template, '')?.parameterKinds,
+    ...(fixed && !name.endsWith('>') && { specializedMember: name }),
+    ...((mayContainCppCv(name) || /\s|\//.test(name)) && {
+      specializationArguments: templateArgumentsOf(name),
+    }),
+  } as const;
+}
+
 export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string) {
   const classFriends: CapturedClassFriend[] = [];
   const definitions = new Map<string, { node: SyntaxNode; index: number }>();
@@ -1412,19 +1434,8 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string) 
       captureMemberDeclarations(body, childName, qualified, memberUsings, classFriends, possible);
     else if (isForwardDeclaration(node)) record(node, childName);
     if (node.parent?.type !== 'template_declaration') return;
-    // Include forward and out-of-namespace specializations, even if the
-    // parser emits no class definition for this scope.
-    const name = node.childForFieldName('name')?.text;
-    if (name?.includes('<')) {
-      const parameterKinds = templateParameterFacts(node.parent, '')?.parameterKinds;
-      return record(node, qualifiedTypeName(name), {
-        specialization: true,
-        parameterKinds,
-        ...((mayContainCppCv(name) || /\s|\//.test(name)) && {
-          specializationArguments: templateArgumentsOf(name),
-        }),
-      });
-    }
+    const specialization = specializationFacts(node, node.parent);
+    if (specialization) return record(node, specialization.name, specialization);
     const facts = templateParameterFacts(node.parent, childName);
     const owner = classQualifiedNameOf(node, true);
     if (!body) {
@@ -1654,6 +1665,8 @@ export function applyCppMemberLookupSideChannel(
           (name.templatePack === true && !!name.parameterKinds?.length)) &&
         (name.specializationArguments === undefined ||
           (name.specialization && typeof name.specializationArguments === 'string')) &&
+        (name.specializedMember === undefined ||
+          (name.specialization && typeof name.specializedMember === 'string')) &&
         validAliasArity(name),
     );
   if (

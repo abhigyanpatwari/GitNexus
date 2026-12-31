@@ -69,6 +69,7 @@ import {
   type ArgumentShapes,
   type BoundTemplate,
   type CppArgumentSite,
+  type MemberRole,
 } from './base-template-arguments.js';
 import {
   canonicalCppTypeTerm,
@@ -158,6 +159,16 @@ interface AliasArity {
 
 type Indirection = 'pointer' | 'reference';
 
+/** The body of template<> struct Outer<int>::Inner has a scope but no class
+ * definition. A definition with parameters covers every instance of one
+ * template, so it has no single name to compare. */
+interface SpecializedMember extends DeclarationPoint {
+  readonly name?: string;
+  readonly template?: string;
+  readonly from: ScopeId;
+  readonly body: ScopeId;
+}
+
 interface AliasIndex {
   readonly scopes: ScopeResolutionIndexes;
   readonly names: Set<string>;
@@ -178,6 +189,9 @@ interface AliasIndex {
       }
     >
   >;
+  /** Specialized nested classes by their own name. The rest of the path can be
+   * written through an alias or omit an inline namespace. */
+  readonly specializedMembers: Map<string, Candidates<SpecializedMember>>;
   /** Keep the declaration that supplied the arguments through alias chains. */
   readonly templateAliases: Map<DefId, SymbolDefinition>;
   readonly namespaces: Map<string, NamespaceOpenings>;
@@ -268,6 +282,7 @@ function createAliasIndex(scopes: ScopeResolutionIndexes): AliasIndex {
     forwards: new Map(),
     templateArities: new Map(),
     specializations: new Map(),
+    specializedMembers: new Map(),
     templateAliases: new Map(),
     qualifiers: new Map(),
     indirections: new Map(),
@@ -599,6 +614,22 @@ function classSpecializationKey(scope: Scope, name: string, index: AliasIndex) {
   return key(parent ? (index.paths.get(parent) ?? parent) : '', name);
 }
 
+function indexSpecializedMember(
+  scope: Scope,
+  fact: NonNullable<ReturnType<typeof cppTypeNameAt>>,
+  index: AliasIndex,
+) {
+  const [member, template] = fact.name.split('.').reverse();
+  if (!scope.parent || !template) return;
+  addScope(index.specializedMembers, member, {
+    file: scope.filePath,
+    at: fact,
+    ...(fact.specializedMember ? { name: fact.specializedMember } : { template }),
+    from: scope.parent,
+    body: scope.id,
+  });
+}
+
 function indexClassAliases(scope: Scope, index: AliasIndex): void {
   const fact = cppTypeNameAt(scope.filePath, scope.range);
   if (fact?.parameterSlots) {
@@ -614,6 +645,7 @@ function indexClassAliases(scope: Scope, index: AliasIndex): void {
       id: self?.nodeId,
       args: self?.templateArguments,
     });
+    indexSpecializedMember(scope, fact, index);
   }
   if (scope.parent !== null && !scope.ownedDefs.length) {
     if (!fact || fact.specialization) return;
@@ -2555,19 +2587,86 @@ function namesTemplateMember(alias: SymbolDefinition, owner: SymbolDefinition, u
   return false;
 }
 
-/** template<> struct Outer<int>::Inner replaces the members of Inner in one
- * instance. It is recorded by its path from the enclosing namespace. */
-function isSpecializedMember(member: SymbolDefinition, index: AliasIndex) {
-  let scope = classScope(member.nodeId, index.scopes);
-  while (scope?.kind === 'Class' && scope.parent)
-    scope = index.scopes.scopeTree.getScope(scope.parent);
-  const path = scope && key(index.paths.get(scope.id) ?? scope.id, member.qualifiedName ?? '');
-  return !!path && index.specializations.has(path);
+/** Whether Outer<int> in Outer<int>::Inner is the instance that encloses the
+ * class. Undefined if the written name cannot be compared. */
+function namesInstance({ name, from, at }: SpecializedMember, enclosing: BoundTemplate) {
+  if (!name) return;
+  const rawName = name.slice(0, name.lastIndexOf('::'));
+  const actual = enclosing.argumentsOf(undefined, '<' + rawName + '>', {
+    rawName,
+    declaredAtScope: from,
+    lookupPosition: at,
+    source: 'annotation',
+  });
+  if (actual?.length !== 1 || !actual[0]) return;
+  return sameTemplateArguments(enclosing.wanted, actual);
+}
+
+/** template<> struct Outer<int>::Inner replaces Inner in that instance only.
+ * Null means that a specialization may apply but cannot be compared or is not
+ * known to precede the use. */
+function specializedBodies(member: SymbolDefinition, instance: BoundTemplate, use: Use) {
+  const { scopes, specializedMembers } = use.index;
+  const owner = member.ownerId && scopes.defs.get(member.ownerId);
+  if (!owner || !owner.qualifiedName || !member.qualifiedName) return null;
+  const template = aliasLeafName(owner.qualifiedName);
+  const group = specializedMembers.get(aliasLeafName(member.qualifiedName));
+  const bodies: Scope[] = [];
+  for (const entry of candidates(group, use)) {
+    if (entry.template !== undefined && entry.template !== template) continue;
+    const same = namesInstance(entry, instance);
+    if (same === false) continue;
+    const body = scopes.scopeTree.getScope(entry.body);
+    if (!same || !body || !visible(entry.file, entry.at, use)) return null;
+    bodies.push(body);
+  }
+  return bodies;
+}
+
+/** The body of Outer<int>::Inner is written outside Outer. Its lookup would
+ * miss a member of Outer and could find an unrelated type of the same name. */
+function namesEnclosingMember(
+  alias: SymbolDefinition,
+  body: Scope,
+  primary: SymbolDefinition,
+  use: Use,
+) {
+  const { scopeTree } = use.index.scopes;
+  const names = [...cppTemplateTokens(alias.declaredType ?? '')]
+    .filter(([, bindable]) => bindable)
+    .map(([name]) => name);
+  if (names.some((name) => body.bindings.has(name))) return true;
+  let parent = classScope(primary.nodeId, use.index.scopes)?.parent;
+  for (;;) {
+    const scope = parent ? scopeTree.getScope(parent) : undefined;
+    if (scope?.kind !== 'Class') return false;
+    if (names.some((name) => classMember(scope, name, use, true, scope) !== undefined)) return true;
+    parent = scope.parent;
+  }
+}
+
+function specializedArgumentMember(
+  bodies: readonly Scope[],
+  primary: SymbolDefinition,
+  name: string,
+  use: Use,
+) {
+  // A separate declaration of the specialization has no members.
+  const declaring = bodies.filter((body) => body.bindings.has(name));
+  if (declaring.length !== 1) return;
+  const [body] = declaring;
+  const member = lookupAt(body, name, use);
+  if (!member || 'tag' in member || member.typeParameters?.length) return;
+  if (!isAlias(member)) return member.nodeId;
+  if (!namesEnclosingMember(member, body, primary, use)) return member;
 }
 
 // A specialization can redeclare or omit the primary's nested class.
-function nestedArgumentMember(binding: AliasTarget, name: string, from: Scope, use: Use) {
-  if (!binding.applied && isSpecializedMember(binding.target, use.index)) return;
+function nestedArgumentMember(binding: MemberRole, name: string, from: Scope, use: Use) {
+  const { target, enclosing } = binding;
+  const bodies = enclosing ? specializedBodies(target, enclosing, use) : [];
+  if (!bodies) return;
+  if (bodies.length) return specializedArgumentMember(bodies, target, name, use);
   const owner = aliasSpecialization(binding, from, use, false)?.target;
   if (!owner) return;
   const member = qualified(owner, name, use, from);

@@ -35,10 +35,14 @@ function nestedOrigins(origin: Origin) {
   return origin && 'rawName' in origin ? origin.typeArgs : undefined;
 }
 
-export type ArgumentRole =
-  | 'receiver'
-  | 'template'
-  | { readonly target: SymbolDefinition; readonly applied?: BoundTemplate };
+/** Looks up a member of a template instance. A class nested in an instance has
+ * no arguments of its own, so `enclosing` holds that instance instead. */
+export interface MemberRole {
+  readonly target: SymbolDefinition;
+  readonly applied?: BoundTemplate;
+  readonly enclosing?: BoundTemplate;
+}
+export type ArgumentRole = 'receiver' | 'template' | MemberRole;
 
 // A compound alias must be expanded where it was declared, in the same
 // interning table as the written template arguments.
@@ -63,8 +67,9 @@ const MAX_DECLARATION_EXPANSIONS = 128;
 function constantTerm(text: string): Term | undefined {
   if (!splitIntegerArgument(text)) {
     const code = new Set(syntaxOffsets(text));
-    // The prefix of a literal such as R"(text)" or L'x' is not a name.
-    for (const { 0: name, index } of text.matchAll(/[A-Za-z_]\w*(?![\w"'])/g)) {
+    for (const { 0: name, index } of text.matchAll(/[A-Za-z_]\w*/g)) {
+      // The prefix of a literal such as R"(text)" or L'x' is not a name.
+      if (/["']/.test(text.charAt(index + name.length))) continue;
       if (code.has(index) && name !== 'sizeof' && !CPP_FUNDAMENTAL_POINTEE.test(name)) return;
     }
   }
@@ -238,15 +243,16 @@ export function templateArgumentKeys(
       if (!shape) return;
       const owner = scopes.defs.get(shape.name);
       if (!owner) return;
+      const bound = { wanted: shape.args, argumentsOf, shapes };
       // The shape of a member such as Outer<int>::Inner holds its enclosing
       // instance. The member itself has no arguments to select by.
       const inside = shape.member !== undefined;
       if (!inside && !validAliasArguments(owner, shape.args, facts(owner))) return;
-      const applied = inside ? undefined : { wanted: shape.args, argumentsOf, shapes };
+      const role = inside ? { target: owner, enclosing: bound } : { target: owner, applied: bound };
       // An enclosing specialization can refer back to this same type.
       expanding ??= new Set();
       expanding.add(instance.id);
-      const member = resolveName(term.name, at, { target: owner, applied });
+      const member = resolveName(term.name, at, role);
       expanding.delete(instance.id);
       if (typeof member === 'string') return compound(member, [instance], term.name);
       if (member) return aliasArgument(member);

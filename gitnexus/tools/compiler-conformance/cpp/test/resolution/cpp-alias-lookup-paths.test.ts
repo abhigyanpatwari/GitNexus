@@ -4953,6 +4953,121 @@ void badNested(Pair<int, Widget> p) { api::nested(p).run(); }`,
   });
 });
 
+describe('C++ instances beside an explicitly specialized member', () => {
+  const result = useFixture('cpp-specialized-nested-instances', {
+    'main.cpp': `struct Widget { void run(); };
+struct Value {};
+using Int = int;
+template<class A, class B> struct Pair {};
+template<class T> struct Outer {
+  using Value = short;
+  struct Inner { using Fixed = int; using Own = int; struct Leaf {}; };
+};
+template<> struct Outer<Int>::Inner {
+  using Fixed = long;
+  using Own = Value;
+  struct Leaf {};
+};
+template<> struct Outer<bool>::Inner;
+template<> struct Outer<bool>::Inner { using Fixed = long; };
+namespace app {
+struct Tag {};
+template<class T> struct Outer { struct Inner { using Fixed = int; }; };
+}
+template<> struct app::Outer<app::Tag>::Inner { using Fixed = Widget; };
+namespace api {
+template<class R> R special(Pair<Outer<int>::Inner::Fixed, R>);
+template<class R> R leaf(Pair<Outer<int>::Inner::Leaf, R>);
+template<class R> R own(Pair<Outer<int>::Inner::Own, R>);
+template<class R> R other(Pair<Outer<char>::Inner::Fixed, R>);
+template<class R> R declared(Pair<Outer<bool>::Inner::Fixed, R>);
+template<class R> R tagged(Pair<app::Outer<app::Tag>::Inner::Fixed, R>);
+template<class R> R plain(Pair<app::Outer<int>::Inner::Fixed, R>);
+}
+void special(Pair<long, Widget> p) { api::special(p).run(); }
+void leaf(Pair<Outer<int>::Inner::Leaf, Widget> p) { api::leaf(p).run(); }
+void other(Pair<int, Widget> p) { api::other(p).run(); }
+void declared(Pair<long, Widget> p) { api::declared(p).run(); }
+void tagged(Pair<Widget, Widget> p) { api::tagged(p).run(); }
+void plain(Pair<int, Widget> p) { api::plain(p).run(); }
+void badSpecial(Pair<int, Widget> p) { api::special(p).run(); }
+void badLeaf(Pair<Outer<char>::Inner::Leaf, Widget> p) { api::leaf(p).run(); }
+void badOwn(Pair<Value, Widget> p) { api::own(p).run(); }
+void badOther(Pair<long, Widget> p) { api::other(p).run(); }
+void badDeclared(Pair<int, Widget> p) { api::declared(p).run(); }
+void badTagged(Pair<int, Widget> p) { api::tagged(p).run(); }`,
+  });
+
+  it('selects the specialization for its own instance only', () => {
+    const callers = callTargets(result())
+      .filter(([, target]) => target.includes('.run#'))
+      .map(([caller]) => caller);
+    expect(callers.sort()).toEqual(['declared', 'leaf', 'other', 'plain', 'special', 'tagged']);
+  });
+});
+
+describe('C++ specialized members written through another name', () => {
+  const result = useFixture('cpp-specialized-nested-names', {
+    'main.cpp': `struct Widget { void run(); };
+struct Value {};
+template<class A, class B> struct Pair {};
+namespace api { inline namespace v1 {
+template<class T> struct Outer { struct Inner { using Fixed = int; }; };
+} }
+namespace part {
+template<class T> struct Outer;
+template<class T> struct Outer<T*> { struct Inner { using Fixed = int; }; };
+}
+namespace low {
+template<class T> struct Outer { struct Inner { using Fixed = int; }; };
+}
+namespace top {
+struct Base { using Value = short; };
+template<class T> struct Outer : Base { struct Inner { using Fixed = int; }; };
+}
+template<class T> struct List { struct Inner; };
+template<class T> struct List<T>::Inner { using Fixed = long; };
+template<class T> using Alias = api::Outer<T>;
+using Short = low::Outer<int>;
+template<> struct api::Outer<int>::Inner { using Fixed = long; };
+template<> struct Alias<char>::Inner { using Fixed = long; };
+template<> struct part::Outer<int*>::Inner { using Fixed = long; };
+template<> struct Short::Inner { using Fixed = long; };
+template<> struct top::Outer<int>::Inner {
+  using Fixed = Value;
+  using Chained = Fixed;
+  struct Leaf { using Hop = Value; };
+};
+namespace q {
+template<class R> R inlined(Pair<api::Outer<int>::Inner::Fixed, R>);
+template<class R> R aliased(Pair<api::Outer<char>::Inner::Fixed, R>);
+template<class R> R partial(Pair<part::Outer<int*>::Inner::Fixed, R>);
+template<class R> R shortened(Pair<low::Outer<int>::Inner::Fixed, R>);
+template<class R> R inherited(Pair<top::Outer<int>::Inner::Fixed, R>);
+template<class R> R chained(Pair<top::Outer<int>::Inner::Chained, R>);
+template<class R> R hop(Pair<top::Outer<int>::Inner::Leaf::Hop, R>);
+}
+void inlined(Pair<long, Widget> p) { q::inlined(p).run(); }
+void aliased(Pair<long, Widget> p) { q::aliased(p).run(); }
+void partial(Pair<long, Widget> p) { q::partial(p).run(); }
+void shortened(Pair<long, Widget> p) { q::shortened(p).run(); }
+void badInlined(Pair<int, Widget> p) { q::inlined(p).run(); }
+void badAliased(Pair<int, Widget> p) { q::aliased(p).run(); }
+void badPartial(Pair<int, Widget> p) { q::partial(p).run(); }
+void badShortened(Pair<int, Widget> p) { q::shortened(p).run(); }
+void badInherited(Pair<Value, Widget> p) { q::inherited(p).run(); }
+void badChained(Pair<Value, Widget> p) { q::chained(p).run(); }
+void badHop(Pair<Value, Widget> p) { q::hop(p).run(); }`,
+  });
+
+  it('compares the class that each name denotes', () => {
+    const callers = callTargets(result())
+      .filter(([, target]) => target.includes('.run#'))
+      .map(([caller]) => caller);
+    expect(callers.sort()).toEqual(['aliased', 'inlined', 'partial', 'shortened']);
+  });
+});
+
 describe('C++ encoded character literals in template values', () => {
   const result = useFixture('cpp-encoded-character-values', {
     'main.cpp': `struct Widget { void run(); };
@@ -4997,6 +5112,42 @@ void badValue(Pair<Wide<'x'>, Widget> p) { api::other(p).run(); }`,
       ['fromUtf8', box],
       ['fromWide', box],
     ]);
+  });
+});
+
+describe('C++ character values forwarded to a deduced parameter', () => {
+  const result = useFixture('cpp-forwarded-character-values', {
+    'main.cpp': `struct Widget { void run(); };
+template<class A, class B> struct Pair {};
+template<char C, auto Saved = C> struct Mark {};
+template<wchar_t C, auto Saved = C> struct Wide {};
+template<char8_t C, auto Saved = C> struct Utf8 {};
+template<char16_t C, auto Saved = C> struct Utf16 {};
+template<char32_t C, auto Saved = C> struct Utf32 {};
+namespace api {
+template<class R> R plain(Pair<Mark<'A'>, R>);
+template<class R> R wide(Pair<Wide<L'A'>, R>);
+template<class R> R utf8(Pair<Utf8<u8'A'>, R>);
+template<class R> R utf16(Pair<Utf16<u'A'>, R>);
+template<class R> R utf32(Pair<Utf32<U'A'>, R>);
+}
+void plain(Pair<Mark<'A', 'A'>, Widget> p) { api::plain(p).run(); }
+void wide(Pair<Wide<L'A', L'A'>, Widget> p) { api::wide(p).run(); }
+void utf8(Pair<Utf8<u8'A', u8'A'>, Widget> p) { api::utf8(p).run(); }
+void utf16(Pair<Utf16<u'A', u'A'>, Widget> p) { api::utf16(p).run(); }
+void utf32(Pair<Utf32<U'A', U'A'>, Widget> p) { api::utf32(p).run(); }
+void converted(Pair<Wide<65, L'A'>, Widget> p) { api::wide(p).run(); }
+void badPrefix(Pair<Mark<'A', L'A'>, Widget> p) { api::plain(p).run(); }
+void badWide(Pair<Wide<L'A', 'A'>, Widget> p) { api::wide(p).run(); }
+void badNumber(Pair<Mark<'A', 65>, Widget> p) { api::plain(p).run(); }
+void badValue(Pair<Mark<'A', 'B'>, Widget> p) { api::plain(p).run(); }`,
+  });
+
+  it('gives a default the type and value of the parameter it reads', () => {
+    const callers = callTargets(result())
+      .filter(([, target]) => target.includes('.run#'))
+      .map(([caller]) => caller);
+    expect(callers.sort()).toEqual(['converted', 'plain', 'utf16', 'utf32', 'utf8', 'wide']);
   });
 });
 

@@ -42,14 +42,13 @@ export function integerLiteralValue(digits: string): bigint | undefined {
 }
 
 // A fixed parameter converts 'x', L'x' and 120 to one value. The type deduced
-// for auto still differs, so keep the spelling and its prefix there. Escapes
-// past 127 depend on the signedness of char.
+// for auto still differs, so keep the prefix there. Escapes past 127 depend on
+// the signedness of char.
 export function characterId(text: string, deduced: boolean): string | undefined {
   const match = /^(u8|[LUu])?'(?:\\x([\da-fA-F]+)|\\([0-7]{1,3})|(\w))'$/.exec(text);
   if (!match) return;
   const [, prefix = '', hex, octal, plain] = match;
-  if (plain) return deduced ? undefined : String(plain.charCodeAt(0));
-  const value = hex ? Number.parseInt(hex, 16) : Number.parseInt(octal, 8);
+  const value = plain?.codePointAt(0) ?? Number.parseInt(hex ?? octal, hex ? 16 : 8);
   if (value > 127) return;
   return deduced ? String.raw`${prefix}'\x${value.toString(16)}'` : String(value);
 }
@@ -204,6 +203,15 @@ export function valueParameterKind(text: string | undefined): CppParameterKind {
   return kinds[width] ?? 'value';
 }
 
+// Forwarding one of these to auto must give the identity of a written literal.
+const CHARACTER_PREFIXES: Partial<Record<CppParameterKind & string, string>> = {
+  char: '',
+  wchar_t: 'L',
+  char8_t: 'u8',
+  char16_t: 'u',
+  char32_t: 'U',
+};
+
 export function boundIntegerId(text: string, kind: (CppParameterKind & string) | undefined) {
   const id = integerId(text, kind === 'auto');
   if (!kind || kind === 'auto' || kind === 'type') return id;
@@ -212,11 +220,11 @@ export function boundIntegerId(text: string, kind: (CppParameterKind & string) |
   if (id.startsWith('sizeof(')) return id + '\0' + kind;
   if (kind === 'value' || !/^-?\d+$/.test(id)) return id;
   if (kind === 'bool') return id === '0' ? 'false' : 'true';
-  if (kind === 'char') {
-    const code = Number(id);
-    return code >= 0 && code <= 127 ? String.raw`'\x${code.toString(16)}'` : id;
-  }
-  return id + PARAMETER_SUFFIXES[kind];
+  const prefix = CHARACTER_PREFIXES[kind];
+  const code = Number(id);
+  if (prefix !== undefined && code >= 0 && code <= 127)
+    return String.raw`${prefix}'\x${code.toString(16)}'`;
+  return kind === 'char' ? id : id + PARAMETER_SUFFIXES[kind];
 }
 
 /** Equivalent literal extents denote one array type in declarations and calls. */
