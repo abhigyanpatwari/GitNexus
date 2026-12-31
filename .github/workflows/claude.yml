@@ -139,7 +139,7 @@ jobs:
       - name: Run Claude Code
         if: steps.mode.outputs.code_review != 'true'
         id: claude
-        uses: anthropics/claude-code-action@a1c1ca95b1c7d4bc259239f197fef687e3c00ebf
+        uses: anthropics/claude-code-action@b4703608000d30d6a111cd21abd87d051ab75da9
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -153,7 +153,7 @@ jobs:
       - name: Run Claude Code Review
         if: steps.mode.outputs.code_review == 'true'
         id: claude-review
-        uses: anthropics/claude-code-action@a1c1ca95b1c7d4bc259239f197fef687e3c00ebf
+        uses: anthropics/claude-code-action@b4703608000d30d6a111cd21abd87d051ab75da9
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
