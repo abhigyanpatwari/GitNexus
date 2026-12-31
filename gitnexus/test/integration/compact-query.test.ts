@@ -323,6 +323,12 @@ describe('compact query against indexed repositories', () => {
     ['Vector operator +', 'operator +', 'src/vector.cpp', 1],
     ['Vector operator new', 'operator new', 'src/vector.cpp', 2],
     ['Vector operator double() const', 'operator double() const', 'src/vector.cpp', 3],
+    [
+      Array.from({ length: 40 }, (_, i) => 'word' + i).join(' ') + ' operator double() const',
+      'operator double() const',
+      'src/vector.cpp',
+      3,
+    ],
     ['find operator, now', 'operator,', 'src/vector.cpp', 4],
     ['find print.foo', 'print.foo', 'src/helpers.R', 1],
     ['find 404 section', '404', 'docs/status.md', 0],

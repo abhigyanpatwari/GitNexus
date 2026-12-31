@@ -86,10 +86,14 @@ function* symbolicSpellings(text: string) {
 function* compoundNames(text: string) {
   yield text;
   const parts = [...text.matchAll(/[^\s:]+/gu)];
-  // Visit pairs throughout the query before trying longer names.
-  for (let width = 2; width <= 4; width++) {
-    for (let end = parts.length - 1; end >= width - 1; end--) {
-      const start = end - width + 1;
+  // Interleave lengths and alternate ends. Neither a long prefix nor a
+  // full page of pairs should crowd out a longer name at the other end.
+  for (let offset = 0; offset < parts.length - 1; offset++) {
+    const distance = Math.floor(offset / 2);
+    // Each width has parts.length - width + 1 distinct starting positions.
+    for (let width = 2; width <= Math.min(4, parts.length - offset); width++) {
+      const start = offset % 2 === 0 ? parts.length - width - distance : distance;
+      const end = start + width - 1;
       const stop = parts[end].index + parts[end][0].length;
       const phrase = text.slice(parts[start].index, stop);
       yield phrase;

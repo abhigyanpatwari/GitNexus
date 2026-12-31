@@ -196,6 +196,18 @@ describe('compact query pointers', () => {
     expect(names).toContain('ten eleven twelve');
   });
 
+  it('keeps longer names at both ends of a query with more pairs than lookup slots', () => {
+    const prose = Array.from({ length: 40 }, (_, i) => 'word' + i).join(' ');
+    const names = compactQueryIdentifiers(
+      'operator const char* ' + prose + ' operator double() const',
+    );
+    expect(names).toHaveLength(50);
+    expect(names).toContain('operator const char*');
+    expect(names).toContain('operator double() const');
+    expect(names).toContain('word0 word1');
+    expect(names).toContain('word38 word39');
+  });
+
   it('keeps distinctive names and both ends of a long query within the lookup budget', () => {
     const names = compactQueryIdentifiers(
       'first where is the function that handles all our flushBuffer requests for an internal api with many other words last',
