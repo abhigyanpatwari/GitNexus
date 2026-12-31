@@ -27,7 +27,7 @@ python3 -B "$skill/scripts/cleanup.py" apply "$review/plan.json" --approve "$rev
   --mac-host "$trusted_alias" --archive-to "$mac_folder"
 ```
 
-Record the reported archive directory. To recover from inside the container into a **new** directory on the Mac, use the same trusted connection.
+Record the reported archive directory. If the final reply is lost, keep the original and record `unconfirmed_archive`. Check that folder before retrying. It may contain a complete copy or no files at all. Only a verified receipt permits removal. To recover from inside the container into a **new** directory on the Mac, use the same trusted connection.
 
 ```sh
 python3 -B "$skill/scripts/offload.py" --mac-host "$trusted_alias" restore "$archive_directory" "$fresh_directory"

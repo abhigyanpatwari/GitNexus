@@ -208,17 +208,20 @@ def push(host, base, item, entries):
                           stderr=subprocess.DEVNULL) as peer:
         peer.stdin.write(request)
         peer.stdin.flush()
-        if peer.stdout.readline(16) != b"ready\n":
-            raise ValueError("Mac receiver unavailable")
-        send(item["path"], entries, item["fingerprint"], peer.stdin)
-        peer.stdin.close()
-        response = peer.stdout.readline(65536)
-        if peer.wait(timeout=300):
-            raise ValueError("Unverified transfer")
-    folder, stamp = json.loads(response)
-    if stamp != item["fingerprint"]:
-        raise ValueError("Wrong archive receipt")
-    return str(p.absolute(folder))
+        pending = str(p.absolute(json.loads(peer.stdout.readline(65536))["ready"]))
+        try:
+            send(item["path"], entries, item["fingerprint"], peer.stdin)
+            peer.stdin.close()
+            response = peer.stdout.readline(65536)
+            if peer.wait(timeout=300):
+                raise ValueError("Unverified transfer")
+            folder, stamp = json.loads(response)
+            if folder != pending or stamp != item["fingerprint"]:
+                raise ValueError("Wrong archive receipt")
+        except BaseException:
+            print(json.dumps({"unconfirmed_archive": pending, "original": item["path"]}), file=sys.stderr)
+            raise
+    return pending
 
 
 def restore_command(opts, args):

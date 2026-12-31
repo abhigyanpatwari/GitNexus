@@ -2,6 +2,8 @@
 """GitNexus run inventory and exact-plan cleanup. Linux, Python 3.10+, stdlib."""
 import argparse
 from collections import Counter
+from contextlib import contextmanager
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -183,19 +185,38 @@ def protected_name(name, kind):
     return None
 
 
+def source_folder(rel, entries):
+    """Distinguish GitNexus's tracked lbug adapter sources from a graph store."""
+    if rel not in {"gitnexus/src/core/lbug", "src/core/lbug", "core/lbug"}:
+        return False
+    prefix = rel + "/"
+    return prefix + "conn-lock.ts" in entries and all(
+        stat.S_ISREG(s[4]) and name.endswith(".ts") for name, s in entries.items() if name.startswith(prefix)
+    )
+
+
+def cache_entry(path, rel, mode):
+    if stat.S_ISDIR(mode):
+        if rel == "node-compile-cache" and path.name == f"gitnexus-analyzer-identity-{os.getuid()}":
+            return True
+        return CACHE_DIR.fullmatch(Path(rel).name)
+    return PAYLOAD.fullmatch(Path(rel).name)
+
+
 def blocked(entries, kind, cache, path, repo):
     for rel, stamp in entries.items():
         name = Path(rel).name
         if kind == "legacy" and not cache and stat.S_ISREG(stamp[4]) and stamp[5] > 1:
             return "archive cannot preserve hard links"
+        if kind == "legacy" and not cache and source_folder(rel, entries):
+            continue
         if reason := protected_name(name, kind):
             return reason
         if name == "SKILL.md" and (
                 kind != "npx" or not rel.startswith("node_modules/gitnexus/skills/")
                 or p.small(path / rel, 524288) != p.small(repo / Path(rel).relative_to("node_modules"), 524288)):
             return "skill draft or modified package skill"
-        pattern = CACHE_DIR if stat.S_ISDIR(stamp[4]) else PAYLOAD
-        if cache and rel != "." and not pattern.fullmatch(name):
+        if cache and rel != "." and not cache_entry(path, rel, stamp[4]):
             return "unrecognized cache content"
     return None
 
@@ -590,18 +611,68 @@ def run_environment(root, isolated_index):
     return env
 
 
+def publish_receipt(fd, run):
+    file = os.open("next.json", os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600, dir_fd=fd)
+    owned = os.fstat(file)
+    try:
+        with os.fdopen(file, "w") as f:
+            json.dump(run, f)
+        os.replace("next.json", RECEIPT, src_dir_fd=fd, dst_dir_fd=fd)
+    except OSError:
+        # A transient full disk must not block every later receipt update.
+        if os.path.samestat(owned, os.stat("next.json", dir_fd=fd, follow_symlinks=False)):
+            os.unlink("next.json", dir_fd=fd)
+        raise
+
+
 def save_receipt(run):
     root = Path(run["receipt"]).parent
     try:
         with p.directory(root) as fd:
-            file = os.open("next.json", os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600, dir_fd=fd)
-            with os.fdopen(file, "w") as f:
-                json.dump(run, f)
-            os.replace("next.json", RECEIPT, src_dir_fd=fd, dst_dir_fd=fd)
+            publish_receipt(fd, run)
     except OSError:
         if "leader" not in run and "exit_code" not in run:
             raise
         run["incomplete"] = True
+
+
+def direct_children():
+    return set(map(int, Path("/proc/thread-self/children").read_bytes().split()))
+
+
+@contextmanager
+def worker_scope(run):
+    """Collect orphans of this synchronous Linux launcher, even across setsid."""
+    set_subreaper, get_subreaper = 36, 37  # Linux prctl
+    old = ctypes.c_int()
+    try:
+        previous = direct_children()
+        prctl = ctypes.CDLL(None).prctl
+        if prctl(get_subreaper, ctypes.byref(old), 0, 0, 0) or prctl(set_subreaper, 1, 0, 0, 0):
+            raise OSError("Cannot supervise detached workers")
+    except (AttributeError, OSError, ValueError):
+        run["incomplete"] = True
+        yield None
+        return
+    try:
+        yield previous
+    finally:
+        if prctl(set_subreaper, old.value, 0, 0, 0):
+            run["incomplete"] = True
+
+
+def reap_workers(run, previous):
+    if previous is None:
+        return False
+    # Popen owns the leader. Never wait for an unrelated, pre-existing child.
+    adopted = direct_children() - previous - {run["leader"]}
+    for pid in adopted:
+        run["children"].setdefault(pid, None)
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done and (code := os.waitstatus_to_exitcode(status)):
+            run.setdefault("worker_failures", {})[pid] = code
+    # A reaped worker may have children of its own. Require another empty poll.
+    return bool(adopted)
 
 
 def observe_children(run):
@@ -619,8 +690,8 @@ def observe_children(run):
                     or children.get(pid) == started):
                 children[pid] = started
                 live = True
-        except FileNotFoundError:
-            continue  # Process ended during observation.
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # Process ended before open or between open and read.
         except (OSError, IndexError, ValueError):
             run["incomplete"] = True
     if previous != len(children) or run.get("leader_started") is None:
@@ -629,17 +700,26 @@ def observe_children(run):
     return live
 
 
-def wait_for_workers(run, child, wait):
+def queue_finished(run):
+    with p.directory(Path(run["queue"])) as fd:
+        entries = os.listdir(fd)
+    if any(name.endswith(".failed") for name in entries):
+        run["queue_failed"] = True
+    return all(name.endswith(".failed") for name in entries)
+
+
+def wait_for_workers(run, child, wait, previous):
     deadline = None
     while True:
         try:
-            live = observe_children(run)
             rc = child.poll()
+            # An enumeration started before exit can miss a last fork.
+            live = observe_children(run)
+            adopted = reap_workers(run, previous)
             if rc is not None:
                 deadline = deadline or time.monotonic() + wait
-                with p.directory(Path(run["queue"])) as fd:
-                    if not live and not os.listdir(fd):
-                        return rc
+                if not live and not adopted and queue_finished(run):
+                    return rc
                 if time.monotonic() >= deadline:
                     run["pending"] = True
                     return rc
@@ -649,7 +729,7 @@ def wait_for_workers(run, child, wait):
         time.sleep(0.1)
 
 
-def supervise(run, child, wait):
+def supervise(run, child, wait, previous):
     def forward(sig, _frame):
         run.setdefault("interrupted", sig)
         # The group created by start_new_session can outlive the leader. Never
@@ -661,12 +741,12 @@ def supervise(run, child, wait):
         except ProcessLookupError:
             return  # Last group member already exited. The interruption still counts.
 
-    old = {s: signal.signal(s, forward) for s in (signal.SIGINT, signal.SIGTERM)}
+    old = {s: signal.signal(s, forward) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
         run["leader"] = child.pid
         run["children"][child.pid] = None
         save_receipt(run)
-        rc = wait_for_workers(run, child, wait)
+        rc = wait_for_workers(run, child, wait, previous)
     finally:
         for sig, handler in old.items():
             signal.signal(sig, handler)
@@ -679,7 +759,7 @@ def supervise(run, child, wait):
 def run_status(run):
     if run.get("interrupted") or run["leader_exit_code"] < 0 or run["exit_code"] == 130:
         return "interrupted"
-    if run["exit_code"]:
+    if run["exit_code"] or run.get("worker_failures") or run.get("queue_failed"):
         return "failed"
     if run.get("pending") or run.get("incomplete"):
         return "pending"
@@ -744,19 +824,19 @@ def run(target, cwd, command, cleanup=False, wait=60, playwright=False, isolated
            "queue": str(root / "queue"), "children": {}, "status": "running", "before": p.memory(),
            "started_ns": time.time_ns(), "receipt": str(root / RECEIPT)}
     save_receipt(run)
-    try:
-        argv = [test_program(command, cwd, target["repo"]), *command[1:]]
-        if playwright:
-            argv.extend(["--output", str(out / "results")])
-        with (out / "test.log").open("xb") as log:
-            child = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True,
-                                     stdout=log, stderr=subprocess.STDOUT)
-    except (OSError, ValueError):
-        run.update(status="launch failed", exit_code=127, retained="check the test command")
-        save_receipt(run)
-        return run, 127
-
-    code = supervise(run, child, wait)
+    with worker_scope(run) as previous:
+        try:
+            argv = [test_program(command, cwd, target["repo"]), *command[1:]]
+            if playwright:
+                argv.extend(["--output", str(out / "results")])
+            with (out / "test.log").open("xb") as log:
+                child = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True,
+                                         stdout=log, stderr=subprocess.STDOUT)
+        except (OSError, ValueError):
+            run.update(status="launch failed", exit_code=127, retained="check the test command")
+            save_receipt(run)
+            return run, 127
+        code = supervise(run, child, wait, previous)
     run.update(exit_code=code, ended_ns=time.time_ns(), after=p.memory())
     a, b = run["before"]["oom_kill"], run["after"]["oom_kill"]
     same_group = run["before"].get("group") == run["after"].get("group")
@@ -804,7 +884,8 @@ def launch_test(target, args):
     receipt, status = run(target, args.repo, command, args.cleanup_on_success, args.wait,
                           args.playwright, args.isolated_index)
     result = {k: receipt[k] for k in ("id", "owner", "worktree", "outputs", "receipt", "exit_code",
-              "status", "cgroup_oom_kills", "allocated_bytes", "lower_bound", "incomplete", "retained")
+              "status", "cgroup_oom_kills", "allocated_bytes", "lower_bound", "incomplete", "retained",
+              "worker_failures", "queue_failed")
               if k in receipt}
     result["child_count"] = len(receipt["children"])
     if "cleanup" in receipt:

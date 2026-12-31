@@ -230,10 +230,9 @@ def restore(folder, dest):
         reserved = fresh.lstat()
         try:
             recovered.rename(fresh)
-        except OSError:
+        finally:
             if os.path.lexists(fresh) and os.path.samestat(reserved, fresh.lstat()):
                 fresh.rmdir()
-            raise
 
 
 if __name__ == "__main__":
@@ -243,7 +242,7 @@ if __name__ == "__main__":
         restore(Path(sys.argv[2]), Path(sys.argv[3]))
     elif sys.argv[1] == "receive":
         def copy(f):
-            print("ready", flush=True)
+            print(json.dumps({"ready": str(Path(f.name).parent)}), flush=True)
             shutil.copyfileobj(sys.stdin.buffer, f, 1024 * 1024)
 
         item = json.loads(sys.argv[3])

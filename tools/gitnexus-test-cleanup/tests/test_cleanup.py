@@ -426,9 +426,10 @@ sys.stdin.read()
                 mac.restore(self.root, destination)
             self.assertTrue(destination.is_symlink())
             destination.unlink()
-            with patch.object(Path, "rename", side_effect=OSError), self.assertRaises(OSError):
-                mac.restore(self.root, destination)
-            self.assertFalse(destination.exists())
+            for error in (OSError, KeyboardInterrupt):
+                with patch.object(Path, "rename", side_effect=error), self.assertRaises(error):
+                    mac.restore(self.root, destination)
+                self.assertFalse(destination.exists())
             def replace_then_fail(*args):
                 os.rename(destination, self.base / "reserved")
                 destination.mkdir()
@@ -548,6 +549,51 @@ subprocess.Popen([sys.executable, '-c', 'import time,os,sys; time.sleep(.35);os.
         pending = "import os,pathlib;(pathlib.Path(os.environ['GITNEXUS_TEST_QUEUE'])/'queued').touch()"
         info, code = c.run(self.target, self.repo, [sys.executable, "-c", pending], True, wait=0)
         self.assertEqual(info["status"], "pending")
+        self.assertTrue(Path(info["outputs"]).exists())
+        failed = pending.replace("'queued'", "'job.failed'")
+        info, code = c.run(self.target, self.repo, [sys.executable, "-c", failed], True, wait=1)
+        self.assertEqual((code, info["status"]), (0, "failed"))
+        self.assertTrue(Path(info["outputs"]).exists())
+
+    def test_late_failure_preserves_evidence_and_the_leader_result(self):
+        (self.repo / "worker.py").write_text("""import os, pathlib, sys, time
+for _ in range(500):
+    if os.getppid() != int(sys.argv[2]):
+        break
+    time.sleep(.01)
+else:
+    sys.exit(8)
+out = pathlib.Path(os.environ['GITNEXUS_TEST_OUTPUT'])
+for name in ('worker.log', 'traces/log.zip', 'screenshots/case.png', 'inputs/request'):
+    (out / name).touch()
+pathlib.Path(sys.argv[1]).unlink()
+sys.exit(7)
+""")
+        command = """import os, pathlib, subprocess, sys
+q = pathlib.Path(os.environ['GITNEXUS_TEST_QUEUE']) / 'queued'
+q.touch()
+subprocess.Popen([sys.executable, 'worker.py', str(q), str(os.getpid())], start_new_session=True)
+"""
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                              stdin=subprocess.PIPE) as unrelated:
+            try:
+                info, code = c.run(self.target, self.repo, [sys.executable, "-c", command], True, wait=5)
+                self.assertIsNone(unrelated.poll())
+            finally:
+                unrelated.stdin.close()
+        self.assertEqual((code, info["status"]), (0, "failed"))
+        self.assertEqual(list(info["worker_failures"].values()), [7])
+        self.assertEqual(info["leader_exit_code"], 0)
+        self.assertGreaterEqual(len(info["children"]), 2)
+        out = Path(info["outputs"])
+        for name in ("worker.log", "traces/log.zip", "screenshots/case.png", "inputs/request"):
+            self.assertTrue((out / name).is_file())
+        self.assertEqual(self.apply(self.plan(out))["removed_bytes"], 0)
+
+    def test_worker_supervision_unavailable_retains_outputs(self):
+        with patch.object(c, "direct_children", side_effect=PermissionError):
+            info, code = c.run(self.target, self.repo, [sys.executable, "-c", "pass"], True)
+        self.assertEqual((code, info["status"]), (0, "pending"))
         self.assertTrue(Path(info["outputs"]).exists())
 
     def test_backing_disk_and_new_output(self):
@@ -733,9 +779,20 @@ assert sys.argv[-2:] == ["--output",str(o/"results")]
         self.assertTrue((path / "user.json").exists())
 
     def test_real_watcher_outlives_leader(self):
-        source = """import sys,os,subprocess
-subprocess.Popen([sys.executable,'-c','import time; time.sleep(.45)'])
-"""
+        # Wait for the receipt to acknowledge the watcher after the leader exits.
+        (self.repo / "watch.py").write_text("""import json, os, time
+from pathlib import Path
+receipt = Path(os.environ['GITNEXUS_TEST_OUTPUT']).parent / 'run.json'
+for _ in range(600):
+    data = json.loads(receipt.read_text())
+    if str(os.getpid()) in data['children'] and not Path('/proc', str(data['leader'])).exists():
+        Path('finished').touch()
+        break
+    time.sleep(.01)
+else:
+    raise SystemExit(1)
+""")
+        source = "import subprocess, sys; subprocess.Popen([sys.executable, 'watch.py'])"
         def spawned():
             paths = []
             for proc in Path("/proc").iterdir():
@@ -746,10 +803,9 @@ subprocess.Popen([sys.executable,'-c','import time; time.sleep(.45)'])
                     except OSError:
                         continue  # The process exited or belongs to another account.
             return paths
-        start = time.monotonic()
         with patch.object(p, "pids", spawned):
-            info, code = c.run(self.target, self.repo, [sys.executable, "-c", source], True, wait=3)
-        self.assertGreaterEqual(time.monotonic() - start, .44)
+            info, code = c.run(self.target, self.repo, [sys.executable, "-c", source], True, wait=8)
+        self.assertTrue((self.repo / "finished").is_file())
         self.assertGreaterEqual(len(info["children"]), 2)
         self.assertEqual(code, 0)
         self.assertFalse(Path(info["outputs"]).exists())
@@ -883,6 +939,35 @@ subprocess.Popen([sys.executable,'-c','import time; time.sleep(.45)'])
         self.assertEqual(code, 9)
         self.assertTrue(Path(info["outputs"]).is_dir())
 
+    def test_transient_full_disk_does_not_freeze_the_receipt(self):
+        replace = os.replace
+        attempts = 0
+        def transient(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                raise OSError("full disk")
+            return replace(*args, **kwargs)
+        with patch.object(os, "replace", transient):
+            run, rc = c.run(self.target, self.repo, [sys.executable, "-c", "raise SystemExit(7)"], True)
+        path = Path(run["receipt"])
+        receipt = json.loads(path.read_text())
+        self.assertEqual((rc, receipt["exit_code"], receipt["status"]), (7, 7, "failed"))
+        self.assertFalse((path.parent / "next.json").exists())
+        self.assertTrue(Path(receipt["outputs"]).is_dir())
+
+    def test_departed_process_and_inaccessible_process_are_distinct(self):
+        for error, retained in ((ProcessLookupError, False), (PermissionError, True)):
+            def read(path):
+                if path == self.base / "stat":
+                    raise error
+                return original(path)
+            original = Path.read_bytes
+            with patch.object(Path, "read_bytes", read), patch.object(p, "pids", return_value=[self.base]):
+                receipt = {"leader": 1, "leader_started": 2, "children": {1: 2}}
+                self.assertFalse(c.observe_children(receipt))
+            self.assertEqual(bool(receipt.get("incomplete")), retained)
+
     def check_cancel(self, sig, after_leader):
         # The queue keeps the launcher waiting even after the process leader exits.
         worker = """import os, pathlib, signal, sys, time
@@ -893,6 +978,7 @@ def done(sig, frame):
     sys.exit(0)
 signal.signal(signal.SIGINT, done)
 signal.signal(signal.SIGTERM, done)
+signal.signal(signal.SIGHUP, done)
 token.touch()
 pathlib.Path("ready").touch()
 time.sleep(2)
@@ -928,6 +1014,11 @@ for _ in range(100):
 
     def test_leader_handles_signal_and_exits_zero(self):
         self.check_cancel(signal.SIGINT, False)
+
+    def test_hangup_is_forwarded_and_recorded(self):
+        previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGHUP, previous)
+        self.check_cancel(signal.SIGHUP, False)
 
     def test_signal_reaches_worker_after_leader_exit(self):
         self.check_cancel(signal.SIGTERM, True)
@@ -985,6 +1076,18 @@ for _ in range(100):
             self.assertTrue((source / "data").exists())
             self.assertEqual(list(archive_dir.iterdir()), [])
             platform = "darwin"
+            decode = json.loads
+            def lose_receipt(raw, *args, **kwargs):
+                if isinstance(raw, bytes) and raw.startswith(b'["/'):
+                    raise ValueError("lost reply")
+                return decode(raw, *args, **kwargs)
+            with patch.object(json, "loads", lose_receipt), self.assertRaises(ValueError):
+                c.main(args)
+            pending = json.loads(receipts.getvalue())["unconfirmed_archive"]
+            self.assertEqual(mac.verified_copy(Path(pending))["original"], str(source))
+            self.assertTrue((source / "data").is_file())
+            receipts.seek(0)
+            receipts.truncate()
             self.assertEqual(c.main(args), 0)
             folder = json.loads(receipts.getvalue())["verified_archive"]
             self.assertGreater(json.loads(output.getvalue())["removed_bytes"], 0)
@@ -1199,6 +1302,19 @@ with open(sys.argv[1]) as f:
         self.assertFalse(items[0].exists())
         self.assertTrue(items[1].exists())
 
+    def test_gitnexus_source_folder_is_not_a_graph_store(self):
+        src = self.root / "src"
+        core = src / "gitnexus/src/core/lbug"
+        core.mkdir(parents=True)
+        (core / "conn-lock.ts").touch()
+        self.assertEqual(self.plan(src, archive=[src])["items"][0]["action"], "archive")
+        data = core / "database"
+        data.touch()
+        self.assertEqual(self.plan(src, archive=[src])["items"][0]["action"], "keep")
+        data.unlink()
+        (src / "lbug").mkdir()
+        self.assertEqual(self.plan(src, archive=[src])["items"][0]["action"], "keep")
+
     def test_real_cache_shapes_and_fresh_receipt_only_second_plan(self):
         caches = self.make(f"tsx-cache-{os.getuid()}"), self.make(f"gitnexus-analyzer-identity-{os.getuid()}")
         (caches[0] / "17987-expiry").touch()
@@ -1206,6 +1322,13 @@ with open(sys.argv[1]) as f:
         node = self.cache / "v22.23.3-x64-9ac5647c-1000"
         node.mkdir()
         (node / "01b65814").touch()
+        nested = caches[1] / "node-compile-cache" / node.name
+        nested.mkdir(parents=True)
+        (nested / "01b65814").touch()
+        unknown = nested / "notes"
+        unknown.touch()
+        self.assertEqual(self.plan(caches[1])["items"][0]["action"], "keep")
+        unknown.unlink()
         npm = self.make("only-installed-cache/_cacache")
         content = npm / "content-v2/sha512/ab/cd"
         content.mkdir(parents=True)
