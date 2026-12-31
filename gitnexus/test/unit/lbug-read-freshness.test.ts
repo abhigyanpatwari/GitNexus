@@ -129,11 +129,26 @@ describe('withLbugDb read freshness', () => {
       await read(noop);
       expect(native.open).toHaveBeenCalledTimes(1);
 
-      await writeMeta({});
+      await fs.writeFile(path.join(root, name), '{}');
       await read(noop);
       expect(native.open).toHaveBeenCalledTimes(2);
     },
   );
+
+  it('keeps the open connection during a write when the search option changes', async () => {
+    const readWithFts = () => adapter.withLbugDb(dbPath, noop, { readOnly: true });
+    await readWithFts();
+    const writer = await acquireAnalysisSlotLock(root, { sweep: false });
+    try {
+      await fs.writeFile(dbPath, 'half written');
+      await read(noop);
+      expect(native.open).toHaveBeenCalledTimes(1);
+    } finally {
+      writer.release();
+    }
+    await read(noop);
+    expect(native.open).toHaveBeenCalledTimes(2);
+  });
 
   it('follows a rewrite on a read-only mount, where no lock file can be made', async () => {
     vi.resetModules();

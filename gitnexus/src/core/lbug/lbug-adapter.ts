@@ -891,7 +891,9 @@ const openForReading = async (dbPath: string, skipFts?: boolean): Promise<void> 
       )
     : undefined;
   try {
-    if (lock && !(await mayBeHalfWritten(directory))) {
+    if (outdated) {
+      // Return here: opening below could replace the connection for other options.
+      if (!lock || (await mayBeHalfWritten(directory))) return;
       await safeClose();
       resetOpenConnectionState();
     }
