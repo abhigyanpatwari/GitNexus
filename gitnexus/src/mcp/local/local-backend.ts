@@ -98,6 +98,7 @@ import {
   hunksOverlapRange,
   findGitRootByDotGit,
   getCanonicalRepoRoot,
+  getCurrentCommit,
   getGitRoot,
   listUntrackedPaths,
 } from '../../storage/git.js';
@@ -1680,7 +1681,51 @@ export function buildDetectChangesDiffArgs(scope: string, baseRef?: string): str
   return 'error' in selection ? null : detectChangesDiffArgs(selection);
 }
 
-function detectChangesDiffArgs(selection: DetectChangesSelection): string[] {
+/**
+ * What scope `all` compares the working tree with: `HEAD`, or the empty tree
+ * while the current branch has no commit, so every tracked file counts as added.
+ * A broken `HEAD` stays `HEAD`, and the diff reports Git's error.
+ */
+function detectChangesBase(
+  cwd: string,
+  execFileSync: typeof import('node:child_process').execFileSync,
+): string {
+  if (getCurrentCommit(cwd)) return 'HEAD';
+  try {
+    // No commit yet, or a branch ref Git cannot read. Only `status` tells them apart.
+    const status = execFileSync(
+      'git',
+      ['status', '--porcelain=v2', '--branch', '--untracked-files=no'],
+      {
+        cwd,
+        encoding: 'utf-8',
+        maxBuffer: 256 * 1024 * 1024,
+        timeout: 15_000,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      },
+    );
+    if (
+      !status.includes('# branch.oid (initial)\n') ||
+      status.includes('# branch.head (unknown)\n')
+    ) {
+      return 'HEAD';
+    }
+    // Ask Git for the id: it differs between SHA-1 and SHA-256 repositories.
+    return execFileSync('git', ['hash-object', '-t', 'tree', '--stdin'], {
+      cwd,
+      encoding: 'utf-8',
+      maxBuffer: 1024 * 1024,
+      timeout: 15_000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return 'HEAD';
+  }
+}
+
+function detectChangesDiffArgs(selection: DetectChangesSelection, base = 'HEAD'): string[] {
   // The prefix flags pin the `a/` + `b/` forms `parseDiffHunks` matches on.
   // Without them git honours the user's config: `diff.noprefix` emits
   // `+++ file` and `diff.mnemonicPrefix` emits `+++ w/file`, either of which
@@ -1709,7 +1754,7 @@ function detectChangesDiffArgs(selection: DetectChangesSelection): string[] {
     case 'staged':
       return [...args, '--staged', '-U0'];
     case 'all':
-      return [...args, 'HEAD', '-U0'];
+      return [...args, base, '-U0'];
     case 'compare':
       return [...args, '-U0', '--end-of-options', selection.baseRef, '--'];
     case 'unstaged':
@@ -7585,9 +7630,6 @@ export class LocalBackend {
           };
 
     const { execFileSync } = await import('child_process');
-    // Ignore CR-only EOL differences without involving a shell.
-    const diffArgs = detectChangesDiffArgs(selection);
-
     let diffOutput: string;
     let diffCwd: string;
     try {
@@ -7630,6 +7672,10 @@ export class LocalBackend {
         }
         diffCwd = providedResolved;
       }
+
+      const base = selection.scope === 'all' ? detectChangesBase(diffCwd, execFileSync) : 'HEAD';
+      // Ignore CR-only EOL differences without involving a shell.
+      const diffArgs = detectChangesDiffArgs(selection, base);
 
       // maxBuffer raised from Node's 1MB default to 256MB to avoid ENOBUFS on
       // repos with large unstaged/untracked diffs (e.g. unignored build folders).
