@@ -4,12 +4,21 @@ import '../helpers/mock-analysis-host.js';
  * With --skip-git a mistyped path used to be created, receive AGENTS.md /
  * CLAUDE.md, and be registered as an empty indexed repository.
  */
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { analyzeCommand, analyzeOrWatchCommandWithRunnerIdentity } from '../../src/cli/analyze.js';
+import * as host from '../../src/core/analysis-host-resources.js';
 import * as git from '../../src/storage/git.js';
 import type { AnalyzerRunnerIdentity } from '../../src/storage/repo-manager.js';
 
@@ -24,6 +33,8 @@ describe.each([{}, { skipGit: true }])('analyze invalid paths (options %j)', (op
 
   beforeEach(() => {
     temp = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-analyze-path-'));
+    // cwd and realpath return physical paths even when TMPDIR is a symlink.
+    temp = realpathSync.native(temp);
     vi.stubEnv('GITNEXUS_HOME', path.join(temp, 'home'));
     vi.stubEnv('GITNEXUS_STORAGE_PATH', path.join(temp, 'index'));
     process.exitCode = undefined;
@@ -39,6 +50,7 @@ describe.each([{}, { skipGit: true }])('analyze invalid paths (options %j)', (op
 
   const expectRefusal = async (target: string | undefined, problem: string, watch = false) => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     vi.spyOn(git, 'hasGitDir').mockImplementation(() => {
       throw new Error('Invalid input reached Git discovery');
     });
@@ -52,9 +64,9 @@ describe.each([{}, { skipGit: true }])('analyze invalid paths (options %j)', (op
     }
 
     expect(process.exitCode).toBe(1);
-    expect(log).toHaveBeenCalledWith(
-      target === '' ? `  ${problem}\n` : `  ${problem}: ${target ?? '.'}\n`,
-    );
+    const diagnostic = target === '' ? `  ${problem}\n` : `  ${problem}: ${target ?? '.'}\n`;
+    expect(watch ? stderr : log).toHaveBeenCalledWith(diagnostic);
+    expect(watch ? log : stderr).not.toHaveBeenCalledWith(diagnostic);
     expect(runFullAnalysisMock).not.toHaveBeenCalled();
   };
 
@@ -189,6 +201,8 @@ describe.each([{}, { skipGit: true }])('analyze invalid paths (options %j)', (op
   });
 
   it.runIf(process.platform === 'linux').each([
+    // The traversal check ("/.") fits, but Git discovery ("/.git") would not.
+    { length: 4091, hop: false },
     { length: 4094, hop: false },
     { length: 4096, hop: false },
     { length: 4094, hop: true },
@@ -203,7 +217,7 @@ describe.each([{}, { skipGit: true }])('analyze invalid paths (options %j)', (op
       const alias = path.join(hop ? temp : link, name);
       const leaf = path.join(link, name);
       mkdirSync(path.join(parent, 'child'), { recursive: true });
-      mkdirSync(project);
+      mkdirSync(path.join(project, '.git'), { recursive: true });
       await fs.symlink(parent, link);
       await fs.symlink(project, leaf);
       if (hop) {
@@ -211,7 +225,9 @@ describe.each([{}, { skipGit: true }])('analyze invalid paths (options %j)', (op
         await fs.symlink(project, alias);
       }
 
-      const check = vi.spyOn(git, 'hasGitDir').mockImplementation(() => {
+      const hasGitDir = git.hasGitDir;
+      const check = vi.spyOn(git, 'hasGitDir').mockImplementation((dir) => {
+        expect(hasGitDir(dir)).toBe(true);
         throw new Error('stop at Git discovery');
       });
       try {
@@ -226,9 +242,25 @@ describe.each([{}, { skipGit: true }])('analyze invalid paths (options %j)', (op
           mkdirSync(alias);
           await expect(analyzeCommand(input, options)).rejects.toThrow('stop at Git discovery');
           expect(check).toHaveBeenLastCalledWith(project);
+        } else if (length === 4091) {
+          // The reverse case: folding a relative spelling produces a long alias
+          // but the symlink's physical project has room for Git discovery.
+          const cwd = process.cwd();
+          mkdirSync(path.join(project, 'child'));
+          try {
+            process.chdir(temp);
+            const relative = path.relative(temp, path.join(parent, name));
+            await expect(analyzeCommand(relative + '/child/..', options)).rejects.toThrow(
+              'stop at Git discovery',
+            );
+            expect(check).toHaveBeenLastCalledWith(project);
+          } finally {
+            process.chdir(cwd);
+          }
         } else if (length === 4096) {
           // The expanded prefix itself can be too long for realpath.
           await fs.unlink(leaf);
+          mkdirSync(path.join(link, 'child', '.git'));
           await fs.symlink('child', leaf);
           await expect(analyzeCommand(leaf + '/../child', options)).rejects.toThrow(
             'stop at Git discovery',
@@ -566,10 +598,11 @@ describe.each([{}, { skipGit: true }])('analyze invalid paths (options %j)', (op
   it.skipIf(process.platform === 'win32').each([
     ['link/..', 'actual'],
     ['link', 'link'],
+    ['link/nested/..', 'link'],
     ['actual/../link', 'link'],
     ['parent-\uFFFD/child/..', 'parent-\uFFFD'],
   ])('resolves %s without changing a final directory symlink', async (input, expected) => {
-    mkdirSync(path.join(temp, 'actual', 'child'), { recursive: true });
+    mkdirSync(path.join(temp, 'actual', 'child', 'nested'), { recursive: true });
     mkdirSync(path.join(temp, 'parent-\uFFFD', 'child'), { recursive: true });
     await fs.symlink('actual/child', path.join(temp, 'link'));
     const check = vi.spyOn(git, 'hasGitDir').mockImplementation(() => {
@@ -590,6 +623,11 @@ describe.each([{}, { skipGit: true }])('analyze invalid paths (options %j)', (op
     writeFileSync(path.join(temp, 'file.txt'), 'not a repository\n');
     await expectRefusal(path.join(temp, relative), problem);
     expect(readdirSync(temp)).toEqual(['file.txt']);
+  });
+
+  it('reports a missing watch path on stderr before Git discovery', async () => {
+    await expectRefusal(path.join(temp, 'missing'), 'Path does not exist', true);
+    expect(readdirSync(temp)).toEqual([]);
   });
 
   it.skipIf(process.platform === 'win32').each([false, true])(
@@ -653,4 +691,53 @@ describe.each([{}, { skipGit: true }])('analyze invalid paths (options %j)', (op
     // Includes the registry, external index and any context files under the target.
     expect(readdirSync(temp, { recursive: true })).toEqual(before);
   });
+});
+
+it.runIf(process.platform === 'linux').each([
+  { target: 'literal U+FFFD', error: null },
+  { target: 'invalid byte', error: 'not valid UTF-8' },
+  { target: 'changed directory', error: 'Directory changed while resolving path' },
+])('checks the final watch root before indexing ($target)', async ({ target, error }) => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-watch-path-'));
+  const originalExitCode = process.exitCode;
+  try {
+    const root = await fs.realpath(temp);
+    const raw = Buffer.concat([Buffer.from(root + '/checkout-'), Buffer.from([0xff])]);
+    const literal = path.join(root, 'checkout-\uFFFD');
+    await fs.mkdir(Buffer.concat([raw, Buffer.from('/.git')]), { recursive: true });
+    await fs.mkdir(path.join(literal, '.git'), { recursive: true });
+    await fs.mkdir(path.join(root, 'physical', 'child'), { recursive: true });
+    await fs.symlink('physical/child', path.join(root, 'jump'));
+    await fs.symlink(
+      target === 'invalid byte' ? raw : literal,
+      path.join(root, 'physical', 'repo'),
+    );
+    if (target === 'changed directory') {
+      // Simulate the link being retargeted between stat and realpath.
+      vi.spyOn(fs, 'realpath').mockResolvedValueOnce(Buffer.from(root));
+    }
+
+    // Stop at the first repository probe even if a regression admits the wrong checkout.
+    const probe = vi.spyOn(host, 'analysisMayEmbed').mockRejectedValue(new Error('stop probe'));
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    process.exitCode = undefined;
+    await analyzeOrWatchCommandWithRunnerIdentity(
+      {} as AnalyzerRunnerIdentity,
+      root + '/jump/../repo',
+      { watch: true },
+    );
+
+    if (error === null) {
+      expect(probe).toHaveBeenCalledWith(literal, expect.anything());
+    } else {
+      expect(probe).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining(error));
+    }
+    expect(runFullAnalysisMock).not.toHaveBeenCalled();
+  } finally {
+    vi.restoreAllMocks();
+    process.exitCode = originalExitCode;
+    await fs.rm(temp, { recursive: true, force: true });
+  }
 });
