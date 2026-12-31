@@ -466,30 +466,27 @@ export async function startWatchFileLoop(
   // commit and branch it was built from and is out of date until both are updated.
   // Ask Git instead of watching its files: which of them change depends on the ref
   // format, linked worktrees, packed refs and whether the log is on.
-  let head: string | undefined;
+  let head: string | null | undefined;
   let headTimer: NodeJS.Timeout | undefined;
   const pollHead = async (): Promise<void> => {
     const current = await readHeadIdentity(repoPath);
     if (closed) return;
     // The first poll only sets the value to compare with. If it fails, the next
     // one that works starts a refresh, because a commit may have been missed.
-    if (head === undefined) head = current ?? '';
+    if (head === undefined) head = current;
     else if (current !== null && current !== head) {
       head = current;
       queue.enqueue(WATCH_FULL_REFRESH_PATH);
     }
-    headTimer = setTimeout(() => (headPoll = pollHead()), HEAD_POLL_MS);
+    headTimer = setTimeout(() => void pollHead(), HEAD_POLL_MS);
   };
-  let headPoll = Promise.resolve();
-  const unwatchControlFiles = async () => {
-    if (configPath) unwatchFile(configPath, configChanged);
-    clearTimeout(headTimer);
-    await headPoll;
-  };
-  // Stop the queue first: waiting for anything else would leave time for a retry.
   const closeAll = async () => {
     closed = true;
-    await Promise.all([queue.close(), watcher.close(), unwatchControlFiles()]);
+    if (configPath) unwatchFile(configPath, configChanged);
+    // A poll that is still running sees `closed` and ends there.
+    clearTimeout(headTimer);
+    // Stop the queue first: waiting for anything else would leave time for a retry.
+    await Promise.all([queue.close(), watcher.close()]);
   };
 
   // Chokidar emits `ready` once per instance and `add()` returns before the
@@ -527,10 +524,10 @@ export async function startWatchFileLoop(
 
   try {
     if (configPath) watchFile(configPath, { interval: 100 }, configChanged);
-    headPoll = pollHead();
+    const firstPoll = pollHead();
     await waitUntilReady(watcher);
     // Before the first refresh, or a commit during it would go unnoticed.
-    await headPoll;
+    await firstPoll;
     await queue.runInitial();
   } catch (error) {
     await closeAll();

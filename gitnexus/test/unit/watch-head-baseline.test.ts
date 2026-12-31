@@ -41,7 +41,18 @@ it('reads HEAD before the first refresh, so a commit during it is noticed', asyn
   }
 });
 
-it('does not retry a failed refresh while closing waits for Git', async () => {
+it('refreshes when a branch without a commit is seen after a failed first look', async () => {
+  mocks.readHeadIdentity.mockResolvedValueOnce(null).mockResolvedValue('');
+  const refresh = vi.fn(async () => {});
+  const loop = await startWatchFileLoop(repo, 10, refresh, () => {});
+  try {
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2), 5_000);
+  } finally {
+    await loop.close();
+  }
+});
+
+it('closes without waiting for Git and without retrying a failed refresh', async () => {
   let answer!: (head: string) => void;
   const pending = new Promise<string>((resolve) => (answer = resolve));
   mocks.readHeadIdentity.mockResolvedValueOnce('commit').mockReturnValue(pending);
@@ -58,6 +69,7 @@ it('does not retry a failed refresh while closing waits for Git', async () => {
     await vi.waitFor(() => expect(closing).toBeDefined(), 5_000);
     // Longer than the delay before the first retry.
     await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await expect(Promise.race([closing, 'still waiting'])).resolves.toBeUndefined();
     expect(refresh).toHaveBeenCalledTimes(2);
   } finally {
     answer('commit');

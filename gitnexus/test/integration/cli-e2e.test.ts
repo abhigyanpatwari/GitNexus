@@ -1242,7 +1242,16 @@ describe('CLI end-to-end', () => {
           const advance = (nextStage: string, action: () => void) => {
             stage = nextStage;
             stageOffset = transcript.length;
-            setTimeout(action, 200);
+            setTimeout(() => {
+              try {
+                action();
+              } catch (error) {
+                settled = true;
+                clearTimeout(timer);
+                child.kill('SIGTERM');
+                reject(error);
+              }
+            }, 200);
           };
 
           const writeLargeSource = (fileName: string, functionName: string) => {
