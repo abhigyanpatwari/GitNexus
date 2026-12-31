@@ -801,8 +801,13 @@ export function applyPythonLexicalBindings(
         const site =
           byRange.get(key(inferred.range)) ??
           byStart.get(`${inferred.range.startLine}:${inferred.range.startCol}`);
-        if (site && ownerFor(outsideComprehension(environmentAt(site)), typeName) === module)
-          return false;
+        // Only a walrus leaves its comprehension: a `for` clause's own target
+        // stays inside, so it is not the module variable of that name.
+        if (site) {
+          const env = environmentAt(site);
+          const from = site.type === 'for_in_clause' ? env : outsideComprehension(env);
+          if (ownerFor(from, typeName) === module) return false;
+        }
       }
       const declaration = match['@declaration.variable'];
       const node = declaration && byRange.get(key(declaration.range));
@@ -927,12 +932,19 @@ export function applyPythonLexicalBindings(
             '',
           );
         }
-        const lookupEnv =
-          selfClass === null &&
-          (match['@type-binding.parameter'] || match['@type-binding.return']) &&
-          env.parent
-            ? env.parent
-            : env;
+        // A comprehension evaluates its first iterable in the enclosing scope,
+        // before any target exists: in `[repos.save() for repos in repos]`
+        // the iterable is the parameter. Later clauses see earlier targets.
+        const firstClause =
+          node.type === 'for_in_clause' &&
+          node.parent?.namedChildren.find((child) => child.type === 'for_in_clause')?.id ===
+            node.id;
+        const evaluatedOutside =
+          firstClause ||
+          (selfClass === null &&
+            (match['@type-binding.parameter'] !== undefined ||
+              match['@type-binding.return'] !== undefined));
+        const lookupEnv = evaluatedOutside && env.parent ? env.parent : env;
         extra['@type.lookup-scope'] = syntheticCapture('@type.lookup-scope', node, id(lookupEnv));
         // A deferred parameter or return annotation (a string, or any one under
         // `from __future__ import annotations`) is evaluated after the module

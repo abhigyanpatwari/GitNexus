@@ -3371,6 +3371,20 @@
       }
     ]
   },
+  "lang-resolution/python-comprehension-receiver": {
+    "driver": "comprehension-receiver.py",
+    "sites": 17,
+    "edges": 17,
+    "negativeSites": [
+      { "file": "app.py", "start": "27:11", "end": "27:40", "status": "external" },
+      { "file": "app.py", "start": "35:33", "end": "35:49", "status": "external" },
+      { "file": "app.py", "start": "39:42", "end": "39:57", "status": "external" },
+      { "file": "app.py", "start": "43:30", "end": "43:46", "status": "external" },
+      { "file": "app.py", "start": "62:35", "end": "62:51", "status": "external" },
+      { "file": "app.py", "start": "66:38", "end": "66:53", "status": "external" },
+      { "file": "app.py", "start": "70:33", "end": "70:56", "status": "external" }
+    ]
+  },
   "lang-resolution/python-conditional-return-type": {
     "driver": "conditional-return-type.py",
     "sites": 21,
