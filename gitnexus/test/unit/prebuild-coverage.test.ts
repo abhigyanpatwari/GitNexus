@@ -397,7 +397,7 @@ describe('bundled Linux repairs', () => {
     ['tree-sitter-typescript', '0.23.2', 'arm64'],
   ];
 
-  it.each(repairs)('%s@%s linux-%s: installed prebuild loads on supported hosts', (...repair) => {
+  it.each(repairs)('%s@%s linux-%s: installed bytes, architecture and ABI limit', (...repair) => {
     const [name, version, arch] = repair;
     const file = `prebuilds/linux-${arch}/${name}.node`;
     const nested = path.join(NODE_MODULES, 'tree-sitter-typescript/node_modules', name, file);
