@@ -5248,6 +5248,19 @@ export function synthesizeTsLocalImports(
   let staticAssignments: StaticAssignment[] | undefined;
   let wrapperProperties: Array<LocatedNode & { name: string }> | undefined;
   const memberWrites: SyntaxNode[] = [];
+  let assignReceivers: LocatedNode[] | undefined;
+  function assignReceiver(
+    scope: LexicalScope,
+    receiver?: SyntaxNode | null,
+    member?: SyntaxNode | null,
+  ) {
+    if (!receiver || (receiver.type !== 'identifier' && receiver.type !== 'member_expression'))
+      return;
+    const property = member?.childForFieldName('property');
+    if (property && canonicalTypeScriptName(property.text) !== 'assign') return;
+    assignReceivers ??= [];
+    assignReceivers.push({ node: receiver, scope });
+  }
   let methodWrites: (LocatedNode & { receiver: SyntaxNode; member?: SyntaxNode })[] | undefined;
   function rememberMethodWrite(
     node: SyntaxNode,
@@ -5255,6 +5268,7 @@ export function synthesizeTsLocalImports(
     receiver: SyntaxNode | null | undefined,
     member?: SyntaxNode,
   ) {
+    if (mayAssign) assignReceiver(scope, receiver, member);
     if ((!trackMethods && !trackImportWrites) || !receiver) return;
     if (
       receiver.type !== 'identifier' &&
@@ -6462,6 +6476,7 @@ export function synthesizeTsLocalImports(
     recordIndexedWrite(target, scope, true);
     const receiver = target?.childForFieldName('object');
     if (target && receiver?.type === 'this') rememberMethodWrite(node, scope, receiver, target);
+    else if (mayAssign) assignReceiver(scope, receiver, target);
     // Only an immediate property access changes the declared flow type.
     if (narrowing && guardedMembers && member?.type === 'member_expression')
       narrowing.writes.push({ node, scope, names: [member] });
@@ -8112,7 +8127,7 @@ export function synthesizeTsLocalImports(
       const parent = enclosing[depth];
       const current = enterScope(node, parent);
       if (literals || trackSetters || iterationSources) recordLiteralUse(node, current);
-      if ((hasBind || trackMethods) && node.type === 'call_expression')
+      if ((hasBind || trackMethods || mayAssign) && node.type === 'call_expression')
         recordBindOverride(node, current);
       enclosing[depth + 1] = current;
       recordCreationReceiver(node, current);
@@ -8225,6 +8240,7 @@ export function synthesizeTsLocalImports(
     definiteBodies,
   );
   let ambientLoaderWritten = false;
+  let ambientObjectWritten = false;
   const wrapperWrites: Array<LocalImportFacts['wrapperWrites'][number]> = [];
   let wrapperAliases: ReturnType<typeof indexConstWrapperAliases> | undefined;
   // All lexical declarations and static imports are known. A name's identity
@@ -8438,6 +8454,7 @@ export function synthesizeTsLocalImports(
     const owner = bindingOwner(scope, canonical, escaped);
     const replacement = recordLocalWrite(node, scope, canonical, owner);
     if (canonical === 'require' && !owner) ambientLoaderWritten = true;
+    if (canonical === 'Object' && !owner) ambientObjectWritten = true;
     if (!owner) return;
     const write = { node, scope: owner, name: canonical, executionScope: propertyBody(scope) };
     if (methodWrites && constructed && scope !== owner) {
@@ -12009,12 +12026,43 @@ export function synthesizeTsLocalImports(
       : true;
     return owner;
   }
+  // Resolve lexical owners after collecting declarations. A property
+  // store through a local name for Object also changes the built-in.
+  function isAmbientObject({ node, scope }: LocatedNode) {
+    for (let depth = 0; depth < 8; depth++) {
+      if (node.type !== 'identifier')
+        return (
+          qualifiedHeritageName(node) === 'globalThis.Object' &&
+          !bindingOwner(scope, 'globalThis', escaped)
+        );
+      const name = canonicalTypeScriptName(node.text);
+      const owner = bindingOwner(scope, name, escaped);
+      if (!owner) return name === 'Object';
+      const value = conditionValues?.get(owner)?.get(name);
+      if (!value || value.endIndex > node.startIndex) return false;
+      node = value;
+      scope = owner;
+    }
+    return false;
+  }
+  function builtinAssign() {
+    if (
+      !mayAssign ||
+      hasDirectEval ||
+      options.returnedCallables?.dynamicScopes ||
+      ambientObjectWritten ||
+      assignReceivers?.some(isAmbientObject)
+    )
+      return;
+    return (scope: LexicalScope) => !bindingOwner(scope, 'Object', escaped);
+  }
+  const intactAssign = builtinAssign();
   function assignObject(node: SyntaxNode, scope: LexicalScope, callee: SyntaxNode | undefined) {
     if (!mayAssign || callee?.type !== 'member_expression') return;
     const assignment = namedObjectAssignment(node.childForFieldName('arguments'));
     if (!assignment) return;
     const { target, args } = assignment;
-    const shadowed = bindingOwner(scope, 'Object', escaped);
+    const shadowed = !intactAssign?.(scope);
     assignedFields ??= new Map();
     const keys = assignedLiteralRegistrations(args, shadowed ? undefined : target, assignedFields);
     if (shadowed || !keys.size || node.parent?.type !== 'expression_statement') return;
@@ -13142,6 +13190,7 @@ export function synthesizeTsLocalImports(
     uses: literalUses,
     returned: options.returnedCallables,
     bodyOf: functionOwner,
+    builtinAssign: intactAssign,
     firstLiteralRead: (scope, owner) => literalReads(scope, owner)?.at ?? 0,
     argumentReads: (scope, owner) => literalReads(scope, owner)?.inputs,
     literalActivation,

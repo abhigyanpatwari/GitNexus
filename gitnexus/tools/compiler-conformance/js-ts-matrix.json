@@ -195,6 +195,33 @@
             "keeps component wrapper comparators out of the component in ts"
           ]
         },
+        {
+          "test": "typescript/test/resolution/callback-snapshots.test.ts",
+          "cases": [
+            "keeps earlier reads when an alias of Object.assign updates the source in callbacks.js",
+            "copies the last matching own field and keeps unrelated writes separate in callbacks.js",
+            "orders writes through a local alias and a receiver alias around spreads in callbacks.js",
+            "reads the latest write through an installed method at the copy in callbacks.js",
+            "keeps the copy when only the original changes in callbacks.js",
+            "respects a local Object and an overwritten assign in callbacks.js",
+            "keeps an unknown source from falling back to another click in callbacks.js",
+            "detects a write through another name for Object in callbacks.js",
+            "withholds an earlier callback after an uncertain invocation in callbacks.js",
+            "checks the current callback before copying from its receiver in callbacks.js",
+            "keeps the explicit property and the method result it copied in callbacks.js",
+            "keeps earlier reads when an alias of Object.assign updates the source in callbacks.ts",
+            "copies the last matching own field and keeps unrelated writes separate in callbacks.ts",
+            "orders writes through a local alias and a receiver alias around spreads in callbacks.ts",
+            "reads the latest write through an installed method at the copy in callbacks.ts",
+            "keeps the copy when only the original changes in callbacks.ts",
+            "respects a local Object and an overwritten assign in callbacks.ts",
+            "keeps an unknown source from falling back to another click in callbacks.ts",
+            "detects a write through another name for Object in callbacks.ts",
+            "withholds an earlier callback after an uncertain invocation in callbacks.ts",
+            "checks the current callback before copying from its receiver in callbacks.ts",
+            "keeps the explicit property and the method result it copied in callbacks.ts"
+          ]
+        },
         "typescript/test/resolution/typescript-hoc-wrapped.test.ts",
         "typescript/test/resolution/typescript-hof-callbacks.test.ts",
         {

@@ -210,6 +210,7 @@ import {
   directlyConsumedPropertyAlias,
   prototypeMutation,
   namedObjectAssignment,
+  freshAssignArguments,
   immediateObjectResult,
   literalBindings,
   literalCondition,
@@ -1492,11 +1493,15 @@ function captureObjectChoice(
   kind: string,
   value: SyntaxNode | undefined,
 ) {
+  // Collect receiver uses now. A call can only be marked fresh once the
+  // lexical pass has ruled out a locally defined Object.assign.
+  if (kind !== 'const' || !value) return;
   if (
-    kind === 'const' &&
-    value?.type === 'ternary_expression' &&
-    propertyValueNode(value.childForFieldName('consequence') ?? undefined)?.type === 'identifier' &&
-    propertyValueNode(value.childForFieldName('alternative') ?? undefined)?.type === 'identifier'
+    freshAssignArguments(value) ||
+    (value.type === 'ternary_expression' &&
+      propertyValueNode(value.childForFieldName('consequence') ?? undefined)?.type ===
+        'identifier' &&
+      propertyValueNode(value.childForFieldName('alternative') ?? undefined)?.type === 'identifier')
   )
     grouped['@declaration.object-choice'] = syntheticCapture(
       '@declaration.object-choice',

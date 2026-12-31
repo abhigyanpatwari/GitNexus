@@ -700,17 +700,29 @@ function registerField(
   return value?.type === 'method_definition';
 }
 
+function isObjectAssign(callee: SyntaxNode | null | undefined) {
+  const member = callee?.childForFieldName('property');
+  return (
+    callee &&
+    member &&
+    canonicalTypeScriptName(member.text) === 'assign' &&
+    qualifiedHeritageName(callee) === 'Object.assign'
+  );
+}
+
+/** Only the empty literal target has a fresh identity. The caller must
+ * also check the lexical binding of Object before treating this as a copy. */
+export function freshAssignArguments(call: SyntaxNode | null | undefined) {
+  if (call?.type !== 'call_expression' || !isObjectAssign(call.childForFieldName('function')))
+    return;
+  const list = call.childForFieldName('arguments');
+  const target = list?.firstNamedChild;
+  if (target?.type === 'object' && !target.namedChildCount && list.namedChildCount > 1) return list;
+}
+
 /** Keep the actual receiver and skip comment nodes before inspecting sources. */
 export function namedObjectAssignment(list: SyntaxNode | null) {
-  if (list?.type !== 'arguments') return;
-  const callee = list.parent?.childForFieldName('function');
-  const member = callee?.childForFieldName('property');
-  if (
-    !callee ||
-    !member ||
-    canonicalTypeScriptName(member.text) !== 'assign' ||
-    qualifiedHeritageName(callee) !== 'Object.assign'
-  )
+  if (list?.type !== 'arguments' || !isObjectAssign(list.parent?.childForFieldName('function')))
     return;
   const args = list.namedChildren.filter((c) => !c.isExtra);
   const target = propertyValueNode(args[0]);
@@ -899,7 +911,7 @@ function groupPropertyWrites<Scope>(
     return (
       copy.initializers.has(event.at) ||
       (copy.retained && event.assignment) ||
-      (snapshots?.has(copy.literal.id) && objectSpreadRead(event))
+      (snapshots?.has(copy.literal.id) && objectSpreadRead(event, receivers?.builtinAssign))
     );
   }
 
@@ -960,11 +972,17 @@ function firstLiteralRead<Scope>(
 
 // A spread copies data properties. Passing the object itself to a function,
 // storing it in an array or returning it can instead expose its identity.
-function objectSpreadRead<Scope>(event: AliasWrite<Scope>, previous?: Change) {
+function objectSpreadRead<Scope>(
+  event: AliasWrite<Scope>,
+  builtinAssign?: (scope: Scope) => boolean,
+  previous?: Change,
+) {
   if (event.write) return previous?.spreadReadsOnly;
   if (previous?.spreadReadsOnly === false || !event.read) return false;
   const operand = outerParenthesizedExpression(event.read);
   let parent = operand.parent;
+  if (parent?.type === 'arguments')
+    return !!builtinAssign?.(event.scope) && !!freshAssignArguments(parent.parent);
   if (
     parent?.type === 'ternary_expression' &&
     parent.childForFieldName('condition')?.id !== operand.id
@@ -976,6 +994,7 @@ function objectSpreadRead<Scope>(event: AliasWrite<Scope>, previous?: Change) {
 function firstAliasWrites<Scope>(
   writes: readonly AliasWrite<Scope>[],
   lookup: (scope: Scope, name: string) => Scope | undefined,
+  builtinAssign?: (scope: Scope) => boolean,
 ) {
   const changed = new Map<Scope, Map<string, Change>>();
   for (const event of writes) {
@@ -998,7 +1017,7 @@ function firstAliasWrites<Scope>(
       written: !!write || !!previous?.written,
       installed: sole?.installed,
       read: firstLiteralRead(event, previous, owner),
-      spreadReadsOnly: objectSpreadRead(event, previous),
+      spreadReadsOnly: objectSpreadRead(event, builtinAssign, previous),
       soleEscape: onlyEscape(previous, write, at),
       escapeCount: (previous?.escapeCount ?? 0) + (write ? 0 : 1),
       escaped: !write || (!!assignment && !replacement) || !!previous?.escaped,
@@ -1198,6 +1217,7 @@ function literalInvocation(member: SyntaxNode | null | undefined) {
 }
 
 export interface LiteralReceivers<Scope> {
+  readonly builtinAssign?: (scope: Scope) => boolean;
   /** Numeric keys in scripts depend on the file's strictness. */
   readonly filePath?: string;
   readonly returned?: ReturnedCallables;
@@ -1320,6 +1340,11 @@ function memberWriteTimes<Scope>(
   record?: RetainedLiteral<Scope>,
 ) {
   if (!event.write || !event.read || event.assignment) return previous;
+  if (event.activated && event.write.type === 'pair') {
+    const times = previous ?? new Map<string | undefined, MemberWrite>();
+    noteMemberWrite(times, literalKey(event.write), event.at, local);
+    return times;
+  }
   const member = outerParenthesizedExpression(event.read).parent;
   if (member?.type !== 'member_expression' && member?.type !== 'subscript_expression')
     return previous;
@@ -1570,6 +1595,56 @@ function directReceiverStore(statement: SyntaxNode) {
   if (receiver?.type !== 'this') return;
   const key = literalMemberName(member);
   if (key) return { value, key, receiver };
+}
+
+function storedReceiver(prior: SyntaxNode | null, read: SyntaxNode, value: SyntaxNode) {
+  if (!prior) return read.type === 'this';
+  const alias = prior.firstNamedChild;
+  const name = alias?.childForFieldName('name');
+  if (
+    prior.firstChild?.type !== 'const' ||
+    prior.namedChildCount !== 1 ||
+    alias?.childForFieldName('value')?.type !== 'this' ||
+    name?.type !== 'identifier' ||
+    read.type !== 'identifier'
+  )
+    return false;
+  const receiver = canonicalTypeScriptName(name.text);
+  return (
+    receiver === canonicalTypeScriptName(read.text) &&
+    (value.type !== 'identifier' || canonicalTypeScriptName(value.text) !== receiver)
+  );
+}
+
+// A method may install a sibling as another writer. Only a single store
+// and an optional inert return can be replayed at the invocation site.
+function methodStore(method: SyntaxNode) {
+  if (!simpleLiteralParameters(method)) return;
+  const body = method.childForFieldName('body');
+  if (!body || body.namedChildCount > 3) return;
+  let statement = body.lastNamedChild;
+  if (statement?.type === 'return_statement') {
+    if (statement.firstNamedChild?.type !== 'string') return;
+    statement = statement.previousNamedSibling;
+  }
+  if (
+    statement?.type !== 'expression_statement' ||
+    statement.previousNamedSibling?.previousNamedSibling
+  )
+    return;
+  const write = statement.firstNamedChild;
+  if (write?.type !== 'assignment_expression') return;
+  const member = write.childForFieldName('left');
+  const read = member?.childForFieldName('object');
+  const value = write.childForFieldName('right');
+  if (!read || member.type !== 'member_expression' || !value) return;
+  const key = literalMemberName(member);
+  if (!key || !storedReceiver(statement.previousNamedSibling, read, value)) return;
+  if (value.type === 'identifier') return { method, write, read, key };
+  if (value.type !== 'member_expression' || value.childForFieldName('object')?.type !== 'this')
+    return;
+  const from = literalMemberName(value);
+  if (from) return { method, write, read, key, from };
 }
 
 // Only the last store survives a straight-line sequence on one field.
@@ -1985,6 +2060,7 @@ function captureNestedLiterals<Scope>(
     captured,
     spreadOwners,
     spreadCopies,
+    selectedMethods,
     snapshots,
   }: {
     objects: Map<string, Map<Scope, SyntaxNode>>;
@@ -1996,6 +2072,7 @@ function captureNestedLiterals<Scope>(
     captured?: Map<number, CapturedWriter<Scope>>;
     spreadOwners?: Map<string, SyntaxNode>;
     spreadCopies?: Map<number, number[]>;
+    selectedMethods?: Map<number, SyntaxNode>;
     snapshots?: {
       observe(node: SyntaxNode, scope: Scope): void;
       finish(passive: PassiveSnapshotCall<Scope>): void;
@@ -2062,6 +2139,25 @@ function captureNestedLiterals<Scope>(
     );
   }
 
+  // Module-level named fields and unchanged Object.assign sources already
+  // have a registration on the original receiver. Publishing the property
+  // too would introduce a second callee for the same read.
+  function ownsDataCall(
+    declaration: SyntaxNode,
+    inner: SyntaxNode,
+    owner: Scope,
+    name: SyntaxNode,
+  ) {
+    if (declaration.parent?.parent?.type !== 'statement_block') {
+      const field = inner.parent;
+      return (
+        field?.type === 'pair' && field.childForFieldName('key')?.type !== 'property_identifier'
+      );
+    }
+    const edit = changed.get(owner)?.get(canonicalTypeScriptName(name.text));
+    return !(edit?.spreadReadsOnly && !edit.written && edit.read?.parent?.type === 'arguments');
+  }
+
   function recordDataProperty(
     root: SyntaxNode,
     owner: Scope,
@@ -2074,18 +2170,14 @@ function captureNestedLiterals<Scope>(
     // A spread takes a value from a preceding initializer. It has no
     // field declaration at the destination to carry the original value.
     const inherited = inner.startIndex < root.startIndex;
-    if (call && !inherited && declaration.parent?.parent?.type !== 'statement_block') {
-      // A module-level computed pair has no named Property declaration.
-      const field = inner.parent;
-      if (field?.type !== 'pair' || field.childForFieldName('key')?.type === 'property_identifier')
-        return;
-    }
     const identifier = declaration.childForFieldName('name');
+    if (identifier?.type !== 'identifier') return;
+    if (call && !inherited && !ownsDataCall(declaration, inner, owner, identifier)) return;
     const value =
       inner.type === 'member_expression'
         ? qualifiedHeritageName(inner)
         : capturedValue(inner, owner, lookup, changed, false);
-    if (identifier?.type !== 'identifier' || !value) return;
+    if (!value) return;
     const range = nodeToCapture('@reference.value-ref', identifier).range;
     const target = typeof value === 'string' ? value : canonicalTypeScriptName(value.text);
     if (delegates && call && !inherited && typeof value !== 'string')
@@ -6188,6 +6280,37 @@ function captureNestedLiterals<Scope>(
       });
   }
 
+  function orderedLiteralCall(node: SyntaxNode, root: SyntaxNode) {
+    const selected = selectedMethods?.get(node.id);
+    if (!selected) return;
+    const copy = copied?.get(root.id);
+    if (!copy || node.startIndex >= copy.blockedAt) return;
+    const member = outerParenthesizedExpression(node).parent;
+    const call = literalInvocation(member);
+    const key = member && literalMemberName(member);
+    if (!call || !key) return;
+    if (selected.type !== 'method_definition') {
+      // A data callback may have changed since the initializer. Check the
+      // active body before allowing a later method or copy to use this state.
+      const field = retainedValue(copy, key, node.startIndex);
+      if (!field || !preservesPrivateFields(copy, field, call)) blockAfterCall(copy, true, call);
+      return;
+    }
+    recordLiteralCall(call, root);
+    const name = literalKey(selected);
+    if (name !== key) {
+      facts.changedLiteralCalls ??= {};
+      facts.changedLiteralCalls[
+        sourceRangeKey(nodeToCapture('@reference.call.member', call).range)
+      ] = {
+        name,
+        at: nodeToCapture('@scope.function', selected).range,
+        inline: true,
+      };
+    }
+    return true;
+  }
+
   function inspectUse(node: SyntaxNode, scope: Scope) {
     const name = canonicalTypeScriptName(node.text);
     const owner = lookup(scope, name);
@@ -6198,7 +6321,7 @@ function captureNestedLiterals<Scope>(
     const root = copy?.literal ?? initial;
     memberRead(node, root, owner);
     const update = copy?.retained;
-    if (capturedStore(copy, node, scope)) return;
+    if (orderedLiteralCall(node, initial) || capturedStore(copy, node, scope)) return;
     node = outerParenthesizedExpression(node);
     if (copy && !update) inspectCopy(copy, node, scope, owner);
     linkWriters(root, owner, copy);
@@ -6669,7 +6792,8 @@ function captureNestedLiterals<Scope>(
     }
     if ('declaration' in use) return recordNamedWriter(use);
     if ('scope' in use) {
-      snapshots?.observe(use.node, use.scope);
+      if (selectedMethods?.get(use.node.id)?.type !== 'method_definition')
+        snapshots?.observe(use.node, use.scope);
       if (transfers) deferredTransfer(use.node, use.scope);
       return;
     }
@@ -6888,7 +7012,8 @@ export function localCallableAliases<Scope>(
   const valueAliases = receiverFacts?.valueAliases;
   const objects = new Map<string, Map<Scope, SyntaxNode>>();
   const fields = new Map<number, ReturnType<typeof literalBindings>>();
-  const changed = firstAliasWrites(writes ?? [], lookup);
+  const events = orderedAssignWrites(writes ?? []);
+  const changed = firstAliasWrites(events, lookup, literals?.builtinAssign);
   let copied: Map<number, LiteralCopy<Scope>> | undefined;
   let transfers = false;
   let choices: ChoiceSources<Scope> | undefined;
@@ -6958,7 +7083,7 @@ export function localCallableAliases<Scope>(
     );
   }
 
-  function namedDataField(field: SyntaxNode) {
+  function namedDataField(field: SyntaxNode | undefined) {
     const target = literalCallable(field);
     return target?.type === 'identifier' || target?.type === 'shorthand_property_identifier';
   }
@@ -6986,6 +7111,79 @@ export function localCallableAliases<Scope>(
     return fields;
   }
 
+  function assignmentField(read: SyntaxNode, scope: Scope) {
+    const args = read.parent;
+    if (
+      args?.type !== 'arguments' ||
+      args.namedChildCount !== 2 ||
+      args.firstNamedChild?.id !== read.id
+    )
+      return;
+    const call = args.parent;
+    if (
+      call?.type !== 'call_expression' ||
+      call.parent?.type !== 'expression_statement' ||
+      call.parent.parent?.type !== 'statement_block'
+    )
+      return;
+    const callee = call.childForFieldName('function');
+    const alias = callee?.type === 'identifier' && literals?.stableBinding?.(callee, scope);
+    if (
+      !isObjectAssign(alias ? alias.value : callee) ||
+      !literals?.builtinAssign?.(alias ? alias.owner : scope)
+    )
+      return;
+    const source = args.lastNamedChild;
+    const field = source?.firstNamedChild;
+    if (
+      source?.type !== 'object' ||
+      source.namedChildCount !== 1 ||
+      field?.type !== 'pair' ||
+      field.childForFieldName('key')?.type !== 'property_identifier' ||
+      !namedDataField(field)
+    )
+      return;
+    return { call, field };
+  }
+
+  // A standalone Object.assign with a single named data field is an ordered
+  // store, including through a stable local reference to the built-in. Keep
+  // the usual escape for accessors, missing keys and conditional calls.
+  function assignStore(
+    event: AliasWrite<Scope>,
+    targets: Map<number, ReturnType<typeof namedDataFields>>,
+  ): AliasWrite<Scope> | undefined {
+    if (event.write || !event.read || !literals?.stableBinding) return;
+    const assignment = assignmentField(event.read, event.scope);
+    if (!assignment) return;
+    const { call, field } = assignment;
+    const target = literals.stableBinding(event.read, event.scope);
+    const root = target?.value;
+    if (
+      root?.type !== 'object' ||
+      target.name !== event.name ||
+      target.owner !== event.scope ||
+      unannotatedLiteral(root, hasDeclaredType)?.parent?.parent?.id !== call.parent.parent?.id
+    )
+      return;
+    if (!targets.has(root.id)) targets.set(root.id, namedDataFields(literalBindings(root)));
+    if (!targets.get(root.id)?.has(literalKey(field))) return;
+    return { ...event, write: field, activated: true, at: call.endIndex };
+  }
+
+  function orderedAssignWrites(input: readonly AliasWrite<Scope>[]) {
+    if (!literals?.builtinAssign || !input.length) return input;
+    let adjusted: AliasWrite<Scope>[] | undefined;
+    const targets = new Map<number, ReturnType<typeof namedDataFields>>();
+    for (let i = 0; i < input.length; i++) {
+      const store = assignStore(input[i], targets);
+      if (!store) continue;
+      adjusted ??= input.slice();
+      adjusted[i] = store;
+    }
+    return adjusted ?? input;
+  }
+
   // A computed store or a write from a closure can change either
   // the source or a copied method outside the initializer's order.
   function stableSpreadMethods(entries: Map<string, SyntaxNode>, writes?: MemberWrites) {
@@ -6993,6 +7191,13 @@ export function localCallableAliases<Scope>(
     for (const [key, write] of writes)
       if (!key || !write || entries.get(key)?.type === 'method_definition') return false;
     return true;
+  }
+
+  function privateRead(change: Change, source: SyntaxNode, occurrences: number, spread: boolean) {
+    if (spread && change.spreadReadsOnly) return true;
+    return occurrences === 1
+      ? change.soleEscape === source.startIndex
+      : change.escapeCount === occurrences;
   }
 
   function privateDataSource(
@@ -7005,15 +7210,14 @@ export function localCallableAliases<Scope>(
     const key = canonicalTypeScriptName(source.text);
     const change = changed.get(scope)?.get(key);
     if (!change || change.reassigned) return;
-    if (
-      !(spread && change.spreadReadsOnly) &&
-      (occurrences === 1
-        ? change.soleEscape !== source.startIndex
-        : change.escapeCount !== occurrences)
-    )
-      return;
     const root = objects.get(key)?.get(scope);
     if (!root || root.endIndex > source.startIndex) return;
+    // A spread can be the last outstanding read of a private alias group.
+    // Its writes are collected under the original allocation, whichever
+    // name performed the store.
+    const group = spread && pending?.get(root.id);
+    const aliased = group && group.remaining === occurrences;
+    if (!aliased && !privateRead(change, source, occurrences, spread)) return;
     const declaration = unannotatedLiteral(root, hasDeclaredType);
     const original = declaration?.childForFieldName('name');
     if (
@@ -7025,13 +7229,14 @@ export function localCallableAliases<Scope>(
     const initial = fields.get(root.id) ?? literalBindings(root);
     const plain = namedDataFields(initial);
     const entries = plain ?? (spread && namedDataFields(initial, undefined, true));
-    if (!entries) return;
+    if (!entries || (aliased && !plain)) return;
     if (!plain && change.written && !stableSpreadMethods(entries, change.memberWrites)) return;
     return {
       hasMethods: !plain,
       original,
       root,
-      change,
+      aliases: aliased ? group.names : undefined,
+      change: aliased ? { ...change, written: true } : change,
       entries,
       name: key,
       statement: declaration?.parent,
@@ -7186,17 +7391,17 @@ export function localCallableAliases<Scope>(
     writes?: MemberWrites,
     parts = spreadFields(scope, name, value),
   ) {
-    if (!parts) return;
+    if (!parts?.sources.length) return;
     const { sources, own } = parts;
-    const last = sources.at(-1);
-    if (!last) return;
+    const last = sources[sources.length - 1];
     const entries = spreadOverlay(name, sources, own ?? last.entries, own);
     // Calls between declarations can change fields even without an explicit store.
-    const shared =
+    const adjacent =
       !writes &&
       entries === last.entries &&
       !last.hasMethods &&
       adjacentSpread(last, name.parent?.parent);
+    const shared = adjacent && value.type === 'object';
     if (shared) registerCopy(last.root, [name], entries);
     else localRegistrations(name, own, registrations);
     const output = copySpreadFields(
@@ -7204,7 +7409,7 @@ export function localCallableAliases<Scope>(
       value,
       sources,
       entries,
-      entries === last.entries && !shared,
+      entries === last.entries && !adjacent,
       writes,
     );
     if (!shared && entries !== own) {
@@ -7291,6 +7496,40 @@ export function localCallableAliases<Scope>(
     );
   }
 
+  // An assignment to {} reads each own data field at the call, in source
+  // order. As with a spread, later writes must stay on the original object.
+  function registerAssignedCopy(
+    scope: Scope,
+    name: SyntaxNode,
+    value: SyntaxNode,
+    change?: Change,
+  ) {
+    const args = freshAssignArguments(value);
+    if (
+      !args ||
+      unannotatedLiteral(value, hasDeclaredType)?.parent?.parent?.type !== 'statement_block'
+    )
+      return;
+    if (!literals?.builtinAssign?.(scope) || (change?.escaped && !change.spreadReadsOnly))
+      return guardWrites(scope, canonicalTypeScriptName(name.text), new Map([[undefined, 0]]));
+    const sources: PrivateSource[] = [];
+    for (const argument of args.namedChildren.slice(1)) {
+      if (argument.isExtra) continue;
+      const read = propertyValueNode(argument);
+      const source = privateDataSource(scope, read, 1, true);
+      if (!source)
+        return guardWrites(scope, canonicalTypeScriptName(name.text), new Map([[undefined, 0]]));
+      sources.push(source);
+    }
+    if (!sources.length) return;
+    rememberObject(canonicalTypeScriptName(name.text), scope, value);
+    registrations.set(
+      sourceRangeKey(nodeToCapture('@declaration.name', name).range),
+      syntheticCapture('@declaration.fresh-object', value, 'const'),
+    );
+    registerCoveredSpread(scope, name, value, change?.memberWrites, { sources, own: undefined });
+  }
+
   // Extraction can precede a write to the copy. Keep its initial fields
   // distinct from the source and resolve their values at the spread.
   function spreadDataFields(source: PrivateSource, copy?: Snapshot['copy']) {
@@ -7321,8 +7560,11 @@ export function localCallableAliases<Scope>(
     let group = snapshots.get(root.id);
     if (!group) {
       // A spread supplies fields already checked by privateDataSource.
-      const data = entries ?? namedDataFields(fields.get(root.id) ?? copied?.get(root.id)?.data);
+      const data =
+        entries ??
+        namedDataFields(fields.get(root.id) ?? copied?.get(root.id)?.data, undefined, !!read.from);
       if (!data || !unannotatedLiteral(root, hasDeclaredType)) return;
+      if (read.from && !namedDataField(data.get(read.from))) return;
       group = { blockedAt: Infinity, data, reads: [] };
       snapshots.set(root.id, group);
     }
@@ -7430,6 +7672,7 @@ export function localCallableAliases<Scope>(
     output: Map<string, SyntaxNode> | undefined,
     shared: boolean,
   ) {
+    if (source.aliases) registerCopy(source.root, source.aliases, source.entries);
     if (source.hasMethods) {
       spreadCopies ??= new Map();
       const copies = spreadCopies.get(source.root.id);
@@ -7755,6 +7998,9 @@ export function localCallableAliases<Scope>(
 
   function retainedWrite(alias: SyntaxNode, event: AliasWrite<Scope>, owner: Scope) {
     const { write, name, activated } = event;
+    // assignStore has checked both the key and the named callback.
+    if (activated && write?.type === 'pair')
+      return { key: literalKey(write), value: literalCallable(write), name, write, at: event.at };
     if (write?.type !== 'assignment_expression') return;
     if (!activated && write.startIndex < alias.endIndex) return;
     const assignment = callableAssignment(write);
@@ -8511,13 +8757,160 @@ export function localCallableAliases<Scope>(
       literals?.names?.has(local) &&
       recordLiteralCopy(scope, name, local, value, change);
     if (!retained) checkValueAlias(node, scope);
-    if (kind === 'const' && value.type !== 'object') recordAlias(node, scope, name, value, change);
+    if (kind === 'const' && value.type !== 'object') {
+      registerAssignedCopy(scope, name, value, change);
+      recordAlias(node, scope, name, value, change);
+    }
   }
+  type Store = NonNullable<ReturnType<typeof methodStore>>;
+  type MethodCalls = {
+    root: SyntaxNode;
+    name: string;
+    owner: Scope;
+    block: SyntaxNode;
+    entries: Map<string, SyntaxNode>;
+    methods: Map<string, Store>;
+    selected: Map<number, SyntaxNode>;
+    stores: AliasWrite<Scope>[];
+    blockedAt: number;
+  };
+
+  function methodStores(root: SyntaxNode, entries: Map<string, SyntaxNode>) {
+    const methods = new Map<string, Store>();
+    let installs = false;
+    for (const [key, field] of entries) {
+      if (namedDataField(field)) continue;
+      if (field.type !== 'method_definition' || field.parent?.id !== root.id) return;
+      const store = methodStore(field);
+      if (!store) return;
+      if (store.from) installs = true;
+      else if (!namedDataField(entries.get(store.key))) return;
+      methods.set(key, store);
+    }
+    if (!methods.size || (!installs && !snapshots?.has(root.id))) return;
+    return methods;
+  }
+
+  function privateWriters(root: SyntaxNode, name: string, owner: Scope): MethodCalls | undefined {
+    if (root.type !== 'object') return;
+    const declaration = unannotatedLiteral(root, hasDeclaredType);
+    const block = declaration?.parent?.parent;
+    if (block?.type !== 'statement_block' || declaration.parent.firstChild?.type !== 'const')
+      return;
+    const known = fields.get(root.id) ?? copied?.get(root.id)?.data;
+    const entries = known ?? literalBindings(root);
+    const methods = entries && methodStores(root, entries);
+    if (!methods) return;
+    const edit = changed.get(owner)?.get(name);
+    const unsafe =
+      !known ||
+      edit?.reassigned ||
+      (edit?.escaped && !edit.spreadReadsOnly) ||
+      (edit?.written && !stableSpreadMethods(entries, edit.memberWrites));
+    return {
+      root,
+      name,
+      owner,
+      block,
+      entries,
+      methods,
+      selected: new Map(),
+      stores: [],
+      blockedAt: unsafe ? 0 : Infinity,
+    };
+  }
+
+  function orderMethod(group: MethodCalls, receiver: SyntaxNode, call: SyntaxNode) {
+    const member = outerParenthesizedExpression(receiver).parent;
+    const key = member && literalMemberName(member);
+    const field = key && group.entries.get(key);
+    if (!field || call.startIndex < group.root.endIndex) return false;
+    const store = group.methods.get(key);
+    group.selected.set(receiver.id, store?.method ?? field);
+    if (!store) return true;
+    if (
+      call.childForFieldName('arguments')?.namedChildCount !== 0 ||
+      invocationStatement(invocationSite(call))?.parent?.id !== group.block.id
+    )
+      return false;
+    if (store.from) {
+      const next = group.methods.get(store.from);
+      if (!next || !group.methods.has(store.key)) return false;
+      group.methods.set(store.key, next);
+    } else {
+      group.stores.push({
+        name: group.name,
+        scope: group.owner,
+        read: store.read,
+        write: store.write,
+        activated: true,
+        at: call.endIndex,
+      });
+    }
+    return true;
+  }
+
+  // A conditional invocation or a call from a closure prevents later
+  // copies from using an earlier store.
+  function writerInvocation(
+    use: Extract<LiteralUse<Scope>, { scope: Scope }>,
+    writers: ReadonlySet<number>,
+    groups: Map<number, MethodCalls | undefined>,
+  ) {
+    const name = canonicalTypeScriptName(use.node.text);
+    const owner = lookup(use.scope, name);
+    const root = owner && objects.get(name)?.get(owner);
+    if (!root || !writers.has(root.id)) return;
+    const call = literalInvocation(outerParenthesizedExpression(use.node).parent);
+    if (!call) return;
+    if (!groups.has(root.id)) groups.set(root.id, privateWriters(root, name, owner));
+    const group = groups.get(root.id);
+    if (!group) return;
+    if (group.owner !== use.scope) group.blockedAt = 0;
+    else if (group.blockedAt === Infinity && !orderMethod(group, use.node, call))
+      group.blockedAt = call.startIndex;
+  }
+
+  function recordOrderedWrites(group?: MethodCalls) {
+    if (!group?.stores.length || !group.blockedAt) return;
+    const history = copyHistory(group.root, group.owner, group.root.startIndex);
+    history.data = group.entries;
+    fields.delete(group.root.id);
+    history.writes ??= [];
+    for (const store of group.stores) history.writes.push(store);
+  }
+
+  function orderPrivateMethods() {
+    if (!literals?.uses || literals.returned?.dynamicScopes) return;
+    const writers = new Set<number>();
+    for (const use of literals.uses) if ('receiver' in use && use.method) writers.add(use.receiver);
+    if (!writers.size) return;
+    const groups = new Map<number, MethodCalls | undefined>();
+    for (const use of literals.uses) if ('scope' in use) writerInvocation(use, writers, groups);
+    groups.forEach(recordOrderedWrites);
+    return groups;
+  }
+
   for (const { node, scope } of declarations) collectDeclaration(node, scope);
-  if (copied && writes) {
-    groupPropertyWrites(writes, lookup, objects, copied, literals, snapshots);
+  const ordered = orderPrivateMethods();
+  if (copied) {
+    groupPropertyWrites(events, lookup, objects, copied, literals, snapshots);
     finishCopies(copied);
   }
+  let selectedMethods: Map<number, SyntaxNode> | undefined;
+  ordered?.forEach((group, id) => {
+    const history = copied?.get(id);
+    if (
+      !group?.stores.length ||
+      !group.blockedAt ||
+      !history?.retained ||
+      history.retained.uncertain
+    )
+      return;
+    history.blockedAt = Math.min(history.blockedAt, group.blockedAt);
+    selectedMethods ??= new Map();
+    for (const [key, method] of group.selected) selectedMethods.set(key, method);
+  });
   const direct = literals?.defaultWrapper;
   if (direct) recordWrapper(direct.node, direct.scope);
   const nested =
@@ -8536,6 +8929,7 @@ export function localCallableAliases<Scope>(
             captured,
             spreadOwners,
             spreadCopies,
+            selectedMethods,
             snapshots: snapshots && { observe: noteSnapshotCall, finish: finishSnapshots },
           },
           receiverFacts,
@@ -8543,8 +8937,50 @@ export function localCallableAliases<Scope>(
         )
       : undefined;
   if (!nested && snapshots) finishSnapshots();
-  if (!aliases.length && !registrations.size) return;
+  if (!aliases.length && !registrations.size && !ordered?.size) return;
   const copies = new Map<string, CaptureMatch | null>();
+
+  // A member-to-member copy reads the value at the assignment. A plain
+  // transfer of the source slot would miss a later store through this.
+  function copyMethodResult({ write, scope, name }: AliasWrite<Scope>) {
+    if (write?.type !== 'assignment_expression' || write.parent?.type !== 'expression_statement')
+      return;
+    const left = write.childForFieldName('left');
+    const right = write.childForFieldName('right');
+    const key = left?.childForFieldName('property');
+    const receiver = right?.childForFieldName('object');
+    if (key?.type !== 'property_identifier' || receiver?.type !== 'identifier') return;
+    const source = objects.get(canonicalTypeScriptName(receiver.text))?.get(scope);
+    const group = source && ordered?.get(source.id);
+    const history = source && copied?.get(source.id);
+    const field = literalMemberName(right);
+    if (!group || !field || !namedDataField(group.entries.get(field))) return;
+    const id = sourceRangeKey(nodeToCapture('@callable-flow.destination', key).range);
+    if (right.startIndex >= Math.min(group.blockedAt, history?.blockedAt ?? Infinity))
+      return copies.set(id, null);
+    const record = history?.retained;
+    if (!record?.activatedKeys?.has(field) || record.uncertain) return;
+    const edit = retainedField(record, field, right.startIndex);
+    // A direct assignment already has a flow site on the original receiver.
+    if (!edit || edit.write?.endIndex === edit.at) return;
+    const value = edit.value;
+    const target = canonicalTypeScriptName(key.text);
+    copies.set(id, {
+      ...aliasCopy(write, key, value),
+      '@callable-flow.destination-kind': syntheticCapture(
+        '@callable-flow.destination-kind',
+        key,
+        'bound-member',
+      ),
+      '@callable-flow.destination-qualified-name': syntheticCapture(
+        '@callable-flow.destination-qualified-name',
+        key,
+        name + '.' + target,
+      ),
+    });
+  }
+  if (ordered?.size) events.forEach(copyMethodResult);
+
   function copyTarget(
     { node, name, alias }: Alias,
     literal: SyntaxNode | undefined,
@@ -8894,10 +9330,31 @@ export function applyCallableAliases(
     return result;
   }
   function registeredProperty(match: CaptureMatch) {
+    // The result is the empty target after its fields have been installed.
+    // An inferred alias to the callee would hide that receiver's own fields.
+    const alias = match['@type-binding.alias'] && match['@type-binding.name'];
+    if (
+      alias &&
+      registrations?.get(sourceRangeKey(alias.range))?.name === '@declaration.fresh-object'
+    )
+      return;
     const declaration = match['@declaration.name'];
     const origin = declaration && registrations?.get(sourceRangeKey(declaration.range));
+    if (origin?.name === '@declaration.fresh-object') {
+      const fresh: Record<string, Capture> = { ...match, '@declaration.fresh-object': origin };
+      const variable = match['@declaration.variable'];
+      if (variable) {
+        fresh['@declaration.const'] = { ...variable, name: '@declaration.const' };
+        delete fresh['@declaration.variable'];
+      }
+      return fresh;
+    }
     if (origin?.name === '@declaration.property-owner-origin')
       return { ...match, '@declaration.property-owner-origin': origin };
+    return registeredField(match);
+  }
+
+  function registeredField(match: CaptureMatch) {
     const value = match['@reference.value-ref'];
     if (!value || !match['@reference.property-key']) return match;
     const owner = registrations?.get(sourceRangeKey(value.range));

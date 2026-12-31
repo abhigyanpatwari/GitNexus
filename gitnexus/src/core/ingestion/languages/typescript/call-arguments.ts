@@ -2501,6 +2501,27 @@ function assignedReceiver(
     return { owner, side: constructor ? ('static' as const) : ('instance' as const) };
 }
 
+// An installed sibling keeps its declaration on the original literal.
+// Verify the declaration range before using it for a differently named call.
+function installedSiblingMethod(
+  file: ParsedFile,
+  site: ReferenceSite,
+  name: string,
+  range: NonNullable<ReceiverFacts['nestedLiterals']>[string],
+  write: { name: string; at: Range },
+  indexes: ScopeResolutionIndexes,
+) {
+  const target = literalMethodOwner(file, { ...site, name: write.name }, range, indexes, name);
+  const method = target?.member;
+  if (
+    method?.kind === 'resolved' &&
+    method.definition.type === 'Method' &&
+    method.definition.declarationRange &&
+    rangesEqual(method.definition.declarationRange, write.at)
+  )
+    return target;
+}
+
 // A writer stored in a named property can itself be replaced. Preserve
 // the property at this receiver and select only its active implementation.
 function changedStoredWriter(
@@ -2511,6 +2532,8 @@ function changedStoredWriter(
   write: NonNullable<ReceiverFacts['changedLiteralCalls']>[string],
   indexes: ScopeResolutionIndexes,
 ) {
+  if (range && write?.inline && write.name !== site.name)
+    return installedSiblingMethod(file, site, name, range, write, indexes);
   const choices =
     range?.returnedReceiver &&
     !write &&
