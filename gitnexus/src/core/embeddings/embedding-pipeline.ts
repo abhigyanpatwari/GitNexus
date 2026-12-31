@@ -23,7 +23,7 @@ import {
   splitEmbeddingText,
   withoutOverlappingContext,
 } from './text-generator.js';
-import { chunkNode, characterChunk, type EmbeddingChunk } from './chunker.js';
+import { chunkNode, characterChunk, sliceUtf16Overlap, type EmbeddingChunk } from './chunker.js';
 import { ensureAndParse } from './ast-utils.js';
 import { extractStructuralNames } from './structural-extractor.js';
 import {
@@ -50,9 +50,18 @@ import {
 } from './config.js';
 import { rankExactEmbeddingRows, type ExactEmbeddingRow } from './exact-search.js';
 import { EMBEDDING_COUNT_CYPHER } from '../embedding-count.js';
+import { chunk } from '../../lib/utils.js';
+import { LBUG_QUERY_BATCH_SIZE } from '../lbug/query-batch.js';
 import { EMBEDDING_TABLE_NAME, EMBEDDING_INDEX_NAME, STALE_HASH_SENTINEL } from '../lbug/schema.js';
 import { loadVectorExtension, createVectorIndex } from '../lbug/lbug-adapter.js';
-import { escapeCypherString } from '../lbug/cypher-escape.js';
+import { rethrowSymbolIdentityError } from '../lbug/query-result-integrity.js';
+import {
+  checkEmptyLegacyEmbeddings,
+  classifySemanticSearchError,
+  isMissingLegacyEmbeddingTable,
+  type SemanticSearchDiagnostics,
+} from '../search/search-errors.js';
+import { escapeCypherString } from 'gitnexus-shared';
 import type { ExtensionInstallPolicy } from '../lbug/extension-loader.js';
 import { getExactScanLimit } from '../platform/capabilities.js';
 import { logger } from '../logger.js';
@@ -425,14 +434,30 @@ export const batchInsertEmbeddings = async (
       contentHash: u.contentHash ?? STALE_HASH_SENTINEL,
     };
   });
-  if (paramsList.length === 0) return;
 
-  await executeWithReusedStatement(
-    `MATCH (e:${EMBEDDING_TABLE_NAME} {id: $id}) DELETE e`,
-    paramsList.map(({ id }) => ({ id })),
-  );
-  const cypher = `CREATE (e:${EMBEDDING_TABLE_NAME} {id: $id, nodeId: $nodeId, chunkIndex: $chunkIndex, startLine: $startLine, endLine: $endLine, embedding: $embedding, contentHash: $contentHash})`;
-  await executeWithReusedStatement(cypher, paramsList);
+  // One commit per statement instead of per vector. Finish each replacement
+  // before deleting keys from the next batch so a retry can resume safely.
+  for (const rows of chunk(paramsList, LBUG_QUERY_BATCH_SIZE)) {
+    // The driver rejects a JS list mixing integer and fractional vectors.
+    // Bind rows separately so Cypher can unify their types. Only generated
+    // parameter names enter the query text.
+    const bindings = Object.fromEntries(rows.map((row, i) => [`row${i}`, row]));
+    const placeholders = Object.keys(bindings)
+      .map((name) => `$${name}`)
+      .join(', ');
+    await executeWithReusedStatement(
+      `UNWIND $ids AS id MATCH (e:${EMBEDDING_TABLE_NAME} {id: id}) DELETE e`,
+      [{ ids: rows.map((row) => row.id) }],
+    );
+    await executeWithReusedStatement(
+      `UNWIND [${placeholders}] AS row CREATE (e:${EMBEDDING_TABLE_NAME} {
+        id: row.id, nodeId: row.nodeId, chunkIndex: row.chunkIndex,
+        startLine: row.startLine, endLine: row.endLine,
+        embedding: row.embedding, contentHash: row.contentHash
+      })`,
+      [bindings],
+    );
+  }
 };
 
 /**
@@ -1147,7 +1172,7 @@ export const runEmbeddingPipeline = async (
               contentHash: hash,
             });
           }
-          prevTail = overlap > 0 ? chunk.text.slice(-overlap) : '';
+          prevTail = sliceUtf16Overlap(chunk.text, overlap);
           previousEndOffset = chunk.endOffset;
         }
 
@@ -1450,6 +1475,7 @@ export const semanticSearch = async (
   maxDistance: number = getVectorMaxDistance(DEFAULT_VECTOR_MAX_DISTANCE),
   snapshot?: VectorSearchSnapshot,
   embedQuery?: (text: string) => Promise<readonly number[]>,
+  diagnostics?: SemanticSearchDiagnostics,
 ): Promise<SemanticSearchResult[]> => {
   const queryVector = async (): Promise<number[]> => {
     if (embedQuery) return [...(await embedQuery(query))];
@@ -1469,10 +1495,17 @@ export const semanticSearch = async (
     if (chunks) bestChunks = new Map(chunks.map(({ nodeId, ...chunk }) => [nodeId, chunk]));
   }
   if (!generationSelected) {
-    // determinism: probe — existence only. Only `exists.length` is read; which
-    // row LIMIT 1 returns cannot change whether the table is empty.
-    const exists = await executeQuery(`MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN 1 AS ok LIMIT 1`);
-    if (!exists.length) {
+    let hasEmbeddings = false;
+    try {
+      // determinism: probe — existence only. Only `exists.length` is read; which
+      // row LIMIT 1 returns cannot change whether the table is empty.
+      const exists = await executeQuery(`MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN 1 AS ok LIMIT 1`);
+      hasEmbeddings = exists.length > 0;
+    } catch (error) {
+      if (!isMissingLegacyEmbeddingTable(error)) throw error;
+    }
+    if (!hasEmbeddings) {
+      checkEmptyLegacyEmbeddings(snapshot?.metadata?.stats?.embeddings);
       return [];
     }
 
@@ -1563,6 +1596,7 @@ export const semanticSearch = async (
 
   // Batch-fetch metadata per label
   const results: SemanticSearchResult[] = [];
+  let metadataErrorCategory: string | undefined;
 
   for (const [label, items] of byLabel) {
     const idList = items.map((i) => `'${escapeCypherString(i.nodeId)}'`).join(', ');
@@ -1592,11 +1626,16 @@ export const semanticSearch = async (
           });
         }
       }
-    } catch {
-      // Table might not exist, skip
+    } catch (error) {
+      rethrowSymbolIdentityError(error);
+      metadataErrorCategory ??= classifySemanticSearchError(error);
     }
   }
 
+  if (metadataErrorCategory) {
+    if (diagnostics) diagnostics.metadataErrorCategory = metadataErrorCategory;
+    else logger.warn({ category: metadataErrorCategory }, 'Semantic search metadata lookup failed');
+  }
   results.sort((a, b) => a.distance - b.distance);
 
   return results;

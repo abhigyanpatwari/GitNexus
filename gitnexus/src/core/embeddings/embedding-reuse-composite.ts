@@ -28,22 +28,31 @@ export class CompositeEmbeddingReuseSource implements EmbeddingReuseSource {
     );
   }
 
-  async reusable(
-    nodeId: string,
-    contentHash: string,
-    options: EmbeddingReuseOptions,
-  ): Promise<VectorNodeReceipt | null> {
+  async reusableNodes(
+    requests: ReadonlyArray<{
+      nodeId: string;
+      contentHash: string;
+      options: EmbeddingReuseOptions;
+    }>,
+  ): Promise<Map<string, VectorNodeReceipt>> {
+    const found = new Map<string, VectorNodeReceipt>();
+    let remaining = requests;
     for (const source of this.sources) {
-      const receipt = await source.reusable(nodeId, contentHash, options);
-      if (!receipt) continue;
-      this.origin.set(nodeId, source);
-      const stats = this.served.get(source) ?? { nodes: 0, chunks: 0 };
-      stats.nodes += 1;
-      stats.chunks += receipt.chunks;
-      this.served.set(source, stats);
-      return receipt;
+      if (remaining.length === 0) break;
+      const receipts = await source.reusableNodes(remaining);
+      for (const request of remaining) {
+        const receipt = receipts.get(request.nodeId);
+        if (!receipt) continue;
+        found.set(request.nodeId, receipt);
+        this.origin.set(request.nodeId, source);
+        const stats = this.served.get(source) ?? { nodes: 0, chunks: 0 };
+        stats.nodes += 1;
+        stats.chunks += receipt.chunks;
+        this.served.set(source, stats);
+      }
+      remaining = remaining.filter((request) => !found.has(request.nodeId));
     }
-    return null;
+    return found;
   }
 
   readonly readChunks: VectorStore['readChunks'] = async (receipt, start, length) => {

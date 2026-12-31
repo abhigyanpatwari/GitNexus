@@ -16,14 +16,28 @@ export interface EmbeddingGraphIdentity {
 const digest = (value: unknown): string =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-/**
- * Digest of the vector space alone (provider + model + dimensions). Two
- * indexes may share embedding rows only when this matches: it is the
- * persisted `vectorGeneration.vectorIdentity` of a completed analyze and
- * the vector half of the sibling-reuse gate (#3631).
- */
+// A model/dimension match cannot establish that old, unchecked GPU vectors
+// belong to the CPU-compatible space selected by the startup probe.
+export const LOCAL_EMBEDDING_VALIDATION_VERSION = 'cpu-parity-v1';
+
+export function isEmbeddingRuntimeCompatible(
+  recorded: Partial<EmbeddingIdentity> | undefined,
+  expected: EmbeddingIdentity,
+): boolean {
+  return expected.provider !== 'local' || recorded?.runtimeVersion === expected.runtimeVersion;
+}
+
+/** In-graph legacy vectors carry no runtime receipt. An embedding checkpoint
+ * names the run that wrote it, not the cached rows that run reused, so it
+ * cannot prove their provenance: unchecked local legacy vectors are never served. */
+export const legacyVectorsServable = (expected: EmbeddingIdentity): boolean =>
+  isEmbeddingRuntimeCompatible(undefined, expected);
+
 export function embeddingVectorIdentity(vector: EmbeddingIdentity): string {
-  return digest([vector.provider, vector.model, vector.dimensions]);
+  const fields: (string | number)[] = [vector.provider, vector.model, vector.dimensions];
+  if (vector.provider === 'local' && vector.runtimeVersion !== undefined)
+    fields.push(vector.runtimeVersion);
+  return digest(fields);
 }
 
 /**
@@ -82,6 +96,10 @@ export function embeddingJobIdentity(
     !/^(local|http:[a-f0-9]{64})$/.test(vector.provider) ||
     !Number.isSafeInteger(vector.dimensions) ||
     vector.dimensions < 1 ||
+    (vector.runtimeVersion !== undefined &&
+      (typeof vector.runtimeVersion !== 'string' ||
+        !vector.runtimeVersion ||
+        vector.runtimeVersion.length > 128)) ||
     !textVersion ||
     ![
       config.chunkSize,
