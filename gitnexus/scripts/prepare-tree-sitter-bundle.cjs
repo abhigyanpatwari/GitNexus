@@ -5,14 +5,13 @@
  * A dependency's npm overrides do not apply in a consumer project. Several
  * ABI-compatible grammars still advertise older runtime peers, so bundling
  * alone leaves an invalid dependency tree. Admit only the runtime version we
- * tested, in only the audited manifests below. Five audited upstream Linux
- * ARM64 grammar binaries and the Linux runtime binaries are repaired before
- * packing.
+ * tested, in only the audited manifests below. Audited upstream Linux
+ * binaries that cannot load on a supported host are replaced before packing.
  */
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
-const { isArm64NapiSharedObject, isX64NapiSharedObject } = require('./arm64-prebuild.cjs');
+const { isNapiSharedObject } = require('./arm64-prebuild.cjs');
 
 const RUNTIME = '0.25.1';
 // Upstream metadata is an input to validate, never the peer range we ship.
@@ -27,114 +26,53 @@ const AUDITED_PEERS = new Map([
   ['tree-sitter-javascript@0.23.1', '^0.21.1'],
   ['tree-sitter-typescript@0.23.2', '^0.21.0'],
 ]);
-// These npm releases put x86-64 bytes in their linux-arm64 prebuild directory.
+// The runtime's Linux prebuilds need a newer libstdc++ than Ubuntu 22.04 and
+// Debian 12 provide (#4165). The grammars put x86-64 bytes in linux-arm64.
 // Keep the replacement set explicit: upstream upgrades require a new audit.
-const ARM64_REPAIRS = new Set([
-  'tree-sitter-cpp@0.23.4',
-  'tree-sitter-java@0.23.5',
-  'tree-sitter-ruby@0.23.1',
-  'tree-sitter-javascript@0.23.1',
-  'tree-sitter-typescript@0.23.2',
-]);
-// The upstream runtime prebuilds for these tuples need GLIBCXX_3.4.31, which
-// Ubuntu 22.04 and Debian 12 lack (#4165); replace them with audited rebuilds.
-const RUNTIME_REPAIRS = new Map([
-  ['linux-arm64', isArm64NapiSharedObject],
-  ['linux-x64', isX64NapiSharedObject],
+const REPAIRS = new Set([
+  'tree-sitter@0.25.1/linux-arm64',
+  'tree-sitter@0.25.1/linux-x64',
+  'tree-sitter-cpp@0.23.4/linux-arm64',
+  'tree-sitter-java@0.23.5/linux-arm64',
+  'tree-sitter-ruby@0.23.1/linux-arm64',
+  'tree-sitter-javascript@0.23.1/linux-arm64',
+  'tree-sitter-typescript@0.23.2/linux-arm64',
 ]);
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
-const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-function readArm64Repairs(packageRoot) {
+// Maps each repaired `name@version` to its replacement binaries by tuple.
+function readRepairs(packageRoot) {
   const root = path.join(packageRoot, 'prebuilds', 'bundled');
   const manifest = readJson(path.join(root, 'manifest.json'));
   if (
-    manifest.schemaVersion !== 1 ||
-    manifest.tuple !== 'linux-arm64' ||
+    manifest.schemaVersion !== 2 ||
     !Array.isArray(manifest.packages) ||
-    manifest.packages.length !== ARM64_REPAIRS.size
+    manifest.packages.length !== REPAIRS.size
   ) {
-    throw new Error('Invalid bundled ARM64 prebuild manifest');
+    throw new Error('Invalid bundled prebuild manifest');
   }
   const repairs = new Map();
   for (const entry of manifest.packages) {
     const identity = `${entry.name}@${entry.version}`;
-    const expectedFile = `${identity}/linux-arm64/${entry.name}.node`;
-    if (!ARM64_REPAIRS.has(identity) || repairs.has(identity) || entry.file !== expectedFile) {
-      throw new Error(`Unexpected bundled ARM64 prebuild identity: ${identity}`);
+    const slot = `${identity}/${entry.tuple}`;
+    const binaries = repairs.get(identity) ?? new Map();
+    if (
+      !REPAIRS.has(slot) ||
+      binaries.has(entry.tuple) ||
+      entry.file !== `${slot}/${entry.name}.node`
+    ) {
+      throw new Error(`Unexpected bundled prebuild: ${slot}`);
     }
     const bytes = fs.readFileSync(path.join(root, entry.file));
-    if (sha256(bytes) !== entry.sha256) {
-      throw new Error(`Bundled ARM64 prebuild checksum mismatch: ${identity}`);
+    if (createHash('sha256').update(bytes).digest('hex') !== entry.sha256) {
+      throw new Error(`Bundled prebuild checksum mismatch: ${slot}`);
     }
-    if (!isArm64NapiSharedObject(bytes)) {
-      throw new Error(`Bundled prebuild is not an AArch64 N-API shared object: ${identity}`);
+    if (!isNapiSharedObject(bytes, entry.tuple)) {
+      throw new Error(`Bundled prebuild has the wrong format or architecture: ${slot}`);
     }
-    repairs.set(identity, bytes);
+    repairs.set(identity, binaries.set(entry.tuple, bytes));
   }
   return repairs;
-}
-
-function readRuntimeRepairs(packageRoot) {
-  const root = path.join(packageRoot, 'prebuilds', 'bundled');
-  const manifest = readJson(path.join(root, 'runtime-manifest.json'));
-  if (
-    manifest.schemaVersion !== 1 ||
-    manifest.name !== 'tree-sitter' ||
-    manifest.version !== RUNTIME ||
-    !Array.isArray(manifest.binaries) ||
-    manifest.binaries.length !== RUNTIME_REPAIRS.size
-  ) {
-    throw new Error('Invalid bundled tree-sitter runtime prebuild manifest');
-  }
-  const repairs = new Map();
-  for (const entry of manifest.binaries) {
-    const matches = RUNTIME_REPAIRS.get(entry.tuple);
-    const expectedFile = `tree-sitter@${RUNTIME}/${entry.tuple}/tree-sitter.node`;
-    if (!matches || repairs.has(entry.tuple) || entry.file !== expectedFile) {
-      throw new Error(`Unexpected bundled runtime prebuild tuple: ${entry.tuple}`);
-    }
-    const bytes = fs.readFileSync(path.join(root, entry.file));
-    if (sha256(bytes) !== entry.sha256) {
-      throw new Error(`Bundled runtime prebuild checksum mismatch: ${entry.tuple}`);
-    }
-    if (!matches(bytes)) {
-      throw new Error(`Bundled runtime prebuild has the wrong architecture: ${entry.tuple}`);
-    }
-    repairs.set(entry.tuple, bytes);
-  }
-  return repairs;
-}
-
-// node-gyp-build prefers local build outputs over prebuilds, even when those
-// outputs were compiled on the publisher's other architecture.
-function buildOutputs(dir) {
-  const outputs = [];
-  for (const mode of ['Release', 'Debug']) {
-    const build = path.join(dir, 'build', mode);
-    if (fs.existsSync(build)) {
-      for (const name of fs.readdirSync(build)) {
-        if (name.endsWith('.node')) outputs.push(path.join(build, name));
-      }
-    }
-  }
-  return outputs;
-}
-
-// A changed upstream layout needs review rather than creating a second
-// candidate that node-gyp-build may not select.
-function assertSinglePrebuild(target, identity) {
-  const dir = path.dirname(target);
-  const candidates = fs.existsSync(dir)
-    ? fs.readdirSync(dir).filter((name) => name.endsWith('.node'))
-    : [];
-  if (
-    candidates.length !== 1 ||
-    candidates[0] !== path.basename(target) ||
-    !fs.lstatSync(target).isFile()
-  ) {
-    throw new Error(`Unexpected ${path.basename(dir)} prebuild layout for ${identity}`);
-  }
 }
 
 function prepareTreeSitterBundle(
@@ -164,6 +102,8 @@ function prepareTreeSitterBundle(
     }
   }
 
+  const repairs = readRepairs(packageRoot);
+  const repaired = [];
   const patches = [];
   const visited = new Set();
   function visit(modules) {
@@ -190,7 +130,9 @@ function prepareTreeSitterBundle(
       const file = path.join(realDir, 'package.json');
       if (fs.existsSync(file)) {
         const pkg = readJson(file);
-        const original = AUDITED_PEERS.get(`${pkg.name}@${pkg.version}`);
+        const identity = `${pkg.name}@${pkg.version}`;
+        if (repairs.has(identity)) repaired.push({ dir: realDir, name: pkg.name, identity });
+        const original = AUDITED_PEERS.get(identity);
         if (original) {
           // Also accept bundles prepared before peers were pinned exactly, so
           // an existing checkout can migrate through ordinary npm install.
@@ -217,36 +159,44 @@ function prepareTreeSitterBundle(
     throw new Error('Tree-sitter dependency layout changed; revalidate the audited peer manifests');
   }
 
-  const repairs = readArm64Repairs(packageRoot);
   const binaries = [];
   const shadows = [];
-  for (const { pkg, file } of patches) {
-    const dir = path.dirname(file);
-    const bytes = repairs.get(`${pkg.name}@${pkg.version}`);
-    if (!bytes) continue;
-    const target = path.join(dir, 'prebuilds', 'linux-arm64', `${pkg.name}.node`);
-    assertSinglePrebuild(target, `${pkg.name}@${pkg.version}`);
-    binaries.push({ target, bytes });
-    // Preserve legitimate consumer source builds during ordinary postinstall.
-    if (forPublication) shadows.push(...buildOutputs(dir));
+  for (const { dir, name, identity } of repaired) {
+    for (const [tuple, bytes] of repairs.get(identity)) {
+      const target = path.join(dir, 'prebuilds', tuple, `${name}.node`);
+      // A changed upstream layout needs review rather than creating a second
+      // candidate that node-gyp-build may not select.
+      const candidates = fs
+        .readdirSync(path.dirname(target))
+        .filter((file) => file.endsWith('.node'));
+      if (candidates.length !== 1 || candidates[0] !== path.basename(target)) {
+        throw new Error(`Unexpected ${tuple} prebuild layout for ${identity}`);
+      }
+      binaries.push({ target, bytes });
+    }
+    if (forPublication) {
+      // node-gyp-build prefers local build outputs over prebuilds, even when
+      // those outputs were compiled on the publisher's other architecture.
+      // Preserve legitimate consumer source builds during ordinary postinstall.
+      for (const mode of ['Release', 'Debug']) {
+        const build = path.join(dir, 'build', mode);
+        if (fs.existsSync(build)) {
+          for (const file of fs.readdirSync(build)) {
+            if (file.endsWith('.node')) shadows.push(path.join(build, file));
+          }
+        }
+      }
+    }
   }
-  const runtimeDir = fs.realpathSync(path.join(modulesRoot, 'tree-sitter'));
-  for (const [tuple, bytes] of readRuntimeRepairs(packageRoot)) {
-    const target = path.join(runtimeDir, 'prebuilds', tuple, 'tree-sitter.node');
-    assertSinglePrebuild(target, `tree-sitter@${RUNTIME}`);
-    binaries.push({ target, bytes });
-  }
-  if (forPublication) shadows.push(...buildOutputs(runtimeDir));
 
   // Validate the complete set before writing, so dependency drift cannot leave
   // a partially prepared bundle behind. Repeated pack operations are idempotent.
-  const replacements = binaries.filter(
-    ({ target, bytes }) => !fs.readFileSync(target).equals(bytes),
-  );
   for (const { file, pkg } of patches) {
     fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
   }
-  for (const { target, bytes } of replacements) fs.writeFileSync(target, bytes);
+  for (const { target, bytes } of binaries) {
+    if (!fs.readFileSync(target).equals(bytes)) fs.writeFileSync(target, bytes);
+  }
   for (const file of shadows) fs.unlinkSync(file);
   return patches.map(({ pkg }) => `${pkg.name}@${pkg.version}`);
 }

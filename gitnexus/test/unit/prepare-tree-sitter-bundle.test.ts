@@ -19,12 +19,15 @@ const { prepareTreeSitterBundle } = require('../../scripts/prepare-tree-sitter-b
 const { TUPLES: tuples } = require('../../scripts/assert-publish-grammar-coverage.cjs');
 const roots: string[] = [];
 const repairs = [
-  ['tree-sitter-cpp', '0.23.4'],
-  ['tree-sitter-java', '0.23.5'],
-  ['tree-sitter-ruby', '0.23.1'],
-  ['tree-sitter-javascript', '0.23.1'],
-  ['tree-sitter-typescript', '0.23.2'],
+  ['tree-sitter', '0.25.1', 'linux-arm64'],
+  ['tree-sitter', '0.25.1', 'linux-x64'],
+  ['tree-sitter-cpp', '0.23.4', 'linux-arm64'],
+  ['tree-sitter-java', '0.23.5', 'linux-arm64'],
+  ['tree-sitter-ruby', '0.23.1', 'linux-arm64'],
+  ['tree-sitter-javascript', '0.23.1', 'linux-arm64'],
+  ['tree-sitter-typescript', '0.23.2', 'linux-arm64'],
 ];
+const machines: Record<string, number> = { 'linux-arm64': 183, 'linux-x64': 62 };
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const repairRoot = (root: string) => path.join(root, 'prebuilds/bundled');
 const grammarRoot = (root: string, name: string) =>
@@ -35,21 +38,16 @@ const grammarRoot = (root: string, name: string) =>
       ? 'tree-sitter-typescript/node_modules/tree-sitter-javascript'
       : name,
   );
-const replacement = (machine = 183, tag = '') => {
-  const bytes = Buffer.alloc(128);
+const replacement = (tuple: string) => {
+  const bytes = Buffer.alloc(96);
   bytes.write('\x7fELF');
   bytes[4] = 2;
   bytes[5] = 1;
   bytes.writeUInt16LE(3, 16);
-  bytes.writeUInt16LE(machine, 18);
+  bytes.writeUInt16LE(machines[tuple], 18);
   bytes.write('napi_register_module_v1', 64);
-  bytes.write(tag, 96);
   return bytes;
 };
-const runtimeTuples: Record<string, number> = { 'linux-arm64': 183, 'linux-x64': 62 };
-const runtimeReplacement = (tuple: string) => replacement(runtimeTuples[tuple], `runtime ${tuple}`);
-const runtimePrebuild = (root: string, tuple: string) =>
-  path.join(root, 'node_modules/tree-sitter/prebuilds', tuple, 'tree-sitter.node');
 
 const directVersions: Record<string, string> = {
   '@eagleoutice/tree-sitter-r': '1.1.2',
@@ -110,39 +108,23 @@ function fixture() {
       peerDependencies: { 'tree-sitter': '^0.21.1' },
     },
   );
-  const overlays = repairs.map(([name, version]) => {
-    const file = `${name}@${version}/linux-arm64/${name}.node`;
-    const bytes = replacement();
-    mkdirSync(path.dirname(path.join(repairRoot(root), file)), { recursive: true });
-    writeFileSync(path.join(repairRoot(root), file), bytes);
+  for (const [name] of repairs) {
     for (const tuple of tuples) {
       const dir = path.join(grammarRoot(root, name), 'prebuilds', tuple);
       mkdirSync(dir, { recursive: true });
       writeFileSync(path.join(dir, `${name}.node`), `original ${name} ${tuple}`);
     }
-    return { name, version, file, sha256: sha256(bytes) };
-  });
-  write(path.join(repairRoot(root), 'manifest.json'), {
-    schemaVersion: 1,
-    tuple: 'linux-arm64',
-    packages: overlays,
-  });
-  for (const tuple of tuples) {
-    mkdirSync(path.dirname(runtimePrebuild(root, tuple)), { recursive: true });
-    writeFileSync(runtimePrebuild(root, tuple), `original runtime ${tuple}`);
   }
-  const binaries = Object.keys(runtimeTuples).map((tuple) => {
-    const file = `tree-sitter@0.25.1/${tuple}/tree-sitter.node`;
-    const bytes = runtimeReplacement(tuple);
+  const overlays = repairs.map(([name, version, tuple]) => {
+    const file = `${name}@${version}/${tuple}/${name}.node`;
+    const bytes = replacement(tuple);
     mkdirSync(path.dirname(path.join(repairRoot(root), file)), { recursive: true });
     writeFileSync(path.join(repairRoot(root), file), bytes);
-    return { tuple, file, sha256: sha256(bytes) };
+    return { name, version, tuple, file, sha256: sha256(bytes) };
   });
-  write(path.join(repairRoot(root), 'runtime-manifest.json'), {
-    schemaVersion: 1,
-    name: 'tree-sitter',
-    version: '0.25.1',
-    binaries,
+  write(path.join(repairRoot(root), 'manifest.json'), {
+    schemaVersion: 2,
+    packages: overlays,
   });
   return root;
 }
@@ -340,8 +322,8 @@ describe('native parser bundle preparation', () => {
   });
 });
 
-describe('audited Linux ARM64 bundle repairs', () => {
-  it('repairs all five identities and preserves every other tuple and the direct JavaScript dependency', () => {
+describe('audited Linux bundle repairs', () => {
+  it('repairs every listed binary and preserves all others and the direct JavaScript dependency', () => {
     const root = fixture();
     const direct = path.join(
       root,
@@ -350,21 +332,28 @@ describe('audited Linux ARM64 bundle repairs', () => {
     mkdirSync(path.dirname(direct), { recursive: true });
     writeFileSync(direct, 'direct JavaScript 0.25.0');
     prepareTreeSitterBundle(root);
-    for (const [name] of repairs) {
-      for (const tuple of tuples) {
-        const bytes = readFileSync(
-          path.join(grammarRoot(root, name), 'prebuilds', tuple, `${name}.node`),
-        );
-        expect(bytes).toEqual(
-          tuple === 'linux-arm64' ? replacement() : Buffer.from(`original ${name} ${tuple}`),
-        );
-      }
+    const changed = [...new Set(repairs.map(([name]) => name))].flatMap((name) =>
+      tuples
+        .filter(
+          (tuple: string) =>
+            readFileSync(
+              path.join(grammarRoot(root, name), 'prebuilds', tuple, `${name}.node`),
+              'utf8',
+            ) !== `original ${name} ${tuple}`,
+        )
+        .map((tuple: string) => `${name}/${tuple}`),
+    );
+    expect(changed.sort()).toEqual(repairs.map(([name, , tuple]) => `${name}/${tuple}`).sort());
+    for (const [name, , tuple] of repairs) {
+      expect(
+        readFileSync(path.join(grammarRoot(root, name), 'prebuilds', tuple, `${name}.node`)),
+      ).toEqual(replacement(tuple));
     }
     expect(readFileSync(direct, 'utf8')).toBe('direct JavaScript 0.25.0');
     expect(prepareTreeSitterBundle(root)).toHaveLength(9);
   });
 
-  it.each(['missing', 'corrupt', 'architecture', 'version'])(
+  it.each(['missing', 'corrupt', 'architecture', 'version', 'tuple', 'duplicate'])(
     'rejects %s repair input before any manifest or binary writes',
     (failure) => {
       const root = fixture();
@@ -375,34 +364,40 @@ describe('audited Linux ARM64 bundle repairs', () => {
       if (failure === 'missing') rmSync(file);
       if (failure === 'corrupt') writeFileSync(file, 'corrupt binary');
       if (failure === 'architecture') {
-        const bytes = replacement();
-        bytes.writeUInt16LE(62, 18);
+        const bytes = replacement('linux-x64');
         writeFileSync(file, bytes);
         last.sha256 = sha256(bytes);
       }
       if (failure === 'version') last.version = '99.0.0';
+      if (failure === 'tuple') last.tuple = 'linux-x64';
+      if (failure === 'duplicate') manifest.packages[0] = last;
       write(manifestFile, manifest);
       const peer = path.join(root, 'node_modules/tree-sitter-c/package.json');
       const before = readFileSync(peer);
       expect(() => prepareTreeSitterBundle(root)).toThrow();
       expect(readFileSync(peer)).toEqual(before);
-      for (const [name] of repairs) {
+      for (const [name, , tuple] of repairs) {
         expect(
           readFileSync(
-            path.join(grammarRoot(root, name), 'prebuilds/linux-arm64', `${name}.node`),
+            path.join(grammarRoot(root, name), 'prebuilds', tuple, `${name}.node`),
             'utf8',
           ),
-        ).toBe(`original ${name} linux-arm64`);
+        ).toBe(`original ${name} ${tuple}`);
       }
     },
   );
 
-  it('repairs nested JavaScript through linked dependency containers', () => {
+  it('repairs the runtime and nested JavaScript through linked dependency containers', () => {
     const { root, javascript } = pnpmFixture();
     prepareTreeSitterBundle(root);
     expect(
       readFileSync(path.join(javascript, 'prebuilds/linux-arm64/tree-sitter-javascript.node')),
-    ).toEqual(replacement());
+    ).toEqual(replacement('linux-arm64'));
+    expect(
+      readFileSync(
+        path.join(root, 'node_modules/tree-sitter/prebuilds/linux-x64/tree-sitter.node'),
+      ),
+    ).toEqual(replacement('linux-x64'));
   });
 
   it('removes shadowing local builds only for publication, preserving consumer source-build fallbacks', () => {
@@ -415,99 +410,6 @@ describe('audited Linux ARM64 bundle repairs', () => {
         return file;
       }),
     );
-    prepareTreeSitterBundle(root);
-    expect(shadows.every(existsSync)).toBe(true);
-    prepareTreeSitterBundle(root, { forPublication: true });
-    expect(shadows.some(existsSync)).toBe(false);
-  });
-});
-
-describe('audited Linux tree-sitter runtime repairs', () => {
-  it('replaces the linux-x64 and linux-arm64 runtime prebuilds and preserves every other tuple', () => {
-    const root = fixture();
-    prepareTreeSitterBundle(root);
-    for (const tuple of tuples) {
-      expect(readFileSync(runtimePrebuild(root, tuple))).toEqual(
-        tuple in runtimeTuples
-          ? runtimeReplacement(tuple)
-          : Buffer.from(`original runtime ${tuple}`),
-      );
-    }
-    expect(prepareTreeSitterBundle(root)).toHaveLength(9);
-  });
-
-  it('replaces the runtime behind a pnpm symlink', () => {
-    const { root } = pnpmFixture();
-    prepareTreeSitterBundle(root);
-    expect(readFileSync(runtimePrebuild(root, 'linux-x64'))).toEqual(
-      runtimeReplacement('linux-x64'),
-    );
-  });
-
-  it.each(['missing', 'corrupt', 'architecture', 'tuple', 'version', 'layout', 'directory'])(
-    'rejects %s runtime repair input before any manifest or binary writes',
-    (failure) => {
-      const root = fixture();
-      const manifestFile = path.join(repairRoot(root), 'runtime-manifest.json');
-      const manifest = read(manifestFile);
-      const x64 = manifest.binaries.find((entry: { tuple: string }) => entry.tuple === 'linux-x64');
-      const file = path.join(repairRoot(root), x64.file);
-      if (failure === 'missing') rmSync(file);
-      if (failure === 'corrupt') writeFileSync(file, 'corrupt binary');
-      if (failure === 'architecture') {
-        // An AArch64 binary in the x64 slot is the defect #3599 shipped for grammars.
-        const bytes = runtimeReplacement('linux-arm64');
-        writeFileSync(file, bytes);
-        x64.sha256 = sha256(bytes);
-      }
-      if (failure === 'tuple') x64.tuple = 'linux-x64-musl';
-      if (failure === 'version') manifest.version = '0.26.0';
-      if (failure === 'directory') {
-        const slot = runtimePrebuild(root, 'linux-x64');
-        rmSync(slot);
-        mkdirSync(slot);
-      }
-      if (failure === 'layout') {
-        writeFileSync(
-          path.join(path.dirname(runtimePrebuild(root, 'linux-x64')), 'tree-sitter.musl.node'),
-          'second candidate',
-        );
-      }
-      write(manifestFile, manifest);
-      const peer = path.join(root, 'node_modules/tree-sitter-c/package.json');
-      const before = readFileSync(peer);
-      expect(() => prepareTreeSitterBundle(root)).toThrow();
-      expect(readFileSync(peer)).toEqual(before);
-      for (const tuple of Object.keys(runtimeTuples)) {
-        if (failure === 'directory' && tuple === 'linux-x64') continue;
-        expect(readFileSync(runtimePrebuild(root, tuple), 'utf8')).toBe(
-          `original runtime ${tuple}`,
-        );
-      }
-      for (const [name] of repairs) {
-        expect(
-          readFileSync(
-            path.join(grammarRoot(root, name), 'prebuilds/linux-arm64', `${name}.node`),
-            'utf8',
-          ),
-        ).toBe(`original ${name} linux-arm64`);
-      }
-    },
-  );
-
-  it('removes shadowing runtime builds only for publication', () => {
-    const root = fixture();
-    const shadows = ['Release', 'Debug'].map((mode) => {
-      const file = path.join(
-        root,
-        'node_modules/tree-sitter/build',
-        mode,
-        'tree_sitter_runtime_binding.node',
-      );
-      mkdirSync(path.dirname(file), { recursive: true });
-      writeFileSync(file, 'source-built fallback');
-      return file;
-    });
     prepareTreeSitterBundle(root);
     expect(shadows.every(existsSync)).toBe(true);
     prepareTreeSitterBundle(root, { forPublication: true });

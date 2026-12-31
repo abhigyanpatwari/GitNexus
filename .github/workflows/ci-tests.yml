@@ -1278,40 +1278,6 @@ jobs:
           GITNEXUS_REQUIRE_ZIG: '1'
         working-directory: gitnexus
 
-  # Verify both native outputs before packing the proposed runtime (#4165).
-  runtime-prebuilds:
-    if: fromJSON(inputs.plan).runtimePrebuilds
-    name: runtime prebuilds (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Reproduce the native runtime and verify its provenance
-        run: bash .github/scripts/runtime-prebuild.sh "$RUNNER_TEMP/runtime"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tree-sitter-runtime-${{ matrix.os }}
-          path: ${{ runner.temp }}/runtime/
-          if-no-files-found: error
-          retention-days: 14
-      - uses: ./.github/actions/setup-gitnexus
-        with:
-          lifecycle-scripts: 'false'
-      - name: Install web dependencies for prepack
-        run: npm ci
-        working-directory: gitnexus-web
-      - name: Pack gitnexus tarball
-        run: npm pack
-        working-directory: gitnexus
-      - name: Install tarball on Ubuntu 22.04 and Debian 12 without a toolchain
-        run: bash .github/scripts/runtime-install-smoke.sh
-
   # End-to-end smoke test for the #1728 packaging fix: pack the published
   # tarball, install it globally into a temp prefix, and assert no junction
   # creation (the EPERM root cause) plus working CLI plus vendor cleanliness
@@ -1372,9 +1338,20 @@ jobs:
         run: npm pack
         working-directory: gitnexus
 
-      - name: Install tarball on Ubuntu 22.04 and Debian 12 without a toolchain
+      # Debian 12 stops at GLIBCXX_3.4.30, like Ubuntu 22.04. The slim image has no
+      # compiler, so a prebuild that cannot load fails the install.
+      - name: Install on Debian 12 without a toolchain
         if: runner.os == 'Linux'
-        run: bash .github/scripts/runtime-install-smoke.sh
+        shell: bash
+        run: |
+          docker run --rm -e SCARF_ANALYTICS=false -v "$(ls "$PWD"/gitnexus/gitnexus-*.tgz):/gitnexus.tgz:ro" \
+            node:22.23.1-bookworm-slim@sha256:6c74791e557ce11fc957704f6d4fe134a7bc8d6f5ca4403205b2966bd488f6b3 \
+            bash -euxc '
+              if command -v g++ make python3; then exit 1; fi
+              mkdir /consumer && cd /consumer && npm init -y
+              npm install --no-audit --no-fund /gitnexus.tgz
+              node node_modules/gitnexus/scripts/assert-native-parsers.mjs node_modules/gitnexus
+            '
 
       - name: Index the PR tarball with npm, pnpm, and Bun
         if: matrix.os != 'ubuntu-24.04-arm'

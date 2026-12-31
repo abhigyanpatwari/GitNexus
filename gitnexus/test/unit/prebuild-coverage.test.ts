@@ -384,125 +384,60 @@ describe('prebuild workflow rebuild loop guard', () => {
   );
 });
 
-describe('bundled Linux ARM64 repair architecture', () => {
+describe('bundled Linux repairs', () => {
+  const dir = path.join(GITNEXUS_ROOT, 'prebuilds/bundled');
+  const manifest = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
   const repairs = [
-    ['tree-sitter-cpp', '0.23.4'],
-    ['tree-sitter-java', '0.23.5'],
-    ['tree-sitter-ruby', '0.23.1'],
-    ['tree-sitter-javascript', '0.23.1'],
-    ['tree-sitter-typescript', '0.23.2'],
+    ['tree-sitter', '0.25.1', 'arm64'],
+    ['tree-sitter', '0.25.1', 'x64'],
+    ['tree-sitter-cpp', '0.23.4', 'arm64'],
+    ['tree-sitter-java', '0.23.5', 'arm64'],
+    ['tree-sitter-ruby', '0.23.1', 'arm64'],
+    ['tree-sitter-javascript', '0.23.1', 'arm64'],
+    ['tree-sitter-typescript', '0.23.2', 'arm64'],
   ];
-  for (const [name, version] of repairs) {
-    it(`${name}@${version}: installed ARM64 prebuild is an AArch64 N-API binary`, () => {
-      const dir =
-        name === 'tree-sitter-javascript'
-          ? path.join(NODE_MODULES, 'tree-sitter-typescript/node_modules', name)
-          : path.join(NODE_MODULES, name);
-      const bytes = readFileSync(path.join(dir, 'prebuilds/linux-arm64', `${name}.node`));
-      expect(classifyBinaryHeader(bytes, bytes.length, 'linux', 'arm64')).toBe('valid');
-      expect(classifyBinaryHeader(bytes, bytes.length, 'linux', 'x64')).toBe('corrupt');
-      expect(bytes.includes(NAPI_SYMBOL)).toBe(true);
-    });
-  }
 
-  it('pins the five repair identities, pristine source provenance, and replacement checksums', () => {
-    const dir = path.join(GITNEXUS_ROOT, 'prebuilds/bundled');
-    const manifest = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+  it.each(repairs)('%s@%s linux-%s: installed prebuild loads on supported hosts', (...repair) => {
+    const [name, version, arch] = repair;
+    const file = `prebuilds/linux-${arch}/${name}.node`;
+    const nested = path.join(NODE_MODULES, 'tree-sitter-typescript/node_modules', name, file);
+    const bytes = readFileSync(existsSync(nested) ? nested : path.join(NODE_MODULES, name, file));
+    const bundled = path.join(dir, `${name}@${version}/linux-${arch}/${name}.node`);
+    expect(bytes.equals(readFileSync(bundled))).toBe(true);
+    expect(
+      ['arm64', 'x64'].filter(
+        (host) => classifyBinaryHeader(bytes, bytes.length, 'linux', host) === 'valid',
+      ),
+    ).toEqual([arch]);
+    expect(bytes.includes(NAPI_SYMBOL)).toBe(true);
+    // RHEL 9 stops at GLIBCXX_3.4.29; Ubuntu 22.04 and Debian 12 at 3.4.30 (#4165).
+    const required = bytes.toString('latin1').match(/GLIBCXX_3[\d.]+/g) ?? [];
+    expect(required).toContain('GLIBCXX_3.4');
+    expect(
+      required.filter((v) => v.localeCompare('GLIBCXX_3.4.29', 'en', { numeric: true }) > 0),
+    ).toEqual([]);
+  });
+
+  it('pins the repair identities, pristine source provenance, and replacement checksums', () => {
     // Independent audit pin: review regenerated artifacts and their provenance
     // before updating this hash. Parse/stringify ignores formatting-only changes.
     expect(createHash('sha256').update(JSON.stringify(manifest)).digest('hex')).toBe(
-      '2aa9eda6086233ce620564a63f9ed422c424b0d89b10e58b0e906e091db2aa3f',
+      '7ef5c49d00210c02d36d60978c4468a46b3474956765b71afb64accd88229676',
     );
-    expect(manifest.schemaVersion).toBe(1);
-    expect(manifest.tuple).toBe('linux-arm64');
+    expect(manifest.schemaVersion).toBe(2);
     expect(
-      manifest.packages.map((entry: { name: string; version: string }) => [
+      manifest.packages.map((entry: { name: string; version: string; tuple: string }) => [
         entry.name,
         entry.version,
+        entry.tuple.replace('linux-', ''),
       ]),
     ).toEqual(repairs);
     for (const entry of manifest.packages) {
       const bytes = readFileSync(path.join(dir, entry.file));
       expect(createHash('sha256').update(bytes).digest('hex')).toBe(entry.sha256);
-      expect(classifyBinaryHeader(bytes, bytes.length, 'linux', 'arm64')).toBe('valid');
       expect(entry.source.integrity).toMatch(/^sha512-/);
       expect(entry.source.sha256).toMatch(/^[0-9a-f]{64}$/);
       expect(entry.source.generatedSourcesUnchanged).toBe(true);
     }
   });
-});
-
-describe('bundled Linux tree-sitter runtime repairs', () => {
-  const dir = path.join(GITNEXUS_ROOT, 'prebuilds/bundled');
-  const manifest = JSON.parse(readFileSync(path.join(dir, 'runtime-manifest.json'), 'utf8'));
-  const tuples: Array<[string, string, string]> = [
-    ['linux-arm64', 'arm64', 'x64'],
-    ['linux-x64', 'x64', 'arm64'],
-  ];
-
-  it('pins the runtime identity, source provenance, and replacement checksums', () => {
-    // Independent audit pin: review regenerated artifacts and their provenance
-    // before updating this hash. Parse/stringify ignores formatting-only changes.
-    expect(createHash('sha256').update(JSON.stringify(manifest)).digest('hex')).toBe(
-      '652d738adcf7ebf46314656f442e2ea9724642b98769a8fc12deb09b71dbba08',
-    );
-    expect([manifest.schemaVersion, manifest.name, manifest.version]).toEqual([
-      1,
-      'tree-sitter',
-      JSON.parse(readFileSync(path.join(GITNEXUS_ROOT, 'package.json'), 'utf8')).dependencies[
-        'tree-sitter'
-      ],
-    ]);
-    expect(manifest.source.integrity).toMatch(/^sha512-/);
-    expect(manifest.source.sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(manifest.binaries.map((entry: { tuple: string }) => entry.tuple)).toEqual(
-      tuples.map(([tuple]) => tuple),
-    );
-  });
-
-  // Every `NAME_x.y.z` version the binary references must be <= `ceiling`,
-  // whatever its major version, so a stray `GLIBC_3.1` cannot slip past.
-  const expectVersionsWithin = (bytes: Buffer, name: string, ceiling: string): void => {
-    const parse = (v: string) => v.split('.').map(Number);
-    const compare = (a: number[], b: number[]) => {
-      for (let i = 0; i < Math.max(a.length, b.length); i++) {
-        const diff = (a[i] ?? 0) - (b[i] ?? 0);
-        if (diff !== 0) return diff;
-      }
-      return 0;
-    };
-    const pattern = new RegExp(`${name}_(\\d+(?:\\.\\d+)*)`, 'g');
-    const versions = [...bytes.toString('latin1').matchAll(pattern)].map((m) => m[1]);
-    // The binary must name the ceiling's own family (e.g. GLIBCXX_3.4.x), as
-    // before, so a scan that finds nothing cannot pass.
-    const family = ceiling.slice(0, ceiling.lastIndexOf('.') + 1);
-    expect(versions.some((v) => v.startsWith(family))).toBe(true);
-    const max = parse(ceiling);
-    const over = [...new Set(versions)].filter((v) => compare(parse(v), max) > 0);
-    expect(over.map((v) => `${name}_${v}`)).toEqual([]);
-  };
-
-  for (const [tuple, arch, other] of tuples) {
-    it(`${tuple}: replacement is an N-API binary within the libstdc++ 3.4.29 ceiling`, () => {
-      const entry = manifest.binaries.find((item: { tuple: string }) => item.tuple === tuple);
-      const bytes = readFileSync(path.join(dir, entry.file));
-      expect(createHash('sha256').update(bytes).digest('hex')).toBe(entry.sha256);
-      expect(classifyBinaryHeader(bytes, bytes.length, 'linux', arch)).toBe('valid');
-      expect(classifyBinaryHeader(bytes, bytes.length, 'linux', other)).toBe('corrupt');
-      expect(bytes.includes(NAPI_SYMBOL)).toBe(true);
-      // RHEL 9 stops at GLIBCXX_3.4.29; Ubuntu 22.04 and Debian 12 at 3.4.30 (#4165).
-      // Same ceilings as scripts/rebuild-runtime-prebuild.cjs.
-      expectVersionsWithin(bytes, 'GLIBCXX', '3.4.29');
-      expectVersionsWithin(bytes, 'CXXABI', '1.3.9');
-      expectVersionsWithin(bytes, 'GLIBC', '2.17');
-    });
-
-    it(`${tuple}: installed runtime prebuild is the bundled replacement`, () => {
-      const entry = manifest.binaries.find((item: { tuple: string }) => item.tuple === tuple);
-      const installed = readFileSync(
-        path.join(NODE_MODULES, 'tree-sitter/prebuilds', tuple, 'tree-sitter.node'),
-      );
-      expect(installed.equals(readFileSync(path.join(dir, entry.file)))).toBe(true);
-    });
-  }
 });

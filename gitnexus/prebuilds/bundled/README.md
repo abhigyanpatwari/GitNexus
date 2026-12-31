@@ -1,4 +1,8 @@
-# Audited npm grammar prebuild repairs
+# Audited npm prebuild repairs
+
+Each entry in `manifest.json` replaces one `<package>/prebuilds/<tuple>` binary.
+
+## Grammars
 
 These five exact npm releases ship x86-64 binaries in their `linux-arm64`
 prebuild directories: C++ 0.23.4, Java 0.23.5, Ruby 0.23.1, JavaScript 0.23.1
@@ -18,19 +22,38 @@ All six language exports loaded and parsed using tree-sitter 0.25.1 under ARM64
 Node 22.18.0, 22.23.1 and 24.19.0 via QEMU 8.2.2 user emulation. This is emulated
 execution evidence; the packaged-install CI job supplies native ARM64 evidence.
 
+## Runtime
+
+Upstream compiles the `tree-sitter@0.25.1` Linux prebuilds as C++20 with GCC 13.
+In that mode libstdc++ makes callers import `std::string::_M_replace_cold`, which
+needs `GLIBCXX_3.4.31`. Ubuntu 22.04 and Debian 12 stop at 3.4.30, so the prebuild
+does not load and installation falls back to a source build (GitNexus issue #4165).
+
+The replacements are the unchanged upstream sources compiled as C++17, which
+upstream's `binding.gyp` already selects for Node versions before 22. In C++17 the
+call stays inside libstdc++ and the same compiler produces binaries that need at
+most GLIBCXX 3.4.29, GLIBC 2.17 and CXXABI 1.3.9. `gypArgs` in the manifest records
+the option. GCC 14 adds a `CXXABI_1.3.15` import, which the rebuild script rejects.
+
+Both were built with Ubuntu 24.04's GCC 13.3.0, x64 natively and ARM64 with the
+cross compiler. Each loaded and parsed on an Ubuntu 22.04 userland, ARM64 under
+QEMU. Delete these two entries once upstream publishes binaries that load there
+(tree-sitter/node-tree-sitter#295).
+
 ## Regeneration
 
-On Linux ARM64 with Node, npm, Python, make, GCC/G++, tar and readelf installed:
+On Ubuntu 24.04, x64 or ARM64, with Node, npm, Python, make, GCC/G++, tar and
+readelf installed:
 
 ```sh
 cd gitnexus
-node scripts/rebuild-bundled-grammar-prebuilds.cjs
+node scripts/rebuild-bundled-grammar-prebuilds.cjs # or name packages, e.g. tree-sitter
 node scripts/prepare-tree-sitter-bundle.cjs --for-publication
 npx vitest run test/unit/prepare-tree-sitter-bundle.test.ts test/unit/prebuild-coverage.test.ts test/unit/parser-loader-abi.test.ts
 ```
 
-The script downloads the recorded tarballs and headers, verifies their hashes,
-installs the pinned build helpers with lifecycle scripts disabled, and builds
+The script rebuilds the entries for the current architecture. It downloads the
+recorded tarballs and headers, verifies their hashes, installs the pinned build helpers with lifecycle scripts disabled, and builds
 packages serially in a temporary tree. Builds use `gcc` and `g++` from `PATH`,
 preserving only `PATH` and `HOME` from the caller's environment. Compiler,
 make, and gyp overrides (including `CC`, `CXX`, and flags) are ignored so the
@@ -40,58 +63,14 @@ before replacing any committed output. Compiler changes can change the binary
 hashes; review the updated binaries and provenance together. This is a bounded
 npm-package overlay rebuild, separate from the source-vendored grammar matrix.
 
-## tree-sitter runtime
-
-The upstream `tree-sitter@0.25.1` `linux-x64` and `linux-arm64` runtime
-prebuilds were built with GCC 13 and require `GLIBCXX_3.4.31`. Ubuntu 22.04 and
-Debian 12 provide up to `GLIBCXX_3.4.30`, so loading fails there and
-`node-gyp-build` falls back to a source build, which fails without Python, make
-and a C++ compiler. See GitNexus issue #4165.
-
-`tree-sitter@0.25.1/linux-{x64,arm64}/tree-sitter.node` are rebuilt from the
-unchanged npm tarball inside the Ubuntu 22.04 image pinned in
-`runtime-manifest.json` (GCC/G++ 11.4.0, binutils 2.38, glibc 2.35), using
-node-gyp 11.5.0, node-addon-api 8.9.2 and Node 22.23.1 headers. `readelf`
-confirms they require at most GLIBC 2.17, GLIBCXX 3.4.29 and CXXABI 1.3.9, with
-a non-executable stack. Each was built and validated natively (x86-64 and
-AArch64): the script loads the new runtime and parses JavaScript with it. A
-packed tarball installed without a compiler on Ubuntu 22.04 and Debian 12, on
-both architectures, loaded and parsed all 21 grammars, and `gitnexus analyze`
-completed. Relevant pull requests run the install on Ubuntu 22.04 and Debian 12
-without a compiler on both Linux runners. Release builds run the same check.
-
-### Verify or regenerate a runtime
-
-Run the following command from the repository root on each native Linux
-architecture. It needs Docker, Node.js, jq and a new output directory.
-
-```sh
-bash .github/scripts/runtime-prebuild.sh /tmp/runtime-output
-```
-
-The build uses the Ubuntu image and Node archive hashes in the manifest,
-the Jammy updates snapshot from 20 November 2026, and the npm dependency tree
-in `.github/scripts/runtime-build/package-lock.json`. The snapshot matters
-because even a GCC packaging revision can change the ELF build ID.
-
-The container starts without either committed binary. It verifies the source,
-headers and build helpers, checks the architecture and ABI ceilings, and parses
-JavaScript with the result. The wrapper compares the output bytes and parsed
-manifest with the originals. CI uploads the verified binary, manifest and
-`SHA256SUMS` for each runner as a `tree-sitter-runtime-*` artifact.
-
-For intentional updates, review any differences in the output directory. Update
-the affected binary and its manifest entry together, then update the audit hash
-in `test/unit/prebuild-coverage.test.ts`. Rerun verification on each architecture.
-
 ## Packaging behavior
 
 Bundle preparation validates every repair before writing peer manifests or
 binary files. `prepack` supplies `--for-publication` to remove local
-`build/Release/*.node` and `build/Debug/*.node` outputs from repaired packages
-and the runtime. These outputs would otherwise shadow their platform prebuilds.
-Normal consumer postinstall keeps legitimate source-built fallbacks intact.
-Repair assets are included in the npm package so postinstall remains self-contained.
+`build/Release/*.node` and `build/Debug/*.node` outputs from repaired packages,
+which would otherwise shadow their platform prebuilds. Normal consumer
+postinstall keeps legitimate source-built fallbacks intact. Repair assets are
+included in the npm package so postinstall remains self-contained.
 
 Corrected bytes must exist before consumer child install scripts run. The
 upstream TypeScript and nested JavaScript builds share node-addon-api Makefile
