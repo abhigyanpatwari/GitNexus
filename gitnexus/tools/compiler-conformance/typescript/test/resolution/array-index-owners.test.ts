@@ -477,6 +477,22 @@ export function narrowed(xs: [Other, Item], i: number) { if (i === 1) { const x 
   assert.equal(counts.CALLS, 8);
 });
 
+it('matches escaped identifiers in guards on optional tuple reads', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': String.raw`class Item { run() {} }
+class Other { run() {} }
+type Items = [Item, Item?];
+export function read(items: Items, i: number) { if (items[i]) items[\u0069].run() }
+export function guard(items: Items, i: number) { if (items[\u{69}]) items[i].run() }
+export function base(items: Items, i: number) { if (\u0069tems[i]) items[i].run() }
+export function different(items: Items, i: number, j: number) { if (items[j]) items[\u0069].run() }
+export function other(items: Items, xs: Items, i: number) { if (xs[i]) items[\u0069].run() }`,
+    },
+    ['base', 'guard', 'read'].map((name) => `Function:app.ts:${name} -> Method:app.ts:Item.run#0`),
+  );
+});
+
 it('keeps private indexed owners separate from imports named like type keywords', async () => {
   await assertCachedCalls(
     {

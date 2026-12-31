@@ -829,7 +829,8 @@ function sameGuardValue(test: SyntaxNode | null, value: SyntaxNode): boolean {
     return test?.type === 'subscript_expression'
       ? sameLiteralMember(value, test)
       : sameLiteralMember(test, value);
-  if (value.type === 'identifier') return test.text === value.text;
+  if (value.type === 'identifier')
+    return canonicalTypeScriptName(test.text) === canonicalTypeScriptName(value.text);
   if (value.type === 'subscript_expression') {
     const object = value.childForFieldName('object');
     if (object?.type !== 'identifier' || !sameGuardValue(test.childForFieldName('object'), object))

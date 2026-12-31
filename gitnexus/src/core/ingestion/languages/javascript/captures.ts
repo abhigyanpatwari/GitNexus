@@ -2384,12 +2384,16 @@ function synthesizeJsInheritanceReferences(
 
 // Documented parameters can be rebound by a predicate even in a file
 // without record declarations or instanceof checks.
-function jsGuardEvidence(sourceText: string, previous: PreviousStatement) {
+function jsGuardEvidence(
+  sourceText: string,
+  previous: PreviousStatement,
+  hasParameterDocs: boolean,
+) {
   const records = sourceText.includes('@typedef');
   if (
     !records &&
     !sourceText.includes('instanceof') &&
-    !(sourceText.includes('@param') && /\bif\b|&&|\|\||\?/.test(sourceText))
+    !(hasParameterDocs && /\bif\b|&&|\|\||\?/.test(sourceText))
   )
     return;
   const guards = {};
@@ -2455,7 +2459,8 @@ export function emitJsScopeCaptures(
   const previousStatement = (node: SyntaxNode) =>
     previousPropertyStatement(node, previousStatements);
   const definiteBodies = new Map<number, boolean>();
-  const evidence = jsGuardEvidence(sourceText, previousStatement);
+  const hasParameterDocs = hasDocParams(sourceText);
+  const evidence = jsGuardEvidence(sourceText, previousStatement, hasParameterDocs);
   const guards = evidence?.guards;
   let hasPrototype = false;
   function classifyAccess(
@@ -2479,7 +2484,6 @@ export function emitJsScopeCaptures(
   const hasReceiverDocs = sourceText.includes('@this');
   const hasTypeDocs = sourceText.includes('@type');
   const unionResults = sourceText.includes('@return') && sourceText.includes('|');
-  const hasParameterDocs = hasDocParams(sourceText);
   const templates = sourceText.includes('@template')
     ? new Map<number, MethodTemplate>()
     : undefined;

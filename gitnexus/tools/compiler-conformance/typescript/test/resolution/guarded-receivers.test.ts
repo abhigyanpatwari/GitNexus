@@ -4516,8 +4516,13 @@ export function guarded(v:Pair){if(yes(v))v.save()}`,
   }
 });
 
-for (const ext of ['ts', 'js']) {
-  test(`checks receiver presence after a predicate can rebind a captured parameter (${ext})`, async (t) => {
+for (const [ext, tag] of [
+  ['ts', ''],
+  ['js', '@param'],
+  ['js', '@arg'],
+  ['js', '@argument'],
+]) {
+  test(`checks receiver presence after a predicate can rebind a captured parameter (${ext} ${tag || 'typed'})`, async (t) => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-predicate-closure-'));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const file = 'app.' + ext;
@@ -4532,11 +4537,13 @@ for (const ext of ['ts', 'js']) {
       ['shadow', 'x = undefined', 'if (x && predicate(x)) x.run()'],
       ['inactive', '', 'if (x && predicate(x)) x.run()'],
       ['later', '', 'if (x && predicate(x)) x.run(); x = undefined'],
+      ['present', '', 'if (x) x.run()'],
+      ['chain', '', 'x?.run()'],
       ['arrow', 'x = undefined', 'if (x && predicate(x)) x.run()'],
       ['optional', 'x = undefined', 'if (x && predicate(x)) x?.run()'],
     ];
     const source = cases.map(([name, write, branch]) => {
-      const doc = typed ? '' : '/** @param {Item | undefined} x */\n';
+      const doc = typed ? '' : `/** ${tag} {Item | undefined} x */\n`;
       const arg = (name === 'shadow' ? 'x' : 'arg') + (typed ? ': unknown' : '');
       const fn = name === 'arrow' ? `const predicate = (${arg}) =>` : `function predicate(${arg})`;
       return `${doc}export function ${name}(${typed ? 'x: Item | undefined' : 'x'}) {
@@ -4565,10 +4572,17 @@ for (const ext of ['ts', 'js']) {
         calls
           .map(({ sourceId, targetId }) => [sourceId, targetId])
           .sort(([left], [right]) => left.localeCompare(right)),
-        ['checked', 'inactive', 'later', 'optional', 'post', 'shadow', 'stable'].map((name) => [
-          `Function:${file}:${name}`,
-          `Method:${file}:Item.run#0`,
-        ]),
+        [
+          'chain',
+          'checked',
+          'inactive',
+          'later',
+          'optional',
+          'post',
+          'present',
+          'shadow',
+          'stable',
+        ].map((name) => [`Function:${file}:${name}`, `Method:${file}:Item.run#0`]),
       );
     }
   });
