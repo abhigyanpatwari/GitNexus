@@ -9,7 +9,16 @@
  */
 
 import { isUtf8 } from 'node:buffer';
-import { opendirSync, realpathSync, statSync } from 'node:fs';
+import {
+  type BigIntStats,
+  closeSync,
+  constants,
+  opendirSync,
+  openSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import path from 'path';
 import os from 'os';
 import { spawn } from 'child_process';
@@ -1138,15 +1147,19 @@ export async function analyzeOrWatchCommandWithRunnerIdentity(
   await analyzeCommandWithRunnerIdentity(runnerIdentityAtBootstrap, inputPath, options);
 }
 
-function resolveWindowsAnalyzePath(
-  inputPath: string,
-  refuse: (message: string) => null,
-): string | null {
+function refuse(message: string): null {
+  console.log(`  ${message}\n`);
+  process.exitCode = 1;
+  return null;
+}
+
+const isDot = (part: string) => part === '.' || part === '..';
+
+function resolveWindowsAnalyzePath(inputPath: string): string | null {
   if (!/^[\\/]{2}/.test(inputPath)) return path.resolve(inputPath);
   // Check the root before Win32 can turn \\host into a local path or
   // collapse empty components in a UNC share or device prefix.
   const [host, ...parts] = inputPath.slice(2).split(/[\\/]/);
-  const isDot = (part: string) => part === '.' || part === '..';
   const hasDots = parts.some(isDot);
   // Only the literal \\?\ prefix disables Win32 slash and dot normalization.
   const literal = inputPath.startsWith('\\\\?\\');
@@ -1163,23 +1176,32 @@ function resolveWindowsAnalyzePath(
     if (!device) return path.resolve(inputPath);
   }
 
+  return resolveWindowsDevicePath(inputPath, parts, { unc, literal, hasDots });
+}
+
+// A named DOS device may point to a directory. Require a target after GLOBALROOT.
+function validWindowsDeviceName([name, target]: string[]): boolean {
+  return (
+    !!name &&
+    !isDot(name) &&
+    !/[:<>?"|*]/.test(name) &&
+    (name.toUpperCase() !== 'GLOBALROOT' || !!target)
+  );
+}
+
+function resolveWindowsDevicePath(
+  inputPath: string,
+  parts: string[],
+  { unc, literal, hasDots }: { unc: boolean; literal: boolean; hasDots: boolean },
+): string | null {
   const drive = /^[a-z]:$/i.test(parts[0]);
   const deviceVolume =
     parts[0]?.toUpperCase() === 'GLOBALROOT' &&
     parts[1]?.toUpperCase() === 'DEVICE' &&
     !!parts[2] &&
     !isDot(parts[2]);
-  if (!drive && !unc && !deviceVolume && !/^Volume\{[\da-f-]+\}$/i.test(parts[0])) {
-    // A named DOS device may point to a directory. Apply the same root
-    // separator rule as for volumes, but require a target after GLOBALROOT.
-    if (
-      !parts[0] ||
-      isDot(parts[0]) ||
-      /[:<>?"|*]/.test(parts[0]) ||
-      (parts[0].toUpperCase() === 'GLOBALROOT' && !parts[1])
-    )
-      return refuse(`Not a directory: ${inputPath}`);
-  }
+  if (!drive && !unc && !deviceVolume && !validWindowsDeviceName(parts))
+    return refuse(`Not a directory: ${inputPath}`);
 
   // \\.\C: opens the volume. \\.\C:\ names its root. Node can strip that
   // separator even in toNamespacedPath, so pass drive roots on as C:\.
@@ -1199,122 +1221,167 @@ function resolveWindowsAnalyzePath(
   return `\\\\${inputPath[2]}\\${volume.join('\\')}${tail}`;
 }
 
+function posixAnalyzePath(target: string) {
+  const parts = target.split('/');
+  const lastParent = parts.lastIndexOf('..');
+  const relative = !path.isAbsolute(target);
+  // process.cwd() can cache the old spelling after a parent is renamed.
+  // Use the kernel's current location and keep undecodable bytes out of paths.
+  const cwdBytes = relative && lastParent < 0 ? realpathSync.native('.', 'buffer') : undefined;
+  const cwd = cwdBytes?.toString();
+  const lossyCwd = cwdBytes !== undefined && !isUtf8(cwdBytes);
+  let display = target;
+  if (lastParent < 0 && !parts.includes('.')) {
+    // Report the original spelling if Node's cached cwd no longer describes this directory.
+    if (!relative || (!lossyCwd && cwd === process.cwd()))
+      display = path.resolve(cwd ?? '/', target);
+  }
+  return { target, display, parts, lastParent, relative, cwd, lossyCwd };
+}
+
+type PosixAnalyzePath = ReturnType<typeof posixAnalyzePath>;
+
+function sameAnalyzeDirectory(directory: string, stat: BigIntStats): boolean {
+  // Looking up . checks traversal with the indexer's effective permissions.
+  const candidate = statSync(directory + '/.', { bigint: true });
+  return stat.dev === candidate.dev && stat.ino === candidate.ino;
+}
+
+function analyzePathDenied(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'EACCES' || code === 'EPERM';
+}
+
+function physicalAnalyzePath(target: string): Buffer {
+  let denial: unknown;
+  try {
+    return realpathSync.native(target, 'buffer');
+  } catch (error) {
+    if (process.platform !== 'linux' || path.isAbsolute(target) || !analyzePathDenied(error))
+      throw error;
+    denial = error;
+  }
+  // realpath may prepend an inaccessible cwd ancestor to a usable relative link.
+  // Ask Linux for the opened directory's path and recheck it before use.
+  const fd = openSync(target, constants.O_RDONLY | constants.O_DIRECTORY);
+  try {
+    return readlinkSync(`/proc/self/fd/${fd}`, 'buffer');
+  } catch {
+    throw denial; // Keep the original error when procfs is unavailable.
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function matchingAnalyzeAlias(input: PosixAnalyzePath, stat: BigIntStats): string | undefined {
+  const { target, relative, cwd, lastParent, lossyCwd } = input;
+  if (lastParent < 0 && !lossyCwd) return;
+  // Expanding a symlink can exceed PATH_MAX or reveal a non-UTF-8 parent.
+  // Accept a folded .. or decoded cwd only if it reaches the same directory.
+  try {
+    const alias = path.resolve(relative ? (cwd ?? realpathSync.native('.')) : '/', target);
+    if (sameAnalyzeDirectory(alias, stat)) return alias;
+  } catch {
+    // The lexical path may be inaccessible even when the physical one is usable.
+  }
+}
+
+function canRetryAnalyzePath(input: PosixAnalyzePath, error: unknown): boolean {
+  if ((error as NodeJS.ErrnoException).code === 'ENAMETOOLONG') return true;
+  return (input.relative || input.lastParent >= 0) && analyzePathDenied(error);
+}
+
+function resolvePosixAnalyzePath(input: PosixAnalyzePath, stat: BigIntStats): string | null {
+  const { target, display, parts, lastParent, cwd, lossyCwd } = input;
+  const verified = (directory: string) =>
+    sameAnalyzeDirectory(directory, stat)
+      ? directory
+      : refuse(`Directory changed while resolving path: ${display}`);
+
+  let physical: Buffer | undefined;
+  try {
+    // Resolve through the final .. only, preserving a trailing symlink.
+    if (lastParent >= 0) {
+      const prefix = parts.slice(0, lastParent + 1).join('/');
+      const parent = realpathSync.native(prefix, 'buffer');
+      if (isUtf8(parent))
+        return verified(path.join(parent.toString(), parts.slice(lastParent + 1).join('/')));
+    } else if (lossyCwd) {
+      // A relative symlink may escape to a path representable as UTF-8.
+      physical = physicalAnalyzePath(target);
+      if (isUtf8(physical)) return verified(physical.toString());
+    } else {
+      return verified(path.resolve(cwd ?? '/', target));
+    }
+  } catch (error) {
+    if (!canRetryAnalyzePath(input, error)) throw error;
+  }
+
+  const alias = matchingAnalyzeAlias(input, stat);
+  if (alias) return alias;
+  physical ??= physicalAnalyzePath(target);
+  if (!isUtf8(physical)) {
+    const origin = lossyCwd ? 'working directory' : 'resolved parent';
+    return refuse(`Cannot access path (${origin} is not valid UTF-8): ${display}`);
+  }
+  return verified(physical.toString());
+}
+
+async function checkReadableDirectory(target: string): Promise<void> {
+  // Opening a directory checks read permission, including ACLs on Windows.
+  const directory = await fs.opendir(target);
+  await directory.close();
+}
+
+async function checkPosixAnalyzeDirectory(input: PosixAnalyzePath): Promise<string | null> {
+  const { target, relative, display } = input;
+  // Finish relative POSIX lookups before yielding to a caller that can chdir.
+  // Prepending cwd could exceed PATH_MAX, and normalizing could hide missing/..
+  // or shorten an overlong path.
+  const stat = relative
+    ? statSync(target, { bigint: true })
+    : await fs.stat(target, { bigint: true });
+  if (!stat.isDirectory()) return refuse(`Not a directory: ${display}`);
+  if (relative) opendirSync(target).closeSync();
+  else await checkReadableDirectory(target);
+  return resolvePosixAnalyzePath(input, stat);
+}
+
+function refuseAnalyzePathError(error: unknown, target: string, display: string): null {
+  const code = (error as NodeJS.ErrnoException).code;
+  // A trailing slash asks stat to require a directory, even for an existing file.
+  if (code === 'ENOTDIR' && target.endsWith('/')) return refuse(`Not a directory: ${target}`);
+  const problem =
+    code === 'ENOENT' || code === 'ENOTDIR'
+      ? 'Path does not exist'
+      : `Cannot access path (${code ?? (error as Error).message})`;
+  return refuse(`${problem}: ${display}`);
+}
+
 // Pin an omitted path before yielding. Callers decide whether to discover a Git root.
 async function resolveAnalyzePath(inputPath?: string): Promise<string | null> {
-  const refuse = (message: string) => {
-    console.log(`  ${message}\n`);
-    process.exitCode = 1;
-    return null;
-  };
   if (inputPath === '') return refuse('Path must not be empty.');
-
   let target = inputPath ?? '.';
-  const windows = process.platform === 'win32';
-  const parts = windows ? [] : target.split('/');
-  const lastParent = parts.lastIndexOf('..');
-  const relative = !windows && !path.isAbsolute(target);
   let display = target;
-  let problem: string;
   try {
-    // process.cwd() can cache the old spelling after a parent is renamed.
-    // Use the kernel's current location and keep undecodable bytes out of paths.
-    const cwdBytes = relative && lastParent < 0 ? realpathSync.native('.', 'buffer') : undefined;
-    const cwd = cwdBytes?.toString();
-    const lossyCwd = cwdBytes !== undefined && !isUtf8(cwdBytes);
-    if (inputPath === undefined && !lossyCwd) return cwd ?? process.cwd();
-    if (windows) {
-      const resolved = resolveWindowsAnalyzePath(target, refuse);
+    if (process.platform === 'win32') {
+      if (inputPath === undefined) return process.cwd();
+      const resolved = resolveWindowsAnalyzePath(target);
       if (resolved === null) return null;
       target = resolved;
       display = resolved;
-    } else if (lastParent < 0 && !parts.includes('.')) {
-      // Report the original spelling if Node's cached cwd no longer
-      // describes the directory in which this argument was supplied.
-      if (!relative || (!lossyCwd && cwd === process.cwd()))
-        display = path.resolve(cwd ?? '/', target);
+      if (!(await fs.stat(resolved)).isDirectory()) return refuse(`Not a directory: ${display}`);
+      await checkReadableDirectory(resolved);
+      return resolved;
     }
 
-    // Finish relative POSIX lookups before yielding to a caller that can chdir.
-    // Prepending cwd could exceed PATH_MAX, and normalizing could hide missing/..
-    // or shorten an overlong path.
-    const stat = windows
-      ? await fs.stat(target)
-      : relative
-        ? statSync(target, { bigint: true })
-        : await fs.stat(target, { bigint: true });
-    if (!stat.isDirectory()) return refuse(`Not a directory: ${display}`);
-
-    // Opening a directory checks read permission, including ACLs on Windows.
-    if (relative) {
-      opendirSync(target).closeSync();
-    } else {
-      const directory = await fs.opendir(target);
-      await directory.close();
-    }
-    if (windows) return target;
-
-    let physical: Buffer | undefined;
-    try {
-      // Resolve through the final .. only, preserving a trailing symlink.
-      let resolved: string | undefined;
-      if (lastParent >= 0) {
-        const prefix = parts.slice(0, lastParent + 1).join('/');
-        const parent = realpathSync.native(prefix, 'buffer');
-        if (isUtf8(parent))
-          resolved = path.join(parent.toString(), parts.slice(lastParent + 1).join('/'));
-      } else if (lossyCwd) {
-        // A relative symlink may escape to a path representable as UTF-8.
-        physical = realpathSync.native(target, 'buffer');
-        if (isUtf8(physical)) resolved = physical.toString();
-      } else {
-        resolved = path.resolve(cwd ?? '/', target);
-      }
-      if (resolved) {
-        // Looking up . checks traversal with the indexer's effective permissions.
-        const candidate = statSync(resolved + '/.', { bigint: true });
-        if (stat.dev !== candidate.dev || stat.ino !== candidate.ino)
-          return refuse(`Directory changed while resolving path: ${display}`);
-        return resolved;
-      }
-    } catch (error) {
-      // realpath can expand a link through an inaccessible ancestor even
-      // when the kernel can follow the original path directly.
-      const code = (error as NodeJS.ErrnoException).code;
-      const blockedAncestor = lastParent >= 0 && (code === 'EACCES' || code === 'EPERM');
-      if (!blockedAncestor && code !== 'ENAMETOOLONG') throw error;
-    }
-
-    // Expanding a symlink can exceed PATH_MAX or reveal a non-UTF-8 parent.
-    // Accept a folded .. or decoded cwd only if it reaches the same directory.
-    if (lastParent >= 0 || lossyCwd) {
-      try {
-        const alias = path.resolve(relative ? (cwd ?? realpathSync.native('.')) : '/', target);
-        const candidate = statSync(alias + '/.', { bigint: true });
-        if (stat.dev === candidate.dev && stat.ino === candidate.ino) return alias;
-      } catch {
-        // The lexical path may be inaccessible even when the physical one is usable.
-      }
-    }
-    physical ??= realpathSync.native(target, 'buffer');
-    if (!isUtf8(physical)) {
-      const origin = lossyCwd ? 'working directory' : 'resolved parent';
-      return refuse(`Cannot access path (${origin} is not valid UTF-8): ${display}`);
-    }
-    const directory = physical.toString();
-    const candidate = statSync(directory + '/.', { bigint: true });
-    if (stat.dev !== candidate.dev || stat.ino !== candidate.ino)
-      return refuse(`Directory changed while resolving path: ${display}`);
-    return directory;
+    const input = posixAnalyzePath(target);
+    display = input.display;
+    if (inputPath === undefined && !input.lossyCwd) return input.cwd ?? process.cwd();
+    return await checkPosixAnalyzeDirectory(input);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    // A trailing slash asks stat to require a directory, even for an existing file.
-    if (code === 'ENOTDIR' && target.endsWith('/')) return refuse(`Not a directory: ${target}`);
-    problem =
-      code === 'ENOENT' || code === 'ENOTDIR'
-        ? 'Path does not exist'
-        : `Cannot access path (${code ?? (error as Error).message})`;
+    return refuseAnalyzePathError(error, target, display);
   }
-  return refuse(`${problem}: ${display}`);
 }
 
 const analyzeCommandImpl = async (

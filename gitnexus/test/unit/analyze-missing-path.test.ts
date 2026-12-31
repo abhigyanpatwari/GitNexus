@@ -268,7 +268,14 @@ describe.each([{}, { skipGit: true }])('analyze invalid paths (options %j)', (op
           'stop at Git discovery',
         );
         expect([throughCwd, dest]).toContain(check.mock.calls.at(-1)?.[0]);
+        // A direct relative link works even when its absolute spelling cannot be traversed.
+        await expect(analyzeCommand('step', options)).rejects.toThrow('stop at Git discovery');
+        expect(check).toHaveBeenLastCalledWith(dest);
+        // The destination itself must still allow traversal, including in watch mode.
+        await fs.chmod(dest, 0o400);
+        await expectRefusal('./step', 'Cannot access path (EACCES)', true);
       } finally {
+        await fs.chmod(dest, 0o700);
         await fs.chmod(closed, 0o700);
         process.chdir(cwd);
       }
