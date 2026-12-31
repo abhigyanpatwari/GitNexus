@@ -151,13 +151,19 @@ export function extractNextjsMiddlewareConfig(
   const isNamedMw = new RegExp(`export\\s+(?:async\\s+)?function\\s+${convention}\\b`).test(
     content,
   );
-  const isConstMw = new RegExp(`export\\s+const\\s+${convention}\\s*[:=]`).test(content);
+  // Express and others export typed `middleware` lists too, so only `proxy` may carry a type.
+  const isConstMw =
+    convention === 'proxy'
+      ? /export\s+const\s+proxy\s*[:=]/.test(content)
+      : /export\s+const\s+middleware\s*=/.test(content);
+  const isDefaultArrowProxy =
+    convention === 'proxy' && /export\s+default\s+(?:async\s*)?(?:\(|\w+\s*=>)/.test(content);
   const defaultFunctionMatch = /export\s+default\s+(?:async\s+)?function(?:\s+(\w+))?/.exec(
     content,
   );
   const defaultIdentifierMatch = /export\s+default\s+(?!function\b)(\w+)/.exec(content);
 
-  if (!isNamedMw && !isConstMw) {
+  if (!isNamedMw && !isConstMw && !isDefaultArrowProxy) {
     if (defaultFunctionMatch) {
       exportedName = defaultFunctionMatch[1] ?? convention;
     } else if (defaultIdentifierMatch) {
@@ -198,7 +204,12 @@ export function extractNextjsMiddlewareConfig(
     wrappedFunctions.unshift(exportedName);
   }
 
-  const hasExport = isNamedMw || isConstMw || !!defaultFunctionMatch || !!defaultIdentifierMatch;
+  const hasExport =
+    isNamedMw ||
+    isConstMw ||
+    isDefaultArrowProxy ||
+    !!defaultFunctionMatch ||
+    !!defaultIdentifierMatch;
   if (!hasExport && matchers.length === 0 && wrappedFunctions.length === 0) return undefined;
 
   return { matchers, exportedName, wrappedFunctions };

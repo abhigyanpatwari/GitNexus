@@ -828,6 +828,14 @@ describe('extractNextjsMiddlewareConfig', () => {
     ['a const with a type', 'export const proxy: NextProxy = (request) => {};'],
     ['a default function', 'export default function proxy(request) {}'],
     ['a default function without a name', 'export default function (request) {}'],
+    ['a default arrow', 'export default (request) => {};'],
+    ['a default async arrow', 'export default async (request) => {};'],
+    ['a default arrow without parentheses', 'export default request => {};'],
+    ['a default async arrow without parentheses', 'export default async request => {};'],
+    [
+      'a default arrow with types',
+      'export default async ({ nextUrl }: NextRequest): Promise<Response> => {};',
+    ],
   ])('reads %s exported from a Next.js 16 proxy file', (_form, content) => {
     expect(extractNextjsMiddlewareConfig(content, 'proxy')).toEqual({
       matchers: [],
@@ -846,6 +854,11 @@ describe('extractNextjsMiddlewareConfig', () => {
       exportedName: 'proxy',
       wrappedFunctions: ['withAuth', 'withI18n'],
     });
+  });
+
+  it('ignores a typed middleware list, which other frameworks export too', () => {
+    const content = 'export const middleware: RequestHandler[] = [];';
+    expect(extractNextjsMiddlewareConfig(content)).toBeUndefined();
   });
 
   it('finds nothing in a proxy file that exports no proxy', () => {
