@@ -211,6 +211,10 @@ def summary(
     subset: str = typer.Option("lite", "--subset", help="SWE-bench subset (for --swebench-eval)"),
 ):
     """Generate comparative analysis of evaluation results."""
+    renderers = {"table": _print_table, "markdown": _print_markdown, "json": _print_json, "csv": _print_csv}
+    if format not in renderers:
+        raise typer.BadParameter(f"Expected one of {', '.join(renderers)}, got {format!r}", param_hint="--format")
+
     results_path = Path(results_dir)
     if not results_path.exists():
         console.print(f"[red]Results directory not found: {results_path}[/red]")
@@ -240,14 +244,7 @@ def summary(
 
         all_metrics[run_id] = metrics
 
-    if format == "table":
-        _print_table(all_metrics)
-    elif format == "markdown":
-        _print_markdown(all_metrics)
-    elif format == "json":
-        print(json.dumps(all_metrics, indent=2))
-    elif format == "csv":
-        _print_csv(all_metrics)
+    renderers[format](all_metrics)
 
 
 def _format_delta(value: float, baseline: float) -> str:
@@ -426,6 +423,10 @@ def _print_markdown(all_metrics: dict):
     for run_id, m in sorted(all_metrics.items()):
         gn = str(m["total_gn_tool_calls"]) if m["total_gn_tool_calls"] > 0 else "-"
         print(f"| {run_id} | {m['model']} | {m['mode']} | {m['n_instances']} | {m['n_with_patch']} | {m['patch_rate']:.0%} | ${m['total_cost']:.2f} | {m['total_api_calls']} | {gn} |")
+
+
+def _print_json(all_metrics: dict):
+    print(json.dumps(all_metrics, indent=2))
 
 
 def _print_csv(all_metrics: dict):
