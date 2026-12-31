@@ -1,0 +1,3 @@
+interface:
+  display_name: 'GitNexus Test Cleanup'
+  short_description: 'Inspect and reclaim GitNexus test artifacts safely'
