@@ -57,6 +57,7 @@ async function loadConfiguredGroup(groupDir: string, name: string) {
 }
 
 interface GroupQueryResult {
+  partial?: boolean;
   results: Array<Record<string, unknown> & { _repo: string; _rrf_score: number }>;
   per_repo: Array<{ repo: string; count: number; warning?: string }>;
 }
@@ -587,10 +588,12 @@ export function registerGroupCommands(program: Command): void {
             return;
           }
 
+          const result = raw as GroupQueryResult;
+          if (result.partial === true) process.exitCode = 1;
           if (opts.json) {
-            console.log(JSON.stringify(raw, null, 2));
+            console.log(JSON.stringify(result, null, 2));
           } else {
-            printGroupQueryResults(raw as GroupQueryResult);
+            printGroupQueryResults(result);
           }
         } finally {
           await backend.disconnect().catch(() => {});
