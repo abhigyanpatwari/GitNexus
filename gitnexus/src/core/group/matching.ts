@@ -204,13 +204,19 @@ function isAllowedProvider(consumer: StoredContract, provider: StoredContract): 
 }
 
 /**
- * Drops `meta.providerRepo` once matching is done. It only steers matching,
- * so the registry keeps the shape it had before #1188, and a consumer whose
- * provider could not be read does not name that repo in contracts.json.
+ * Drop the matching-only provider name (#1188). Keep the fact that the
+ * provider was unreadable on that declaration. Another consumer can have
+ * the same id and symbol but name a healthy provider.
  */
-export function withoutDeclaredProvider(contract: StoredContract): StoredContract {
+export function withoutDeclaredProvider(
+  contract: StoredContract,
+  unreadable?: ReadonlySet<string>,
+): StoredContract {
   if (contract.meta.source !== 'manifest' || !('providerRepo' in contract.meta)) return contract;
-  const { providerRepo: _matchingOnly, ...meta } = contract.meta;
+  const { providerRepo, ...meta } = contract.meta;
+  if (typeof providerRepo === 'string' && unreadable?.has(providerRepo)) {
+    meta.providerUnreadable = true;
+  }
   return { ...contract, meta };
 }
 
@@ -351,6 +357,9 @@ export function findLinkedContracts(
   return new Set(
     contracts.filter((contract) => {
       const { role, repo, contractId } = contract;
+      if (contract.meta.source === 'manifest' && contract.meta.providerUnreadable === true) {
+        return false;
+      }
       if (manifestEnds.has(JSON.stringify([role, repo, contractId]))) return true;
       const ids = idsBySymbol.get(symbolKey(role, contract));
       if (!ids) return false;
