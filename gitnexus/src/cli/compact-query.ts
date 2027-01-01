@@ -152,14 +152,13 @@ function rankCandidates(
 
   const text = query.slice(0, 4096).trim();
   const queryTerms = [...new Set(terms(text))];
-  // Keep names like runTests and generate_docs intact when inferring intent.
-  // File classification needs the original case. Only intent keywords ignore case.
-  const words = text.match(/[\p{L}\p{M}\p{N}_$]+(?:[.-][\p{L}\p{M}\p{N}_$]+)*/gu) ?? [];
-  const wantsTests = words.some(
-    (term) =>
-      /^(?:tests?|testing|specs?|fixtures?)$/iu.test(term) ||
-      (term.includes('.') && isTestFilePath(term)),
-  );
+  // Check full paths for test conventions and individual words for intent.
+  // Keep the original case and identifiers like runTests and generate_docs intact.
+  const tokens = text.match(/[\p{L}\p{M}\p{N}_$]+(?:[./\\-][\p{L}\p{M}\p{N}_$]+)*/gu) ?? [];
+  const words = tokens.flatMap((token) => token.split(/[/\\]/u));
+  const wantsTests =
+    tokens.some((token) => /[./\\]/u.test(token) && isTestFilePath(token)) ||
+    words.some((word) => /^(?:tests?|testing|specs?|fixtures?)$/iu.test(word));
   const wantsDocs = words.some(
     (term) =>
       /^(?:docs?|documentation|readme|guides?|markdown|mdx?)$/iu.test(term) ||
