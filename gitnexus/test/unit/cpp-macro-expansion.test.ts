@@ -113,6 +113,37 @@ void f() { GO(1); }
     expect(expandCppMacroCall('MAKE', 'MAKE()', table)).toBe('build');
   });
 
+  it('refuses a nested unsupported paste macro instead of naming it', () => {
+    const table = tableFor(
+      '#define TARGET(x) x ## _impl\n#define WRAP(x) TARGET(x)\nvoid f() { WRAP(foo); }\n',
+      3,
+    );
+    expect(expandCppMacroCall('WRAP', 'WRAP(foo)', table)).toBeUndefined();
+  });
+
+  it('rescans an object-like alias with the following invocation tokens', () => {
+    const table = tableFor(
+      '#define INNER(x) real_impl(x)\n#define ALIAS INNER\n#define WRAP(x) ALIAS(x)\nvoid f() { WRAP(1); }\n',
+      4,
+    );
+    expect(expandCppMacroCall('WRAP', 'WRAP(1)', table)).toBe('real_impl');
+  });
+
+  it('stops a nested self-macro instead of rescanning forever', () => {
+    const table = tableFor('#define A A\n#define WRAP() A()\nvoid f() { WRAP(); }\n', 3);
+    expect(expandCppMacroCall('WRAP', 'WRAP()', table)).toBe('A');
+  });
+
+  it('stops nested mutual object-like aliases', () => {
+    const table = tableFor('#define A B\n#define B A\n#define WRAP() A()\nvoid f() { WRAP(); }\n', 4);
+    expect(expandCppMacroCall('WRAP', 'WRAP()', table)).toBe('A');
+  });
+
+  it('treats an empty invocation as one empty argument when the macro requires it', () => {
+    const table = tableFor('#define CALL(x) real_impl()\nvoid f() { CALL(); }\n', 2);
+    expect(expandCppMacroCall('CALL', 'CALL()', table)).toBe('real_impl');
+  });
+
   it('does not treat a non-macro call as an expansion', () => {
     const table = tableFor('void f() { real_impl(6); }\n', 1);
     expect(table.has('real_impl')).toBe(false);

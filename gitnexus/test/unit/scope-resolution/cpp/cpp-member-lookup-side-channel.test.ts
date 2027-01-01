@@ -262,6 +262,7 @@ describe('C++ member-lookup capture side-channel', () => {
       twoPhase: { dependentBases: [], dependentPackBaseClasses: [] },
       memberLookup: { baseEdges: [], memberUsings: [], classFriends },
       usingDeclarations: [],
+      includes: [{ kind: 'include', conditional: false, line: 2, col: 6 }],
     });
     clearCppMemberLookupState();
     for (const [index, field] of [

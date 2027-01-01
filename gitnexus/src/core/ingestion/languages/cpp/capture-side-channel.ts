@@ -64,8 +64,11 @@ import {
   type CppCtadSideChannel,
 } from './ctad.js';
 import {
+  applyCppIncludeSideChannel,
   applyCppMacroSideChannel,
+  collectCppIncludeSideChannel,
   collectCppMacroSideChannel,
+  type CppIncludeDirective,
   type CppMacroDirective,
 } from './macro-expansion.js';
 
@@ -95,6 +98,7 @@ export interface CppCaptureSideChannel {
   readonly indexSpecializations?: readonly CppIndexSpecialization[];
   readonly ctad?: CppCtadSideChannel;
   readonly macros?: readonly CppMacroDirective[];
+  readonly includes?: readonly CppIncludeDirective[];
 }
 
 /**
@@ -116,6 +120,7 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
   const hasCtad =
     ctad.sites.length > 0 || ctad.classShapes.length > 0 || ctad.deductionGuides.length > 0;
   const macros = collectCppMacroSideChannel(filePath);
+  const includes = collectCppIncludeSideChannel(filePath);
 
   const isEmpty =
     !adl.callbacks &&
@@ -133,7 +138,8 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     usingDeclarations.length + indexSpecializations.length + indexDeclarations.length === 0 &&
     implicitObjects === undefined &&
     !hasCtad &&
-    macros.length === 0;
+    macros.length === 0 &&
+    includes.length === 0;
   if (isEmpty) return undefined;
 
   return {
@@ -149,6 +155,7 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     ...(indexSpecializations.length ? { indexSpecializations } : {}),
     ...(hasCtad ? { ctad } : {}),
     ...(macros.length ? { macros } : {}),
+    ...(includes.length ? { includes } : {}),
   };
 }
 
@@ -176,4 +183,5 @@ export function applyCppCaptureSideChannel(parsed: ParsedFile): void {
   applyCppMemberLookupSideChannel(parsed.filePath, data.memberLookup);
   applyCppCtadSideChannel(parsed.filePath, data.ctad);
   if (data.macros !== undefined) applyCppMacroSideChannel(parsed.filePath, data.macros);
+  if (data.includes !== undefined) applyCppIncludeSideChannel(parsed.filePath, data.includes);
 }
