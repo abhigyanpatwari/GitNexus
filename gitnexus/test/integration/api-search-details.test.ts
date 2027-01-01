@@ -77,7 +77,7 @@ withTestLbugDB(
         expect(single).toBe(4);
         await loadSearchHitDetails(functions);
 
-        expect(query.mock.calls.length).toBe(2 * single);
+        expect(query.mock.calls).toHaveLength(2 * single);
       });
     });
   },

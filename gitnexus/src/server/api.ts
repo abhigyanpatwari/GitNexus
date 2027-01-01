@@ -534,7 +534,10 @@ export const loadSearchHitDetails = async (
     }
     for (const { nid, label: cluster } of clusters) details.get(nid)!.cluster ??= cluster;
     for (const { nid, ...process } of processes) {
-      if (process.id && process.label) (details.get(nid)!.processes ??= []).push(process);
+      if (!process.id || !process.label) continue;
+      const hit = details.get(nid)!;
+      hit.processes ??= [];
+      hit.processes.push(process);
     }
   };
   await Promise.all([...idsByLabel].map(loadLabel));
