@@ -631,6 +631,8 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
   // TOOL 6: EXPLORE (Deep dive on symbol, cluster, or process)
   // ============================================================================
 
+  const MAX_OTHER_SYMBOLS = 10;
+
   const exploreTool = tool(
     async ({
       target,
@@ -644,6 +646,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       let processRow: any | null = null;
       let communityRow: any | null = null;
       let symbolRow: any | null = null;
+      let otherSymbolRows: any[] = [];
 
       const getRowValue = (row: any, idx: number, key: string) =>
         Array.isArray(row) ? row[idx] : row[key];
@@ -680,12 +683,16 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const symbolQuery = `
           MATCH (n)
           WHERE n.name = '${safeTarget}' OR n.id = '${safeTarget}' OR n.filePath = '${safeTarget}'
-          RETURN n.id AS id, n.name AS name, n.filePath AS filePath, label(n) AS nodeType
-          LIMIT 5
+          RETURN n.id AS id, n.name AS name, n.filePath AS filePath, label(n) AS nodeType,
+            CASE WHEN n.id = '${safeTarget}' THEN 0 WHEN n.id = 'File:${safeTarget}' THEN 1 ELSE 2 END AS rank
+          ORDER BY rank, id
+          LIMIT ${MAX_OTHER_SYMBOLS + 2}
         `;
         const symbolRes = await executeQuery(symbolQuery);
         if (symbolRes.length > 0) {
           symbolRow = symbolRes[0];
+          // An id or a file path names one node. Anything else can match several.
+          if (getRowValue(symbolRow, 4, 'rank') === 2) otherSymbolRows = symbolRes.slice(1);
           resolvedType = 'symbol';
         }
       }
@@ -875,12 +882,28 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           }
         }
 
+        const otherCount = otherSymbolRows.length;
+        const otherLines = otherSymbolRows
+          .slice(0, MAX_OTHER_SYMBOLS)
+          .map(
+            (row) =>
+              `- ${getRowValue(row, 3, 'nodeType')} ${getRowValue(row, 1, 'name')}: ${getRowValue(row, 0, 'id')}`,
+          );
+        if (otherCount > 0) {
+          const count = otherCount > MAX_OTHER_SYMBOLS ? `At least ${otherCount}` : otherCount;
+          otherLines.unshift(
+            `⚠️ ${count} other ${otherCount === 1 ? 'match' : 'matches'} for "${target}". Explore an ID to see that one:`,
+          );
+          otherLines.push(``);
+        }
+
         return [
           `SYMBOL: ${nodeType} ${name}`,
           `ID: ${nodeId}`,
           `File: ${filePath || 'n/a'}`,
           `Cluster: ${clusterLabel}${clusterDesc ? ` — ${clusterDesc}` : ''}`,
           ``,
+          ...otherLines,
           `PROCESSES:`,
           ...(processLines.length > 0 ? processLines : ['- None found']),
           ``,
