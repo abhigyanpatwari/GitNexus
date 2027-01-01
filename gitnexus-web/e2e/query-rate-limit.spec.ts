@@ -117,6 +117,21 @@ for (const limited of ['readiness', 'Run preflight', 'Run'] as const) {
 test('repeated analysis throttling preserves the caret and a heartbeat drop keeps focus in the banner', async ({
   page,
 }) => {
+  // Replacing the active index retires its query editor. Throttle a
+  // different destination so the user can keep editing the live graph.
+  const sibling = {
+    name: 'query-candidate',
+    path: '/repos/query-candidate',
+    indexedAt: '2026-01-01T00:00:00Z',
+  };
+  await page.route(
+    (url) => url.pathname === '/api/repos',
+    async (route) => {
+      const response = await route.fetch();
+      const repos = await response.json();
+      await route.fulfill({ response, json: [...repos, sibling] });
+    },
+  );
   const complete = Promise.withResolvers<void>();
   const secondLimit = Promise.withResolvers<void>();
   const disconnect = Promise.withResolvers<void>();
@@ -153,6 +168,7 @@ test('repeated analysis throttling preserves the caret and a heartbeat drop keep
   await page.route(
     (url) => url.pathname === '/api/repo',
     async (route) => {
+      expect(new URL(route.request().url()).searchParams.get('repo')).toBe(sibling.path);
       if (++attempts === 2) await secondLimit.promise;
       await route.fulfill({
         status: 429,
@@ -162,7 +178,7 @@ test('repeated analysis throttling preserves the caret and a heartbeat drop keep
     },
   );
   await page.getByTestId('repo-switcher-trigger').click();
-  await page.getByTestId('repo-switcher-reanalyze').first().click();
+  await page.getByTitle('Re-analyze ' + sibling.name).click();
   await page.getByRole('button', { name: 'Query', exact: true }).click();
   const input = page.getByPlaceholder(/MATCH \(n:Function\)/);
   await input.fill('RETURN 42');

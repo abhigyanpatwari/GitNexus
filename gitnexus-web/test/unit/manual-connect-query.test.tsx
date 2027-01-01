@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -5,6 +6,7 @@ import { getBreaker } from 'gitnexus-shared';
 import App from '../../src/App';
 import * as onboarding from '../../src/components/DropZone';
 import * as header from '../../src/components/Header';
+import type { AnalysisReceipt } from '../../src/components/RepoAnalyzer';
 import { QueryFAB } from '../../src/components/QueryFAB';
 import { buildCodebaseContext, type CodebaseContext } from '../../src/core/llm/context-builder';
 import { AppStateProvider, useAppState } from '../../src/hooks/useAppState';
@@ -64,15 +66,20 @@ vi.mock('../../src/components/Header', () => ({
     onAnalyzeComplete,
     onSwitchRepo,
   }: {
-    onAnalyzeComplete: (repo: string) => void;
+    onAnalyzeComplete: (repo: string, receipt: AnalysisReceipt) => void;
     onSwitchRepo: (repo: string) => void;
-  }) => (
-    <>
-      <button onClick={() => onAnalyzeComplete('indexed')}>Finish analysis</button>
-      <button onClick={() => onAnalyzeComplete('candidate')}>Finish candidate</button>
-      <button onClick={() => onSwitchRepo('/work/chosen')}>Choose repo</button>
-    </>
-  ),
+  }) => {
+    const order = useRef(0);
+    const complete = (repo: string) =>
+      onAnalyzeComplete(repo, { order: ++order.current, publication: {} });
+    return (
+      <>
+        <button onClick={() => complete('indexed')}>Finish analysis</button>
+        <button onClick={() => complete('candidate')}>Finish candidate</button>
+        <button onClick={() => onSwitchRepo('/work/chosen')}>Choose repo</button>
+      </>
+    );
+  },
 }));
 vi.mock('../../src/components/FileTreePanel', () => ({ FileTreePanel: () => null }));
 vi.mock('../../src/components/RightPanel', () => ({ RightPanel: () => null }));
@@ -163,6 +170,9 @@ it('retires completed results on graph replacement before an old readiness probe
   expect.soft(screen.queryByRole('cell', { name: '42' })).not.toBeInTheDocument();
   expect(runQuery).toHaveBeenCalledOnce();
 
+  // A new graph mounts its own query panel. The previous one stays retired.
+  expect(screen.queryByRole('textbox')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Query' }));
   fireEvent.change(screen.getByRole('textbox'), { target: { value: 'RETURN 7 AS answer' } });
   run();
   await screen.findByRole('cell', { name: '7' });
@@ -225,9 +235,10 @@ it.each(['app', 'indexed'])(
       expect(Object.fromEntries(url.searchParams)).toMatchObject({
         project: name,
         repo: '/work/' + name,
-        skipGraph: '1',
         lang: 'en',
       });
+      // A new publication must make its own graph-size decision on reload.
+      expect(url.searchParams.has('skipGraph')).toBe(false);
       expect(url.hash).toBe('#graph');
       expect(vi.mocked(startEmbeddings).mock.calls).toEqual([['/work/' + name]]);
     } finally {
@@ -386,8 +397,12 @@ it.each(['indexed', 'app'])(
     expect(new URL(location.href).searchParams.get('repo')).toBe(path);
     expect(vi.mocked(probeQueryService).mock.calls).toEqual([['/work/app'], ['/work/app'], [path]]);
     expect(vi.mocked(runQuery).mock.calls).toEqual([]);
-    expect(run).toBeEnabled();
-    await act(async () => fireEvent.click(run));
+    expect(run).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Query' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'RETURN 42' } });
+    const newRun = screen.getByRole('button', { name: /^Run/ });
+    expect(newRun).toBeEnabled();
+    await act(async () => fireEvent.click(newRun));
     expect(vi.mocked(runQuery).mock.calls).toEqual([['RETURN 42', path, expect.any(Function)]]);
     expect(probeQueryService).toHaveBeenCalledTimes(4);
   },
@@ -422,7 +437,8 @@ it.each(['pending list', 'pending agent', 'new list', 'new server', 'without Abo
     window.history.replaceState(null, '', '/?server=http://upgrade.test&skipGraph=1');
     render(<App />);
     await waitFor(() => expect(buildCodebaseContext).toHaveBeenCalledOnce());
-    expect(fetchRepos).toHaveBeenCalledTimes(scenario === 'pending agent' ? 0 : 1);
+    // The picker now loads as soon as the graph is installed, independent of agent setup.
+    expect(fetchRepos).toHaveBeenCalledOnce();
     await act(async () => {
       fireEvent.click(screen.getByText('Load graph anyway'));
       await vi.dynamicImportSettled();
@@ -438,13 +454,14 @@ it.each(['pending list', 'pending agent', 'new list', 'new server', 'without Abo
       if (scenario === 'new list') {
         const onReposChanged = view.mock.lastCall?.[0].onReposChanged;
         if (!onReposChanged) throw new Error('Missing repository list callback');
-        onReposChanged([other]);
+        vi.mocked(fetchRepos).mockResolvedValueOnce([other]);
+        await onReposChanged('/work/deleted');
       }
       if (scenario === 'new server') setBackendUrl('http://elsewhere.test');
       agent.resolve({});
       list.resolve([repo, other]);
     });
-    expect(fetchRepos).toHaveBeenCalledOnce();
+    expect(fetchRepos).toHaveBeenCalledTimes(scenario === 'new list' ? 2 : 1);
     expect(vi.mocked(fetchRepos).mock.calls[0][0]?.aborted).toBe(
       scenario === 'new server' || scenario === 'new list',
     );
@@ -842,6 +859,22 @@ it.each(['dismissed', 'active'])(
   },
 );
 
+it('retires an interrupted Retry on an explicit server selection', async () => {
+  const pending = Promise.withResolvers<ConnectResult>();
+  vi.mocked(connectToServer).mockReturnValueOnce(pending.promise);
+  const { finish, disconnect, reconnect } = await connectForAnalysis();
+  await act(async () => fireEvent.click(finish));
+  act(() => disconnect());
+  expect(screen.getByRole('button', { name: 'Retry' })).toBeDisabled();
+  act(() => setBackendUrl(getBackendUrl()));
+  await act(async () => {
+    reconnect();
+    pending.reject(new BackendError('late', 429, 'rate_limited', 45_000));
+  });
+  expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  expect(connectToServer).toHaveBeenCalledOnce();
+});
+
 it('retains an analysis completed offline for explicit retry after reconnecting', async () => {
   vi.mocked(connectToServer).mockResolvedValueOnce({
     nodes: [],
@@ -1054,7 +1087,10 @@ it('keeps a newer Header list when a pending analysis retry is throttled again',
   };
   const { onReposChanged } = props();
   if (!onReposChanged) throw new Error('Missing repository list callback');
-  act(() => onReposChanged([app, added]));
+  vi.mocked(fetchRepos).mockResolvedValueOnce([app, added]);
+  await act(async () => {
+    await onReposChanged('/work/deleted');
+  });
   expect(props().availableRepos).toEqual([app, added]);
   await act(async () => pending.resolve([app]));
   expect(connectToServer).toHaveBeenCalledTimes(2);

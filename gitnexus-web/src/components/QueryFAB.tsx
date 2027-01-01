@@ -11,6 +11,7 @@ import {
 } from '@/lib/lucide-icons';
 import { BackendError } from '../services/backend-client';
 import { useAppState } from '../hooks/useAppState';
+import { useGraphRequest } from '../hooks/useGraphRequest';
 import { useTranslation } from 'react-i18next';
 
 const EXAMPLE_QUERIES = [
@@ -44,14 +45,13 @@ export const QueryFAB = () => {
     queryResult,
     clearQueryHighlights,
     graph,
-    runQuery,
     captureConnection,
-    isDatabaseReady,
     queryReadiness,
     serverDisconnected,
     serverBaseUrl,
     currentRepo,
   } = useAppState();
+  const { beginRequest, runQuery, isDatabaseReady } = useGraphRequest();
 
   const [isExpanded, setIsExpanded] = useState(false);
   const [query, setQuery] = useState('');
@@ -129,10 +129,12 @@ export const QueryFAB = () => {
       return;
     }
 
+    const isCurrent = beginRequest();
+    if (!isCurrent) return;
     const id = Symbol();
     requestId.current = id;
     const current = captureConnection();
-    const ownsRequest = () => requestId.current === id && current();
+    const ownsRequest = () => requestId.current === id && isCurrent() && current();
     setIsRunning(true);
     setError(null);
 
@@ -214,6 +216,7 @@ export const QueryFAB = () => {
     isRunning,
     queryReadiness,
     graph,
+    beginRequest,
     captureConnection,
     isDatabaseReady,
     clearQueryHighlights,

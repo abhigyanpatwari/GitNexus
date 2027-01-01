@@ -34,6 +34,7 @@ vi.mock('../../src/hooks/useAppState', async () => {
     AppStateProvider: ({ children }: { children: React.ReactNode }) => {
       const [viewMode, setViewMode] = React.useState(appStateConfig.initialViewMode);
       const [serverBaseUrl, setServerBaseUrl] = React.useState<string | null>(null);
+      const installed = React.useRef<ConnectResult['repoInfo'] | undefined>(undefined);
       const stable = React.useRef({
         setGraph: vi.fn(),
         setGraphMode: vi.fn(),
@@ -46,7 +47,12 @@ vi.mock('../../src/hooks/useAppState', async () => {
         startEmbeddingsWithFallback: vi.fn(),
         setAvailableRepos: vi.fn(),
         switchRepo: vi.fn(async () => {}),
-        setCurrentRepo: vi.fn(),
+        setCurrentRepo: (_selector: string, repo: ConnectResult['repoInfo']) => {
+          installed.current = repo;
+        },
+        getInstalledRepo: () => installed.current,
+        resetRepoState: vi.fn(),
+        getRepoSession: () => 1,
         restoreChatHistory: chatMocks.restoreChatHistory,
       }).current;
       const [serverDisconnected, setServerDisconnected] = React.useState(false);

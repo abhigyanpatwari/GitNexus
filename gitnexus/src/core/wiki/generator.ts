@@ -194,6 +194,8 @@ interface Regrouping {
   meta: WikiMeta;
   /** The files changed since `meta.fromCommit`. */
   changedFiles: string[];
+  /** Paths a pre-existing review tree may still list. */
+  deleted?: Set<string>;
 }
 
 /** A saved page to move to the slug its module was given. */
@@ -549,6 +551,7 @@ export class WikiGenerator {
         enrichedFiles,
         regroup && !(await this.keepsSavedTree(regroup.meta)),
       ));
+    if (regroup?.deleted?.size) this.dropFiles(moduleTree, regroup.deleted);
     pagesGenerated = 0;
 
     // If reviewOnly mode, save tree and stop for user to review/edit
@@ -1216,17 +1219,18 @@ export class WikiGenerator {
     if (pending) existingMeta = await this.abandonRegrouping(existingMeta, pending);
 
     // Get changed files since last generation
-    const changedFiles = this.getChangedFiles(existingMeta.fromCommit, currentCommit);
+    const changes = this.getChangedFiles(existingMeta.fromCommit, currentCommit);
 
     // If null, commits are on divergent branches (e.g., wiki generated on feature branch,
     // now running on main). Fall back to full generation.
-    if (changedFiles === null) {
+    if (changes === null) {
       this.onProgress('incremental', 10, 'Branch diverged, running full generation...');
       await this.removeFailedPages(existingMeta);
       const fullResult = await this.fullGeneration(currentCommit);
       return { ...fullResult, mode: 'incremental' };
     }
 
+    const { changedFiles, added, deleted } = changes;
     if (
       changedFiles.length === 0 &&
       !existingMeta.failedModules?.length &&
@@ -1252,7 +1256,6 @@ export class WikiGenerator {
     // A file no module lists is new when the graph indexes it and its path did
     // not exist at the last generation. An edit to a file a reviewed tree left
     // out, or a path the graph skips, is neither grouped nor added to a module.
-    const added = new Set(this.getAddedFiles(existingMeta.fromCommit, currentCommit));
     const indexed = new Set(added.size > 0 ? await getAllFiles() : []);
 
     for (const fp of changedFiles) {
@@ -1283,6 +1286,7 @@ export class WikiGenerator {
       const fullResult = await this.fullGeneration(currentCommit, {
         meta: existingMeta,
         changedFiles,
+        deleted,
       });
       return { ...fullResult, mode: 'incremental' };
     }
@@ -1290,10 +1294,11 @@ export class WikiGenerator {
     const moduleTree = existingMeta.moduleTree;
     let treeToSave: ModuleTreeNode[] | null = null;
     let newOtherPage: string | undefined;
-    if (newFiles.length > 0) {
-      const reviewedTree = (await this.keepsSavedTree(existingMeta))
+    const reviewedTree =
+      (newFiles.length > 0 || deleted.size > 0) && (await this.keepsSavedTree(existingMeta))
         ? await this.readSavedTree('module_tree.json')
         : null;
+    if (newFiles.length > 0) {
       const filenames = await fs.readdir(this.wikiDir);
       const occupied = new Set(filenames.map((name) => name.toLowerCase()));
       const { leaves, parents } = this.flattenModuleTree([...moduleTree, ...(reviewedTree ?? [])]);
@@ -1397,6 +1402,15 @@ export class WikiGenerator {
       treeToSave = reviewedTree ?? moduleTree;
     }
 
+    // After the new files were added, so a catch-all they went to keeps its page.
+    const { changed: lostFiles, emptied } = this.dropFiles(moduleTree, deleted);
+    const reviewLostFiles = reviewedTree ? this.dropFiles(reviewedTree, deleted).changed : false;
+    if (lostFiles || reviewLostFiles) {
+      existingMeta.moduleFiles = this.extractModuleFiles(moduleTree);
+      treeToSave = reviewedTree ?? moduleTree;
+    }
+    for (const { name } of emptied) affectedModules.delete(name);
+
     // Regenerate affected module pages (parallel)
     let pagesGenerated = 0;
     const affectedArray = Array.from(affectedModules);
@@ -1441,43 +1455,42 @@ export class WikiGenerator {
 
     const leaves = affectedNodes.filter((node) => !node.children?.length);
     const parents = affectedNodes.filter((node) => node.children?.length);
-    pagesGenerated += await this.runParallel(leaves, regenerateNode);
-    await inSeries(parents, async (node) => {
-      if (node.children?.some((child) => this.failedModules.includes(child.name))) {
-        this.failedModules.push(node.name);
-        return;
-      }
-      await removePage(node);
-      pagesGenerated += await regenerateNode(node);
-    });
+    try {
+      pagesGenerated += await this.runParallel(leaves, regenerateNode);
+      await inSeries(parents, async (node) => {
+        if (node.children?.some((child) => this.failedModules.includes(child.name))) {
+          this.failedModules.push(node.name);
+          return;
+        }
+        await removePage(node);
+        pagesGenerated += await regenerateNode(node);
+      });
 
-    // Refresh the overview when pages changed, or restore it if it was removed.
-    if (pagesGenerated > 0 || missingPages?.overview) {
-      this.onProgress('incremental', 85, 'Updating overview...');
-      try {
+      // Refresh the overview when pages changed, or restore it if it was removed.
+      if (pagesGenerated > 0 || emptied.length > 0 || missingPages?.overview) {
+        this.onProgress('incremental', 85, 'Updating overview...');
         await this.generateOverview(moduleTree);
-      } catch (error) {
-        // The new page has no owner in the previous metadata until the update completes.
-        if (newOtherPage) await fs.rm(newOtherPage, { force: true });
-        throw error;
+        pagesGenerated++;
       }
-      pagesGenerated++;
-    }
+      await inSeries(emptied, removePage);
 
-    // Save updated metadata
-    this.onProgress('incremental', 95, 'Saving metadata...');
-    await this.publishUpdate(
-      {
-        ...existingMeta,
-        fromCommit: currentCommit,
-        generatedAt: new Date().toISOString(),
-        model: this.llmConfig.model,
-        lang: this.effectiveLang(),
-        failedModules: [...this.failedModules],
-      },
-      treeToSave,
-      newOtherPage,
-    );
+      this.onProgress('incremental', 95, 'Saving metadata...');
+      await this.publishUpdate(
+        {
+          ...existingMeta,
+          fromCommit: currentCommit,
+          generatedAt: new Date().toISOString(),
+          model: this.llmConfig.model,
+          lang: this.effectiveLang(),
+          failedModules: [...this.failedModules],
+        },
+        treeToSave,
+      );
+    } catch (error) {
+      // Until metadata is published a new page would occupy its own slug on retry.
+      if (newOtherPage) await fs.rm(newOtherPage, { force: true });
+      throw error;
+    }
 
     this.onProgress('done', 100, 'Incremental update complete');
     return { pagesGenerated, mode: 'incremental', failedModules: [...this.failedModules] };
@@ -1529,34 +1542,39 @@ export class WikiGenerator {
     }
   }
 
-  private getChangedFiles(fromCommit: string, toCommit: string): string[] | null {
+  private getChangedFiles(
+    fromCommit: string,
+    toCommit: string,
+  ): { changedFiles: string[]; added: Set<string>; deleted: Set<string> } | null {
     // First check if fromCommit is reachable from toCommit
     // This handles the case where wiki was generated on a different branch
     if (!this.isCommitReachable(fromCommit, toCommit)) {
       return null; // Signal that we can't compute diff (divergent branches)
     }
 
-    try {
-      return this.diffPaths(fromCommit, toCommit);
-    } catch {
-      return null; // Treat git errors as needing full regen
+    // One status/path pair per change, relative to the indexed directory. A move
+    // is a deletion and an addition. A failed diff must leave fromCommit intact.
+    const fields = this.runGit([
+      'diff',
+      '--relative',
+      '--no-renames',
+      '--name-status',
+      '-z',
+      `${fromCommit}..${toCommit}`,
+    ]).split('\0');
+    if (fields.pop() !== '' || fields.length % 2 !== 0) {
+      throw new Error('Incomplete git diff for wiki update');
     }
-  }
-
-  /** The changed paths that did not exist at `fromCommit`, a moved file's new path included. */
-  private getAddedFiles(fromCommit: string, toCommit: string): string[] {
-    try {
-      return this.diffPaths(fromCommit, toCommit, ['--no-renames', '--diff-filter=A']);
-    } catch {
-      return [];
+    const changedFiles: string[] = [];
+    const added = new Set<string>();
+    const deleted = new Set<string>();
+    for (let i = 0; i < fields.length; i += 2) {
+      const file = fields[i + 1];
+      changedFiles.push(file);
+      if (fields[i] === 'A') added.add(file);
+      if (fields[i] === 'D') deleted.add(file);
     }
-  }
-
-  /** The paths `git diff` lists between two commits, unquoted, as the graph stores them. */
-  private diffPaths(fromCommit: string, toCommit: string, options: string[] = []): string[] {
-    return this.runGit(['diff', '-z', '--name-only', ...options, `${fromCommit}..${toCommit}`])
-      .split('\0')
-      .filter(Boolean);
+    return { changedFiles, added, deleted };
   }
 
   private async readSourceFiles(filePaths: string[]): Promise<string> {
@@ -1656,6 +1674,32 @@ export class WikiGenerator {
       }
     }
     return result;
+  }
+
+  /**
+   * Take the `deleted` files out of a tree, and the modules that have nothing
+   * left to document without them. Those modules are returned as `emptied`.
+   */
+  private dropFiles(
+    tree: ModuleTreeNode[],
+    deleted: Set<string>,
+  ): { changed: boolean; emptied: ModuleTreeNode[] } {
+    const emptied: ModuleTreeNode[] = [];
+    let changed = false;
+    const size = (node: ModuleTreeNode) => (node.files?.length ?? 0) + (node.children?.length ?? 0);
+    const prune = (nodes: ModuleTreeNode[]): ModuleTreeNode[] =>
+      nodes.filter((node) => {
+        const before = size(node);
+        if (node.files) node.files = node.files.filter((file) => !deleted.has(file));
+        if (node.children) node.children = prune(node.children);
+        if (size(node) === before) return true;
+        changed = true;
+        if (size(node) > 0) return true;
+        emptied.push(node);
+        return false;
+      });
+    tree.splice(0, tree.length, ...prune(tree));
+    return { changed, emptied };
   }
 
   private countModules(tree: ModuleTreeNode[]): number {
@@ -2010,17 +2054,10 @@ export class WikiGenerator {
   }
 
   /**
-   * Save the metadata of an incremental update, and the tree it added new files
-   * to. Until meta.json records the update, the previous metadata owns neither
-   * the new page nor the saved tree: a failed save takes both back, so a retry
-   * does not find its own page occupying the name or its own tree looking like
-   * a review edit.
+   * Restore the saved tree if publishing the update fails, so a retry does
+   * not mistake the unpublished tree for a review edit.
    */
-  private async publishUpdate(
-    meta: WikiMeta,
-    tree: ModuleTreeNode[] | null,
-    newPage: string | undefined,
-  ): Promise<void> {
+  private async publishUpdate(meta: WikiMeta, tree: ModuleTreeNode[] | null): Promise<void> {
     const treePath = path.join(this.wikiDir, 'module_tree.json');
     /** The saved tree before this save: null when there was none, undefined while unread. */
     let previousTree: string | null | undefined;
@@ -2036,7 +2073,6 @@ export class WikiGenerator {
       }
       await this.saveWikiMeta(meta);
     } catch (error) {
-      if (newPage) await fs.rm(newPage, { force: true });
       if (previousTree === null) await fs.rm(treePath, { force: true });
       else if (previousTree !== undefined) await fs.writeFile(treePath, previousTree, 'utf-8');
       throw error;
