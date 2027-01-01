@@ -164,7 +164,11 @@ function isLiteralField(member: SyntaxNode, receiver?: SyntaxNode): boolean {
     const binding = fn && pythonValueBindingsInScope(fn, source.text)[0];
     return !!binding && binding.closest('parameters')?.id === params?.id;
   }
-  // Check both keys and values. Calls, comprehensions and spreads can run code.
+  return isLiteralMetadata(source);
+}
+
+// Check both keys and values. Calls, comprehensions and spreads can run code.
+function isLiteralMetadata(source: SyntaxNode): boolean {
   const pending = [source];
   for (const item of pending) {
     const value = unwrapped(item);
@@ -398,16 +402,18 @@ function isRouteSetter(
       value = unwrapped(binding.childForFieldName('right'));
       continue;
     }
-    const name = binding.type === 'aliased_import' ? binding.childForFieldName('name') : binding;
-    const source = binding.parent;
-    return (
-      name?.text === expected &&
-      (expected === 'builtins'
-        ? source?.type === 'import_statement'
-        : source?.childForFieldName('module_name')?.text === 'builtins')
-    );
+    return matchesBuiltinImport(binding, expected);
   }
   return false;
+}
+
+function matchesBuiltinImport(binding: SyntaxNode, expected: string): boolean {
+  const name = binding.type === 'aliased_import' ? binding.childForFieldName('name') : binding;
+  const source = binding.parent;
+  if (name?.text !== expected) return false;
+  return expected === 'builtins'
+    ? source?.type === 'import_statement'
+    : source?.childForFieldName('module_name')?.text === 'builtins';
 }
 
 /** An unknown key may overwrite the class method. Only exclude a known different key. */
@@ -438,7 +444,12 @@ function routeDictionaryOwner(subscript: SyntaxNode, deletion: boolean) {
   return matches ? instanceDictionaryOwner(subscript.childForFieldName('value')) : null;
 }
 
-const assignmentPatterns = ['pattern_list', 'tuple_pattern', 'list_pattern', 'list_splat_pattern'];
+const assignmentPatterns = new Set([
+  'pattern_list',
+  'tuple_pattern',
+  'list_pattern',
+  'list_splat_pattern',
+]);
 
 /** Descend only through assignment patterns. A route used as an index or
  * as part of a longer attribute access isn't itself assigned. */
@@ -446,7 +457,7 @@ function routeWriteTargets(node: SyntaxNode, onBinding?: (name: string) => void)
   const pending = [node.childForFieldName('left')];
   const targets: SyntaxNode[] = [];
   for (const left of pending) {
-    if (left && assignmentPatterns.includes(left.type)) {
+    if (left && assignmentPatterns.has(left.type)) {
       pending.push(...partsOf(left));
       continue;
     }
@@ -461,16 +472,17 @@ function routeWriteTargets(node: SyntaxNode, onBinding?: (name: string) => void)
 }
 
 function routeWriteTarget(node: SyntaxNode, left: SyntaxNode | null): SyntaxNode | null {
-  if (left) {
-    const right = node.childForFieldName('right');
-    if (!right) return null; // A bare annotation doesn't write the attribute.
-    if (left.childForFieldName('attribute')?.text.normalize('NFKC') === 'route')
-      return left.childForFieldName('object');
-    if (left.type === 'subscript') return routeDictionaryOwner(left, false);
-    const owner = instanceDictionaryOwner(left);
-    return owner && optionValue(unwrapped(right), 'route') !== undefined ? owner : null;
-  }
+  if (!left) return routeCallTarget(node);
+  const right = node.childForFieldName('right');
+  if (!right) return null; // A bare annotation doesn't write the attribute.
+  if (left.childForFieldName('attribute')?.text.normalize('NFKC') === 'route')
+    return left.childForFieldName('object');
+  if (left.type === 'subscript') return routeDictionaryOwner(left, false);
+  const owner = instanceDictionaryOwner(left);
+  return owner && optionValue(unwrapped(right), 'route') !== undefined ? owner : null;
+}
 
+function routeCallTarget(node: SyntaxNode): SyntaxNode | null {
   const callee = node.childForFieldName('function');
   const args = node.childForFieldName('arguments');
   if (!callee || !args) return null;
@@ -517,13 +529,20 @@ function localClass(
   while (classes.length < 2) {
     if (owner?.type !== 'class_definition') return;
     classes.push(owner);
-    const bases = owner.childForFieldName('superclasses');
-    const [base, extra] = bases ? partsOf(bases) : [];
-    if (extra || (base && base.type !== 'identifier')) return;
+    const base = singleLocalBase(block, owner);
+    if (base === null) return;
     if (!base) return classes;
-    if (base.text === 'object') return bindingBefore(block, 'object', owner) ? undefined : classes;
     owner = localBinding(block, base.text, owner, captures);
   }
+}
+
+// Undefined ends the chain. Null means that the base cannot be resolved.
+function singleLocalBase(block: SyntaxNode, owner: SyntaxNode): SyntaxNode | null | undefined {
+  const bases = owner.childForFieldName('superclasses');
+  const [base, extra] = bases ? partsOf(bases) : [];
+  if (extra || (base && base.type !== 'identifier')) return null;
+  if (base?.text === 'object') return bindingBefore(block, 'object', owner) ? null : undefined;
+  return base;
 }
 
 type SetterParameter = { part: SyntaxNode; index: number | undefined; positionalOnly: boolean };
@@ -590,14 +609,39 @@ function* inWriteOrder(nodes: Iterable<SyntaxNode>) {
   const pending: SyntaxNode[] = [];
   for (const node of nodes) {
     while (pending.length) {
-      const outer = pending[pending.length - 1];
+      const outer = pending.at(-1);
       if (outer.startIndex <= node.startIndex && node.endIndex <= outer.endIndex) break;
       pending.pop();
       yield outer;
     }
     pending.push(node);
   }
-  yield* pending.reverse();
+  pending.reverse();
+  yield* pending;
+}
+
+function* statementActions(child: SyntaxNode) {
+  if (child.type === 'delete_statement') yield child;
+  const statement =
+    child.type === 'expression_statement' ||
+    child.type === 'return_statement' ||
+    child.type === 'with_item';
+  // Visit unconditional operands in evaluation order, without recursing.
+  const values = [statement ? child.firstNamedChild : child.childForFieldName('condition')];
+  while (values.length) {
+    const value = values.pop();
+    if (!value) continue;
+    const action = unwrapped(value);
+    if (action.type === 'assignment' || action.type === 'augmented_assignment') {
+      yield action;
+      values.push(action.childForFieldName('right'));
+      continue;
+    }
+    if (action.type === 'call') yield action;
+    const operands = setterExpressions(action);
+    operands.reverse();
+    for (const part of operands) values.push(part);
+  }
 }
 
 /** A guarded write can replace the identity decorator. Visit both branches,
@@ -616,25 +660,7 @@ function* setterActions(body: SyntaxNode, statements: SyntaxNode[]) {
   for (const suite of pending) {
     for (const child of suite) {
       if (child.type === 'raise_statement') break;
-      if (child.type === 'delete_statement') yield child;
-      const statement =
-        child.type === 'expression_statement' ||
-        child.type === 'return_statement' ||
-        child.type === 'with_item';
-      // Visit unconditional operands in evaluation order, without recursing.
-      const values = [statement ? child.firstNamedChild : child.childForFieldName('condition')];
-      while (values.length) {
-        const value = values.pop();
-        if (!value) continue;
-        const action = unwrapped(value);
-        if (action.type === 'assignment' || action.type === 'augmented_assignment') {
-          yield action;
-          values.push(action.childForFieldName('right'));
-        } else {
-          if (action.type === 'call') yield action;
-          for (const part of setterExpressions(action).reverse()) values.push(part);
-        }
-      }
+      yield* statementActions(child);
       if (child.type === 'return_statement') break;
       if (
         [
@@ -658,7 +684,7 @@ function* setterActions(body: SyntaxNode, statements: SyntaxNode[]) {
  * Boolean or arithmetic expression and a bare annotation never write a value. */
 function isSubscriptWrite(node: SyntaxNode): boolean {
   let parent = node.parent;
-  while (parent && assignmentPatterns.includes(parent.type)) {
+  while (parent && assignmentPatterns.has(parent.type)) {
     node = parent;
     parent = node.parent;
   }
@@ -676,6 +702,19 @@ function isGlobalsCall(value: SyntaxNode | null): boolean {
   return target?.type === 'identifier' && target.text.normalize('NFKC') === 'globals';
 }
 
+function isGlobalsUpdateArgument(node: SyntaxNode): boolean {
+  let args = node.parent;
+  while (args?.type === 'parenthesized_expression') args = args.parent;
+  if (args?.type === 'dictionary_splat') args = args.parent;
+  if (args?.type !== 'argument_list') return false;
+  const callee = args.parent?.childForFieldName('function');
+  const method = callee && unwrapped(callee);
+  return (
+    method?.childForFieldName('attribute')?.text.normalize('NFKC') === 'update' &&
+    isGlobalsCall(method.childForFieldName('object'))
+  );
+}
+
 /** Direct globals()[key] writes and globals().update arguments bypass lexical
  * bindings. Keyword names are identifiers, whereas dictionary keys are values. */
 function globalsWriteKeys(node: SyntaxNode): string[] {
@@ -685,14 +724,7 @@ function globalsWriteKeys(node: SyntaxNode): string[] {
     if (!isGlobalsCall(node.childForFieldName('value'))) return [];
     keys = [node.childForFieldName('subscript')];
   } else {
-    let args = node.parent;
-    while (args?.type === 'parenthesized_expression') args = args.parent;
-    if (args?.type === 'dictionary_splat') args = args.parent;
-    if (args?.type !== 'argument_list') return [];
-    const callee = args.parent?.childForFieldName('function');
-    const method = callee && unwrapped(callee);
-    if (method?.childForFieldName('attribute')?.text.normalize('NFKC') !== 'update') return [];
-    if (!isGlobalsCall(method.childForFieldName('object'))) return [];
+    if (!isGlobalsUpdateArgument(node)) return [];
     if (node.type === 'keyword_argument')
       return [node.childForFieldName('name')?.text.normalize('NFKC') ?? '*'];
     keys = partsOf(node).map((pair) => pair.childForFieldName('key'));
@@ -707,6 +739,70 @@ function globalsWriteKeys(node: SyntaxNode): string[] {
 }
 
 const dynamicGlobals = new WeakMap<SyntaxNode['tree'], Set<string>>();
+
+function recordGlobalsWrite(
+  node: SyntaxNode,
+  shadow: SyntaxNode | undefined,
+  dynamic: Set<string>,
+  shadowed: Set<string>,
+) {
+  const keys = globalsWriteKeys(node);
+  if (!keys.length) return;
+  const moduleExpression =
+    shadow &&
+    node.closest([
+      'expression_statement',
+      'delete_statement',
+      'lambda',
+      'list_comprehension',
+      'set_comprehension',
+      'dictionary_comprehension',
+      'generator_expression',
+    ])?.parent?.type === 'module';
+  // The definition supersedes earlier module writes to globals itself.
+  // A nested function can still run later, regardless of source order.
+  for (const key of keys) {
+    if (moduleExpression && node.startIndex > shadow.endIndex) shadowed.add(key);
+    else if (!moduleExpression || key !== 'globals') dynamic.add(key);
+  }
+}
+
+function dynamicGlobalNames(root: SyntaxNode): ReadonlySet<string> {
+  const cached = dynamicGlobals.get(root.tree);
+  if (cached) return cached;
+  const dynamic = new Set<string>();
+  const [binding, other] = pythonValueBindingsInScope(root, 'globals');
+  const definition = binding?.parent;
+  const shadow =
+    !other &&
+    definition?.type === 'function_definition' &&
+    definition.parent?.id === root.id &&
+    returnedValue(onlyStatement(definition))?.type === 'dictionary'
+      ? definition
+      : undefined;
+
+  // A plain globals() returning a fresh dict masks later module writes only
+  // if no other write can replace globals itself. Collect both sets once.
+  const shadowed = new Set<string>();
+  const types = [
+    'global_statement',
+    'wildcard_import',
+    'subscript',
+    'dictionary',
+    'keyword_argument',
+  ];
+  for (const node of root.descendantsOfType(types)) {
+    if (node.type === 'wildcard_import') dynamic.add('*');
+    else if (node.type === 'global_statement') {
+      for (const id of partsOf(node)) dynamic.add(id.text.normalize('NFKC'));
+    } else recordGlobalsWrite(node, shadow, dynamic, shadowed);
+  }
+  if (dynamic.has('globals')) {
+    for (const key of shadowed) dynamic.add(key);
+  }
+  dynamicGlobals.set(root.tree, dynamic);
+  return dynamic;
+}
 
 /** A cached deletion must hold for every invocation. Only a single plain
  * module function with inert arguments can be ignored without dispatch. */
@@ -737,58 +833,7 @@ function isInertCall(fn: SyntaxNode, call: SyntaxNode): boolean {
     return false;
 
   // A global write in another frame or a star import can redirect the call.
-  let dynamic = dynamicGlobals.get(fn.tree);
-  if (!dynamic) {
-    dynamic = new Set<string>();
-    const [binding, other] = pythonValueBindingsInScope(root, 'globals');
-    const definition = binding?.parent;
-    const shadow =
-      !other &&
-      definition?.type === 'function_definition' &&
-      definition.parent?.id === root.id &&
-      returnedValue(onlyStatement(definition))?.type === 'dictionary'
-        ? definition
-        : undefined;
-
-    // A plain globals() returning a fresh dict masks later module writes only
-    // if no other write can replace globals itself. Collect both sets once.
-    const shadowed = new Set<string>();
-    const types = [
-      'global_statement',
-      'wildcard_import',
-      'subscript',
-      'dictionary',
-      'keyword_argument',
-    ];
-    for (const node of root.descendantsOfType(types)) {
-      if (node.type === 'wildcard_import') dynamic.add('*');
-      else if (node.type === 'global_statement') {
-        for (const id of partsOf(node)) dynamic.add(id.text.normalize('NFKC'));
-      } else {
-        const keys = globalsWriteKeys(node);
-        if (!keys.length) continue;
-        const moduleExpression =
-          shadow &&
-          node.closest([
-            'expression_statement',
-            'delete_statement',
-            'lambda',
-            'list_comprehension',
-            'set_comprehension',
-            'dictionary_comprehension',
-            'generator_expression',
-          ])?.parent?.type === 'module';
-        // The definition supersedes earlier module writes to globals itself.
-        // A nested function can still run later, regardless of source order.
-        for (const key of keys) {
-          if (moduleExpression && node.startIndex > shadow.endIndex) shadowed.add(key);
-          else if (!moduleExpression || key !== 'globals') dynamic.add(key);
-        }
-      }
-    }
-    if (dynamic.has('globals')) for (const key of shadowed) dynamic.add(key);
-    dynamicGlobals.set(fn.tree, dynamic);
-  }
+  const dynamic = dynamicGlobalNames(root);
   if (dynamic.has(name) || dynamic.has('*')) return false;
 
   const params = partsOf(helper.childForFieldName('parameters'));
@@ -805,6 +850,74 @@ function isInertCall(fn: SyntaxNode, call: SyntaxNode): boolean {
     values.every((value) => unwrapped(value).type === 'identifier' || isLiteralValue(value)) &&
     isInertMethod(helper)
   );
+}
+
+// One pattern can rebind an outer name and write a route attribute.
+// Only the latter affects aliases that already captured the object.
+function recordSetterWrites(
+  fn: SyntaxNode,
+  action: SyntaxNode,
+  actions: SetterBody['actions'],
+  deleted: SyntaxNode | undefined,
+): boolean {
+  const targets = deleted
+    ? [deleted]
+    : routeWriteTargets(action, (name) => {
+        const scope = pythonWrittenScope(fn, name);
+        if (scope?.id === fn.id) return;
+        const lexical = scope?.childForFieldName('body') ?? fn.tree.rootNode;
+        actions.push({ name, before: action, lexical, rebind: true });
+      });
+  for (const target of targets) {
+    const value = unwrapped(target);
+    if (value.type === 'identifier')
+      actions.push({ name: value.text, before: action, deletion: !!deleted });
+  }
+  return targets.length > 0;
+}
+
+function deletedRouteReceiver(body: SyntaxNode, action: SyntaxNode) {
+  if (action.type !== 'delete_statement' && action.type !== 'call') return;
+  const change = directAttributeChange(body, action);
+  if (change?.name === 'route' && change.deletion) return change.receiver;
+}
+
+function summarizeSetter(fn: SyntaxNode, body: SyntaxNode): SetterBody {
+  const actions: SetterBody['actions'] = [];
+  // An earlier conditional return can bypass even a top-level deletion.
+  // Check once per body, including wrappers that only delegate the deletion.
+  const statements = partsOf(body);
+  const straightLine = statements.every((part, index) => {
+    if (part.type !== 'return_statement')
+      return part.type === 'expression_statement' || part.type === 'delete_statement';
+    // A final bare return or return None cannot skip or undo a deletion.
+    const value = returnedValue(part);
+    return index === statements.length - 1 && (!value || value.type === 'none');
+  });
+  let lastCall = -1;
+  let pendingDeletion = false;
+  for (const action of inWriteOrder(setterActions(body, statements))) {
+    const deleted = deletedRouteReceiver(body, action);
+    if (deleted && !straightLine) continue;
+    if (deleted) pendingDeletion = true;
+    if (recordSetterWrites(fn, action, actions, deleted) || action.type !== 'call') continue;
+    if (pendingDeletion && isInertCall(fn, action)) continue;
+    pendingDeletion = false;
+    lastCall = actions.length;
+    actions.push(action);
+  }
+  // At the delegation limit an unexpanded call may restore an override.
+  // Keep only deletions after the last such call in the direct summary.
+  const direct = actions.filter(
+    (action, index): action is SetterUse =>
+      !('type' in action) && (!action.deletion || index > lastCall),
+  );
+  return {
+    body,
+    straightLine,
+    direct: resolveSetterTargets(fn, direct),
+    actions: lastCall < 0 ? [] : actions,
+  };
 }
 
 /** Summarize each eager local body once. A helper may call a setter, but
@@ -827,61 +940,7 @@ function setterTargets(
   if (!summary) {
     const body = fn.childForFieldName('body');
     if (!body) return [];
-    const actions: (SetterUse | SyntaxNode)[] = [];
-    // An earlier conditional return can bypass even a top-level deletion.
-    // Check once per body, including wrappers that only delegate the deletion.
-    const statements = partsOf(body);
-    const straightLine = statements.every((part, index) => {
-      if (part.type !== 'return_statement')
-        return part.type === 'expression_statement' || part.type === 'delete_statement';
-      // A final bare return or return None cannot skip or undo a deletion.
-      const value = returnedValue(part);
-      return index === statements.length - 1 && (!value || value.type === 'none');
-    });
-    let lastCall = -1;
-    let pendingDeletion = false;
-    for (const action of inWriteOrder(setterActions(body, statements))) {
-      const change =
-        action.type === 'delete_statement' || action.type === 'call'
-          ? directAttributeChange(body, action)
-          : undefined;
-      const deletion = change?.name === 'route' && change.deletion;
-      if (deletion && !straightLine) continue;
-      if (deletion) pendingDeletion = true;
-      // One pattern can both rebind an outer name and write a route attribute.
-      // Only the latter affects aliases that already captured the object.
-      const targets = deletion
-        ? [change.receiver]
-        : routeWriteTargets(action, (name) => {
-            const scope = pythonWrittenScope(fn, name);
-            if (scope?.id === fn.id) return;
-            const lexical = scope?.childForFieldName('body') ?? fn.tree.rootNode;
-            actions.push({ name, before: action, lexical, rebind: true });
-          });
-      for (const target of targets) {
-        const value = unwrapped(target);
-        if (value.type === 'identifier')
-          actions.push({ name: value.text, before: action, deletion });
-      }
-      if (!targets.length && action.type === 'call') {
-        if (pendingDeletion && isInertCall(fn, action)) continue;
-        pendingDeletion = false;
-        lastCall = actions.length;
-        actions.push(action);
-      }
-    }
-    // At the delegation limit an unexpanded call may restore an override.
-    // Keep only deletions after the last such call in the direct summary.
-    const direct = actions.filter(
-      (action, index): action is SetterUse =>
-        !('type' in action) && (!action.deletion || index > lastCall),
-    );
-    summary = {
-      body,
-      straightLine,
-      direct: resolveSetterTargets(fn, direct),
-      actions: lastCall < 0 ? [] : actions,
-    };
+    summary = summarizeSetter(fn, body);
     definitions.set(fn.id, summary);
   }
   if (!dispatch || !summary.actions.length) return summary.direct;
@@ -916,6 +975,17 @@ function setterTargets(
   return targets;
 }
 
+function setterAlias(binding: SyntaxNode, before: SyntaxNode) {
+  const alias = binding.parent;
+  if (alias?.type !== 'assignment') return;
+  const { statement, source } = assignmentChain(alias);
+  // An alias must be assigned in this suite or an enclosing one.
+  const suite = statement.parent?.parent;
+  if (suite?.type !== 'block' || suite.endIndex < before.endIndex) return;
+  const value = unwrapped(source.childForFieldName('right'));
+  if (value.type === 'identifier') return { name: value.text.normalize('NFKC'), before: statement };
+}
+
 /** Aliases capture the previous binding at the assignment. Only parameters
  * take their values from the caller. Preserve a callee's free names. */
 function resolveSetterTargets(fn: SyntaxNode, uses: Iterable<SetterUse>): SetterTarget[] {
@@ -929,8 +999,34 @@ function resolveSetterTargets(fn: SyntaxNode, uses: Iterable<SetterUse>): Setter
     targets.delete(key);
     targets.set(key, target);
   };
+  const resolveLocal = (name: string, use: SetterUse): SetterTarget | undefined => {
+    let before = use.before;
+    for (let depth = 0; depth <= 8; depth++) {
+      const bindings = pythonValueBindingsInScope(fn, name);
+      if (!bindings.length) {
+        // Free names belong to the setter's enclosing function or module,
+        // even when the caller has a local variable with the same spelling.
+        const owner = pythonWrittenScope(fn, name);
+        const outer = owner?.id === fn.id ? fn.closest('function_definition') : owner;
+        return {
+          name,
+          scope: outer?.childForFieldName('body') ?? fn.tree.rootNode,
+          deletion: use.deletion,
+        };
+      }
+      const binding = lastBefore(bindings, before);
+      if (!binding) break;
+      positions ??= setterParameters(params);
+      const parameter = positions.get(binding.startIndex);
+      if (parameter) return { name, ...parameter, deletion: use.deletion };
+      const alias = setterAlias(binding, before);
+      if (!alias) break;
+      name = alias.name;
+      before = alias.before;
+    }
+  };
   for (const use of uses) {
-    let name = use.name.normalize('NFKC');
+    const name = use.name.normalize('NFKC');
     if (use.lexical && (use.rebind || use.lexical.parent?.id !== fn.id)) {
       const key = (use.capture ?? use.lexical).id + ':' + name + ':' + use.rebind;
       recordSetterTarget(key, {
@@ -942,40 +1038,8 @@ function resolveSetterTargets(fn: SyntaxNode, uses: Iterable<SetterUse>): Setter
       });
       continue;
     }
-    let before = use.before;
-    for (let depth = 0; depth <= 8; depth++) {
-      const bindings = pythonValueBindingsInScope(fn, name);
-      if (!bindings.length) {
-        // Free names belong to the setter's enclosing function or module,
-        // even when the caller has a local variable with the same spelling.
-        const owner = pythonWrittenScope(fn, name);
-        const outer = owner?.id === fn.id ? fn.closest('function_definition') : owner;
-        recordSetterTarget(name, {
-          name,
-          scope: outer?.childForFieldName('body') ?? fn.tree.rootNode,
-          deletion: use.deletion,
-        });
-        break;
-      }
-      const binding = lastBefore(bindings, before);
-      if (!binding) break;
-      positions ??= setterParameters(params);
-      const parameter = positions.get(binding.startIndex);
-      if (parameter) {
-        recordSetterTarget(name, { name, ...parameter, deletion: use.deletion });
-        break;
-      }
-      const alias = binding.parent;
-      if (alias?.type !== 'assignment') break;
-      const { statement, source } = assignmentChain(alias);
-      // An alias must be assigned in this suite or an enclosing one.
-      const suite = statement.parent?.parent;
-      if (suite?.type !== 'block' || suite.endIndex < before.endIndex) break;
-      const value = unwrapped(source.childForFieldName('right'));
-      if (value.type !== 'identifier') break;
-      name = value.text.normalize('NFKC');
-      before = statement;
-    }
+    const target = resolveLocal(name, use);
+    if (target) recordSetterTarget(target.name, target);
   }
   return [...targets.values()];
 }
@@ -1015,6 +1079,145 @@ function receiverClass(
   if (binding) return { binding, classes: localClass(dispatch.block, binding) };
 }
 
+type SetterLookup = {
+  block: SyntaxNode;
+  target: SyntaxNode;
+  capture: SyntaxNode;
+  dispatch?: SetterDispatch;
+};
+
+type ResolvedSetter = {
+  fn: SyntaxNode;
+  block: SyntaxNode;
+  capture: SyntaxNode;
+  implicitReceiver?: SyntaxNode;
+};
+
+function namedSetter(lookup: SetterLookup): ResolvedSetter | SetterLookup | undefined {
+  const { block, target, capture, dispatch } = lookup;
+  let binding = localBinding(block, target.text, capture);
+  if (!binding && dispatch) {
+    const fn = bindingAtCall(block, target.text, dispatch);
+    if (fn?.type === 'function_definition' && fn.parent?.id === dispatch.block.id) binding = fn;
+  }
+  if (binding?.type === 'function_definition' && binding.parent?.type !== 'decorated_definition')
+    return { fn: binding, capture, implicitReceiver: undefined, block };
+  if (binding?.type !== 'assignment') return;
+  // A method saved outside this wrapper already captured its receiver
+  // and implementation. Resolve both in the module at the attribute read.
+  const outside = binding.startIndex < block.startIndex;
+  return {
+    block: outside ? block.tree.rootNode : block,
+    dispatch: outside ? undefined : dispatch,
+    target: unwrapped(binding.childForFieldName('right')),
+    capture: binding,
+  };
+}
+
+type SetterMethod = {
+  name: string;
+  receiver: SyntaxNode;
+  binding: SyntaxNode;
+  owners: SyntaxNode[];
+  forwarded: boolean;
+};
+
+function setterMethodReceiver(lookup: SetterLookup): SetterMethod | undefined {
+  const { block, target, capture, dispatch } = lookup;
+  const object = target.childForFieldName('object');
+  const receiver = object && unwrapped(object);
+  const name = target.childForFieldName('attribute')?.text.normalize('NFKC');
+  if (!name || receiver?.type !== 'identifier') return;
+  const assignment = localBinding(block, receiver.text, capture);
+  const forwarded =
+    !assignment && dispatch ? receiverClass(block, receiver, capture, dispatch) : undefined;
+  const binding = forwarded?.binding ?? assignment;
+  if (!binding) return;
+  const classes = forwarded?.classes ?? localClass(block, binding) ?? [];
+  const instance = binding.type === 'assignment';
+  return {
+    name,
+    receiver,
+    binding,
+    owners: instance ? [binding, ...classes] : classes,
+    forwarded: !!forwarded,
+  };
+}
+
+function bindSetterMethod(
+  fn: SyntaxNode,
+  method: SetterMethod,
+  lookup: SetterLookup,
+): ResolvedSetter | undefined {
+  if (fn.type !== 'function_definition') return;
+  const { binding, receiver, forwarded } = method;
+  const { block, capture, dispatch } = lookup;
+  const instance = binding.type === 'assignment';
+  if (fn.parent?.type !== 'decorated_definition')
+    return { fn, block, capture, implicitReceiver: instance ? receiver : undefined };
+  // Only builtin descriptors have a known argument offset.
+  if (!hasPythonProvenCallShape(fn)) return;
+  if (isPythonStaticLikeMethod(fn)) return { fn, block, capture };
+  // The class was captured when the instance was created. Its constructor
+  // alias can name a different class by invocation time.
+  return {
+    fn,
+    block: instance && forwarded ? dispatch.block : block,
+    capture: instance ? binding : capture,
+    implicitReceiver: instanceFactory(binding) ?? receiver,
+  };
+}
+
+function assignedSetter(
+  owner: SyntaxNode,
+  value: SyntaxNode,
+  override: SyntaxNode,
+  method: SetterMethod,
+  lookup: SetterLookup,
+): ResolvedSetter | SetterLookup | undefined {
+  const block = lookup.dispatch?.block ?? lookup.block;
+  const target = unwrapped(value);
+  // Only a plain function stored on a class binds a new receiver.
+  // An already bound method keeps the receiver captured by its RHS.
+  if (owner.type === 'class_definition' && target.type === 'identifier') {
+    const fn = localBinding(block, target.text, override);
+    if (fn?.type === 'function_definition') {
+      if (fn.parent?.type === 'decorated_definition') return;
+      return bindSetterMethod(fn, method, lookup);
+    }
+  }
+  return { block, target, capture: override };
+}
+
+function methodOverrideValue(override: SyntaxNode) {
+  const args = override.childForFieldName('arguments');
+  return args ? partsOf(args)[2] : override.childForFieldName('right');
+}
+
+function methodSetter(
+  lookup: SetterLookup,
+  methods: MethodHistory,
+): ResolvedSetter | SetterLookup | undefined {
+  const method = setterMethodReceiver(lookup);
+  if (!method) return;
+  // An instance attribute wins over the nearest class. Deletion resumes
+  // lookup at the next owner. Saved methods keep the earlier lookup point.
+  for (const owner of method.owners) {
+    const history = methods.writes.get(owner.id + ':' + method.name);
+    const override = history && lastBefore(history, lookup.dispatch?.call ?? lookup.capture);
+    if (override) {
+      const value = methodOverrideValue(override);
+      if (!value) continue;
+      return assignedSetter(owner, value, override, method, lookup);
+    }
+    if (owner.type !== 'class_definition') continue;
+    const fn = method.forwarded
+      ? pythonValueBindingsInScope(owner, method.name).at(-1)?.parent
+      : bindingBefore(owner, method.name, lookup.capture);
+    if (fn) return bindSetterMethod(fn, method, lookup);
+  }
+}
+
 /** A stored method keeps the receiver from the attribute read. Resolve only
  * direct aliases, always moving back to the point of capture. */
 function setterCallee(
@@ -1023,90 +1226,20 @@ function setterCallee(
   call: SyntaxNode,
   methods: MethodHistory,
   dispatch?: SetterDispatch,
-) {
-  let target = unwrapped(callee);
-  let capture = call;
-  lookup: for (let depth = 0; depth < 8; depth++) {
-    if (target.type === 'identifier') {
-      let binding = localBinding(block, target.text, capture);
-      if (!binding && dispatch) {
-        const fn = bindingAtCall(block, target.text, dispatch);
-        if (fn?.type === 'function_definition' && fn.parent?.id === dispatch.block.id) binding = fn;
-      }
-      if (
-        binding?.type === 'function_definition' &&
-        binding.parent?.type !== 'decorated_definition'
-      )
-        return { fn: binding, capture, implicitReceiver: undefined, block };
-      if (binding?.type !== 'assignment') return;
-      capture = binding;
-      // A method saved outside this wrapper already captured its receiver
-      // and implementation. Resolve both in the module at the attribute read.
-      if (binding.startIndex < block.startIndex) {
-        block = block.tree.rootNode;
-        dispatch = undefined;
-      }
-      target = unwrapped(binding.childForFieldName('right'));
-      if (target.type === 'identifier') continue;
+): ResolvedSetter | undefined {
+  let lookup: SetterLookup = { block, target: unwrapped(callee), capture: call, dispatch };
+  for (let depth = 0; depth < 8; depth++) {
+    if (lookup.target.type === 'identifier') {
+      const named = namedSetter(lookup);
+      if (!named) return;
+      if ('fn' in named) return named;
+      lookup = named;
     }
-    const object = target.childForFieldName('object');
-    const receiver = object && unwrapped(object);
-    const name = target.childForFieldName('attribute')?.text.normalize('NFKC');
-    if (!name || receiver?.type !== 'identifier') return;
-    const assignment = localBinding(block, receiver.text, capture);
-    const forwarded =
-      !assignment && dispatch ? receiverClass(block, receiver, capture, dispatch) : undefined;
-    const binding = forwarded?.binding ?? assignment;
-    if (!binding) return;
-    const classes = forwarded?.classes ?? localClass(block, binding) ?? [];
-    const instance = binding.type === 'assignment';
-    // An instance attribute wins over the nearest class. Deletion resumes
-    // lookup at the next owner. Saved methods keep the earlier lookup point.
-    for (const owner of instance ? [binding, ...classes] : classes) {
-      const history = methods.writes.get(owner.id + ':' + name);
-      const override = history && lastBefore(history, dispatch?.call ?? capture);
-      let fn: SyntaxNode | undefined;
-      if (override) {
-        const args = override.childForFieldName('arguments');
-        const value = args ? partsOf(args)[2] : override.childForFieldName('right');
-        if (!value) continue;
-        const source = dispatch?.block ?? block;
-        target = unwrapped(value);
-        // Only a plain function stored on a class binds a new receiver.
-        // An already bound method keeps the receiver captured by its RHS.
-        if (owner.type === 'class_definition' && target.type === 'identifier')
-          fn = localBinding(source, target.text, override);
-        if (fn?.type !== 'function_definition') {
-          block = source;
-          dispatch = undefined;
-          capture = override;
-          continue lookup;
-        }
-        if (fn.parent?.type === 'decorated_definition') return;
-      } else if (owner.type === 'class_definition') {
-        fn = forwarded
-          ? pythonValueBindingsInScope(owner, name).at(-1)?.parent
-          : bindingBefore(owner, name, capture);
-      }
-      if (!fn) continue;
-      if (fn.type !== 'function_definition') return;
-      // Only builtin descriptors have a known argument offset.
-      let implicitReceiver: SyntaxNode | undefined;
-      if (fn.parent?.type === 'decorated_definition') {
-        if (!hasPythonProvenCallShape(fn)) return;
-        if (!isPythonStaticLikeMethod(fn)) {
-          // The class was captured when the instance was created. Its
-          // constructor alias can name a different class by invocation time.
-          implicitReceiver = instanceFactory(binding) ?? receiver;
-          if (instance) {
-            capture = binding;
-            if (forwarded) block = dispatch.block;
-          }
-        }
-      } else if (instance) implicitReceiver = receiver;
-      return { fn, capture, implicitReceiver, block };
-    }
-    return;
+    if (lookup.target.type === 'identifier') continue;
+    const method = methodSetter(lookup, methods);
+    if (!method) return;
+    if ('fn' in method) return method;
+    lookup = method;
   }
 }
 
@@ -1178,6 +1311,13 @@ function callExpression(call: SyntaxNode) {
     return parent;
 }
 
+// A deletion must execute at both the wrapper and the delegated call site.
+function executesDirectly(block: SyntaxNode, call: SyntaxNode, dispatch?: SetterDispatch): boolean {
+  if (dispatch && !dispatch.straightLine) return false;
+  const parent = callExpression(call);
+  return parent?.type === 'expression_statement' && parent.parent?.id === block.id;
+}
+
 /** Pair each receiver with the point its name was captured. */
 function* calledRouteSetter(
   block: SyntaxNode,
@@ -1203,49 +1343,56 @@ function* calledRouteSetter(
     if (argument === undefined && !complete && target.index !== undefined) return;
     const value = argument === undefined ? target.part.childForFieldName('value') : argument;
     if (!value || unwrapped(value).type !== 'identifier') return;
-    const before = !argument ? fn : argument === implicitReceiver ? capture : call;
+    if (!argument) return { argument, name: unwrapped(value).text, before: fn };
+    const before = argument === implicitReceiver ? capture : call;
     return { argument, name: unwrapped(value).text, before };
   };
   const receiver = (part: SetterParameter, name: string) => {
     const use = setterArgument(part, name);
     return use && localBinding(block, use.name, use.before);
   };
-  const targets = setterTargets(fn, methods, dispatch ? undefined : { block, call, receiver });
-  for (const target of targets) {
+  const capturedUse = (target: SetterTarget): SetterUse | undefined => {
     const { deletion } = target;
-    // A deletion must execute at both the wrapper and the delegated call site.
-    if (deletion) {
-      if (dispatch && !dispatch.straightLine) continue;
-      const parent = callExpression(call);
-      if (parent?.type !== 'expression_statement' || parent.parent?.id !== block.id) continue;
-    }
     if ('scope' in target) {
-      yield {
+      return {
         name: target.name,
         before: target.capture ?? call,
         lexical: target.scope,
         rebind: target.rebind,
         deletion,
       };
-      continue;
     }
     const use = setterArgument(target, target.name);
-    if (use) {
-      const { argument, name, before } = use;
-      if (!argument && dispatch) {
-        // The default belongs to the callee's definition, not the wrapper's locals.
-        const lexical =
-          fn.closest('function_definition')?.childForFieldName('body') ?? fn.tree.rootNode;
-        yield { name, before, lexical, capture: fn, deletion };
-      } else if (
-        implicitReceiver &&
-        argument === implicitReceiver &&
-        resolved.block.id !== block.id
-      )
-        yield { name, before, lexical: resolved.block, capture, deletion };
-      else yield { name, before, deletion };
+    if (!use) return;
+    const { argument, name, before } = use;
+    if (!argument && dispatch) {
+      // Evaluate defaults in the scope of the function definition.
+      const lexical =
+        fn.closest('function_definition')?.childForFieldName('body') ?? fn.tree.rootNode;
+      return { name, before, lexical, capture: fn, deletion };
     }
+    if (implicitReceiver && argument === implicitReceiver && resolved.block.id !== block.id)
+      return { name, before, lexical: resolved.block, capture, deletion };
+    return { name, before, deletion };
+  };
+
+  const targets = setterTargets(fn, methods, dispatch ? undefined : { block, call, receiver });
+  for (const target of targets) {
+    if (target.deletion && !executesDirectly(block, call, dispatch)) continue;
+    const use = capturedUse(target);
+    if (use) yield use;
   }
+}
+
+function builtinAttributeChange(node: SyntaxNode) {
+  const args = node.childForFieldName('arguments');
+  const callee = node.childForFieldName('function');
+  if (!callee || !args || args.namedChildCount < 2) return;
+  const [object, key, value, extra] = partsOf(args);
+  if (!key || extra) return;
+  const name = pythonStringLiteral(unwrapped(key));
+  if (name && isRouteSetter(callee, value ? 'setattr' : 'delattr'))
+    return { receiver: unwrapped(object), name, deletion: !value };
 }
 
 /** Only a direct statement in this block can definitely replace or remove
@@ -1260,17 +1407,7 @@ function directAttributeChange(
   } else if (statement?.type !== 'expression_statement' || statement.parent?.id !== block.id)
     return;
 
-  if (node.type === 'call') {
-    const args = node.childForFieldName('arguments');
-    const callee = node.childForFieldName('function');
-    if (!callee || !args || args.namedChildCount < 2) return;
-    const [object, key, value, extra] = partsOf(args);
-    if (!key || extra) return;
-    const name = pythonStringLiteral(unwrapped(key));
-    if (name && isRouteSetter(callee, value ? 'setattr' : 'delattr'))
-      return { receiver: unwrapped(object), name, deletion: !value };
-    return;
-  }
+  if (node.type === 'call') return builtinAttributeChange(node);
   if (
     node.type !== 'delete_statement' &&
     (node.type !== 'assignment' || !node.childForFieldName('right'))
@@ -1294,6 +1431,50 @@ type RouteWrite = { startIndex: number; deletion: boolean };
 type RouteWrites = ReadonlyMap<number, readonly RouteWrite[]>;
 const routeWrites = new WeakMap<SyntaxNode['tree'], Map<number, RouteWrites>>();
 
+function blockSetterUses(
+  block: SyntaxNode,
+  node: SyntaxNode,
+  methods: MethodHistory,
+): Iterable<SetterUse> {
+  // Builtins and local helpers must pass the same evaluation check.
+  const statement = node.type === 'call' ? callExpression(node) : node.parent;
+  if (!statement) return [];
+  const change = directAttributeChange(block, node, statement);
+  if (change && change.name !== 'route' && change.receiver.type === 'identifier') {
+    const binding = localBinding(block, change.receiver.text, node);
+    if (binding?.type === 'assignment' || binding?.type === 'class_definition') {
+      const key = binding.id + ':' + change.name;
+      methods.latest = node;
+      const history = methods.writes.get(key);
+      if (history) history.push(node);
+      else methods.writes.set(key, [node]);
+    }
+  }
+  const deletion = change?.name === 'route' && change.deletion;
+  const direct = deletion ? [change.receiver] : routeWriteTargets(node);
+  if (!direct.length) return node.type === 'call' ? calledRouteSetter(block, node, methods) : [];
+  return direct.map((target) => ({ name: unwrapped(target).text, before: node, deletion }));
+}
+
+function recordRouteWrite(
+  writes: Map<number, RouteWrite[]>,
+  block: SyntaxNode,
+  node: SyntaxNode,
+  { name, before, lexical, rebind, deletion = false }: SetterUse,
+) {
+  // Key name changes by the identifier, attribute changes by the object.
+  const binding = rebind
+    ? bindingBefore(lexical ?? block, name, before)?.childForFieldName('left')
+    : localBinding(lexical ?? block, name, before);
+  if (!binding || (!rebind && binding.type !== 'assignment' && binding.type !== 'class_definition'))
+    return;
+  const history = writes.get(binding.id);
+  // Use the point the change takes effect to keep nested writes in lookup order.
+  const write = { startIndex: node.endIndex, deletion };
+  if (!history) writes.set(binding.id, [write]);
+  else if (deletion !== history.at(-1)?.deletion) history.push(write);
+}
+
 function firstRouteWrites(block: SyntaxNode): RouteWrites {
   let blocks = routeWrites.get(block.tree);
   if (!blocks) {
@@ -1310,48 +1491,9 @@ function firstRouteWrites(block: SyntaxNode): RouteWrites {
     const scope = node.closest(['function_definition', 'lambda', 'class_definition']);
     const nested = scope && scope.startIndex >= block.startIndex;
     if (nested && scope.type !== 'class_definition') continue;
-    // Builtins and local helpers must pass the same evaluation check.
-    const statement = node.type === 'call' ? callExpression(node) : node.parent;
-    if (!statement) continue;
-    const change = directAttributeChange(block, node, statement);
-    if (change && change.name !== 'route' && change.receiver.type === 'identifier') {
-      const binding = localBinding(block, change.receiver.text, node);
-      if (binding?.type === 'assignment' || binding?.type === 'class_definition') {
-        const key = binding.id + ':' + change.name;
-        methods.latest = node;
-        const history = methods.writes.get(key);
-        if (history) history.push(node);
-        else methods.writes.set(key, [node]);
-      }
-    }
-    const deletion = change?.name === 'route' && change.deletion;
-    const direct = deletion ? [change.receiver] : routeWriteTargets(node);
-    const targets: Iterable<SetterUse> = direct.length
-      ? direct.map((target) => ({
-          name: unwrapped(target).text,
-          before: node,
-          lexical: undefined,
-          deletion,
-        }))
-      : node.type === 'call'
-        ? calledRouteSetter(block, node, methods)
-        : [];
-    for (const { name, before, lexical, rebind, deletion = false } of targets) {
-      if (!lexical && nested && pythonValueBindingsInScope(scope, name).length) continue;
-      // Key name changes by the identifier, attribute changes by the object.
-      const binding = rebind
-        ? bindingBefore(lexical ?? block, name, before)?.childForFieldName('left')
-        : localBinding(lexical ?? block, name, before);
-      if (
-        !binding ||
-        (!rebind && binding.type !== 'assignment' && binding.type !== 'class_definition')
-      )
-        continue;
-      const history = writes.get(binding.id);
-      // Use the point the change takes effect to keep nested writes in lookup order.
-      const write = { startIndex: node.endIndex, deletion };
-      if (!history) writes.set(binding.id, [write]);
-      else if (deletion !== history.at(-1)?.deletion) history.push(write);
+    for (const use of blockSetterUses(block, node, methods)) {
+      if (!use.lexical && nested && pythonValueBindingsInScope(scope, use.name).length) continue;
+      recordRouteWrite(writes, block, node, use);
     }
   }
   blocks.set(block.id, writes);
@@ -1418,6 +1560,18 @@ function isLocalRouteDecorator(decorator: SyntaxNode, receiver: SyntaxNode | nul
   );
 }
 
+function mappingOption(entry: SyntaxNode, key: string, union: boolean, depth: number) {
+  if (entry.type === 'pair') {
+    const field = entry.childForFieldName('key');
+    const name = field && pythonStringLiteral(unwrapped(field));
+    if (name == null) return null;
+    return name === key ? entry.childForFieldName('value') : undefined;
+  }
+  if (!union && entry.type !== 'dictionary_splat') return;
+  const operand = union ? entry : partsOf(entry)[0];
+  return operand ? optionValue(unwrapped(operand), key, depth + 1) : null;
+}
+
 /** A missing key is undefined. A key or expansion that could override it is null.
  * Dictionaries (including unions and nested spreads) take the last value.
  * Calls reject duplicate keywords, so a known argument wins over unknown spreads. */
@@ -1434,17 +1588,9 @@ function optionValue(options: SyntaxNode, key: string, depth = 0): SyntaxNode | 
       entry.childForFieldName('name')?.text.normalize('NFKC') === key
     )
       return entry.childForFieldName('value');
-    if (entry.type === 'pair') {
-      const field = entry.childForFieldName('key');
-      const name = field && pythonStringLiteral(unwrapped(field));
-      if (name == null) value = null;
-      else if (name === key) value = entry.childForFieldName('value');
-    } else if (union || entry.type === 'dictionary_splat') {
-      const operand = union ? entry : partsOf(entry)[0];
-      const nested = operand ? optionValue(unwrapped(operand), key, depth + 1) : null;
-      if (nested !== undefined) value = nested;
-      if (call && value) return value;
-    }
+    const nested = mappingOption(entry, key, union, depth);
+    if (nested !== undefined) value = nested;
+    if (call && value && entry.type === 'dictionary_splat') return value;
   }
   return value;
 }
@@ -1463,6 +1609,22 @@ function unwrapped(node: SyntaxNode): SyntaxNode {
     node = inner;
   }
   return node;
+}
+
+function combinedMethods(value: SyntaxNode, depth: number, repeat?: number): string[] {
+  const operator = value.childForFieldName('operator')?.text;
+  if (operator === '+')
+    return partsOf(value).flatMap((part) => declaredMethods(unwrapped(part), depth + 1, repeat));
+  if (operator === '|' && repeat === undefined)
+    return partsOf(value).flatMap((part) => declaredMethods(unwrapped(part), depth + 1));
+  if (operator !== '*') return ['*'];
+
+  const [left, right] = partsOf(value).map(unwrapped);
+  const [count, items] = left?.type === 'integer' ? [left, right] : [right, left];
+  if (count?.type !== 'integer' || !items) return ['*'];
+  const repetitions = Number(count.text.replaceAll('_', ''));
+  if (repetitions >= 0) return declaredMethods(items, depth + 1, repeat === 0 ? 0 : repetitions);
+  return ['*'];
 }
 
 /** Only collection operations preserve the individual verbs of their operands. */
@@ -1487,23 +1649,8 @@ function declaredMethods(value: SyntaxNode, depth = 0, repeat?: number): string[
         // Iterating a dictionary yields its keys, including under * unpacking.
         return [entryMethod(entry.childForFieldName('key') ?? entry)];
       });
-    case 'binary_operator': {
-      const operator = value.childForFieldName('operator')?.text;
-      if (operator === '*') {
-        const [left, right] = partsOf(value).map(unwrapped);
-        const [count, items] = left?.type === 'integer' ? [left, right] : [right, left];
-        if (count?.type === 'integer' && items) {
-          const repetitions = Number(count.text.replaceAll('_', ''));
-          if (repetitions >= 0)
-            return declaredMethods(items, depth + 1, repeat === 0 ? 0 : repetitions);
-        }
-      }
-      if (operator === '+')
-        return partsOf(value).flatMap((part) =>
-          declaredMethods(unwrapped(part), depth + 1, repeat),
-        );
-      return operator === '|' && repeat === undefined ? partsOf(value).flatMap(nested) : ['*'];
-    }
+    case 'binary_operator':
+      return combinedMethods(value, depth, repeat);
     default:
       return ['*'];
   }
@@ -1512,6 +1659,6 @@ function declaredMethods(value: SyntaxNode, depth = 0, repeat?: number): string[
 /** Flask uppercases each verb but does not strip whitespace from its name. */
 function entryMethod(entry: SyntaxNode): string {
   const literal = pythonStringLiteral(unwrapped(entry));
-  if (!literal || literal.trim() !== literal) return '*';
+  if (!literal?.length || literal.trim() !== literal) return '*';
   return normalizeRouteMethod(literal) ?? '*';
 }

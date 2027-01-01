@@ -2105,11 +2105,11 @@ const processFileGroupFiles = (
           const httpMethod = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'].includes(method)
             ? method
             : 'GET';
+          // An empty literal can still carry a router prefix.
+          const literalPath = decoratorArgStr ? { routePath: decoratorArg ?? '' } : undefined;
           const path = provider.decoratorRoutePath
             ? provider.decoratorRoutePath(decoratorNode, decoratorArgStr ?? decoratorArgExpr)
-            : decoratorArgStr
-              ? { routePath: decoratorArg ?? '' } // Empty literal under a router prefix.
-              : undefined;
+            : literalPath;
           if (!path) continue;
           const httpMethods = provider.decoratorRouteMethods?.(decoratorNode) ?? [httpMethod];
           const handlerName = provider.decoratorRouteHandlerName?.(decoratorNode);

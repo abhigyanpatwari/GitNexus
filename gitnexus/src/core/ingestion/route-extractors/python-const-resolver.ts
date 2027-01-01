@@ -277,33 +277,28 @@ export function extractPythonModuleConstants(
     }
   };
 
+  const handleAssignment = (inner: SyntaxNode | null): void => {
+    if (inner?.type !== 'assignment' && inner?.type !== 'augmented_assignment') return;
+    const left = inner.childForFieldName('left');
+    if (left?.type !== 'identifier') return; // Only bare-name module constants.
+    if (inner.type === 'assignment') {
+      setName(left.text, snapshot(parse(inner.childForFieldName('right'))));
+      return;
+    }
+    const name = left.text;
+    const isPlusEq = inner.childForFieldName('operator')?.text === '+=';
+    // `X += rhs` folds onto X's CURRENT frozen value (`freeze` handles a local
+    // literal/expr and an imported base via the `$imp$N` alias). Both sides are
+    // snapshotted so a later rebind cannot retroactively change this binding.
+    const prior = freeze(name);
+    const rhs = snapshot(parse(inner.childForFieldName('right')));
+    setName(name, isPlusEq && prior && rhs ? [...prior, ...rhs] : null);
+  };
+
   for (let i = 0; i < tree.rootNode.namedChildCount; i++) {
     const stmt = tree.rootNode.namedChild(i);
-    if (!stmt) continue;
-    if (stmt.type === 'import_from_statement') {
-      handleImport(stmt);
-      continue;
-    }
-    if (stmt.type !== 'expression_statement') continue;
-    const inner = stmt.namedChild(0);
-    if (!inner) continue;
-
-    if (inner.type === 'assignment') {
-      const left = inner.childForFieldName('left');
-      if (left?.type !== 'identifier') continue; // only bare-name module constants
-      setName(left.text, snapshot(parse(inner.childForFieldName('right'))));
-    } else if (inner.type === 'augmented_assignment') {
-      const left = inner.childForFieldName('left');
-      if (left?.type !== 'identifier') continue;
-      const name = left.text;
-      const isPlusEq = inner.childForFieldName('operator')?.text === '+=';
-      // `X += rhs` folds onto X's CURRENT frozen value (`freeze` handles a local
-      // literal/expr and an imported base via the `$imp$N` alias). Both sides are
-      // snapshotted so a later rebind cannot retroactively change this binding.
-      const prior = freeze(name);
-      const rhs = snapshot(parse(inner.childForFieldName('right')));
-      setName(name, isPlusEq && prior && rhs ? [...prior, ...rhs] : null);
-    }
+    if (stmt?.type === 'import_from_statement') handleImport(stmt);
+    else if (stmt?.type === 'expression_statement') handleAssignment(stmt.namedChild(0));
   }
 
   return { literals, exprs, imports };
