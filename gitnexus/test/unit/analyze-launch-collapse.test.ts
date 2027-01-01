@@ -90,6 +90,7 @@ vi.mock('node:fs', async () => {
 import { createLaunchAnalysisWorker } from '../../src/server/analyze-launch.js';
 import { JobManager } from '../../src/server/analyze-job.js';
 import { projectAnalyzeResultForIpc } from '../../src/server/analyze-worker-ipc.js';
+import { sharedStoreLayout } from '../../src/storage/shared-store.js';
 import type { AnalyzeResult } from '../../src/core/run-analyze.js';
 import type { CompleteMessage } from '../../src/core/analyze-worker-protocol.js';
 
@@ -184,6 +185,137 @@ describe('createLaunchAnalysisWorker — collapsed index is never published', ()
           .map(() => 'updateJob:terminal'),
       );
     });
+  });
+
+  it('requests staged incremental publication to keep the served graph available', async () => {
+    await runWorker(completeMessage());
+    expect(closeDbHandle).toHaveBeenCalledWith(
+      expect.objectContaining({ path: REPO_PATH, storagePath: H.STORAGE_PATH }),
+    );
+    expect(child.send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'start',
+        options: expect.objectContaining({ graphPublication: 'auto', atomicIncremental: true }),
+      }),
+    );
+  });
+
+  it('fails before reporting complete when the published graph probe rejects', async () => {
+    closeDbHandle.mockRejectedValueOnce(new Error('replacement probe failed'));
+    const job = await runWorker(completeMessage());
+    expect(job?.status).toBe('failed');
+    expect(backendInit).not.toHaveBeenCalled();
+    expect(calls).not.toContain('updateJob:complete');
+    expect(calls.filter((call) => call === 'releaseRepoLock')).toHaveLength(1);
+  });
+
+  const rejectPublicationAt = async (storagePath: string) => {
+    // Only the slot registered by this worker can trigger a native probe.
+    const refresh = vi.fn(async (publication?: { storagePath: string }) => {
+      if (publication?.storagePath === storagePath) await closeDbHandle();
+    });
+    const releaseRepoLock = vi.fn();
+    const launch = createLaunchAnalysisWorker({
+      jobManager,
+      backend: { init: backendInit },
+      acquireRepoLock: () => null,
+      releaseRepoLock,
+      closeDbHandle: refresh,
+    });
+    const writer = child;
+    writer.pid = 12345;
+    const embedding = makeChild();
+    const retry = makeChild();
+    forkMock.mockReturnValueOnce(writer).mockReturnValueOnce(embedding).mockReturnValueOnce(retry);
+    const first = jobManager.createJob({ repoPath: REPO_PATH });
+    const terminal: string[] = [];
+    const unsubscribe = jobManager.onProgress(first.id, ({ phase }) => {
+      if (phase === 'complete' || phase === 'failed') terminal.push(phase);
+    });
+    await launch(first, REPO_PATH, { embeddings: true });
+    writer.emit('message', {
+      type: 'graph-prepared',
+      handoff: {
+        version: 1,
+        publicationId: 'a'.repeat(32),
+        repoPath: REPO_PATH,
+        storagePath,
+        metadataDirectory: storagePath,
+        repoName: REPO_NAME,
+        commit: 'b'.repeat(40),
+      },
+      result: { ...completeMessage().result, storagePath },
+    });
+    writer.emit('exit', 0);
+    closeDbHandle.mockRejectedValueOnce(new Error('replacement probe failed'));
+    embedding.emit('message', { type: 'graph-ready' });
+    await vi.waitFor(() => expect(embedding.send).toHaveBeenCalledWith({ type: 'cancel' }));
+    expect(refresh).toHaveBeenCalledWith(expect.objectContaining({ path: REPO_PATH, storagePath }));
+    expect(embedding.send).not.toHaveBeenCalledWith({ type: 'graph-visible' });
+    expect(backendInit).not.toHaveBeenCalled();
+    expect(releaseRepoLock).not.toHaveBeenCalled();
+    embedding.emit('exit', 0);
+    expect(first.status).toBe('failed');
+    expect(first.error).toMatch(/failed to reload the published graph/i);
+    expect(releaseRepoLock).toHaveBeenCalledOnce();
+    expect(releaseRepoLock).toHaveBeenCalledWith(H.STORAGE_PATH);
+
+    const next = jobManager.createJob({ repoPath: REPO_PATH });
+    await launch(next, REPO_PATH, {});
+    embedding.emit('message', completeMessage());
+    embedding.emit('message', { type: 'error', message: 'late' });
+    expect(terminal).toEqual(['failed']);
+    unsubscribe();
+    expect(first.status).toBe('failed');
+    expect(next.status).toBe('analyzing');
+    expect(releaseRepoLock).toHaveBeenCalledOnce();
+    retry.emit('message', completeMessage());
+    retry.emit('exit', 0);
+    await vi.waitFor(() => expect(next.status).toBe('complete'));
+    expect(backendInit).toHaveBeenCalledOnce();
+    expect(releaseRepoLock).toHaveBeenCalledTimes(2);
+  };
+
+  it('withholds graph-visible on a failed published graph probe and isolates the next job', () =>
+    rejectPublicationAt(H.STORAGE_PATH));
+
+  it('withholds graph-visible on a failed published graph probe in the first shared slot', () =>
+    rejectPublicationAt(sharedStoreLayout('sample', REPO_PATH).checkoutSlot));
+
+  it('probes a newly registered shared slot even without a graph preparation message', async () => {
+    const storagePath = sharedStoreLayout('sample', REPO_PATH).checkoutSlot;
+    const releaseRepoLock = vi.fn();
+    const launch = createLaunchAnalysisWorker({
+      jobManager,
+      backend: { init: backendInit },
+      acquireRepoLock: () => null,
+      releaseRepoLock,
+      closeDbHandle,
+    });
+    const job = jobManager.createJob({ repoPath: REPO_PATH });
+    await launch(job, REPO_PATH, { embeddings: true });
+    H.requireStoragePath.mockResolvedValueOnce(storagePath);
+    closeDbHandle.mockRejectedValueOnce(new Error('replacement probe failed'));
+    child.emit('message', { type: 'graph-ready' });
+    await vi.waitFor(() => expect(child.send).toHaveBeenCalledWith({ type: 'cancel' }));
+    expect(closeDbHandle).toHaveBeenCalledWith(
+      expect.objectContaining({ path: REPO_PATH, storagePath }),
+    );
+    expect(child.send).not.toHaveBeenCalledWith({ type: 'graph-visible' });
+    child.emit('exit', 0);
+    expect(job.status).toBe('failed');
+    expect(releaseRepoLock).toHaveBeenCalledWith(H.STORAGE_PATH);
+  });
+
+  it('still treats eviction without a published graph probe as best effort', async () => {
+    closeDbHandle.mockRejectedValueOnce(new Error('eviction failed'));
+    const complete = completeMessage();
+    const job = await runWorker({
+      ...complete,
+      result: { ...complete.result, alreadyUpToDate: true },
+    });
+    expect(job?.status).toBe('complete');
+    expect(backendInit).toHaveBeenCalledOnce();
   });
 
   it('forwards the Spring Actuator snapshot path to the worker', async () => {

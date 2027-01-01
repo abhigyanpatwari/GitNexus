@@ -51,7 +51,7 @@ import {
   type AnalyzerRunnerIdentity,
   type RepoMeta,
 } from './repo-meta.js';
-import { resolveGraphPath } from './shared-store.js';
+import { resolveGraphPath, storeRootOfCheckoutSlot } from './shared-store.js';
 import {
   defaultStoragePath,
   ensureStoragePathWritable,
@@ -1418,11 +1418,108 @@ export const registerRepo = async (
   return name;
 };
 
+// Moving a managed clone leaves its registered symlink dangling. Resolve
+// the missing leaf relative to the real parent, including relative links,
+// so a different target still fails the registration check.
+async function verifiedCheckoutPath(location: string): Promise<string> {
+  let current = path.resolve(location);
+  for (let depth = 0; depth < 40; depth++) {
+    try {
+      return stripWindowsLongPathPrefix(await fs.realpath(current));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    const parent = canonicalizePath(path.dirname(current));
+    const link = await fs.readlink(current).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return undefined;
+    });
+    if (!link) return path.join(parent, path.basename(current));
+    current = path.resolve(parent, stripWindowsLongPathPrefix(link));
+  }
+  throw new Error('Cannot verify the moved checkout through its registered links.');
+}
+
+/** A writer can change the registration without taking the old slot lock.
+ * Check the complete owner before modifying a local slot or moving its checkout.
+ * Never wait for an index lock or recursively delete files under the registry lock. */
+export const withRegisteredCheckout = <T>(
+  expected: RegistryEntry,
+  directory: string,
+  operation: () => Promise<T>,
+): Promise<T> =>
+  withRegistryLock(async () => {
+    const current = findRegistryEntryByRepoPath(await readRegistryStrict(), expected.path);
+    if (
+      current?.name !== expected.name ||
+      !registryPathEquals(
+        await verifiedCheckoutPath(current.path),
+        await verifiedCheckoutPath(directory),
+      ) ||
+      !registryPathEquals(path.resolve(current.storagePath), path.resolve(expected.storagePath)) ||
+      current.indexedAt !== expected.indexedAt ||
+      current.lastCommit !== expected.lastCommit
+    ) {
+      throw new Error('Registered checkout changed during removal. Retry the delete.');
+    }
+    return operation();
+  });
+
+export const moveRegisteredCheckout = (
+  expected: RegistryEntry,
+  directory: string,
+  retired: string,
+  operation: 'restore' | (() => Promise<void>),
+): Promise<void> =>
+  withRegisteredCheckout(expected, directory, async () => {
+    if (operation !== 'restore') {
+      await operation();
+      return fs.rename(directory, retired);
+    }
+    // POSIX rename can silently replace an empty directory. Claim the
+    // destination exclusively before restoring. Windows already refuses it.
+    if (process.platform === 'win32') return fs.rename(retired, directory);
+    await fs.mkdir(directory, { mode: 0o700 });
+    // The exclusive mkdir is the claim. Restoration needs no file descriptor,
+    // including when the process has run out of handles. Record the identity
+    // only for rolling back an unsuccessful rename.
+    const owned = await fs.lstat(directory, { bigint: true });
+    try {
+      await fs.rename(retired, directory);
+    } catch (error) {
+      // A successor or a directory that changed hands is not our reservation.
+      const current = await fs.lstat(directory, { bigint: true }).catch(() => undefined);
+      if (
+        current?.dev === owned.dev &&
+        current.ino === owned.ino &&
+        current.birthtimeNs === owned.birthtimeNs &&
+        current.ctimeNs === owned.ctimeNs
+      ) {
+        await fs.rmdir(directory).catch(() => {});
+      }
+      throw error;
+    }
+  });
+
 /**
  * Remove a repo from the global registry.
  * Called after `gitnexus clean`.
  */
-const unregisterRepoUnlocked = async (repoPath: string): Promise<void> => {
+const unregisterRepoUnlocked = async (
+  repoPath: string,
+  removedStoragePath?: string,
+): Promise<void> => {
+  // A flat DELETE removes the directory containing its file lock. A new
+  // analysis can already have recreated the slot or registered elsewhere.
+  // Shared slots are still present at this point. For either layout, check
+  // the registered path under the same lock as registerRepo's update.
+  if (removedStoragePath !== undefined && !storeRootOfCheckoutSlot(removedStoragePath)) {
+    const replacement = await fs.lstat(removedStoragePath).catch((error: unknown) => {
+      if (!isMissingFilesystemError(error)) throw error;
+      return undefined;
+    });
+    if (replacement) throw new Error('Index storage reappeared during removal. Retry the delete.');
+  }
   // Canonicalise BOTH sides so an unregister call issued with the
   // symlink form (`/var/folders/.../repo`) still matches an entry
   // written with the realpath form (`/private/var/folders/.../repo`),
@@ -1437,13 +1534,23 @@ const unregisterRepoUnlocked = async (repoPath: string): Promise<void> => {
   // to remove one. A missing file means nothing to remove.
   const entries = await readRegistryStrictIfPresent();
   if (entries === undefined) return;
-  const filtered = entries.filter((e) => !registryPathEquals(canonicalizePath(e.path), resolved));
+  const filtered = entries.filter((e) => {
+    if (!registryPathEquals(canonicalizePath(e.path), resolved)) return true;
+    if (
+      removedStoragePath !== undefined &&
+      !registryPathEquals(path.resolve(e.storagePath), removedStoragePath)
+    )
+      throw new Error('Registered index storage changed during removal. Retry the delete.');
+    return false;
+  });
   if (filtered.length === entries.length) return;
   await writeRegistry(filtered);
 };
 
-export const unregisterRepo = async (repoPath: string): Promise<void> =>
-  withRegistryLock(() => unregisterRepoUnlocked(repoPath));
+export const unregisterRepo = async (
+  repoPath: string,
+  removedStoragePath?: string,
+): Promise<void> => withRegistryLock(() => unregisterRepoUnlocked(repoPath, removedStoragePath));
 
 /**
  * Record (or clear) a checkout's opt-out from automatic clone sharing
