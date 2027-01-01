@@ -37,8 +37,10 @@ describe('fitRows', () => {
 
   it('keeps the rows that fit', () => {
     expect(fitRows([])).toEqual([]);
-    expect(fitRows([row, row, row, row])).toHaveLength(4);
-    expect(fitRows([row, row, row, row, ['y']])).toHaveLength(4);
+    const exact = [row, row, row, [row[0].slice(3)]];
+    expect(fitRows(exact).join('\n')).toHaveLength(MAX_RESULT_LENGTH);
+    expect(fitRows([...exact, ['y']])).toEqual(fitRows(exact));
+    expect(fitRows([row, row, row, row])).toEqual(fitRows([row, row, row]));
   });
 
   it('cuts the long cells of a first row that does not fit and keeps every column', () => {

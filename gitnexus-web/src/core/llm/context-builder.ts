@@ -203,13 +203,15 @@ function formatAsHybridAscii(paths: string[], maxDepth: number): string {
   }
 
   const root: TreeNode = { isFile: false, children: new Map(), fileCount: 0 };
+  // Walk actual levels so even an unlimited depth ends at the last folder.
+  const limit = Number.isNaN(maxDepth) ? 0 : Math.max(0, Math.floor(maxDepth));
 
   for (const path of paths) {
     const normalized = path.replace(/\\/g, '/');
     const parts = normalized.split('/').filter(Boolean);
 
     let current = root;
-    for (let i = 0; i < parts.length; i++) {
+    for (let i = 0; i < parts.length && i <= limit; i++) {
       const part = parts[i];
       const isFile = i === parts.length - 1;
 
@@ -218,20 +220,41 @@ function formatAsHybridAscii(paths: string[], maxDepth: number): string {
       }
 
       current = current.children.get(part)!;
-      if (isFile) {
-        // Count files in parent directories
-        let parent = root;
-        for (let j = 0; j < i; j++) {
-          parent = parent.children.get(parts[j])!;
-          parent.fileCount++;
-        }
-      }
+      if (!isFile) current.fileCount++;
     }
   }
 
-  // Render tree with indentation only (no ASCII box chars)
-  let lines: string[] = [];
-  let depthLimit = maxDepth;
+  const indentation = '  ';
+  const fileCountSuffix = (node: TreeNode) => ` (${node.fileCount} files)`;
+
+  // Measure unsorted levels once. Expanding a folder can be shorter than its
+  // file count, so only the length without those suffixes can rule out deeper levels.
+  function deepestFittingDepth(): number {
+    let best = -1;
+    let length = -1; // Each entry includes a newline except the last.
+    let folders = [root];
+    for (let depth = 0; depth <= limit && folders.length; depth++) {
+      const next: TreeNode[] = [];
+      let suffixLength = 0;
+      for (const folder of folders) {
+        for (const [name, child] of folder.children) {
+          length += depth * indentation.length + name.length + (child.isFile ? 1 : 2);
+          if (length > MAX_FOLDER_TREE_LENGTH) return best;
+          if (!child.isFile) {
+            suffixLength += fileCountSuffix(child).length;
+            next.push(child);
+          }
+        }
+      }
+      if (length + suffixLength <= MAX_FOLDER_TREE_LENGTH) best = depth;
+      folders = next;
+    }
+    return best;
+  }
+
+  const depthLimit = deepestFittingDepth();
+  const lines: string[] = [];
+  let remaining = MAX_FOLDER_TREE_LENGTH - 40; // Reserve room for the root omission note.
 
   function renderNode(node: TreeNode, indent: string, depth: number): void {
     const entries = [...node.children.entries()];
@@ -243,39 +266,28 @@ function formatAsHybridAscii(paths: string[], maxDepth: number): string {
     });
 
     for (const [name, childNode] of entries) {
-      if (childNode.isFile) {
-        // File
-        lines.push(`${indent}${name}`);
-      } else {
-        // Directory
-        const childCount = childNode.children.size;
-        const fileCount = childNode.fileCount;
+      if (!childNode.isFile && depth < depthLimit) {
+        lines.push(`${indent}${name}/`);
+        renderNode(childNode, indent + indentation, depth + 1);
+        continue;
+      }
 
-        // Only collapse if beyond the depth limit
-        if (depth >= depthLimit) {
-          lines.push(`${indent}${name}/ (${fileCount} files)`);
-        } else {
-          lines.push(`${indent}${name}/`);
-          renderNode(childNode, indent + '  ', depth + 1);
+      const line = childNode.isFile
+        ? `${indent}${name}`
+        : `${indent}${name}/${fileCountSuffix(childNode)}`;
+      if (depthLimit < 0) {
+        remaining -= line.length + 1;
+        if (remaining < 0) {
+          lines.push(`... (${entries.length - lines.length} more)`);
+          return;
         }
       }
+      lines.push(line);
     }
   }
 
-  for (; depthLimit >= 0; depthLimit--) {
-    lines = [];
-    renderNode(root, '', 0);
-    const tree = lines.join('\n');
-    if (tree.length <= MAX_FOLDER_TREE_LENGTH) return tree;
-  }
-
-  // Even the entries of the root folder do not fit. The last 40 characters are for the note.
-  const shown = lines
-    .join('\n')
-    .slice(0, MAX_FOLDER_TREE_LENGTH - 40)
-    .split('\n')
-    .slice(0, -1);
-  return [...shown, `... (${lines.length - shown.length} more)`].join('\n');
+  renderNode(root, '', 0);
+  return lines.join('\n');
 }
 
 /**

@@ -603,15 +603,46 @@ describe('Graph-RAG impact risk contract', () => {
         name: 'save',
       }),
     );
-    const caller = { id: 'Function:c.ts:go', name: 'go', filePath: 'c.ts', edgeType: 'CALLS' };
+    const missing = 'Function:shop/a.ts:gone';
+    const file = (filePath: string) => ({
+      id: `File:${filePath}`,
+      nodeType: 'File',
+      filePath,
+      name: 'a.ts',
+    });
+    const nodes = [
+      ...symbols,
+      { id: 'Method:job.m:Process:', nodeType: 'Method', filePath: 'job.m', name: 'Process:' },
+      { ...symbols[0], id: 'Function:shop/a.ts:$save', name: '$save' },
+      file('shop/a.ts'),
+      file('File:shop/a.ts'),
+      file('File:jobs/a.ts'),
+    ];
     const executeQuery = vi.fn(async (query: string) => {
-      if (query.includes("n.name = 'save'")) return symbols;
-      const byId = /WHERE n\.id = '([^']+)'/.exec(query)?.[1];
-      if (byId === 'File:shop/a.ts') {
-        return [{ id: byId, nodeType: 'File', filePath: 'shop/a.ts', name: 'a.ts' }];
+      if (query.includes(`CONTAINS '${missing}'`)) return [file(`src/${missing}`)];
+      if (query.includes('MATCH (n)')) {
+        return nodes.filter(
+          ({ id, name }) =>
+            query.includes(`n.id = '${id}'`) || query.includes(`n.name = '${name}'`),
+        );
       }
-      if (byId) return symbols.filter(({ id }) => id === byId);
-      return query.includes('1 AS depth') ? [caller] : [];
+      if (!query.includes('1 AS depth')) return [];
+      const node = nodes.find(({ id, nodeType, filePath }) =>
+        nodeType === 'File'
+          ? query.includes(`callee.filePath = '${filePath}'`)
+          : query.includes(`{id: '${id}'}`),
+      );
+      if (!node) return [];
+      const name = `use${node.nodeType}`;
+      return [
+        {
+          id: `Function:c.ts:${name}`,
+          name,
+          nodeType: 'Function',
+          filePath: 'c.ts',
+          edgeType: 'CALLS',
+        },
+      ];
     });
     const impact = (target: string) => {
       executeQuery.mockClear();
@@ -625,21 +656,40 @@ describe('Graph-RAG impact risk contract', () => {
       const ids = [...output.matchAll(/^\d+\. (.+)$/gm)].map(([, id]) => id);
       expect(output).toContain('AMBIGUOUS TARGET: Multiple matches for "save"');
       expect(ids).toEqual(symbols.map(({ id }) => id));
+      expect(output).not.toContain('There can be more');
       expect(walks()).toEqual([]);
 
       for (const id of ids) {
-        expect(await impact(id)).toContain(`IMPACT: ${id} | upstream | 1 affected`);
+        const result = await impact(id);
+        expect(result).toContain(`IMPACT: ${id} | upstream | 1 affected`);
+        expect(result).toContain(`|use${id.split(':')[0]}|`);
         expect(walks()).not.toHaveLength(0);
         for (const query of walks()) expect(query).toContain(`{id: '${id}'}`);
       }
     });
 
-    it('suggests a text search for the name, not for the ID', async () => {
-      expect(await impact('Function:shop/a.ts:save')).toContain('Optional: grep("save")');
+    it('quotes the example ID and warns when the result page is full', async () => {
+      const page = Array.from({ length: 10 }, (_, i) => ({
+        ...symbols[0],
+        id: `Function:shop/"${i}"\\a.ts:save`,
+      }));
+      executeQuery.mockResolvedValueOnce(page);
+      const result = await impact('save');
+      expect(result).toContain(`impact(${JSON.stringify(page[0].id)})`);
+      expect(result).toContain('There can be more than these 10.');
+      expect(walks()).toEqual([]);
     });
 
-    it('analyzes the whole file for the ID of a file', async () => {
-      await impact('File:shop/a.ts');
+    it('suggests a literal regex for the resolved name', async () => {
+      expect(await impact('Function:shop/a.ts:save')).toContain('Optional: grep("save")');
+      expect(await impact('Function:shop/a.ts:$save')).toContain('Optional: grep("\\\\$save")');
+    });
+
+    it('prioritizes a File ID over a path with the same spelling before the limit', async () => {
+      expect(await impact('File:shop/a.ts')).toContain('|useFile|');
+      expect(executeQuery.mock.calls[0][0]).toMatch(
+        /ORDER BY n\.id = 'File:shop\/a\.ts' DESC, id\s+LIMIT 10/,
+      );
       expect(walks()).not.toHaveLength(0);
       for (const query of walks()) {
         expect(query).toContain("'shop/a.ts'");
@@ -647,8 +697,16 @@ describe('Graph-RAG impact risk contract', () => {
       }
     });
 
-    it('says so when no symbol has the ID', async () => {
-      expect(await impact('Function:shop/a.ts:gone')).toContain('Could not find');
+    it('resolves exact names and paths that start with a node label', async () => {
+      expect(await impact('Process:')).toContain('|useMethod|');
+      expect(await impact('File:jobs/a.ts')).toContain('|useFile|');
+      expect(walks()[0]).toContain("callee.filePath = 'File:jobs/a.ts'");
+    });
+
+    it('does not rebind a missing ID to a path containing it', async () => {
+      expect(await impact(missing)).toContain('Could not find');
+      expect(executeQuery).toHaveBeenCalledTimes(1);
+      expect(walks()).toEqual([]);
     });
   });
 

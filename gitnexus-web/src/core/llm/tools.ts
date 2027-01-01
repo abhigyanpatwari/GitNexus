@@ -29,7 +29,7 @@ import {
   type SearchResponse,
 } from '../../services/backend-client';
 import { debugLog } from '../../lib/debug';
-import { fitRows, shortenValue } from './cypher-result';
+import { formatCypherTable } from './cypher-result';
 
 /**
  * Tool names registered by createGraphRAGTools — kept in sync with each tool's `name`
@@ -384,40 +384,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         const columnNames =
           typeof firstRow === 'object' && !Array.isArray(firstRow) ? Object.keys(firstRow) : [];
 
-        // Format as markdown table (more token efficient than JSON per row)
-        if (columnNames.length > 0) {
-          const header = `| ${columnNames.join(' | ')} |`;
-          const separator = `|${columnNames.map(() => '---').join('|')}|`;
-
-          const rows = fitRows(
-            results.slice(0, 50).map((row) => {
-              const values = columnNames.map((col) => {
-                const val = row[col];
-                if (val === null || val === undefined) return '';
-                // A node holds its whole source code. Items of a list have only an index
-                // as their key, so the column says what they are.
-                if (typeof val === 'object') {
-                  return JSON.stringify(val, (key, item) =>
-                    typeof item === 'string'
-                      ? shortenValue(/^\d+$/.test(key) ? col : key, item, 200)
-                      : item,
-                  );
-                }
-                // Truncate long values and escape pipe characters. Escape
-                // backslashes FIRST so the subsequent pipe escape isn't
-                // unescaped by a trailing backslash (CodeQL
-                // js/incomplete-sanitization).
-                const str = String(val).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
-                return shortenValue(col, str, 60);
-              });
-              return values;
-            }),
-          );
-
-          const hidden = results.length - rows.length;
-          const truncated = hidden > 0 ? `\n\n_(${hidden} more rows)_` : '';
-          return `**${results.length} results:**\n\n${header}\n${separator}\n${rows.join('\n')}${truncated}`;
-        }
+        if (columnNames.length > 0) return formatCypherTable(results, columnNames);
 
         // Fallback for non-object results
         const formatted = results.slice(0, 50).map((row, i) => {
@@ -434,7 +401,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
     },
     {
       name: 'cypher',
-      description: `Execute a Cypher query against the code graph. Use for structural queries like finding callers, tracing imports, class inheritance, or custom traversals.
+      description: `Execute a Cypher query against the code graph. Use for structural queries like finding callers, tracing imports, class inheritance, or custom traversals. Project source fields such as n.content without an alias for shorter previews.
 
 Node tables: File, Folder, Function, Class, Interface, Method, CodeElement
 Relation: CodeRelation (single table with 'type' property: CONTAINS, DEFINES, IMPORTS, CALLS, EXTENDS, IMPLEMENTS)
@@ -1023,6 +990,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
 
   // One query per level; deeper levels are not walked.
   const MAX_IMPACT_DEPTH = 3;
+  const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
   const impactTool = tool(
     async ({
@@ -1073,25 +1041,31 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           ? 'Files that DEPEND ON this (breakage risk)'
           : 'Dependencies this RELIES ON';
 
-      // Try to find the target node first
-      // An ID, as the other tools print it, names one node. Otherwise a target
-      // with '/' is searched by filePath and any other by name.
-      const isIdQuery = target.includes(':') && validLabel(target.split(':')[0]);
-      const isPathQuery = !isIdQuery && target.includes('/');
+      // A label prefix can also begin a name or path. Rank exact IDs first
+      // before LIMIT, and never bind a missing ID to a path substring.
+      const mayBeId = target.includes(':') && validLabel(target.split(':')[0]);
+      const isPathQuery = target.includes('/');
       const escapedTarget = escapeCypherString(target);
+      const byId = `n.id = '${escapedTarget}'`;
+      const byNameOrFile = isPathQuery
+        ? `n.id = 'File:${escapedTarget}'`
+        : `n.name = '${escapedTarget}'`;
+      const targetFilter = mayBeId ? `${byId} OR ${byNameOrFile}` : byNameOrFile;
+      const targetOrder = mayBeId ? `${byId} DESC, id` : 'id';
 
-      const findTargetQuery = isPathQuery
-        ? `
+      const findTargetQuery =
+        isPathQuery && !mayBeId
+          ? `
           MATCH (n) 
           WHERE n.filePath IS NOT NULL AND n.filePath CONTAINS '${escapedTarget}'
           RETURN n.id AS id, label(n) AS nodeType, n.filePath AS filePath
           LIMIT 10
         `
-        : `
+          : `
           MATCH (n) 
-          WHERE ${isIdQuery ? 'n.id' : 'n.name'} = '${escapedTarget}'
+          WHERE ${targetFilter}
           RETURN n.id AS id, label(n) AS nodeType, n.filePath AS filePath, n.name AS name
-          ORDER BY id
+          ORDER BY ${targetOrder}
           LIMIT 10
         `;
 
@@ -1106,16 +1080,20 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         return `Could not find "${target}" in the codebase. Try using the search tool first to find the exact name.`;
       }
 
+      const exactId =
+        mayBeId && targetResults.find((row) => (Array.isArray(row) ? row[0] : row.id) === target);
+      if (exactId) targetResults = [exactId];
+
       // Handle multiple matches - require disambiguation
       const allPaths = targetResults
         .map((r: any) => (Array.isArray(r) ? r[2] : r.filePath))
         .filter(Boolean);
 
       // If multiple matches and target doesn't look like a specific path, ask for clarification
-      if (targetResults.length > 1 && !target.includes('/')) {
-        const ids = targetResults.map((r: any) => (Array.isArray(r) ? r[0] : r.id));
+      if (targetResults.length > 1 && !isPathQuery) {
+        const ids = targetResults.map((r) => String(Array.isArray(r) ? r[0] : r.id));
         const limitNote = ids.length >= 10 ? ' There can be more than these 10.' : '';
-        return `⚠️ AMBIGUOUS TARGET: Multiple matches for "${target}" found:\n\n${ids.map((id: string, i: number) => `${i + 1}. ${id}`).join('\n')}\n\nPlease use the ID of the one you mean, e.g. impact("${ids[0]}").${limitNote}`;
+        return `⚠️ AMBIGUOUS TARGET: Multiple matches for "${target}" found:\n\n${ids.map((id: string, i: number) => `${i + 1}. ${id}`).join('\n')}\n\nPlease use the ID of the one you mean, e.g. impact(${JSON.stringify(ids[0])}).${limitNote}`;
       }
 
       // If target contains a path, pick the File node for that path. The
@@ -1124,7 +1102,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       // set and shares the same filePath — a plain "first row" pick could
       // silently analyze one arbitrary symbol while reporting a file impact.
       let targetNode = targetResults[0];
-      if (target.includes('/') && targetResults.length > 1) {
+      if (isPathQuery && targetResults.length > 1) {
         const rowType = (r: any) => (Array.isArray(r) ? r[1] : r.nodeType);
         const rowPath = (r: any): string | undefined => (Array.isArray(r) ? r[2] : r.filePath);
         const targetLower = target.toLowerCase();
@@ -1475,7 +1453,6 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       if (totalAffected === 0) {
         if (incompleteWalk) return `RISK: UNKNOWN\n${traversalNote}`;
         if (isFileTarget) {
-          const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           const targetFileName = (targetFilePath || target).split('/').pop() || target;
           const baseName = targetFileName.replace(/\.[^/.]+$/, '');
           try {
@@ -1780,8 +1757,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       ) {
         lines.push(`✅ GRAPH ANALYSIS COMPLETE (trusted)`);
       }
+      const grepTarget = String((exactId && targetName) || target);
       lines.push(
-        `⚠️ Optional: grep("${(isIdQuery && targetName) || target}") for dynamic patterns`,
+        `⚠️ Optional: grep(${JSON.stringify(escapeRegex(grepTarget))}) for dynamic patterns`,
       );
       if (multipleMatchWarning) {
         lines.push(multipleMatchWarning);
