@@ -349,6 +349,21 @@ export function createChatHistorySession() {
     return history.messages;
   };
 
+  const savePendingSnapshot = (key: string, keys: Set<string>, messages: ChatMessage[]) => {
+    // Reserve room for the binding before spending any remaining quota
+    // on a partial copy. Never truncate the original to make it fit.
+    const [original, ...aliases] = keys;
+    const destination = key === original ? aliases.at(-1) : key;
+    if (destination) {
+      // Merge this snapshot last on reload even after a chain of aliases.
+      keys.delete(destination);
+      keys.add(destination);
+    }
+    storePendingAliases(pending);
+    const tail = trimChatHistory(messages.slice(1));
+    if (destination && tail.length) saveChatHistory(destination, tail);
+  };
+
   const saveSnapshot = (
     key: string,
     messages: readonly ChatMessage[],
@@ -362,13 +377,7 @@ export function createChatHistorySession() {
     history.messages = trimChatHistory(messages);
     const complete = saveChatHistory(key, messages, 'preserve');
     if (!complete && messages.length) {
-      // Reserve room for the binding before spending any remaining quota
-      // on a partial copy. Never truncate the original to make it fit.
-      storePendingAliases(pending);
-      if (key !== history.keys.values().next().value) {
-        const tail = trimChatHistory(history.messages.slice(1));
-        if (tail.length) saveChatHistory(key, tail);
-      }
+      savePendingSnapshot(key, history.keys, history.messages);
       return;
     }
     if (phase === 'streaming') return;

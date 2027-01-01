@@ -735,34 +735,40 @@ describe('migrating chat history with limited storage', () => {
     }
   });
 
-  it('updates the partial copy with a new reply and recovers the full chat after reload', async () => {
-    const alias = '/resolved/app';
-    const latest = turn('new question', 'new answer', 3);
-    const history = [...turn('old question', 'old answer', 1), ...latest];
-    save(REPO_A, history);
-    const hook = renderAppState();
-    await startInRepoA(hook);
-    const quota = rejectFullTranscript();
-    try {
-      act(() => {
-        hook.result.current.setCurrentRepo(REPO_A, { name: 'app', path: alias, indexedAt: '' });
-        hook.result.current.restoreChatHistory(SERVER, alias);
-      });
-      const { sending } = await sendUntilReplyShows(hook, 'follow up');
-      const streamed = storedContents(alias);
-      await finishReply(sending);
-      expect(streamed).toContain('follow up');
-      const completed = contentsOf(hook.result.current.chatMessages);
-      expect(storedContents(alias)).toEqual(completed.slice(2));
-      expect(storedContents(REPO_A)).toEqual(contentsOf(history));
-      hook.unmount();
-      const fresh = renderAppState();
-      act(() => fresh.result.current.restoreChatHistory(SERVER, alias));
-      expect(contentsOf(fresh.result.current.chatMessages)).toEqual(completed);
-    } finally {
-      quota.mockRestore();
-    }
-  });
+  it.each(['alias', 'original'])(
+    'persists new replies sent from the %s during a partial migration across reloads',
+    async (active) => {
+      const alias = '/resolved/app';
+      const latest = turn('new question', 'new answer', 3);
+      const history = [...turn('old question', 'old answer', 1), ...latest];
+      save(REPO_A, history);
+      const hook = renderAppState();
+      await startInRepoA(hook);
+      const quota = rejectFullTranscript();
+      try {
+        act(() => {
+          hook.result.current.setCurrentRepo(REPO_A, { name: 'app', path: alias, indexedAt: '' });
+          hook.result.current.restoreChatHistory(SERVER, alias);
+        });
+        const current = active === 'original' ? REPO_A : alias;
+        if (active === 'original')
+          act(() => hook.result.current.restoreChatHistory(SERVER, current));
+        const { sending } = await sendUntilReplyShows(hook, 'follow up');
+        const streamed = storedContents(alias);
+        await finishReply(sending);
+        expect(streamed).toContain('follow up');
+        const completed = contentsOf(hook.result.current.chatMessages);
+        expect(storedContents(alias)).toEqual(completed.slice(2));
+        expect(storedContents(REPO_A)).toEqual(contentsOf(history));
+        hook.unmount();
+        const fresh = renderAppState();
+        act(() => fresh.result.current.restoreChatHistory(SERVER, current));
+        expect(contentsOf(fresh.result.current.chatMessages)).toEqual(completed);
+      } finally {
+        quota.mockRestore();
+      }
+    },
+  );
 
   it.each(['original', 'alias'])(
     'recovers and clears both keys from the %s after visiting another repository',
