@@ -3,6 +3,10 @@
 import { SupportedLanguages } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ClassExtractionConfig } from '../../class-types.js';
+import {
+  cppTemplateParameterName,
+  mentionsBaseParameter,
+} from '../../languages/cpp/template-parameters.js';
 import { localIdentity } from '../../workers/callable-id.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
 import { syntaxOffsets } from '../../utils/type-parameters.js';
@@ -125,16 +129,18 @@ function globalSeparator(before: string) {
   return /[\p{XID_Continue}>]$/u.test(before) ? '.' : '';
 }
 
-export function cppHasGlobalLookup(node: SyntaxNode) {
+export function cppHasGlobalLookup(node: SyntaxNode, detachedOwner?: string) {
   for (let scope = node.parent; scope; scope = scope.parent) {
     if (cppScopeNodeTypes.includes(scope.type)) return false;
-    // Even at file scope, a partial specialization's parameters can hide
-    // a namespace in N::value. Only an empty template<> is transparent.
-    if (
-      scope.type === 'template_declaration' &&
-      scope.childForFieldName('parameters')?.namedChildren.some((child) => child.type !== 'comment')
-    )
-      return false;
+    if (scope.type !== 'template_declaration') continue;
+    // A partial specialization can hide N in N::value. An out-of-line
+    // member template's parameters need not occur in the owner at all.
+    for (const param of scope.childForFieldName('parameters')?.namedChildren ?? []) {
+      if (param.type === 'comment') continue;
+      if (!detachedOwner) return false;
+      const name = cppTemplateParameterName(param);
+      if (name && mentionsBaseParameter(detachedOwner, name)) return false;
+    }
   }
   return true;
 }
@@ -152,19 +158,32 @@ export function cppEnclosingTypeSegment(
 ): string {
   if (!args) return normalizeQualifiedName(text);
   const name = stripTemplateArguments(text).trim();
-  const written = args.join(',');
+  const written = args.map((arg) => enclosingArgument(arg, atGlobalScope));
+  return `${name}<${written.join(',')}>`;
+}
+
+function enclosingArgument(written: string, atGlobalScope: boolean) {
+  if (!written.includes('::') && !written.includes('.')) return written;
   let segment = '';
   let end = 0;
+  // A lambda can shadow a global. A subscript followed by a braced
+  // initializer has no statement, and cannot introduce a local binding.
+  const lastStatement = written.lastIndexOf(';');
+  let capture = false;
+  let bodyDepth = 0;
   for (const i of syntaxOffsets(written)) {
     if (i < end) continue;
+    if (written[i] === ']') capture = i < lastStatement;
+    if (written[i] === '{' && (capture || bodyDepth)) bodyDepth++;
+    if (written[i] === '}' && bodyDepth) bodyDepth--;
     const [separator] = /^(?:::|\.(?=[_\p{XID_Start}]))/u.exec(written.slice(i, i + 3)) ?? [];
     if (!separator) continue;
     const before = written.slice(end, i);
-    const scope = atGlobalScope ? globalSeparator(before) : '.';
+    const scope = atGlobalScope && bodyDepth === 0 ? globalSeparator(before) : '.';
     segment += before + (separator === '.' ? ' .' : scope);
     end = i + separator.length;
   }
-  return `${name}<${segment}${written.slice(end)}>`;
+  return segment + written.slice(end);
 }
 
 export const cppClassConfig: ClassExtractionConfig = {

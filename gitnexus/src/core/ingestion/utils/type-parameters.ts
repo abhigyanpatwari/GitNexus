@@ -192,9 +192,13 @@ function isWholeWord(text: string, index: number, length: number): boolean {
 }
 
 /** Operators in a grouped expression, e.g. `(N >= 1)`, cannot close the outer parameter list. */
-export function* ungroupedOffsets(text: string, start = 0): Generator<number> {
+export function* ungroupedOffsets(
+  text: string,
+  start = 0,
+  delimitedRawStrings = true,
+): Generator<number> {
   let depth = 0;
-  for (const i of syntaxOffsets(text, start)) {
+  for (const i of syntaxOffsets(text, start, delimitedRawStrings)) {
     const ch = text[i];
     if (ch === '(' || ch === '[' || ch === '{') depth++;
     else if (ch === ')' || ch === ']' || ch === '}') depth--;
@@ -262,10 +266,10 @@ function tokenEnd(text: string, i: number, lastCommentEnd: number): number | und
 }
 
 /** Comments and quoted strings are opaque even when they contain each other's delimiters. */
-function* opaqueSpans(text: string, start: number) {
+function* opaqueSpans(text: string, start: number, delimitedRawStrings: boolean) {
   let lastCommentEnd = start;
   const hasApostrophe = text.includes("'");
-  const rawStringEnd = rawStringScanner(text);
+  const rawStringEnd = delimitedRawStrings ? rawStringScanner(text) : undefined;
   let cursor = start;
   while (cursor < text.length) {
     const i = cursor++;
@@ -281,7 +285,7 @@ function* opaqueSpans(text: string, start: number) {
       yield { start: i, end: cursor, comment: true };
       continue;
     }
-    const end = rawStringEnd(i) ?? tokenEnd(text, i, lastCommentEnd);
+    const end = rawStringEnd?.(i) ?? tokenEnd(text, i, lastCommentEnd);
     if (end !== undefined) {
       cursor = end;
       yield { start: i, end, comment: false };
@@ -301,9 +305,13 @@ function endOfComment(text: string, start: number): number | undefined {
 }
 
 /** Structural offsets in the original source spelling. */
-export function* syntaxOffsets(text: string, start = 0): Generator<number> {
+export function* syntaxOffsets(
+  text: string,
+  start = 0,
+  delimitedRawStrings = true,
+): Generator<number> {
   let i = start;
-  for (const span of opaqueSpans(text, start)) {
+  for (const span of opaqueSpans(text, start, delimitedRawStrings)) {
     for (; i < span.start; i++) yield i;
     i = span.end;
   }
@@ -311,11 +319,11 @@ export function* syntaxOffsets(text: string, start = 0): Generator<number> {
 }
 
 /** Preserve token boundaries in semantic type spellings when discarding comments. */
-export function withoutTypeComments(text: string): string {
+export function withoutTypeComments(text: string, delimitedRawStrings = true): string {
   if (!text.includes('/*') && !text.includes('//')) return text;
   let result = '';
   let start = 0;
-  for (const span of opaqueSpans(text, 0)) {
+  for (const span of opaqueSpans(text, 0, delimitedRawStrings)) {
     if (!span.comment) continue;
     result += text.slice(start, span.start) + ' ';
     start = span.end;

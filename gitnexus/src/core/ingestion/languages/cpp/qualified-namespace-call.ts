@@ -228,7 +228,7 @@ function acceptsValueConstraint(def: SymbolDefinition, explicit: string | undefi
   const value = signedInt(explicit);
   if (value === undefined) return true;
   for (const tokens of [template?.leadingClauseTokens, template?.trailingClause?.tokens]) {
-    if (!tokens || tokens.length !== 6 || tokens[1] !== '(' || tokens[5] !== ')') continue;
+    if (tokens?.length !== 6 || tokens[1] !== '(' || tokens[5] !== ')') continue;
     const [, , name, op, right] = tokens;
     if (name !== params[2]) continue;
     const limit = signedInt(right);
@@ -628,7 +628,7 @@ function eligibleMemberDeclarations(
       ? candidates.map((def) => namedTemplateSlots(def, lookup))
       : candidates;
   const available = members.filter(
-    visible ?? ((def) => declarationVisible(def, callsite, caller, scopes)),
+    (def) => visible?.(def) ?? declarationVisible(def, callsite, caller, scopes),
   );
   const declarations = inheritedTemplateDefaults(available, explicit?.length ?? 0, scopes).filter(
     (def) => acceptsExplicitArguments(def, explicit, callsite, lookup),

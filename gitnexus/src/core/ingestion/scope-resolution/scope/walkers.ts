@@ -1778,6 +1778,16 @@ function qualifiedClassCandidatesInNamespace(
   return classesWithNamespacePrefix(startScope, normParts, scopes, isRootAnchored);
 }
 
+type NamespaceFileVisibility = (
+  scopes: ScopeResolutionIndexes,
+  fromFile: string,
+  declaringFile: string,
+) => boolean;
+
+// Only declarations with a transparent namespace segment need the provider's
+// file visibility rule. The callback reads the current lookup's indexes.
+const transparentNamespaceVisibility = new WeakMap<DefinitionNamespaces, NamespaceFileVisibility>();
+
 function classesWithNamespacePrefix(
   startScope: ScopeId,
   normParts: readonly string[],
@@ -1790,10 +1800,18 @@ function classesWithNamespacePrefix(
   // A leading :: requires the whole namespace. Only a relative qualifier can
   // omit outer segments, including when choosing a template specialization.
   return classDefsByQualifiedName(tail, scopes).filter(
-    (def: SymbolDefinition & DefinitionNamespaces) =>
-      (def.namespacePrefix === qualifier ||
-        (!isRootAnchored && def.namespacePrefix?.endsWith(`.${qualifier}`))) &&
-      (!def.graphNamespacePrefix || isClassFileImportGrounded(startScope, def, scopes, tail)),
+    (def: SymbolDefinition & DefinitionNamespaces) => {
+      if (
+        def.namespacePrefix !== qualifier &&
+        (isRootAnchored || !def.namespacePrefix?.endsWith(`.${qualifier}`))
+      )
+        return false;
+      if (!def.graphNamespacePrefix) return true;
+      const visible = transparentNamespaceVisibility.get(def);
+      if (!visible) return isClassFileImportGrounded(startScope, def, scopes, tail);
+      const from = scopes.scopeTree.getScope(startScope)?.filePath;
+      return from !== undefined && visible(scopes, from, def.filePath);
+    },
   );
 }
 
@@ -2526,6 +2544,8 @@ export function tagNamespacePrefixes(
     readonly namespaceName?: (scope: ParsedFile['scopes'][number]) => string | undefined;
     /** Omit transparent segments for lookup while preserving the full graph path. */
     readonly lookupPrefix?: (graphPrefix: string) => string;
+    /** Which files can see declarations reached through an omitted segment. */
+    readonly transparentNamespaceVisible?: NamespaceFileVisibility;
   } = {},
 ): void {
   // Whether a def's `qualifiedName` may ALREADY encode its enclosing namespace.
@@ -2550,7 +2570,11 @@ export function tagNamespacePrefixes(
 
   const tag = (def: DefinitionNamespaces, prefix: string) => {
     const lookup = options.lookupPrefix?.(prefix) ?? prefix;
-    if (lookup !== prefix) def.graphNamespacePrefix = prefix;
+    if (lookup !== prefix) {
+      def.graphNamespacePrefix = prefix;
+      if (options.transparentNamespaceVisible)
+        transparentNamespaceVisibility.set(def, options.transparentNamespaceVisible);
+    }
     if (lookup) def.namespacePrefix = lookup;
   };
 

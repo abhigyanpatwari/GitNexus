@@ -149,7 +149,13 @@ export interface CppMemberLookupSideChannel {
   readonly typeNames?: readonly CapturedTypeName[];
 }
 
+interface CapturedParameterSlot extends CppParameterSlot {
+  /** The forward declaration supplies a default that needs lookup in its own scope. */
+  readonly unresolvedDefault?: true;
+}
+
 interface CapturedTypeName extends CppTemplateFacts {
+  readonly parameterSlots?: readonly CapturedParameterSlot[];
   readonly startLine: number;
   readonly startCol: number;
   readonly name: string;
@@ -395,13 +401,18 @@ function certainArgument(arg: string, kind?: CppParameterKind): string | undefin
 }
 
 function instanceArguments(list: string, info?: CppTemplateFacts) {
-  const args = extractTemplateArguments(list) ?? [];
+  const args: (string | undefined)[] = extractTemplateArguments(list) ?? [];
   // A default can refer to an earlier argument in the same template.
-  const slots = info?.parameterSlots;
+  const slots: readonly CapturedParameterSlot[] | undefined = info?.parameterSlots;
   if (slots) {
     for (let i = args.length; i < slots.length; i++) {
       const fallback = slots[i].defaultType;
-      if (!fallback) break;
+      if (!fallback) {
+        if (!slots[i].unresolvedDefault) break;
+        // Preserve its position so known arguments on either side still compare.
+        args.push(undefined);
+        continue;
+      }
       const before = slots.findIndex((p) => p.name === fallback);
       args.push(before >= 0 && before < i ? args[before] : fallback);
     }
@@ -415,7 +426,7 @@ function certainlyDiffer(left: string, right: string, info?: CppTemplateFacts) {
   const b = instanceArguments(right, info);
   if (a.length !== b.length) return true;
   return a.some((arg, i) => {
-    if (arg === b[i]) return false;
+    if (arg === undefined || b[i] === undefined || arg === b[i]) return false;
     const kind = info?.parameterKinds?.[i];
     const first = certainArgument(arg, kind);
     const second = certainArgument(b[i], kind);
@@ -1539,11 +1550,11 @@ function inheritClassDefaults(forward: SyntaxNode, body: SyntaxNode, facts: Capt
   if (!slots) return facts;
   const earlier = earlierClassSlots(before, slots.length);
   if (earlier?.length !== slots.length) return facts;
-  const parameterSlots = slots.map((slot, i) => {
+  const parameterSlots = slots.map((slot, i): CapturedParameterSlot => {
     const value = earlier[i].defaultType;
     if (slot.defaultType || !value) return slot;
     const defaultType = inheritedClassDefault(value, i, earlier, slots);
-    return defaultType ? { ...slot, defaultType } : slot;
+    return defaultType ? { ...slot, defaultType } : { ...slot, unresolvedDefault: true };
   });
   let required = slots.length;
   while (required && parameterSlots[required - 1].defaultType) required--;
@@ -1748,13 +1759,15 @@ function hasBaseNames(entry: Partial<CapturedBaseEdge> | undefined): boolean {
   );
 }
 
-function validParameterSlot(slot: CppParameterSlot): boolean {
+function validParameterSlot(slot: CapturedParameterSlot): boolean {
   return (
     !!slot &&
     typeof slot === 'object' &&
     !Array.isArray(slot) &&
     (slot.name === undefined || typeof slot.name === 'string') &&
-    (slot.defaultType === undefined || typeof slot.defaultType === 'string')
+    (slot.defaultType === undefined || typeof slot.defaultType === 'string') &&
+    (slot.unresolvedDefault === undefined ||
+      (slot.unresolvedDefault === true && slot.defaultType === undefined))
   );
 }
 
@@ -2126,8 +2139,13 @@ function chooseBaseOverload(
   scopes: ScopeResolutionIndexes,
   select: UniqueUsingBase,
   choose: (candidates: readonly SymbolDefinition[]) => ReceiverMemberResolution | undefined,
-  qualified?: BaseMethodContext,
-  supplied?: readonly string[],
+  {
+    qualified,
+    supplied,
+  }: {
+    qualified: BaseMethodContext | undefined;
+    supplied: readonly string[] | undefined;
+  },
 ): ReceiverMemberResolution | undefined {
   if (
     callsite.arity === 0 ||
@@ -2212,8 +2230,7 @@ export function resolveCppReceiverMember(
       scopes,
       uniqueUsingBase,
       (candidates) => chooseOverload(candidates, callsite, receiver, narrowing, sameType, supplied),
-      specialization?.methods,
-      supplied,
+      { qualified: specialization?.methods, supplied },
     );
   if (own?.length) return choose(uniqueDefinitions(own));
 

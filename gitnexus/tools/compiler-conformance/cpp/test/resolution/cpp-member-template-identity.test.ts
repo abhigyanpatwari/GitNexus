@@ -146,6 +146,33 @@ void converted(Fixed<1u>::In x) { api::fixed(x); }`,
   });
 });
 
+describe('C++ nested conversions with defaults on forward declarations', () => {
+  const result = useFixture('cpp-nested-forward-default', {
+    'main.cpp': `using Default = int;
+template<class T = Default> struct Box;
+template<class T> struct Box { struct In {}; };
+template<class T, class U = Default> struct Pair;
+template<class T, class U> struct Pair { struct In {}; };
+namespace api {
+  void take(Box<int>::In);
+  void reverse(Box<>::In);
+  void pair(Pair<int, int>::In);
+}
+void omitted(Box<>::In x) { api::take(x); }
+void supplied(Box<int>::In x) { api::reverse(x); }
+void samePrefix(Pair<int>::In x) { api::pair(x); }
+void differentPrefix(Pair<long>::In x) { api::pair(x); }`,
+  });
+
+  it('keeps an unresolved default possible while comparing known arguments', () => {
+    expect(targets(result())).toEqual([
+      ['omitted', 'Function:main.cpp:take'],
+      ['samePrefix', 'Function:main.cpp:pair'],
+      ['supplied', 'Function:main.cpp:reverse'],
+    ]);
+  });
+});
+
 describe('C++ aliases in nested conversion arguments', () => {
   const result = useFixture('cpp-nested-conversion-aliases', {
     'main.cpp': `template<class T> struct Box { struct In {}; };

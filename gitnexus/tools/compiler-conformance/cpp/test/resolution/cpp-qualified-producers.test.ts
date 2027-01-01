@@ -49,6 +49,28 @@ void ambiguous() { api::value<int>(1); }`,
   });
 });
 
+describe('C++ aliases of concrete template return types', () => {
+  const result = useFixture('cpp-template-return-specialization', {
+    'main.cpp': `template<class> struct Box {};
+using R = Box<int>;
+namespace api {
+  template<class T> R f(T);
+  template<class T> Box<int> f(T) { return {}; }
+  template<class T = int> R other();
+  template<class T> Box<double> other() { return {}; }
+}
+void matched() { api::f(1); }
+void defaulted() { api::other(); }
+void ambiguous() { api::other<int>(); }`,
+  });
+
+  it('pairs an alias with its specialization and keeps other specializations distinct', () => {
+    expect(targets(result(), 'matched')).toEqual(['Function:main.cpp:f#1~T']);
+    expect(targets(result(), 'defaulted')).toEqual(['Function:main.cpp:other#0~return:R']);
+    expect(targets(result(), 'ambiguous')).toEqual([]);
+  });
+});
+
 describe('C++ template declaration in an included header', () => {
   const result = useFixture('cpp-distinct-return-header', {
     'api.hpp': `struct Good { void run(); };

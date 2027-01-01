@@ -1424,29 +1424,16 @@ export function cppTemplateReturnName(
   def: SymbolDefinition,
   scopes: ScopeResolutionIndexes,
 ): string | undefined {
-  const shared = byPass.get(scopes);
-  if (!shared || !TYPE_NAME.test(name)) return;
-  const index = indexForTranslationUnit(shared, def.filePath);
-  const seen = new Set<DefId>();
-  while (!seen.has(def.nodeId)) {
-    seen.add(def.nodeId);
-    const id = index.declaredIn.get(def.nodeId);
-    const from = id && scopes.scopeTree.getScope(id);
-    if (!from) return;
-    const target = lookupType(name, from, {
-      file: def.filePath,
-      point: def.nameRange ?? def.declarationRange ?? from.range,
-      index,
-      declaring: def.nodeId,
-    });
-    if (!target || 'tag' in target) return;
-    if (!isAlias(target)) return target.nodeId;
-    if (!target.declaredType || target.typeParameters?.length) return;
-    name = normalizeSeparators(target.declaredType.trim());
-    if (CPP_FUNDAMENTAL_POINTEE.test(name)) return name;
-    if (!TYPE_NAME.test(name)) return;
-    def = target;
-  }
+  const index = byPass.get(scopes);
+  const inScope = index?.declaredIn.get(def.nodeId);
+  if (!index || !inScope) return;
+  const { argumentsOf, shapes } = templateBindings(index, { inScope });
+  const args = argumentsOf(undefined, '<' + name + '>', def);
+  if (args?.length !== 1) return;
+  // Compound IDs are local to this lookup. Expand them with declaration
+  // identities so Box<int> and Box<double> stay distinct across lookups.
+  const terms = argumentTerms(args, shapes, (id) => id);
+  if (terms) return canonicalCppTypeTerm(terms[0]);
 }
 
 function normalizeSeparators(spelling: string): string {

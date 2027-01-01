@@ -1,8 +1,38 @@
-import { afterAll, beforeAll, describe, expect, it } from '../../../support/fixtures.js';
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  getRelationships,
+  it,
+  useFixture,
+} from '../../../support/fixtures.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { runPipelineFromRepo } from '../../../../../dist/core/ingestion/pipeline.js';
+
+describe('C++ qualified anonymous namespace classes in headers', () => {
+  const result = useFixture('cpp-included-anonymous-class', {
+    'impl.h': 'namespace N { namespace { struct X { void read(); }; } }',
+    'wrapper.h': '#include "impl.h"',
+    'main.cpp': '#include "wrapper.h"\nvoid forwarded(N::X x) { x.read(); }',
+    'direct.cpp': '#include "impl.h"\nvoid direct(N::X x) { x.read(); }',
+    'other.cpp': 'void unrelated(N::X x) { x.read(); }',
+  });
+
+  it('limits qualified lookup to files that include the declaration', () => {
+    const read = 'Method:impl.h:N.@anon1.X.read#0';
+    expect(
+      getRelationships(result(), 'CALLS')
+        .map(({ source, rel }) => [source, rel.targetId])
+        .sort(),
+    ).toEqual([
+      ['direct', read],
+      ['forwarded', read],
+    ]);
+  });
+});
 
 describe('C++ header alias activation and factory ownership', () => {
   let root: string;

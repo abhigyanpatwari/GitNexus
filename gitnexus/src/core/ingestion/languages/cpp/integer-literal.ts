@@ -41,9 +41,10 @@ export function integerLiteralValue(digits: string): bigint | undefined {
   return BigInt(/^0[0-7]+$/.test(digits) ? `0o${digits.slice(1)}` : digits);
 }
 
-// A fixed parameter converts 'x', L'x' and 120 to one value. The type deduced
-// for auto still differs, so keep the prefix there. Escapes past 127 depend on
-// the signedness of char.
+// Model the ASCII-compatible execution character sets used by our Clang and
+// GCC checks. The index has no per-file execution charset flags. Within this
+// range 'x', L'x' and 120 agree for a fixed parameter. Keep the prefix for
+// auto, and leave larger values opaque because char signedness can differ.
 export function characterId(text: string, deduced: boolean): string | undefined {
   const match = /^(u8|[LUu])?'(?:\\x([\da-fA-F]+)|\\([0-7]{1,3})|([^'\\\r\n]))'$/u.exec(text);
   if (!match) return;

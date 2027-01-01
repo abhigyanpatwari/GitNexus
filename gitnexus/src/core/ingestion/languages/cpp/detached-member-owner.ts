@@ -278,7 +278,9 @@ function joinOwnerSegments(segments: readonly string[], globalLookup: boolean): 
  */
 export function resolveCppDetachedOwnerName(node: SyntaxNode): string | undefined {
   const segments = detachedSegments(node);
-  return segments && joinOwnerSegments(segments, cppHasGlobalLookup(node));
+  if (!segments) return;
+  const first = segments[0];
+  return joinOwnerSegments(segments, first.includes('::') && cppHasGlobalLookup(node, first));
 }
 
 function detachedSegments(node: SyntaxNode): string[] | undefined {

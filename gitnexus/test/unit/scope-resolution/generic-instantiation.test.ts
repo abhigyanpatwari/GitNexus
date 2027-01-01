@@ -362,6 +362,19 @@ describe('typeApplicationArguments', () => {
     expect(typeApplicationArguments('Base[User]')).toEqual(['User']);
   });
 
+  it('recognises a delimited raw string only in an angle-bracket application', () => {
+    expect(typeApplicationArguments('Literal[R"(foo", "bar)"]')).toEqual(['R"(foo"', '"bar)"']);
+    expect(typeApplicationArguments('Base[R"(foo", int, "bar)"]')).toEqual([
+      'R"(foo"',
+      'int',
+      '"bar)"',
+    ]);
+    expect(typeApplicationArguments('Box<R"(foo", "bar)", int>')).toEqual([
+      'R"(foo", "bar)"',
+      'int',
+    ]);
+  });
+
   it('splits only at top level', () => {
     expect(typeApplicationArguments('Map<string, List<int>>')).toEqual(['string', 'List<int>']);
     expect(typeApplicationArguments('Cache<Dict[str, int], bool>')).toEqual([

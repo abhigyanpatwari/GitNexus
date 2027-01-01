@@ -81,6 +81,37 @@ template<class N> struct Box<N, decltype(::N::value)> { struct Inner {}; };`,
   });
 });
 
+describe('C++ global explicit specializations', () => {
+  const result = useFixture('cpp-global-explicit-specializations', {
+    'main.cpp': `constexpr int n = 1;
+template<int> struct Value;
+template<> struct Value<[](int n) { return +::n; }(2)> { struct Inner {}; };
+template<> struct Value<[](int n) { return +n; }(2)> { struct Inner {}; };
+namespace G { struct Tag {}; }
+template<class> struct Box;
+template<> struct Box<::G::Tag> { struct Inner { template<class T> void f(T); }; };
+template<class T> void Box<::G::Tag>::Inner::f(T) {}`,
+  });
+
+  it('keeps a global name distinct from a lambda parameter in a template argument', () => {
+    expect(
+      [...result().graph.iterNodes()]
+        .map(({ id }) => id)
+        .filter((id) => id.startsWith('Struct:main.cpp:Value<') && id.endsWith('.Inner'))
+        .sort(),
+    ).toEqual([
+      'Struct:main.cpp:Value<[](int n){return+.n;}(2)>.Inner',
+      'Struct:main.cpp:Value<[](int n){return+n;}(2)>.Inner',
+    ]);
+  });
+
+  it('joins a member template definition to its specialized owner', () => {
+    const methods = [...result().graph.iterNodes()].filter(({ label }) => label === 'Method');
+    expect(methods).toHaveLength(1);
+    expect(methods[0].id).toContain('Box<G.Tag>.Inner.f#1');
+  });
+});
+
 describe('C++ pointer conversions and lambda declarators', () => {
   const result = useFixture('cpp-pointer-and-lambda-declarators', {
     'main.cpp': `#include <functional>

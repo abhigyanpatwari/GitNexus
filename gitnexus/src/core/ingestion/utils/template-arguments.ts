@@ -70,9 +70,12 @@ export function extractTemplateArguments(text: string): string[] | undefined {
  */
 export function typeApplicationArguments(spelling: string): string[] | undefined {
   const text = spelling.trim();
-  const inner = balancedTailList(text, text.search(OPENING_BRACKET));
+  const start = text.search(OPENING_BRACKET);
+  const inner = balancedTailList(text, start);
   if (inner === undefined) return undefined;
-  const args = splitTopLevelArguments(inner);
+  // In square-bracket applications R"..." can quote a single argument.
+  // Only angle-bracket templates admit a delimiter spanning several quotes.
+  const args = splitTopLevelArguments(inner, text[start] === '<');
   return args.length > 0 ? args : undefined;
 }
 
@@ -109,7 +112,7 @@ function balancedTailList(text: string, start: number): string | undefined {
   // now match the opener it actually closes, so a crossed pair declines — which
   // is what the contract above says and what both callers read as "unknown".
   const expected: string[] = [];
-  for (const i of syntaxOffsets(text, start)) {
+  for (const i of syntaxOffsets(text, start, text[start] === '<')) {
     const ch = text[i];
     // Comparisons inside grouped expressions cannot close the surrounding list.
     if (groupedComparison(ch, expected.at(-1))) continue;
@@ -129,15 +132,15 @@ function balancedTailList(text: string, start: number): string | undefined {
 /** Split `string, Map<int, bool>` on the commas that are not inside a nested
  *  list or parenthesized tuple. Both bracket families and parentheses protect
  *  commas inside nested type expressions. */
-function splitTopLevelArguments(inner: string): string[] {
+function splitTopLevelArguments(inner: string, delimitedRawStrings: boolean): string[] {
   const args: string[] = [];
   let depth = 0;
   let tokenStart = 0;
   const push = (end: number): void => {
-    const token = withoutTypeComments(inner.slice(tokenStart, end)).trim();
+    const token = withoutTypeComments(inner.slice(tokenStart, end), delimitedRawStrings).trim();
     if (token.length > 0) args.push(token);
   };
-  for (const i of ungroupedOffsets(inner)) {
+  for (const i of ungroupedOffsets(inner, 0, delimitedRawStrings)) {
     const ch = inner[i];
     if (ch === '<') depth++;
     else if (ch === '>') depth--;

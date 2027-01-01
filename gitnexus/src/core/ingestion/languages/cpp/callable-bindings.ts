@@ -10,7 +10,7 @@ import type {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupBindingsAt, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
-import { normalizeCppTemplateArgType } from './arity-metadata.js';
+import { MAX_CPP_TEMPLATE_ARG_LENGTH, normalizeCppTemplateArgType } from './arity-metadata.js';
 import type { CppConstraintPayload } from './constraint-extractor.js';
 import {
   cppCallableNamespace,
@@ -318,15 +318,10 @@ function templateReturnTypeKey(
   if (!def.returnType || (!def.templateConstraints && !slots.size)) return;
   const type = normalizeCppTemplateArgType(def.returnType);
   if (!cppDependentReturnType(type, slots.keys())) {
-    const cv = /^(?:(?:const|volatile)\s+)*/u.exec(type)?.[0] ?? '';
-    const tail = type.slice(cv.length);
-    const end = tail.search(/[*&]/u);
-    const base = end < 0 ? tail : tail.slice(0, end);
-    if (!base || base.includes('<')) return type;
-    const suffix = tail.slice(base.length);
+    if (type.length > MAX_CPP_TEMPLATE_ARG_LENGTH || CPP_FUNDAMENTAL_POINTEE.test(type))
+      return type;
     const lookup = callableDefinitionScopes.get(scopes.scopeTree)?.returnName;
-    const resolved = !CPP_FUNDAMENTAL_POINTEE.test(base) && lookup?.(base, def, scopes);
-    return [cv, resolved ? normalizeCppTemplateArgType(resolved) : base, suffix];
+    return lookup?.(def.returnType, def, scopes) ?? type;
   }
   return Array.from(cppTemplateTokens(type), ([token, bindable]) =>
     bindable ? (slots.get(token) ?? token) : token,
