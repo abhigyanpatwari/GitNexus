@@ -59,6 +59,32 @@ describe('Graph-RAG impact risk contract', () => {
     },
   );
 
+  it.each(['upstream', 'downstream'] as const)(
+    'follows the symbols of a target file beyond its direct neighbours on a %s walk',
+    async (direction) => {
+      const file = { id: 'File:src/target.ts', nodeType: 'File', filePath: 'src/target.ts' };
+      const executeQuery = vi.fn(async (query: string) =>
+        query.includes("CONTAINS 'src/target.ts'") ? [file] : [],
+      );
+      await impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target: 'src/target.ts',
+        direction,
+        maxDepth: 3,
+      });
+      for (const [depth, others] of [
+        [2, ['a', 'affected']],
+        [3, ['a', 'b', 'affected']],
+      ] as const) {
+        const query = executeQuery.mock.calls
+          .map(([sql]) => sql)
+          .find((sql) => sql.includes(depth + ' AS depth'));
+        expect(query).not.toContain(file.id);
+        expect(query).toContain("target.filePath = 'src/target.ts'");
+        for (const node of others) expect(query).toContain(node + ".filePath <> 'src/target.ts'");
+      }
+    },
+  );
+
   it('withholds a low verdict when direct callers are unavailable but depth two succeeds', async () => {
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes("WHERE n.name = 'target'"))
