@@ -769,6 +769,38 @@ describe('automatic re-check', () => {
     }
   });
 
+  it.each(['Clear', 'Close'])(
+    'keeps a dismissed 429 hidden when its body arrives after %s',
+    async (action) => {
+      vi.useFakeTimers();
+      const body = Promise.withResolvers<never>();
+      vi.mocked(runQuery).mockImplementationOnce((_query, _repo, onRateLimit) => {
+        onRateLimit?.(1_000);
+        return body.promise;
+      });
+      start();
+      const { run } = openQuery();
+      await act(async () => {});
+      await act(async () => fireEvent.click(run));
+      expect(screen.getByRole('alert')).toHaveTextContent('Query rate limit reached');
+      fireEvent.click(screen.getByRole('button', { name: action }));
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      await act(async () =>
+        body.reject(new BackendError('late throttle', 429, 'rate_limited', 1_000)),
+      );
+      if (action === 'Close') fireEvent.click(screen.getByRole('button', { name: 'Query' }));
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByRole('textbox')).toHaveValue(action === 'Clear' ? '' : 'RETURN 1');
+      expect(screen.getByTestId('status-query-checking')).toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(screen.getByTestId('status-ready')).toBeInTheDocument();
+      expect(runQuery).toHaveBeenCalledOnce();
+    },
+  );
+
   it('keeps a completed query diagnostic across heartbeat recovery for the same repo', async () => {
     const actual = await vi.importActual<typeof import('../../src/services/backend-client')>(
       '../../src/services/backend-client',

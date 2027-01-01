@@ -236,17 +236,22 @@ export const QueryFAB = () => {
     textareaRef.current?.focus();
   };
 
-  const handleClose = () => {
-    setIsExpanded(false);
-    setShowExamples(false);
+  const dismissQueryOutput = () => {
+    // A 429 can still be reading its body after the header alert is dismissed.
+    if (error instanceof BackendError && error.code === 'rate_limited') requestId.current = null;
     clearQueryHighlights();
     setError(null);
   };
 
+  const handleClose = () => {
+    setIsExpanded(false);
+    setShowExamples(false);
+    dismissQueryOutput();
+  };
+
   const handleClear = () => {
     setQuery('');
-    clearQueryHighlights();
-    setError(null);
+    dismissQueryOutput();
     textareaRef.current?.focus();
   };
 
@@ -283,6 +288,7 @@ export const QueryFAB = () => {
           <span className="text-sm font-medium">{t('graph:queryFab.cypherQuery')}</span>
         </div>
         <button
+          aria-label={t('common:actions.close')}
           onClick={handleClose}
           className="rounded-md p-1.5 text-text-muted transition-colors hover:bg-hover hover:text-text-primary"
         >
