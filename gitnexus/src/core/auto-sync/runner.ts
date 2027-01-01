@@ -43,7 +43,8 @@ export interface AutoSyncRunDeps {
   cloneOrPull: typeof cloneOrPull;
   getCurrentBranch: (repoPath: string, timeoutMs: number) => Promise<string | undefined>;
   getCurrentCommit: (repoPath: string, timeoutMs: number) => Promise<string>;
-  getExistingPdgMode: (repoPath: string, branch: string) => Promise<boolean>;
+  /** Whether the existing index has PDG data, or undefined when there is no index. */
+  getExistingPdgMode: (repoPath: string, branch: string) => Promise<boolean | undefined>;
   runAnalysis: AutoSyncAnalysisRunner;
   registerRepo: typeof registerRepo;
   resolveBranchPlacement: typeof resolveBranchPlacement;
@@ -92,7 +93,7 @@ const DEFAULT_DEPS: AutoSyncRunDeps = {
       await fs.stat(paths.lbugPath);
     } catch (error: unknown) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
       throw error;
     }
     throw new Error(
@@ -189,8 +190,11 @@ export async function runAutoSyncOnce(
         const stateKey = buildStateKey(targetDir, currentBranch);
         const previous = state[stateKey];
         let existingPdg: boolean | undefined;
+        let indexMissing = false;
         try {
-          existingPdg = await deps.getExistingPdgMode(targetDir, currentBranch);
+          const indexedPdg = await deps.getExistingPdgMode(targetDir, currentBranch);
+          indexMissing = indexedPdg === undefined;
+          existingPdg = indexedPdg ?? false;
         } catch (error: unknown) {
           if (item.project.pdg === undefined) {
             throw new Error(
@@ -237,6 +241,8 @@ export async function runAutoSyncOnce(
             `[auto-sync] Skip analysis for ${targetDir}; analyze consecutive failures ${analyzeConsecutiveFailures}/${config.analyzeFailureThreshold} reached threshold. Fix the repository or clear auto-sync state before retrying.`,
           );
         } else if (
+          // The state can outlive the index (`gitnexus clean`, a deleted clone).
+          indexMissing ||
           pdgModeChanged ||
           shouldAnalyzeCommit({
             currentCommit,

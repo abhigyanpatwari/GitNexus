@@ -19,6 +19,7 @@ import type {
   AutoSyncRunDeps,
   AutoSyncWatchPaths,
 } from '../../src/core/auto-sync/index.js';
+import { buildStateKey, type AutoSyncCommitStateEntry } from '../../src/core/auto-sync/state.js';
 import { AutoSyncAnalysisError } from '../../src/core/auto-sync/analysis-worker-launch.js';
 
 const config: AutoSyncConfig = {
@@ -60,6 +61,7 @@ async function runWithOnDiskPdgState(options: {
   metadata?: Record<string, unknown>;
   createLbug?: boolean;
   pdg?: boolean;
+  previous?: AutoSyncCommitStateEntry;
 }) {
   const base = path.join(process.cwd(), '.tmp-test');
   await fs.mkdir(base, { recursive: true });
@@ -67,6 +69,7 @@ async function runWithOnDiskPdgState(options: {
   const targetDir = path.join(localPath, 'github.com', 'team', 'repo');
   const indexDir = path.join(targetDir, '.gitnexus');
   await fs.mkdir(indexDir, { recursive: true });
+  const state = options.previous ? { [buildStateKey(targetDir, 'main')]: options.previous } : {};
   if (options.metadata) {
     await fs.writeFile(path.join(indexDir, 'gitnexus.json'), JSON.stringify(options.metadata));
   }
@@ -98,7 +101,7 @@ async function runWithOnDiskPdgState(options: {
     getCurrentCommit: vi.fn(async () => 'commit-1'),
     runAnalysis,
     registerRepo: vi.fn(async () => 'repo'),
-    loadState: vi.fn<AutoSyncRunDeps['loadState']>(async () => ({})),
+    loadState: vi.fn<AutoSyncRunDeps['loadState']>(async () => state),
     saveState: vi.fn(async () => {}),
     writeCommitInfo: vi.fn(async () => {}),
     addRepoToGroup: vi.fn(async () => false),
@@ -371,6 +374,49 @@ describe('auto-sync runner', () => {
       }
     },
   );
+
+  describe('when the commit was already analyzed', () => {
+    const previous: AutoSyncCommitStateEntry = {
+      codeCommitId: 'commit-1',
+      analyzedCommitId: 'commit-1',
+      lastAnalyzeStatus: 'success',
+      requestedPdg: false,
+      analyzeConsecutiveFailures: 0,
+      lastSyncTime: '2026-01-01T00:00:00.000Z',
+    };
+
+    it.each([undefined, false])('analyzes again when the index is gone (pdg: %s)', async (pdg) => {
+      const { result, runAnalysis } = await runWithOnDiskPdgState({ previous, pdg });
+
+      expect(result).toEqual({ synced: 1, analyzed: 1, skippedAnalysis: 0, failed: 0 });
+      expect(runAnalysis).toHaveBeenCalledTimes(1);
+    });
+
+    it('still skips when the index exists', async () => {
+      const { result, runAnalysis } = await runWithOnDiskPdgState({
+        previous,
+        metadata: { branch: 'main' },
+      });
+
+      expect(result).toEqual({ synced: 1, analyzed: 0, skippedAnalysis: 1, failed: 0 });
+      expect(runAnalysis).not.toHaveBeenCalled();
+    });
+
+    it('keeps the failure threshold when the index is missing', async () => {
+      const { result, runAnalysis } = await runWithOnDiskPdgState({
+        previous: {
+          ...previous,
+          analyzedCommitId: undefined,
+          lastAnalyzeStatus: 'failed',
+          requestedPdg: undefined,
+          analyzeConsecutiveFailures: 3,
+        },
+      });
+
+      expect(result).toEqual({ synced: 1, analyzed: 0, skippedAnalysis: 1, failed: 0 });
+      expect(runAnalysis).not.toHaveBeenCalled();
+    });
+  });
 
   it('refuses to overwrite an index when its on-disk PDG mode is ambiguous', async () => {
     const { result, runAnalysis, logger, targetDir } = await runWithOnDiskPdgState({
