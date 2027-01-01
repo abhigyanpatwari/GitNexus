@@ -530,6 +530,7 @@ function associate(result: Result, call: ReferenceSite, file: ParsedFile, contex
     file.filePath,
     call,
     [result.target, ...classes].filter((def) => def !== undefined),
+    context.scopes,
   );
 }
 
@@ -605,7 +606,7 @@ function typeArguments(
   });
   // Its other candidates cannot be compared: keep those of ordinary lookup.
   if (results.some((result, i) => result && !types[i]))
-    clearCppAdlResultClasses(file.filePath, site);
+    clearCppAdlResultClasses(file.filePath, site, context.scopes);
   const typed = {
     ...site,
     argumentTypes: argumentTypes.map((type, i) => types[i]?.type ?? type),

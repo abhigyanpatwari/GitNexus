@@ -116,8 +116,12 @@ export interface CppAdlArgInfo {
 
 const argInfoBySite = new Map<string, readonly CppAdlArgInfo[]>();
 const noAdlSites = new Set<string>();
-/** By the start and the name of a call: `f(x) << y` starts where `f(x)` does. */
-const resultClassesByCall = new Map<string, readonly SymbolDefinition[]>();
+/** By the start and the name of a call: `f(x) << y` starts where `f(x)` does.
+ * The definitions are released with the scopes of their pass. */
+const resultClassesByPass = new WeakMap<
+  ScopeResolutionIndexes,
+  Map<string, readonly SymbolDefinition[]>
+>();
 const classToNamespaceQualifiedName = new Map<string, string>();
 type HeaderCallbacks = readonly [string, ParameterTypeClass][];
 const headerCallbacks = new Map<string, HeaderCallbacks>();
@@ -546,13 +550,19 @@ export function addCppAdlResultClasses(
   filePath: string,
   call: AdlCall,
   classes: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
 ): void {
+  const byCall = resultClassesByPass.get(scopes) ?? new Map<string, readonly SymbolDefinition[]>();
   const key = callKey(filePath, call);
-  resultClassesByCall.set(key, [...(resultClassesByCall.get(key) ?? []), ...classes]);
+  resultClassesByPass.set(scopes, byCall.set(key, [...(byCall.get(key) ?? []), ...classes]));
 }
 
-export function clearCppAdlResultClasses(filePath: string, call: AdlCall): void {
-  resultClassesByCall.delete(callKey(filePath, call));
+export function clearCppAdlResultClasses(
+  filePath: string,
+  call: AdlCall,
+  scopes: ScopeResolutionIndexes,
+): void {
+  resultClassesByPass.get(scopes)?.delete(callKey(filePath, call));
 }
 
 /** Mark a call site as ADL-suppressed (function child wrapped in
@@ -648,7 +658,6 @@ export function clearCppAdlState(): void {
   headerCallbacks.clear();
   argInfoBySite.clear();
   noAdlSites.clear();
-  resultClassesByCall.clear();
   // Lockstep: the per-file site-key indexes mirror argInfoBySite/noAdlSites and
   // MUST be cleared together — a stale index would resurrect a prior pass's
   // (or prior file's, after a re-key) keys into the next snapshot.
@@ -726,7 +735,8 @@ export function pickCppAdlCandidates(
   const key = siteKey(callerParsed.filePath, site.atRange.startLine, site.atRange.startCol);
   if (noAdlSites.has(key)) return undefined;
   const args = argInfoBySite.get(key) ?? [];
-  const resultClasses = resultClassesByCall.get(callKey(callerParsed.filePath, site)) ?? [];
+  const resultClasses =
+    resultClassesByPass.get(scopes)?.get(callKey(callerParsed.filePath, site)) ?? [];
   if (args.length + resultClasses.length === 0) return undefined;
 
   // Build the workspace-wide ADL candidate index once; reuse for every site.
