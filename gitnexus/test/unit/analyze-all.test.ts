@@ -261,13 +261,22 @@ describe('gitnexus analyze --all', () => {
     expect(process.listeners('SIGINT').length).toBe(beforeSigint + 1);
     expect(process.listeners('SIGTERM').length).toBe(beforeSigterm + 1);
 
+    let settled = false;
+    void result.then(() => {
+      settled = true;
+    });
+
     const sigint = process.listeners('SIGINT').at(-1) as () => void;
     const sigterm = process.listeners('SIGTERM').at(-1) as () => void;
     try {
       sigint();
       expect(child.kill).toHaveBeenCalledWith('SIGINT');
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(settled).toBe(false);
       child.emit('exit', 130, null);
       await expect(result).resolves.toBe(130);
+      expect(process.listeners('SIGINT').length).toBe(beforeSigint);
+      expect(process.listeners('SIGTERM').length).toBe(beforeSigterm);
     } finally {
       process.removeListener('SIGINT', sigint);
       process.removeListener('SIGTERM', sigterm);
