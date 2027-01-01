@@ -64,6 +64,10 @@ describe('compact query pointers', () => {
     ['testing/session.ts', 'tests'],
     ['testing/session.ts', 'Tests'],
     ['testing/session.ts', 'session.test.ts'],
+    ['__tests__/session.ts', '__tests__/session.ts'],
+    ['__mocks__/session.ts', '__mocks__\\session.ts'],
+    ['MyAppUITests/session', 'MyAppUITests/session'],
+    ['docs/session.ts', 'docs/session.ts'],
   ])('prefers source to %s unless the query requests %s', (filePath, intent) => {
     const result = {
       compactCandidates: { filePaths: [filePath, 'src/session.ts'], symbols: [], exactSymbols: [] },
