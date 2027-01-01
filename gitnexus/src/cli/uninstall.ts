@@ -108,6 +108,27 @@ async function removeJsoncKey(
 }
 
 /**
+ * Remove one array element. jsonc-parser 3.3.1 cuts one character too few when
+ * the last of several elements touches the closing bracket, as in a minified
+ * file, and leaves invalid JSON. Cut that element here instead.
+ */
+function removeArrayElement(
+  raw: string,
+  arrayPath: JSONPath,
+  index: number,
+  formattingOptions: ReturnType<typeof detectIndentation>,
+): string {
+  const tree = parseTree(raw);
+  const elements = (tree && findNodeAtLocation(tree, arrayPath)?.children) ?? [];
+  if (index > 0 && index === elements.length - 1) {
+    const previous = elements[index - 1];
+    const last = elements[index];
+    return raw.slice(0, previous.offset + previous.length) + raw.slice(last.offset + last.length);
+  }
+  return applyEdits(raw, modify(raw, [...arrayPath, index], undefined, { formattingOptions }));
+}
+
+/**
  * Remove the gitnexus hook command(s) — those whose command string contains
  * `commandNeedle` — from the given `eventNames` arrays in a JSONC settings
  * file. Mirrors the idempotency probes in setup.ts (hasGitnexusHook /
@@ -176,18 +197,17 @@ async function removeHookEntries(
 
       if (hookIdxs.length === entry.hooks.length) {
         // The entry held only gitnexus command(s) — drop the whole entry.
-        const edits = modify(current, ['hooks', eventName, entryIdx], undefined, {
-          formattingOptions,
-        });
-        current = applyEdits(current, edits);
+        current = removeArrayElement(current, ['hooks', eventName], entryIdx, formattingOptions);
       } else {
         // The entry also holds user command(s) — delete only ours, keep
         // the rest. Highest hook index first to keep lower indices valid.
         for (const hi of hookIdxs.reverse()) {
-          const edits = modify(current, ['hooks', eventName, entryIdx, 'hooks', hi], undefined, {
+          current = removeArrayElement(
+            current,
+            ['hooks', eventName, entryIdx, 'hooks'],
+            hi,
             formattingOptions,
-          });
-          current = applyEdits(current, edits);
+          );
         }
       }
     }
