@@ -617,9 +617,20 @@ describe('Graph-RAG impact risk contract', () => {
       file('shop/a.ts'),
       file('File:shop/a.ts'),
       file('File:jobs/a.ts'),
+      file('src/File:jobs/a.ts'),
+      file('src/File:tools/a.ts'),
+      file('src/notFile:tasks/a.ts'),
+      file('src/Function:tools/a.ts'),
+      file('app/File:shared/a.ts'),
+      file('lib/File:shared/a.ts'),
+      file(`src/${missing}`),
     ];
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes(`CONTAINS '${missing}'`)) return [file(`src/${missing}`)];
+      if (query.includes('MATCH (n:File)')) {
+        const suffix = /WHERE n\.filePath ENDS WITH '([^']+)'/.exec(query)?.[1];
+        return nodes.filter((n) => n.nodeType === 'File' && suffix && n.filePath.endsWith(suffix));
+      }
       if (query.includes('MATCH (n)')) {
         // ORDER BY ranks a match but cannot select a node.
         const where = /\bWHERE\b(.*?)\bRETURN\b/s.exec(query)?.[1] ?? '';
@@ -703,6 +714,27 @@ describe('Graph-RAG impact risk contract', () => {
       expect(await impact('Process:')).toContain('|useMethod|');
       expect(await impact('File:jobs/a.ts')).toContain('|useFile|');
       expect(walks()[0]).toContain("callee.filePath = 'File:jobs/a.ts'");
+    });
+
+    it.each(['File:tools/a.ts', 'Function:tools/a.ts'])(
+      'finds a unique, complete path suffix for %s after an ID miss',
+      async (target) => {
+        expect(await impact(target)).toContain('|useFile|');
+        expect(walks()[0]).toContain(`callee.filePath = 'src/${target}'`);
+      },
+    );
+
+    it('does not bind a label-prefixed path inside a longer directory name', async () => {
+      expect(await impact('File:tasks/a.ts')).toContain('Could not find');
+      expect(walks()).toEqual([]);
+    });
+
+    it('asks for a more specific path when a label-prefixed suffix matches twice', async () => {
+      const output = await impact('File:shared/a.ts');
+      expect(output).toContain('AMBIGUOUS TARGET');
+      expect(output).toContain('app/File:shared/a.ts');
+      expect(output).toContain('lib/File:shared/a.ts');
+      expect(walks()).toEqual([]);
     });
 
     it('does not rebind a missing ID to a path containing it', async () => {

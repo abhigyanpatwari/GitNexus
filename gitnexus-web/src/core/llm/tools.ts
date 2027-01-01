@@ -1072,6 +1072,19 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       let targetResults;
       try {
         targetResults = await executeQuery(findTargetQuery);
+        // A directory name can start with a graph label. After an exact miss,
+        // allow only complete path segments, never a missing Label:path:symbol.
+        const hasSymbolPart =
+          !target.startsWith('File:') && target.lastIndexOf(':') > target.indexOf(':');
+        if (!targetResults.length && mayBeId && isPathQuery && !hasSymbolPart) {
+          targetResults = await executeQuery(`
+            MATCH (n:File)
+            WHERE n.filePath ENDS WITH '/${escapedTarget}'
+            RETURN n.id AS id, label(n) AS nodeType, n.filePath AS filePath, n.name AS name
+            ORDER BY id
+            LIMIT 10
+          `);
+        }
       } catch (error) {
         return rateLimitMessage(error, 'Query') ?? `Error finding target "${target}": ${error}`;
       }
