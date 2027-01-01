@@ -95,33 +95,31 @@ function mentionsPhrase(query: string, phrase: string): boolean {
 }
 
 function declarationPriority(text: string, allowEmbedded: boolean) {
-  const compounds = new Set<string>();
-  if (allowEmbedded) {
-    for (const name of compactQueryIdentifiers(text)) {
-      if (/\s/u.test(name) || terms(name).length > 1) compounds.add(name);
-    }
-  }
+  const spellings = new Set(allowEmbedded ? compactQueryIdentifiers(text) : []);
   const query = text.replace(/\s+/gu, ' ');
 
-  return (name: string): number => {
+  return (name: string, termCount: number): number => {
     if (!text) return 0;
     if (name === text || name === '`' + text + '`' || text === '`' + name + '`') return 2;
     if (!allowEmbedded) return 0;
-    if (compounds.has(name)) return 1;
+    // A plain prose word is weak evidence. Delimiters can distinguish declarations
+    // even when they have the same search terms, as in operator() and operator[].
+    if (termCount <= 1 && !/[^\p{L}\p{M}\p{N}]/u.test(name)) return 0;
     // A retrieved declaration can exceed the graph lookup's phrase budget.
-    return Number(/\s/u.test(name) && mentionsPhrase(query, name.replace(/\s+/gu, ' ')));
+    return Number(spellings.has(name) || mentionsPhrase(query, name.replace(/\s+/gu, ' ')));
   };
 }
 
 function bestPointer(
   file: RankedFile,
   queryTerms: readonly string[],
-  priority?: (name: string) => number,
+  priority?: (name: string, termCount: number) => number,
 ) {
   let best = { hit: file.fileHit, score: 0, exact: 0 };
   for (const { hit, rankScore } of file.symbols.values()) {
-    const exact = priority?.(hit.name) ?? 0;
-    const score = termCoverage(queryTerms, terms(hit.name)) + rankScore;
+    const nameTerms = terms(hit.name);
+    const exact = priority?.(hit.name, nameTerms.length) ?? 0;
+    const score = termCoverage(queryTerms, nameTerms) + rankScore;
     if (exact > best.exact || (exact === best.exact && score > best.score)) {
       best = { hit, score, exact };
     }
@@ -150,9 +148,18 @@ function rankCandidates(
 
   const text = query.slice(0, 4096).trim();
   const queryTerms = [...new Set(terms(text))];
-  const wantsTests = queryTerms.some((term) => /^(?:tests?|testing|specs?|fixtures?)$/.test(term));
-  const wantsDocs = queryTerms.some((term) =>
-    /^(?:docs?|documentation|readme|guides?|markdown|mdx?)$/.test(term),
+  // Keep names like runTests and generate_docs intact when inferring intent.
+  const words =
+    text.toLowerCase().match(/[\p{L}\p{M}\p{N}_$]+(?:[.-][\p{L}\p{M}\p{N}_$]+)*/gu) ?? [];
+  const wantsTests = words.some(
+    (term) =>
+      /^(?:tests?|testing|specs?|fixtures?)$/.test(term) ||
+      (term.includes('.') && isTestFilePath(term)),
+  );
+  const wantsDocs = words.some(
+    (term) =>
+      /^(?:docs?|documentation|readme|guides?|markdown|mdx?)$/.test(term) ||
+      isIndexedDocumentationPath(term),
   );
 
   const priority = declarationPriority(text, !wantsDocs && !wantsTests);
