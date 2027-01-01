@@ -160,10 +160,19 @@ describe('compact query pointers', () => {
       },
     };
     const first = (text: string) => formatCompactQuery(result, root, 1, root, text);
-    expect(first(`find ${name} now`)).toBe('vector.cpp:4 ' + name);
-    expect(first(`find\t${name}\nnow`)).toBe('vector.cpp:4 ' + name);
+    for (const text of [
+      `find ${name} now`,
+      `find ${name}, now`,
+      `find\t${name}\nnow`,
+      `find (${name}).`,
+      `find "${name}" now`,
+      `find ${name}ant then Vector::${name}?`,
+    ]) {
+      expect(first(text)).toBe('vector.cpp:4 ' + name);
+    }
     expect(first(`find my${name} now`)).toBe(filename);
     expect(first(`find ${name}ant now`)).toBe(filename);
+    expect(first(`find ${name}_suffix now`)).toBe(filename);
     expect(first(`find ${name} docs`)).toBe(filename);
     expect(first(`find ${name} tests`)).toBe(filename);
   });
