@@ -154,3 +154,17 @@ def test_file_pattern_does_not_augment_the_search_path():
 )
 def test_search_operand_respects_tool_and_shell_boundaries(command, expected):
     assert GitNexusAgent._extract_search_pattern(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (r'grep "Foo\$Bar" file', "Foo$Bar"),
+        (r'grep "Foo\`Bar" file', "Foo`Bar"),
+        (r"rg 'Foo\$Bar' src", r"Foo\$Bar"),
+        (r'rg "Foo\\$Bar" src', r"Foo\$Bar"),
+        (r'rg -e"Foo\.Bar" src', r"Foo\.Bar"),
+    ],
+)
+def test_search_escapes_follow_shell_quoting(command, expected):
+    assert GitNexusAgent._extract_search_pattern(command) == expected
