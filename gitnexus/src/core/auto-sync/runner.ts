@@ -103,8 +103,7 @@ const DEFAULT_DEPS: AutoSyncRunDeps = {
   hasGraph: async (repoPath, branch) => {
     const placement = await resolveBranchPlacement(repoPath, branch);
     try {
-      await fs.stat(getStoragePaths(repoPath, placement.branch).lbugPath);
-      return true;
+      return (await fs.stat(getStoragePaths(repoPath, placement.branch).lbugPath)).isFile();
     } catch (error: unknown) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ENOTDIR') return false;
@@ -201,10 +200,8 @@ export async function runAutoSyncOnce(
         const stateKey = buildStateKey(targetDir, currentBranch);
         const previous = state[stateKey];
         let existingPdg: boolean | undefined;
-        let graphMissing = false;
         try {
           existingPdg = await deps.getExistingPdgMode(targetDir, currentBranch);
-          graphMissing = !(await deps.hasGraph(targetDir, currentBranch));
         } catch (error: unknown) {
           if (item.project.pdg === undefined) {
             throw new Error(
@@ -251,14 +248,14 @@ export async function runAutoSyncOnce(
             `[auto-sync] Skip analysis for ${targetDir}; analyze consecutive failures ${analyzeConsecutiveFailures}/${config.analyzeFailureThreshold} reached threshold. Fix the repository or clear auto-sync state before retrying.`,
           );
         } else if (
-          // The state can outlive the graph (`gitnexus clean`, a deleted clone).
-          graphMissing ||
           pdgModeChanged ||
           shouldAnalyzeCommit({
             currentCommit,
             previousAnalyzedCommit: previous?.analyzedCommitId,
             previousStatus: previous?.lastAnalyzeStatus,
-          })
+          }) ||
+          // The state can outlive the graph (`gitnexus clean`, a deleted clone).
+          !(await deps.hasGraph(targetDir, currentBranch))
         ) {
           try {
             const rcEmbeddings = await embeddingsFromGitnexusRc(targetDir);

@@ -60,9 +60,10 @@ function withCloneRoot(deps: Partial<AutoSyncRunDeps>): Partial<AutoSyncRunDeps>
 
 async function runWithOnDiskPdgState(options: {
   metadata?: Record<string, unknown>;
-  createLbug?: boolean;
+  createLbug?: boolean | 'directory';
   pdg?: boolean;
   previous?: AutoSyncCommitStateEntry;
+  deps?: Partial<AutoSyncRunDeps>;
 }) {
   const base = path.join(process.cwd(), '.tmp-test');
   await fs.mkdir(base, { recursive: true });
@@ -74,7 +75,9 @@ async function runWithOnDiskPdgState(options: {
   if (options.metadata) {
     await fs.writeFile(path.join(indexDir, 'gitnexus.json'), JSON.stringify(options.metadata));
   }
-  if (options.createLbug) await fs.mkdir(path.join(indexDir, 'lbug'));
+  const lbugPath = path.join(indexDir, 'lbug');
+  if (options.createLbug === 'directory') await fs.mkdir(lbugPath);
+  else if (options.createLbug) await fs.writeFile(lbugPath, '');
 
   const runAnalysis = vi.fn(async () => ({ stats: { files: 1 } }) as any);
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -108,6 +111,7 @@ async function runWithOnDiskPdgState(options: {
     addRepoToGroup: vi.fn(async () => false),
     syncGroupByName: vi.fn(async () => {}),
     getAvailableMemoryGB: vi.fn(() => 8),
+    ...options.deps,
   };
 
   try {
@@ -403,6 +407,17 @@ describe('auto-sync runner', () => {
       expect(runAnalysis).toHaveBeenCalledTimes(1);
     });
 
+    it('does not take a leftover directory for the graph', async () => {
+      const { result, runAnalysis } = await runWithOnDiskPdgState({
+        previous,
+        metadata: { branch: 'main' },
+        createLbug: 'directory',
+      });
+
+      expect(result).toEqual({ synced: 1, analyzed: 1, skippedAnalysis: 0, failed: 0 });
+      expect(runAnalysis).toHaveBeenCalledTimes(1);
+    });
+
     it('still skips when the index exists', async () => {
       const { result, runAnalysis } = await runWithOnDiskPdgState({
         previous,
@@ -412,6 +427,20 @@ describe('auto-sync runner', () => {
 
       expect(result).toEqual({ synced: 1, analyzed: 0, skippedAnalysis: 1, failed: 0 });
       expect(runAnalysis).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, false])('reports a graph that cannot be checked (pdg: %s)', async (pdg) => {
+      const { result, runAnalysis, logger } = await runWithOnDiskPdgState({
+        previous,
+        pdg,
+        metadata: { branch: 'main' },
+        deps: { hasGraph: vi.fn().mockRejectedValue(new Error('EACCES: graph')) },
+      });
+
+      expect(result).toEqual({ synced: 0, analyzed: 0, skippedAnalysis: 0, failed: 1 });
+      expect(runAnalysis).not.toHaveBeenCalled();
+      expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('EACCES: graph'));
+      expect(logger.warn).not.toHaveBeenCalled();
     });
 
     it('keeps the failure threshold when the index is missing', async () => {
