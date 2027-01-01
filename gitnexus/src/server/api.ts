@@ -2081,6 +2081,10 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
               if (!nodeId || !validLabel(nodeLabel)) return { ...r, ...enrichment };
               const table = quoteNodeTable(nodeLabel);
               const isKeywordHit = !r.nodeId && !r.id;
+              // The File and Route tables have no line columns.
+              const symbolColumns = ['File', 'Route'].includes(nodeLabel)
+                ? 'n.name AS name'
+                : 'n.name AS name, n.startLine AS startLine, n.endLine AS endLine';
 
               // Run connections, cluster, and process queries in parallel
               // Label is validated against NODE_TABLES (compile-time safe identifiers);
@@ -2120,11 +2124,10 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             `,
                   { nid: nodeId },
                 ).catch(() => []),
-                isKeywordHit && nodeLabel !== 'File'
-                  ? executePrepared(
-                      `MATCH (n:${table} {id: $nid}) RETURN n.name AS name, n.startLine AS startLine, n.endLine AS endLine`,
-                      { nid: nodeId },
-                    ).catch(() => [])
+                isKeywordHit
+                  ? executePrepared(`MATCH (n:${table} {id: $nid}) RETURN ${symbolColumns}`, {
+                      nid: nodeId,
+                    }).catch(() => [])
                   : [],
               ]);
 

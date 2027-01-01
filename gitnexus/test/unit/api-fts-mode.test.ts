@@ -1092,6 +1092,8 @@ describe('/api/search enrichment of keyword hits', () => {
     }
     if (query.includes('Community')) return [{ label: 'Auth' }];
     if (query.includes('Process')) return [{ id: 'proc_1', label: 'Login', step: 2, stepCount: 3 }];
+    if (!query.includes('startLine')) return [{ name: 'login' }];
+    if (/n:(File|Route)\b/.test(query)) throw new Error('Cannot find property startLine for n.');
     return [{ name: 'login', startLine: 4, endLine: 9 }];
   };
   const search = async (nodeIds: string[] | undefined, body: object = {}) => {
@@ -1138,11 +1140,14 @@ describe('/api/search enrichment of keyword hits', () => {
     for (const query of queries()) expect(query).toContain('(n:`Macro` {id: $nid})');
   });
 
-  it('reads no line numbers for a file, which has none', async () => {
-    const hit = await search(['File:auth.rs', 'Function:auth.rs:login']);
+  it.each([
+    ['File', 'File:auth.rs'],
+    ['Route', 'Route:POST /login'],
+  ])('names a %s, which has no line numbers', async (label, nodeId) => {
+    const hit = await search([nodeId, 'Function:auth.rs:login']);
 
-    expect(hit).toMatchObject({ nodeId: 'File:auth.rs', label: 'File', cluster: 'Auth' });
-    expect(queries().some((query) => query.includes('startLine'))).toBe(false);
+    expect(hit).toMatchObject({ nodeId, label, name: 'login', cluster: 'Auth' });
+    expect(hit).not.toHaveProperty('startLine');
   });
 
   it.each([
