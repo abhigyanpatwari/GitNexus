@@ -752,12 +752,12 @@ service OrderService {
       storagePath: path.join(home, repo, '.gitnexus'),
     });
 
-    it('keeps a manifest consumer whose case-distinct topic targets an unreadable repo', async () => {
+    it.each(['orders', 'Orders'])('keeps %s for the unreadable repo unmatched', async (topic) => {
       const config = makeConfig({ web: 'web', api: 'api', down: 'down' });
       config.detect.http = false;
       config.links = [
         { from: 'web', to: 'api', type: 'topic', contract: 'orders', role: 'consumer' },
-        { from: 'web', to: 'down', type: 'topic', contract: 'Orders', role: 'consumer' },
+        { from: 'web', to: 'down', type: 'topic', contract: topic, role: 'consumer' },
       ];
       const pool = await import('../../../src/core/lbug/pool-adapter.js');
       vi.spyOn(pool, 'initLbug').mockImplementation(async (id) => {
@@ -768,7 +768,10 @@ service OrderService {
 
       const result = await syncGroup(config, { groupDir, resolveRepoHandle });
       expect(result.unreadableRepos).toEqual(['down']);
-      expect(result.unmatched.map((c) => c.contractId)).toEqual(['topic::Orders']);
+      expect(result.crossLinks.map((link) => link.to.repo)).toEqual(['api']);
+      expect(result.unmatched.map((c) => c.contractId)).toEqual([`topic::${topic}`]);
+      expect(result.unmatched[0].meta).toEqual({ source: 'manifest', providerUnreadable: true });
+      expect(JSON.stringify(result.contracts)).not.toContain('down');
       expect(await listed()).toEqual(result.unmatched);
     });
 
