@@ -5,6 +5,7 @@ import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerGroupCommands } from '../../src/cli/group.js';
 import { loadGroupConfig } from '../../src/core/group/config-parser.js';
+import { _captureLogger } from '../../src/core/logger.js';
 
 const manifest = 'version: 1\nname: team\nrepos:\n  web: frontend # keep this comment\n';
 
@@ -36,6 +37,26 @@ describe('group add', () => {
     registerGroupCommands(program);
     await program.parseAsync(['group', 'add', 'team', member, registryName], { from: 'user' });
   }
+
+  it.each([
+    ['api', ''],
+    ['api', '   '],
+    ['web', ' \t '],
+  ])(
+    'rejects a blank registry name for %s (%j) without rewriting the manifest',
+    async (member, name) => {
+      const logs = _captureLogger();
+      try {
+        await add(member, name);
+        expect(process.exitCode).toBe(1);
+        expect(logs.records()[0].msg).toContain('Registry name must not be blank');
+        expect(console.log).not.toHaveBeenCalled();
+        expect(fs.readFileSync(path.join(dir, 'group.yaml'), 'utf8')).toBe(manifest);
+      } finally {
+        logs.restore();
+      }
+    },
+  );
 
   it('persists a nonblank name without requiring a local registry entry', async () => {
     await add('services/api', 'backend');
