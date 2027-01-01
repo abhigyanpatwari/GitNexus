@@ -291,6 +291,38 @@ describe('Graph-RAG impact risk contract', () => {
     expect(executeQuery).toHaveBeenCalledWith(expect.stringContaining('LIMIT 301'));
   });
 
+  it('shows 1-based lines and the matching source line for 0-based graph rows', async () => {
+    const caller = { nodeType: 'Function', edgeType: 'CALLS', confidence: 1 };
+    const executeQuery = vi.fn(async (query: string) => {
+      if (query.includes("WHERE n.name = 'target'"))
+        return [{ id: 'target-id', nodeType: 'Function', filePath: 'src/target.ts' }];
+      if (query.includes('1 AS depth'))
+        return [
+          { ...caller, id: 'first', name: 'first', filePath: 'src/a.ts', startLine: 0 },
+          { ...caller, id: 'later', name: 'later', filePath: 'src/a.ts', startLine: 2 },
+          { ...caller, id: 'file', name: 'b.ts', filePath: 'src/b.ts', startLine: null },
+          { id: 'module', name: 'A', nodeType: 'Module', filePath: 'Sources/A', startLine: -1 },
+          { ...caller, id: 'bad', name: 'bad', filePath: 'src/bad.ts', startLine: 0.5 },
+        ];
+      return [];
+    });
+    const readFile = vi.fn(async () => 'function first() {\n}\nfunction later() {\n}\n');
+
+    const output = await impactTool({ ...noOpBackend, executeQuery, readFile }).invoke({
+      target: 'target',
+      direction: 'upstream',
+      maxDepth: 1,
+    });
+
+    expect(output).toContain('|first|a.ts:1|CALLS|100%\n    ↳ "function first() {"');
+    expect(output).toContain('|later|a.ts:3|CALLS|100%\n    ↳ "function later() {"');
+    expect(output).toContain('|b.ts|b.ts|CALLS|100%\n');
+    expect(output).toContain('Module|A|A|');
+    expect(output).toContain('|bad|bad.ts|CALLS|100%\n');
+    expect(readFile).not.toHaveBeenCalledWith('Sources/A');
+    expect(readFile).not.toHaveBeenCalledWith('src/bad.ts');
+  });
+
   it('renders failed enrichment as unavailable and fails the risk gate closed', async () => {
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes("WHERE n.name = 'target'")) {

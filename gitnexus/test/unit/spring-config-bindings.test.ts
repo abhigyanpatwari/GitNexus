@@ -1,13 +1,39 @@
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { createTempDirPool } from '../helpers/temp-dir-pool.js';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import { bindSpringConfigConsumers } from '../../src/core/ingestion/frameworks/spring/config-bindings.js';
 import {
   classifySpringConfigFile,
   parseSpringProperties,
   parseSpringYaml,
+  springConfigPhase,
 } from '../../src/core/ingestion/pipeline-phases/spring-config.js';
 
 describe('Spring configuration parsing', () => {
+  const repos = createTempDirPool('gn-spring-config-');
+
+  it.each([
+    ['application.properties', 'first=1\n# comment\nlater=2\n'],
+    ['application.yml', 'first: 1\n# comment\nlater: 2\n'],
+  ])('stores zero-based property locations for %s', async (filePath, content) => {
+    const repoPath = repos.dir();
+    await writeFile(join(repoPath, filePath), content);
+    const graph = createKnowledgeGraph();
+    const scannedFiles = [{ path: filePath, size: content.length }];
+    const structure = { phaseName: 'structure', durationMs: 0, output: { scannedFiles } };
+    await springConfigPhase.execute(
+      { repoPath, graph, onProgress: vi.fn(), pipelineStart: 0 },
+      new Map([['structure', structure]]),
+    );
+
+    expect([...graph.iterNodes()].map((node) => node.properties)).toMatchObject([
+      { filePath, name: 'first', startLine: 0, endLine: 0 },
+      { filePath, name: 'later', startLine: 2, endLine: 2 },
+    ]);
+  });
+
   it('recognizes base and profile-specific application config files', () => {
     const base = classifySpringConfigFile('src/main/resources/application.properties');
     expect(base).toMatchObject({ format: 'properties' });
