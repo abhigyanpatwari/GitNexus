@@ -62,7 +62,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { isProcessAlive } from '../utils/process-identity.js';
-import { readEmbeddingRecovery } from './embedding-recovery.js';
+import { readStagingRetention } from './embedding-recovery.js';
 
 const LOCK_FILENAME = 'analyze.lock';
 const LOCK_RECORD_VERSION = 1 as const;
@@ -434,8 +434,8 @@ const deniedCreateHandle = (
 /**
  * Delete orphaned build/staging artifacts left in the lock directory by a
  * crashed prior writer. Safe precisely because we hold the exclusive lock: no
- * other writer can be creating these here right now. A checkpoint-referenced
- * generation is retained for embedding recovery; all other stages are orphans.
+ * other writer can be creating these here right now. Preserve a generation
+ * referenced by embedding recovery and any outstanding publication predecessor.
  * Matches this slot's staging files ONLY — never `lbug` itself,
  * never `lbug.wal`/`lbug.shadow` (the LIVE index's own sidecars), and never a
  * `branches/<slug>/` sub-slot (which owns its own lock + sweep). Non-recursive.
@@ -454,7 +454,7 @@ export const sweepStagingArtifacts = (lockDir: string, log?: (msg: string) => vo
   // Matches `lbug.new`, `lbug.new.wal`, `lbug.staging.<id>`, `lbug.staging.<id>.wal`, …
   // Does NOT match `lbug`, `lbug.wal`, `lbug.shadow`.
   const stagingRe = /^lbug\.(?:generation\.[a-f0-9]{32}\.)?(staging\..+|new(\..+)?)$/;
-  const retained = new Set(readEmbeddingRecovery(lockDir)?.familyFiles ?? []);
+  const retained = readStagingRetention(lockDir);
   let removed = 0;
   let entries: string[];
   try {
@@ -463,7 +463,7 @@ export const sweepStagingArtifacts = (lockDir: string, log?: (msg: string) => vo
     return;
   }
   for (const name of entries) {
-    if (!stagingRe.test(name) || retained.has(name)) continue;
+    if (!stagingRe.test(name) || retained(name)) continue;
     try {
       unlinkSync(path.join(lockDir, name));
       removed++;

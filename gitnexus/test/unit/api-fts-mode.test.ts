@@ -1,9 +1,11 @@
 import express from 'express';
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { _captureLogger } from '../../src/core/logger.js';
+import type { LaunchDeps } from '../../src/server/analyze-launch.js';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const heap = vi.hoisted(() => ({ bytes: 1024 ** 3 }));
@@ -40,6 +42,10 @@ const mocks = vi.hoisted(() => ({
   isEmbedderReady: vi.fn(() => false),
   runAnalysisEmbeddingPhase: vi.fn(),
   withLbugDb: vi.fn(),
+  closeReaderAfterAnalysis: vi.fn(),
+  closeDbHandle: undefined as LaunchDeps['closeDbHandle'] | undefined,
+  readerMatchesPublication: vi.fn(() => true),
+  withRetainedReader: vi.fn(),
   search: vi.fn(),
   updateJob: vi.fn(),
   disconnect: vi.fn(async () => {}),
@@ -79,6 +85,15 @@ vi.mock('../../src/storage/storage-resolver.js', async (importOriginal) => ({
 }));
 vi.mock('../../src/core/lbug/lbug-adapter.js', () => ({
   withLbugDb: mocks.withLbugDb,
+  closeReaderAfterAnalysis: mocks.closeReaderAfterAnalysis,
+  retainedSwapForRecovery: async (file: string, repo: string) => {
+    const actual = await vi.importActual<typeof import('../../src/core/lbug/lbug-adapter.js')>(
+      '../../src/core/lbug/lbug-adapter.js',
+    );
+    return actual.retainedSwapForRecovery(file, repo);
+  },
+  readerMatchesPublication: mocks.readerMatchesPublication,
+  withRetainedReader: mocks.withRetainedReader,
   executeQuery: vi.fn(async () => []),
   executePrepared: vi.fn(async () => [{ value: 1 }]),
   executeWithReusedStatement: vi.fn(async () => []),
@@ -88,6 +103,16 @@ vi.mock('../../src/core/lbug/lbug-adapter.js', () => ({
   closeLbug: vi.fn(),
   isReadOnlyDbError: vi.fn(() => false),
 }));
+vi.mock('../../src/server/analyze-launch.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/server/analyze-launch.js')>();
+  return {
+    ...actual,
+    createLaunchAnalysisWorker: (deps: LaunchDeps) => {
+      mocks.closeDbHandle = deps.closeDbHandle;
+      return actual.createLaunchAnalysisWorker(deps);
+    },
+  };
+});
 vi.mock('../../src/core/search/bm25-index.js', () => ({ searchFTSFromLbug: mocks.search }));
 vi.mock('../../src/mcp/local/local-backend.js', () => ({
   LocalBackend: class {
@@ -204,6 +229,18 @@ beforeEach(() => {
     results: [],
     ftsAvailable: !reason,
   }));
+});
+
+it('propagates a failed published reader probe to the job launcher', async () => {
+  const failure = new Error('replacement probe failed');
+  mocks.loadMeta.mockResolvedValueOnce({ capabilities: {} });
+  mocks.closeReaderAfterAnalysis.mockImplementationOnce(async (resolvePublication) => {
+    expect(await resolvePublication()).toMatchObject({ owner: entry });
+    throw failure;
+  });
+  const probe = mocks.closeDbHandle;
+  if (!probe) throw new Error('Missing publication callback');
+  await expect(probe(entry)).rejects.toBe(failure);
 });
 
 it('returns 503 before a timed-out branch search can select the only registered repo', async () => {
@@ -480,6 +517,7 @@ async function invoke(
   const res = Object.assign(new EventEmitter(), {
     statusCode: 200,
     body: undefined as any,
+    headersSent: false,
     writableEnded: false,
     destroyed: false,
     status(code: number) {
@@ -487,6 +525,7 @@ async function invoke(
       return this;
     },
     json(body: unknown) {
+      this.headersSent = true;
       this.body = body;
       return this;
     },
@@ -496,7 +535,9 @@ async function invoke(
     setHeader() {
       return this;
     },
-    flushHeaders() {},
+    flushHeaders() {
+      this.headersSent = true;
+    },
     write() {
       return true;
     },
@@ -509,6 +550,145 @@ async function invoke(
   expect(res.statusCode, JSON.stringify(res.body)).toBe(expectedStatus);
   return res;
 }
+
+it.each(['query', 'graph', 'stream'])(
+  'uses only a verified same-checkout reader when a discovered primary vanishes (%s)',
+  async (route) => {
+    const storage = await import('../../src/storage/storage-resolver.js');
+    const real = await vi.importActual<typeof storage>('../../src/storage/storage-resolver.js');
+    const storagePath = fs.mkdtempSync(path.join(fixtureRoot, 'primary-'));
+    const owner = { ...entry, storagePath };
+    const metadata = {
+      repoPath: owner.path + path.sep,
+      storagePath: storagePath + path.sep,
+      incrementalInProgress: { startedAt: 1, toWriteCount: 0 },
+    };
+    fs.writeFileSync(path.join(storagePath, 'gitnexus.json'), JSON.stringify(metadata));
+    mocks.loadMeta.mockResolvedValue(metadata);
+    mocks.listRegisteredRepos.mockResolvedValue([owner]);
+    mocks.withRetainedReader.mockImplementation(async (_name, authorize, read) => {
+      if (!(await authorize(owner))) return false;
+      await read();
+      return true;
+    });
+    const request = (status: number) => {
+      // Discovery may still find a published branch while primary validation fails.
+      vi.mocked(storage.requireRegisteredStoragePath).mockImplementationOnce(
+        real.requireRegisteredStoragePath,
+      );
+      return invoke(
+        route === 'query' ? '/api/query' : '/api/graph',
+        { repo: owner.name, stream: String(route === 'stream') },
+        {},
+        status,
+      );
+    };
+    const res = await request(200);
+    if (route === 'stream') expect(res.writableEnded).toBe(true);
+    else if (route === 'query') expect(res.body.result).toEqual([{ value: 1 }]);
+    else expect(res.body.nodes).toEqual([]);
+    mocks.listRegisteredRepos.mockResolvedValueOnce([owner]).mockResolvedValue([]);
+    expect((await request(503)).body.code).toBe('index-unavailable');
+    expect(mocks.withLbugDb).not.toHaveBeenCalled();
+  },
+);
+
+it.each(['query', 'graph', 'stream'])(
+  'revalidates the same checkout when a handoff completes during reader selection (%s)',
+  async (route) => {
+    const storage = await import('../../src/storage/storage-resolver.js');
+    const real = await vi.importActual<typeof storage>('../../src/storage/storage-resolver.js');
+    const storagePath = fs.mkdtempSync(path.join(fixtureRoot, 'published-'));
+    const owner = { ...entry, storagePath };
+    const meta = { repoPath: owner.path, storagePath };
+    fs.writeFileSync(path.join(storagePath, 'gitnexus.json'), JSON.stringify(meta));
+    mocks.loadMeta.mockResolvedValue(meta);
+    mocks.listRegisteredRepos.mockResolvedValue([owner]);
+    vi.mocked(storage.requireRegisteredStoragePath)
+      .mockImplementationOnce(real.requireRegisteredStoragePath)
+      .mockImplementationOnce(real.requireRegisteredStoragePath);
+    mocks.withRetainedReader.mockImplementationOnce(async () => {
+      fs.writeFileSync(path.join(storagePath, 'lbug'), 'completed');
+      return false;
+    });
+    await invoke(route === 'query' ? '/api/query' : '/api/graph', {
+      repo: owner.name,
+      stream: String(route === 'stream'),
+    });
+    expect(mocks.withRetainedReader).toHaveBeenCalledTimes(1);
+    expect(mocks.withLbugDb).toHaveBeenCalledTimes(1);
+    expect(mocks.withLbugDb.mock.calls[0][3]).toEqual(owner);
+  },
+);
+
+it.each(['query', 'graph', 'stream', 'visible branch', 'wrong copy', 'ambiguous'])(
+  'requires an owned certified copy during missing primary discovery (%s)',
+  async (mode) => {
+    const { copyPrivateGraph } = await import('../../src/core/lbug/db-identity.js');
+    const storage = await import('../../src/storage/storage-resolver.js');
+    const real = await vi.importActual<typeof storage>('../../src/storage/storage-resolver.js');
+    const storagePath = fs.mkdtempSync(path.join(fixtureRoot, 'cold-'));
+    const owner = { ...entry, storagePath };
+    const live = path.join(storagePath, 'lbug');
+    const id = randomUUID();
+    const previous = live + '.staging.' + id + '.previous';
+    fs.writeFileSync(live, 'complete');
+    const inputs = 'retained:' + (await copyPrivateGraph(live, previous));
+    fs.unlinkSync(live);
+    if (mode === 'wrong copy') fs.writeFileSync(previous, 'uncertified graph');
+    const meta = {
+      repoPath: owner.path,
+      storagePath,
+      indexedAt: new Date(1).toISOString(),
+      capabilities: { fts: cases[0].fts },
+      incrementalInProgress: {
+        startedAt: 2,
+        toWriteCount: 0,
+        phase: 'full-rebuild',
+        writePlan: 'in-place',
+        stagedSwap: { version: 1, id, inputs },
+      },
+    };
+    fs.writeFileSync(path.join(storagePath, 'gitnexus.json'), JSON.stringify(meta));
+    mocks.loadMeta.mockResolvedValue(meta);
+    mocks.withRetainedReader.mockResolvedValue(false);
+    const visible = mode === 'visible branch';
+    if (visible)
+      vi.mocked(storage.requireRegisteredStoragePath).mockImplementation(
+        real.requireRegisteredStoragePath,
+      );
+    mocks.listRegisteredRepos.mockImplementation(async ({ validate }) =>
+      validate && !visible ? [] : mode === 'ambiguous' ? [owner, entry] : [owner],
+    );
+    const invalid = mode === 'wrong copy' || mode === 'ambiguous';
+    const platform = process.platform;
+    try {
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      const response = await invoke(
+        mode === 'graph' || mode === 'stream' ? '/api/graph' : '/api/query',
+        { repo: owner.name, stream: String(mode === 'stream') },
+        {},
+        invalid ? 404 : 200,
+      );
+      if (invalid) {
+        expect(mocks.withLbugDb).not.toHaveBeenCalled();
+        return;
+      }
+      expect(mocks.withLbugDb).toHaveBeenCalledExactlyOnceWith(
+        live,
+        expect.any(Function),
+        { readOnly: true, skipFts: true },
+        owner,
+      );
+      if (mode === 'stream') expect(response.writableEnded).toBe(true);
+      else if (mode === 'graph') expect(response.body.nodes).toEqual([]);
+      else expect(response.body.result).toEqual([{ value: 1 }]);
+    } finally {
+      if (visible) vi.mocked(storage.requireRegisteredStoragePath).mockReset();
+      Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+    }
+  },
+);
 
 const cases = [
   {
@@ -678,6 +858,22 @@ describe('/api/search search-lane degradation', () => {
     mocks.loadMeta.mockResolvedValue({});
     mocks.isEmbedderReady.mockReturnValue(true);
   });
+
+  it.each(['semantic', 'hybrid'])(
+    'does not hydrate vectors with a retained graph from another generation (%s)',
+    async (mode) => {
+      mocks.readerMatchesPublication.mockReturnValueOnce(false);
+      mocks.search.mockResolvedValue({
+        results: [{ filePath: 'keyword.ts', score: 2, rank: 1 }],
+        ftsAvailable: true,
+      });
+      const { body } = await invoke('/api/search', {}, { mode });
+      expect(body.warning).toMatch(/semantic search unavailable/i);
+      expect(body.results).toHaveLength(mode === 'hybrid' ? 1 : 0);
+      expect(mocks.isEmbedderReady).not.toHaveBeenCalled();
+      expect(mocks.semanticSearch).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([true, false])(
     'preserves semantic results and reports missing FTS (enrich: %s)',

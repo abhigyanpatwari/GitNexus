@@ -10,8 +10,9 @@
  *   1. Structural — grep the adapter source to verify the guard is wired in.
  *   2. Behavioural — vi.doMock + vi.resetModules to exercise the runtime path.
  */
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {
   STORAGE_VERSION_MISMATCH_SUGGESTION,
@@ -62,10 +63,23 @@ async function mockLbugConfigForStorageVersion(overrides: Record<string, unknown
   }));
 }
 
+// WAL replay and quarantine require exclusive ownership of the index slot.
+// Only the native files are mocked. Use a real, isolated lock directory.
+async function recoveryDbPath(): Promise<string> {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-read-recovery-'));
+  onTestFinished(() => fs.rm(directory, { recursive: true, force: true }));
+  return path.join(directory, 'lbug');
+}
+
 function makeFsMock(dbPath: string) {
   const ENOENT = Object.assign(new Error(`ENOENT: ${dbPath}`), { code: 'ENOENT' });
   return {
     default: {
+      // An unlocked read-only open must see the same database before and after its probe.
+      stat: vi.fn(async (file: string) => {
+        if (file !== dbPath) throw ENOENT;
+        return { ino: 1, mtimeMs: 1, size: 1024 };
+      }),
       lstat: vi.fn(async () => {
         throw ENOENT;
       }),
@@ -425,7 +439,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
   it.each(['success', 'open', 'checkpoint'])('handles WAL recovery at %s', async (stage) => {
     vi.resetModules();
 
-    const dbPath = '/tmp/gitnexus-lbug-readonly-shadow-replay/lbug';
+    const dbPath = await recoveryDbPath();
     const shadowReplayError = new Error(
       "Runtime exception: Couldn't replay shadow pages under read-only mode. Please re-open the database with read-write mode to replay shadow pages.",
     );
@@ -536,7 +550,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
   it('quarantines the WAL and reopens read-only when the shadow sidecar is missing', async () => {
     vi.resetModules();
 
-    const dbPath = '/tmp/gitnexus-lbug-readonly-shadow-missing/lbug';
+    const dbPath = await recoveryDbPath();
     const missingShadowError = new Error(
       `IO exception: Cannot open file ${dbPath}.shadow: No such file or directory`,
     );
@@ -801,7 +815,7 @@ describe('Symmetric WAL-size gate during missing-shadow recovery (PR #1747 D2)',
 
   it('read-only recovery: refuses to quarantine a large WAL (4097 bytes) and throws shadow-recovery message', async () => {
     vi.resetModules();
-    const dbPath = '/tmp/gitnexus-lbug-large-wal-readonly/lbug';
+    const dbPath = await recoveryDbPath();
     const { fsMock, warnMock } = setupShadowMissingRecovery(dbPath, TINY_ORPHAN_WAL_BYTES_TEST + 1);
 
     const adapter = await import('../../src/core/lbug/lbug-adapter.js');
@@ -872,7 +886,7 @@ describe('Symmetric WAL-size gate during missing-shadow recovery (PR #1747 D2)',
 
   it('read-only: recognizes the Windows Error 2 form and self-heals a tiny orphan WAL', async () => {
     vi.resetModules();
-    const dbPath = '/tmp/gitnexus-lbug-win-selfheal/lbug';
+    const dbPath = await recoveryDbPath();
     const { fsMock } = setupShadowMissingRecovery(dbPath, 1024, {
       errorMessage: windowsError2(dbPath),
     });
@@ -891,7 +905,7 @@ describe('Symmetric WAL-size gate during missing-shadow recovery (PR #1747 D2)',
 
   it('read-only: Windows Error 2 with a large WAL yields the actionable message (not the raw 500)', async () => {
     vi.resetModules();
-    const dbPath = '/tmp/gitnexus-lbug-win-largewal/lbug';
+    const dbPath = await recoveryDbPath();
     const { fsMock } = setupShadowMissingRecovery(dbPath, TINY_ORPHAN_WAL_BYTES_TEST + 1, {
       errorMessage: windowsError2(dbPath),
     });
@@ -923,7 +937,7 @@ describe('Symmetric WAL-size gate during missing-shadow recovery (PR #1747 D2)',
 
   it('KTD7 guard: refuses to quarantine when the shadow is present on disk (data-loss guard)', async () => {
     vi.resetModules();
-    const dbPath = '/tmp/gitnexus-lbug-win-shadow-present/lbug';
+    const dbPath = await recoveryDbPath();
     const { fsMock, warnMock } = setupShadowMissingRecovery(dbPath, 1024, {
       errorMessage: windowsError2(dbPath),
       shadowBytes: 64,

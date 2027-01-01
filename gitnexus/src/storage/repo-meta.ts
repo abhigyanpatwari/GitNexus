@@ -571,6 +571,9 @@ export interface RepoMeta {
     phase?: string;
     /** Settled write plan at the FTS boundary (in-place vs unpublished staging). */
     writePlan?: 'in-place' | 'staging';
+    /** Identity of the prior graph during POSIX writeback or shared promotion.
+     * Only the reader may use this evidence. Recovery still sees a dirty slot. */
+    stagedSwap?: { version: 1; id: string; inputs: string };
     /** Whether the converged graph-boundary CHECKPOINT succeeded. */
     checkpointSucceeded?: boolean;
     /** Directly changed/added files before importer expansion. */

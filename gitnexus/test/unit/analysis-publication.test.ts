@@ -12,9 +12,11 @@ import { spawn } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   beginInPlaceAnalysis,
+  hasIndependentServe,
   prepareAnalysisPublication,
   publishPreparedAnalysis,
   readPreparedAnalysis,
+  registerServePresence,
 } from '../../src/core/analysis-publication.js';
 import { getStoragePaths, loadMeta, saveMeta } from '../../src/storage/repo-manager.js';
 import { resolveGraphPath } from '../../src/storage/shared-store.js';
@@ -46,6 +48,154 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const directory of directories.splice(0))
     await fs.rm(directory, { recursive: true, force: true });
+});
+
+describe('independent serve presence', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('requests staging only for the registered slot while another server is alive', async () => {
+    const { root } = await fixture();
+    const home = path.join(root, 'home');
+    vi.stubEnv('GITNEXUS_HOME', home);
+    const slot = path.join(root, 'slot');
+    const attached = () => hasIndependentServe(root, slot);
+    const protect = () => hasIndependentServe(root, slot, { stageIfBirthUnknown: true });
+    expect(await attached()).toBe(false);
+    expect(await protect()).toBe(false);
+    await expect(fs.stat(home)).rejects.toMatchObject({ code: 'ENOENT' });
+    await fs.mkdir(home);
+    await fs.mkdir(slot);
+    await fs.writeFile(
+      path.join(home, 'registry.json'),
+      JSON.stringify([{ name: 'example', path: root, storagePath: slot }]),
+    );
+    const local = await registerServePresence();
+    expect(local).toBeDefined();
+    expect(await attached()).toBe(false);
+    expect(await protect()).toBe(false);
+    await local?.();
+
+    const source = new URL('../../src/core/analysis-publication.ts', import.meta.url).href;
+    const child = spawn(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        `
+      import { registerServePresence } from ${JSON.stringify(source)};
+      const first = await registerServePresence();
+      const second = await registerServePresence();
+      if (!first || !second) throw new Error('Expected overlapping registrations');
+      process.on('message', async command => {
+        if (command === 'one') { await first(); await first(); }
+        if (command === 'both') await second();
+        if (command === 'exit') {
+          if (!await registerServePresence()) throw new Error('Expected a stale registration');
+          process.disconnect();
+          return;
+        }
+        process.send(command);
+      });
+      process.send('ready');
+    `,
+      ],
+      {
+        env: { ...process.env, GITNEXUS_HOME: home },
+        stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+      },
+    );
+    const exited = new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', resolve);
+    });
+    const next = async (command: string) => {
+      const reply = new Promise((resolve) => child.once('message', resolve));
+      if (command !== 'ready') child.send(command);
+      expect(await Promise.race([reply, exited])).toBe(command);
+    };
+    try {
+      await next('ready');
+      expect(await attached()).toBe(true);
+      expect(await hasIndependentServe(home, slot)).toBe(false);
+      expect(await hasIndependentServe(root, home)).toBe(false);
+      await next('one');
+      expect(await attached()).toBe(true);
+      const probe = vi.spyOn(writerIdentity, 'readAnalysisWriterBirth');
+      probe.mockResolvedValue({ kind: 'win32-ticks', value: '0' });
+      expect(await attached()).toBe(false);
+      expect(await protect()).toBe(false);
+      probe.mockResolvedValue(undefined);
+      expect(await attached()).toBe(false);
+      expect(await protect()).toBe(true);
+      expect(await hasIndependentServe(root, home, { stageIfBirthUnknown: true })).toBe(false);
+      probe.mockRestore();
+      await next('both');
+      expect(await attached()).toBe(false);
+      expect(await protect()).toBe(false);
+    } finally {
+      if (child.connected) child.send('exit');
+      expect(await exited).toBe(0);
+    }
+    expect(await attached()).toBe(false);
+    expect(await protect()).toBe(false);
+  }, 60_000);
+
+  it('leaves unavailable or unrecognized advisory state alone', async () => {
+    const { root, stage } = await fixture();
+    vi.spyOn(writerIdentity, 'readAnalysisWriterBirth').mockResolvedValue({
+      kind: 'linux-proc',
+      value: '1234',
+    });
+    vi.stubEnv('GITNEXUS_HOME', stage);
+    expect(await registerServePresence()).toBeUndefined();
+    expect(await hasIndependentServe(root, stage)).toBe(false);
+    expect(await fs.readFile(stage, 'utf8')).toBe('verified graph');
+    vi.stubEnv('GITNEXUS_HOME', root);
+    const directory = path.join(
+      root,
+      'locks',
+      'serve',
+      createHash('sha256').update(os.hostname()).digest('hex'),
+    );
+    await fs.mkdir(directory, { recursive: true });
+    const file = path.join(directory, 'listeners-v1.json');
+    const lock = await indexLock.acquireIndexLock(directory, { sweep: false });
+    lock.release();
+    const release = vi.fn();
+    vi.spyOn(indexLock, 'acquireIndexLock')
+      .mockResolvedValueOnce({ ...lock, lockFree: true, release })
+      .mockRejectedValueOnce(Object.assign(new Error('read only'), { code: 'EACCES' }));
+    expect(await registerServePresence()).toBeUndefined();
+    expect(release).toHaveBeenCalledOnce();
+    expect(await registerServePresence()).toBeUndefined();
+    await expect(fs.stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+    const slot = path.join(root, 'registered');
+    await fs.mkdir(slot);
+    await fs.writeFile(
+      path.join(root, 'registry.json'),
+      JSON.stringify([{ name: 'example', path: root, storagePath: slot }]),
+    );
+    const protect = () => hasIndependentServe(root, slot, { stageIfBirthUnknown: true });
+    expect(await protect()).toBe(false);
+    await fs.writeFile(file, '[{}]');
+    expect(await registerServePresence()).toBeUndefined();
+    expect(await hasIndependentServe(root, stage)).toBe(false);
+    expect(await hasIndependentServe(root, slot)).toBe(false);
+    expect(await hasIndependentServe(root, stage, { stageIfBirthUnknown: true })).toBe(false);
+    expect(await protect()).toBe(true);
+    expect(await fs.readFile(file, 'utf8')).toBe('[{}]');
+    await fs.writeFile(file, '[]');
+    vi.spyOn(fs, 'open').mockRejectedValueOnce(
+      Object.assign(new Error('blocked'), { code: 'EACCES' }),
+    );
+    expect(await protect()).toBe(true);
+    expect(await protect()).toBe(false);
+    expect(await fs.readFile(file, 'utf8')).toBe('[]');
+  });
 });
 
 describe('durable graph publication', () => {

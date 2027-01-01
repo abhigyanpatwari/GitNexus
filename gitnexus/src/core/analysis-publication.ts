@@ -2,13 +2,17 @@
  * are supplied by the coordinator, which holds the index-directory write lock. */
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { RepoMeta } from '../storage/repo-meta.js';
 import { INDEX_METADATA_FILE, LEGACY_METADATA_FILE } from '../storage/storage-constants.js';
 import { preserveVectorCoverage } from '../storage/vector-generation.js';
 import { embeddingJobDirectory, syncEmbeddingJobDirectory } from '../storage/embedding-job.js';
-import { readProcStartTime } from '../storage/index-lock.js';
+import { acquireIndexLock, readProcStartTime } from '../storage/index-lock.js';
+import { getGlobalDir } from '../storage/global-dir.js';
+import { writeFileAtomic } from '../storage/fs-atomic.js';
+import { isProcessAlive } from '../utils/process-identity.js';
 import {
   getAnalysisWriterProbeTimeoutMs,
   isAnalysisWriterBirth,
@@ -144,6 +148,117 @@ async function boundedRead(file: string, maximum: number): Promise<Buffer> {
   } finally {
     await handle.close();
   }
+}
+
+// A separate serve process may not have opened the latest named generation
+// yet. Its presence can request staging, never authorize a read. Keep one
+// bounded list per host and registry, outside the index and its receipts.
+interface ServeInstance {
+  id: string;
+  pid: number;
+  birth: AnalysisWriterBirth;
+}
+const serveDirectory = () => path.join(getGlobalDir(), 'locks', 'serve', hash(os.hostname()));
+const SERVERS = 'listeners-v1.json';
+const MAX_SERVERS = 32;
+
+async function readRegisteredServers(directory: string): Promise<ServeInstance[]> {
+  const file = path.join(directory, SERVERS);
+  if (!(await regularFile(file))) return [];
+  const records: unknown = JSON.parse((await boundedRead(file, 8192)).toString('utf8'));
+  if (
+    !Array.isArray(records) ||
+    records.length > MAX_SERVERS ||
+    !records.every(
+      (r) =>
+        typeof r?.id === 'string' &&
+        GENERATION.test(r.id) &&
+        Number.isSafeInteger(r.pid) &&
+        r.pid > 0 &&
+        isAnalysisWriterBirth(r.birth),
+    )
+  )
+    throw new Error('Unrecognized serve presence record');
+  return records;
+}
+
+/** Announce only a listening server. A failed registration or cleanup must
+ * not prevent serving a read-only installation. A dead process cannot opt in. */
+export async function registerServePresence() {
+  try {
+    const directory = serveDirectory();
+    const id = randomUUID().replaceAll('-', '');
+    const update = async (join?: AnalysisWriterBirth) => {
+      const lock = await acquireIndexLock(directory, { sweep: false, timeoutMs: 250 });
+      try {
+        if (lock.lockFree) return false;
+        const records = await readRegisteredServers(directory);
+        if (!join && !records.some((row) => row.id === id)) return false;
+        const remaining = records.filter((row) => row.id !== id && isProcessAlive(row.pid));
+        if (join) {
+          if (remaining.length >= MAX_SERVERS) return false;
+          remaining.push({ id, pid: process.pid, birth: join });
+        }
+        const file = path.join(directory, SERVERS);
+        if (remaining.length) await writeFileAtomic(file, JSON.stringify(remaining), 1);
+        else await fs.unlink(file);
+        return true;
+      } finally {
+        lock.release();
+      }
+    };
+    const birth = await readAnalysisWriterBirth(process.pid);
+    if (!birth) return;
+    await fs.mkdir(directory, { recursive: true });
+    if (!(await update(birth))) return;
+    let closing: Promise<boolean> | undefined;
+    return () => (closing ??= update().catch(() => false));
+  } catch {
+    return;
+  }
+}
+
+/** This registry is the set of repositories exposed by serve. Require the
+ * exact checkout and storage, and check process birth again for PID reuse. */
+export async function hasIndependentServe(
+  repoPath: string,
+  storagePath: string,
+  options?: { stageIfBirthUnknown?: boolean },
+): Promise<boolean> {
+  try {
+    const directory = serveDirectory();
+    const servers = await readRegisteredServers(directory).catch(() => undefined);
+    if (servers ? !servers.length : !options?.stageIfBirthUnknown) return false;
+    const { canonicalizePath, registryPathEquals, readRegistry, findRegistryEntryByRepoPath } =
+      await import('../storage/repo-manager.js');
+    const entry = findRegistryEntryByRepoPath(await readRegistry(), repoPath);
+    if (
+      !entry ||
+      !entry.name?.trim() ||
+      !path.isAbsolute(entry.path) ||
+      !path.isAbsolute(entry.storagePath) ||
+      !registryPathEquals(canonicalizePath(entry.storagePath), canonicalizePath(storagePath))
+    )
+      return false;
+    // A malformed or unreadable list can prevent a live server from
+    // recording its birth. Preserve this registered generation only if
+    // the advisory file still exists. Never trust or overwrite its data.
+    if (!servers) return await regularFile(path.join(directory, SERVERS));
+    const deadline = Date.now() + getAnalysisWriterProbeTimeoutMs();
+    for (const server of servers) {
+      if (server.pid === process.pid || !isProcessAlive(server.pid)) continue;
+      const birth = await readAnalysisWriterBirth(server.pid, deadline - Date.now());
+      // A timeout cannot rule out a live registered listener. A writer can
+      // preserve the generation in that case, even at the cost of staging
+      // for a recycled PID. This is never evidence for admitting a reader.
+      if (!birth && options?.stageIfBirthUnknown && isProcessAlive(server.pid)) return true;
+      if (birth && birth.kind === server.birth.kind && birth.value === server.birth.value)
+        return true;
+    }
+  } catch {
+    // An unverified registration cannot request staging.
+  }
+  return false;
 }
 
 async function writeDurable(directory: string, name: string, bytes: Buffer): Promise<void> {

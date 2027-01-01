@@ -15,6 +15,7 @@ import {
   type IndexLockHandle,
 } from '../storage/index-lock.js';
 import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
+import { registerServePresence } from '../core/analysis-publication.js';
 import { ensurePrivateSharedGraph } from '../core/shared-store-analyze.js';
 import { resolveGraphPath, storeRootOfCheckoutSlot } from '../storage/shared-store.js';
 import { readEmbeddingJobProgress } from '../storage/embedding-job-progress.js';
@@ -33,29 +34,39 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import fs from 'fs/promises';
+import { createHash } from 'node:crypto';
 import { getHeapStatistics } from 'node:v8';
 import {
   canonicalizePath,
   cloneDirBelongsToEntry,
+  moveRegisteredCheckout,
   loadMeta,
   listRegisteredRepos,
   registryPathEquals,
   type RegistryEntry,
 } from '../storage/repo-manager.js';
 import {
+  inspectRegisteredStorage,
   requireDeletableStoragePath,
   requireRegisteredStoragePath,
   STATUS_STORAGE_REQUIREMENTS,
   StorageDeletionError,
   StorageRequirementError,
 } from '../storage/storage-resolver.js';
+import { INDEX_METADATA_FILE, LBUG_DIRECTORY } from '../storage/storage-constants.js';
 import {
   executeQuery,
   executePrepared,
   streamQuery,
   closeLbug,
+  closeReaderAfterAnalysis,
   drainAnalysisNativeResources,
+  retainedSwapForRecovery,
   withLbugDb,
+  withRetainedReader,
+  withRepositoryRemoval,
+  readerMatchesPublication,
+  type ReaderOwner,
   isReadOnlyDbError,
 } from '../core/lbug/lbug-adapter.js';
 import { assertReadOnlyFtsCrashSafe } from '../core/lbug/sidecar-recovery.js';
@@ -621,6 +632,141 @@ const statusFromError = (err: any): number => {
   return 500;
 };
 
+// Same-named local repositories must never trigger cleanup of a managed clone.
+const managedCheckoutPath = (entry: Pick<RegistryEntry, 'name' | 'path'>): string | undefined => {
+  const resolved = path.resolve(entry.path);
+  if (resolved.startsWith(UPLOAD_ROOT + path.sep)) return resolved;
+  try {
+    const clone = getCloneDir(entry.name);
+    return cloneDirBelongsToEntry(clone, entry.path) ? clone : undefined;
+  } catch {
+    // A local registration can have a name that is invalid for clones.
+    return undefined;
+  }
+};
+
+const snapshotManagedCheckout = (directory: string) =>
+  fs.lstat(directory, { bigint: true }).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return undefined;
+  });
+
+// Storage validation and reader shutdown can both yield to another deletion.
+// A failed restore can leave the registration intact but a new checkout at its path.
+const pinManagedCheckout = async (entry: RegistryEntry) => {
+  const directory = managedCheckoutPath(entry);
+  if (!directory) return undefined;
+  // A failed restore can leave a successor at the original path before a
+  // second request even samples it. Keep the retained tree discoverable for
+  // this registration, including after a restart or from a second server.
+  const key = createHash('sha256')
+    .update(
+      JSON.stringify([directory, entry.name, entry.storagePath, entry.indexedAt, entry.lastCommit]),
+    )
+    .digest('hex')
+    .slice(0, 24);
+  const retired = path.join(path.dirname(directory), '.gitnexus-remove-' + key, 'checkout');
+  const original = await snapshotManagedCheckout(directory);
+  // On POSIX pin the inode until removal finishes. A directory rename or
+  // reserving its index can change birthtime when it falls back to ctime.
+  const pin =
+    process.platform !== 'win32' && original?.isDirectory()
+      ? await fs.open(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY)
+      : undefined;
+  const verify = async (location = directory) => {
+    if (location === directory && (await snapshotManagedCheckout(retired))) {
+      throw new Error(
+        'Previous checkout removal needs recovery. Check the retained checkout at ' + retired + '.',
+      );
+    }
+    const actual = await snapshotManagedCheckout(location);
+    if (actual?.dev !== original?.dev || actual?.ino !== original?.ino) {
+      throw new Error('Managed checkout changed during removal. Retry the delete.');
+    }
+  };
+  return {
+    directory,
+    entry,
+    present: !!original,
+    close: () => pin?.close(),
+    verify,
+    retire: (
+      verifySlot: (location: string) => Promise<void>,
+      removeExternal?: () => Promise<void>,
+    ) =>
+      retireManagedCheckout(
+        entry,
+        directory,
+        retired,
+        async (location = directory) => {
+          await verify(location);
+          await verifySlot(location);
+        },
+        removeExternal,
+      ),
+  };
+};
+
+// Move the checkout while its index is reserved. A subsequent analysis at
+// the original path must never be reached by the recursive removal.
+const retireManagedCheckout = async (
+  entry: RegistryEntry,
+  directory: string,
+  retired: string,
+  verify: (location?: string) => Promise<void>,
+  removeExternal?: () => Promise<void>,
+): Promise<void> => {
+  const staging = path.dirname(retired);
+  try {
+    await fs.mkdir(staging, { mode: 0o700 });
+  } catch (error) {
+    // A previous process can stop after mkdir but before moving the checkout.
+    // Never adopt a link or a directory containing recovery data.
+    if (
+      (error as NodeJS.ErrnoException).code !== 'EEXIST' ||
+      !(await fs.lstat(staging)).isDirectory() ||
+      (await fs.readdir(staging)).length !== 0
+    )
+      throw error;
+  }
+  try {
+    await moveRegisteredCheckout(entry, directory, retired, verify);
+    // Check what was actually moved in case another process swapped paths
+    // during the rename. Keep the move reversible while removing a flat index.
+    try {
+      await verify(retired);
+      await removeExternal?.();
+    } catch (error) {
+      try {
+        await moveRegisteredCheckout(entry, directory, retired, 'restore');
+      } catch (restoreError) {
+        throw new Error(`Could not restore the checkout retained at ${retired}.`, {
+          cause: new AggregateError([error, restoreError]),
+        });
+      }
+      throw error;
+    }
+    try {
+      await fs.rm(retired, { recursive: true, force: true });
+    } catch (error) {
+      // A retry must find the debris without ever opening a partial index.
+      // Do not place anything inside a replacement checkout.
+      try {
+        await fs.mkdir(directory, { mode: 0o700 });
+        await fs.rename(retired, path.join(directory, '.gitnexus-remove-pending'));
+      } catch {
+        throw new Error(`Could not finish removing the retired checkout at ${retired}.`, {
+          cause: error,
+        });
+      }
+      throw new Error('Checkout cleanup was interrupted. Retry the delete.', { cause: error });
+    }
+  } finally {
+    // Only an empty staging directory is ours to clear on failure.
+    await fs.rmdir(staging).catch(() => {});
+  }
+};
+
 const requestedRepo = (req: express.Request): string | undefined => {
   const fromQuery = typeof req.query.repo === 'string' ? req.query.repo : undefined;
   if (fromQuery) return fromQuery;
@@ -913,6 +1059,7 @@ interface SearchGraph {
   lbugPath: string;
   metadataDirectory: string;
   sharedGraph: boolean;
+  owner?: ReaderOwner;
 }
 
 async function prepareSemanticSearch(
@@ -960,6 +1107,12 @@ async function prepareSemanticSearch(
       return { semanticWarning, vectorStatus: 'pending' };
     }
     return { semanticWarning };
+  }
+
+  if (!readerMatchesPublication(lbugPath, metadata)) {
+    return {
+      semanticWarning: 'Semantic search unavailable: the selected graph receipt is unverified.',
+    };
   }
 
   if (!(await import('../core/embeddings/embedder.js')).isEmbedderReady()) {
@@ -1042,10 +1195,73 @@ export const respondIfAnalysisPending = (
   return true;
 };
 
+type MissingReader = (name?: string, expected?: ReaderOwner) => Promise<boolean>;
+
+const sameRegistration = (left: ReaderOwner, right: ReaderOwner) =>
+  left.name === right.name && left.path === right.path && left.storagePath === right.storagePath;
+
+/** Discovery can omit a checkout while an in-place rebuild replaces its
+ * primary. Resolve an exact registration before considering its predecessor. */
+const readInterruptedCheckout =
+  (read: () => Promise<void>): MissingReader =>
+  async (requested, expected) => {
+    const registration = async () => {
+      const entries = (await listRegisteredRepos({ validate: false })).filter(
+        (row) => !requested || row.name === requested || row.path === requested,
+      );
+      const [entry] = entries;
+      if (entries.length !== 1 || !entry || (expected && !sameRegistration(expected, entry)))
+        return;
+      return entry;
+    };
+    const entry = await registration();
+    if (!entry) return false;
+    const storage = await inspectRegisteredStorage(entry);
+    if (storage.state === 'owned' && !storage.hasCodeIndexDB) {
+      const primary = path.join(entry.storagePath, LBUG_DIRECTORY);
+      const { meta, skipFts } = await loadFtsSession(entry.storagePath);
+      // The same verifier used by recovery proves the copy. Pass only the
+      // logical primary to normal selection, which verifies it again under
+      // the session lock and can follow a newly completed publication.
+      if (
+        meta?.incrementalInProgress?.stagedSwap &&
+        (await retainedSwapForRecovery(primary, entry.path))?.inputs.startsWith('retained:')
+      ) {
+        await withLbugDb(primary, read, readOnlyFtsOptions(skipFts), entry);
+        return true;
+      }
+    }
+    return withRetainedReader(
+      requested,
+      async (owner) => {
+        if (!sameRegistration(entry, owner)) return false;
+        const current = await registration();
+        if (!current || !sameRegistration(current, owner)) return false;
+        // The validated registration stays exact. The storage resolver
+        // determines whether metadata paths are accepted aliases.
+        const meta = await loadMeta(owner.storagePath);
+        const inspection = await inspectRegisteredStorage(owner);
+        if (inspection.state === 'invalid_storage')
+          return inspection.reason === `${INDEX_METADATA_FILE} is not valid JSON.`;
+        return (
+          inspection.state === 'owned' &&
+          !inspection.hasCodeIndexDB &&
+          !!meta?.incrementalInProgress
+        );
+      },
+      read,
+    );
+  };
+
 export const handleQueryRequest = async (
   req: express.Request,
   res: express.Response,
-  resolveRepo: (repoName?: string) => Promise<{ storagePath: string } | undefined>,
+  resolveRepo: (
+    repoName?: string,
+    retry?: boolean,
+    request?: express.Request,
+    options?: { readMissing?: MissingReader },
+  ) => Promise<({ storagePath: string } & Partial<ReaderOwner>) | undefined>,
 ): Promise<void> => {
   try {
     const cypher = req.body.cypher as string;
@@ -1061,9 +1277,14 @@ export const handleQueryRequest = async (
       return;
     }
 
-    const entry = await resolveRepo(requestedRepo(req));
+    const query = () => executePrepared(cypher, queryParams ?? {});
+    const entry = await resolveRepo(requestedRepo(req), false, undefined, {
+      readMissing: readInterruptedCheckout(async () => {
+        res.json({ result: await query() });
+      }),
+    });
     if (!entry) {
-      res.status(404).json({ error: 'Repository not found' });
+      if (!res.headersSent) res.status(404).json({ error: 'Repository not found' });
       return;
     }
     if (respondIfAnalysisPending(entry, res)) return;
@@ -1071,8 +1292,11 @@ export const handleQueryRequest = async (
     const { skipFts } = await loadFtsSession(entry.storagePath);
     const result = await withLbugDb(
       lbugPath,
-      () => executePrepared(cypher, queryParams ?? {}),
+      query,
       readOnlyFtsOptions(skipFts),
+      entry.name && entry.path
+        ? { name: entry.name, path: entry.path, storagePath: entry.storagePath }
+        : undefined,
     );
     res.json({ result });
   } catch (err: any) {
@@ -1223,7 +1447,26 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     backend,
     acquireRepoLock,
     releaseRepoLock,
-    closeDbHandle: closeLbug,
+    closeDbHandle: (published) => {
+      if (!published) return closeReaderAfterAnalysis();
+      return closeReaderAfterAnalysis(async () => {
+        // Recheck the worker's slot after waiting for any active stream.
+        const matches = (await listRegisteredRepos({ validate: true })).filter(
+          (entry) => entry.path === published.path && entry.storagePath === published.storagePath,
+        );
+        const [entry] = matches;
+        if (
+          matches.length !== 1 ||
+          !entry ||
+          (published.branch && published.branch !== entry.branch)
+        )
+          return;
+        await requireRegisteredStoragePath(entry, STATUS_STORAGE_REQUIREMENTS);
+        const { meta, skipFts } = await loadFtsSession(entry.storagePath);
+        if (!meta || meta.incrementalInProgress || meta.graphWriteCollapsed) return;
+        return { owner: entry, skipFts };
+      });
+    },
   });
 
   /**
@@ -1248,14 +1491,49 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     repoName?: string,
     isRetry = false,
     req?: any,
-    options: { validateStorage?: boolean; awaitAnalysis?: boolean } = {},
+    options: {
+      validateStorage?: boolean;
+      awaitAnalysis?: boolean;
+      readMissing?: MissingReader;
+    } = {},
   ): Promise<any> => {
     const repos = await listRegisteredRepos({
       validate: options.validateStorage !== false,
     });
     const found = resolveRegisteredRepoEntry(repos, repoName);
-    const validate = (entry: RegistryEntry | null): Promise<RegistryEntry | null> =>
-      options.validateStorage === false ? Promise.resolve(entry) : validateResolvedRepoEntry(entry);
+    if (!found && options.readMissing) {
+      if (await options.readMissing(repoName)) return null;
+      // Publication can complete between empty discovery and authorization.
+      // Named requests retry below. Repeat normal default discovery once.
+      if (!repoName && !isRetry) return resolveRepo(repoName, true, req, options);
+    }
+    const validate = async (entry: RegistryEntry | null): Promise<RegistryEntry | null> => {
+      if (options.validateStorage === false) return entry;
+      try {
+        return await validateResolvedRepoEntry(entry);
+      } catch (error) {
+        // A published branch can keep the registration visible, or the
+        // primary can disappear between discovery and validation.
+        if (
+          entry &&
+          error instanceof StorageRequirementError &&
+          error.inspection.state === 'owned' &&
+          !error.inspection.hasCodeIndexDB &&
+          options.readMissing
+        ) {
+          if (await options.readMissing(repoName, entry)) return null;
+          // Publication may have completed while the fallback waited for a
+          // running stream. Repeat validation once for this registration.
+          const current = resolveRegisteredRepoEntry(
+            await listRegisteredRepos({ validate: true }),
+            repoName,
+          );
+          if (current && sameRegistration(entry, current))
+            return validateResolvedRepoEntry(current);
+        }
+        throw error;
+      }
+    };
 
     const normalizedName = repoName ? repoParamBasename(repoName) : undefined;
 
@@ -1448,6 +1726,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
   // doing fs.rm of clone + storage dirs. Default 60 rpm/IP is generous for
   // delete; tighten if abuse is observed.
   app.delete('/api/repo', createRouteLimiter(), requireTrustedOrigin, async (req, res) => {
+    let retirement: Awaited<ReturnType<typeof pinManagedCheckout>>;
     try {
       const repoName = requestedRepo(req);
       if (!repoName) {
@@ -1460,6 +1739,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         return;
       }
       if (respondIfAnalysisPending(entry, res)) return;
+      retirement = await pinManagedCheckout(entry);
       let storagePath: string;
       try {
         storagePath = await requireDeletableStoragePath(entry);
@@ -1481,11 +1761,6 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       }
 
       try {
-        // Close any open LadybugDB handle before deleting files
-        try {
-          await closeLbug();
-        } catch {}
-
         // 1. Delete the index storage and unregister, as `gitnexus remove`
         // does: for a shared-store slot the unregister and the checkout's
         // pointer removal run under the slot's index lock. An analyze holding
@@ -1493,7 +1768,13 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         // the entry left registered, so the delete can be retried.
         const { unregisterRepo } = await import('../storage/repo-manager.js');
         try {
-          await removeCheckoutStorage(storagePath, () => unregisterRepo(entry.path), entry.path);
+          await removeCheckoutStorage(
+            storagePath,
+            () => unregisterRepo(entry.path, storagePath),
+            entry.path,
+            (remove) => withRepositoryRemoval(entry, remove),
+            retirement,
+          );
         } catch (err) {
           if (!(err instanceof IndexLockTimeoutError)) throw err;
           res.status(409).json({
@@ -1503,43 +1784,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         }
         await reclaimAfterSlotRemoval(storagePath);
 
-        // 2. Delete the cloned repo dir if it lives under ~/.gitnexus/repos/.
-        // getCloneDir now throws on names that are not filesystem-safe (e.g.
-        // local repos registered with names like "my project" or "org/repo").
-        // Such repos legitimately have no clone dir, so treat the rejection as
-        // "nothing to clean up" rather than letting it fail the delete handler.
-        let cloneDir: string | null = null;
-        try {
-          cloneDir = getCloneDir(entry.name);
-        } catch {
-          /* repo name not eligible for a clone dir (local repo) */
-        }
-        // Only remove the clone dir when it is *this* entry's path — a local
-        // repo registered under the same name would otherwise take a cloned
-        // sibling's checkout down with it (see cloneDirBelongsToEntry).
-        if (cloneDir && cloneDirBelongsToEntry(cloneDir, entry.path)) {
-          try {
-            const stat = await fs.stat(cloneDir);
-            if (stat.isDirectory()) {
-              await fs.rm(cloneDir, { recursive: true, force: true });
-            }
-          } catch {
-            /* clone dir may not exist */
-          }
-        }
-
-        // 2b. Delete the uploaded repo dir if entry.path lives under
-        // UPLOAD_ROOT. Drive this off entry.path (not a name-rederived dir) so
-        // a same-named clone is never affected.
-        const resolvedEntry = path.resolve(entry.path);
-        const safeUploadRoot = UPLOAD_ROOT.endsWith(path.sep)
-          ? UPLOAD_ROOT
-          : UPLOAD_ROOT + path.sep;
-        if (resolvedEntry === UPLOAD_ROOT || resolvedEntry.startsWith(safeUploadRoot)) {
-          await fs.rm(resolvedEntry, { recursive: true, force: true }).catch(() => {});
-        }
-
-        // 3. Reinitialize backend to reflect the removal
+        // 2. Reinitialize the backend after successful removal.
         await backend.init().catch(() => {});
 
         res.json({ deleted: entry.name });
@@ -1548,22 +1793,22 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       }
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Failed to delete repo' });
+    } finally {
+      await retirement?.close();
     }
   });
 
   // Get full graph
   app.get('/api/graph', async (req, res) => {
-    try {
-      const entry = await resolveRepo(requestedRepo(req));
-      if (!entry) {
-        res.status(404).json({ error: 'Repository not found' });
-        return;
-      }
-      if (respondIfAnalysisPending(entry, res)) return;
-      const lbugPath = resolveGraphPath(entry.storagePath);
+    const sendGraph = async (
+      read: <T>(
+        operation: () => Promise<T>,
+        options: ReturnType<typeof readOnlyFtsOptions>,
+      ) => Promise<T>,
+      skipFts?: true,
+    ) => {
       const includeContent = req.query.includeContent === 'true';
       const stream = req.query.stream === 'true';
-      const { skipFts } = await loadFtsSession(entry.storagePath);
 
       if (stream) {
         const abortController = new AbortController();
@@ -1592,8 +1837,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           // "Cannot open file ... lbug.shadow - Error 2". See pool-adapter.ts
           // which already opens read-only for the same reason, and the
           // /api/query precedent in PR #1655.
-          await withLbugDb(
-            lbugPath,
+          await read(
             async () => streamGraphNdjson(res, includeContent, abortController.signal),
             readOnlyFtsOptions(skipFts),
           );
@@ -1608,12 +1852,25 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         return;
       }
 
-      const graph = await withLbugDb(
-        lbugPath,
-        async () => buildGraph(includeContent),
-        readOnlyFtsOptions(skipFts),
-      );
+      const graph = await read(async () => buildGraph(includeContent), readOnlyFtsOptions(skipFts));
       res.json(graph);
+    };
+
+    try {
+      const entry = await resolveRepo(requestedRepo(req), false, undefined, {
+        readMissing: readInterruptedCheckout(() => sendGraph((operation) => operation())),
+      });
+      if (!entry) {
+        if (!res.headersSent) res.status(404).json({ error: 'Repository not found' });
+        return;
+      }
+      if (respondIfAnalysisPending(entry, res)) return;
+      const lbugPath = resolveGraphPath(entry.storagePath);
+      const { skipFts } = await loadFtsSession(entry.storagePath);
+      await sendGraph(
+        (operation, options) => withLbugDb(lbugPath, operation, options, entry),
+        skipFts,
+      );
     } catch (err: any) {
       if (sendStorageRequirementHttp(err, res)) return;
       if (err instanceof ClientDisconnectedError) {
@@ -1672,7 +1929,13 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     const sharedGraph =
       !!storeRoot &&
       path.relative(path.join(storeRoot, 'commits'), path.dirname(graphDirectory)) === '';
-    return { lbugPath, sharedGraph, metadataDirectory: sharedGraph ? storagePath : graphDirectory };
+    return {
+      lbugPath,
+      sharedGraph,
+      metadataDirectory: sharedGraph ? storagePath : graphDirectory,
+      // A branch-scoped backend handle can point at a different publication.
+      owner: scoped ? undefined : entry,
+    };
   };
 
   // Search (supports mode: 'hybrid' | 'semantic' | 'bm25', and optional enrichment)
@@ -1852,6 +2115,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           return { searchResults: enriched, ...diagnostics };
         },
         readOnlyFtsOptions(skipFts),
+        ...(graph.owner ? [graph.owner] : []),
       );
       const response: any = { results: results.searchResults ?? results };
       if (results.vectorSkip) response.vectorSkip = results.vectorSkip;
@@ -1922,6 +2186,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         () =>
           executeQuery(`MATCH (n:File) WHERE n.content IS NOT NULL RETURN n.filePath AS filePath`),
         readOnlyFtsOptions(skipFts),
+        entry,
       );
 
       const filePaths: string[] = [];
@@ -2644,12 +2909,19 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
   // Wrap listen in a promise so errors (EADDRINUSE, EACCES, etc.) propagate
   // to the caller instead of crashing with an unhandled 'error' event.
   await new Promise<void>((resolve, reject) => {
-    const server = app.listen(port, host, () => {
+    let presence: ReturnType<typeof registerServePresence> | undefined;
+    const releasePresence = async () => (await presence)?.();
+    const server = app.listen(port, host, async () => {
+      if (server.listening) {
+        presence = registerServePresence();
+        await presence;
+      }
       const displayHost = host === '::' || host === '0.0.0.0' ? 'localhost' : host;
       console.log(`GitNexus server running on http://${displayHost}:${port}`);
       resolve();
     });
     server.on('error', (err) => reject(err));
+    server.once('close', () => void releasePresence());
     // `listening` is the successful startup boundary for notifier work.
     bindServeUpdateControllerLifecycle(server, updateController);
 
@@ -2671,6 +2943,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       await cleanupMcp();
       await closeLbug();
       await backend.disconnect();
+      await releasePresence();
       const { flushLoggerSync } = await import('../core/logger.js');
       flushLoggerSync();
       process.exit(0);

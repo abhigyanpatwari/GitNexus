@@ -17,6 +17,16 @@ import { INDEX_METADATA_FILE, LEGACY_METADATA_FILE } from './storage-constants.j
 
 const STAGING_FILENAME =
   /^lbug\.staging\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/** A retry can replace a stalled stage while keeping the original
+ * predecessor link. Only a complete staging UUID can redirect the source. */
+export function resolveSwapSource(id: string, inputs: string) {
+  const retry = /^linked:([^:]+):/.exec(inputs);
+  if (!retry) return { id, inputs };
+  if (!STAGING_FILENAME.test('lbug.staging.' + retry[1])) return;
+  return { id: retry[1], inputs: 'linked:' + inputs.slice(retry[0].length) };
+}
+
 export const FAMILY_SUFFIXES = [
   '',
   '.wal',
@@ -111,8 +121,12 @@ export const resolveEmbeddingRecovery = (
   }
 };
 
-/** Synchronous mirror of loadMeta's primary-first, absent-only fallback rule. */
-export const readEmbeddingRecovery = (lockDir: string): ResolvedEmbeddingRecovery | undefined => {
+/** Synchronous mirror of loadMeta's primary-first, absent-only fallback rule.
+ * A null result means that cleanup could not establish what to retain. */
+const readRecoveryMetadata = (
+  lockDir: string,
+  retained?: Set<string>,
+): ResolvedEmbeddingRecovery | undefined | null => {
   let metadataPath = path.join(lockDir, INDEX_METADATA_FILE);
   let descriptor: number | undefined;
   const noFollow = constants.O_NOFOLLOW ?? 0;
@@ -122,18 +136,22 @@ export const readEmbeddingRecovery = (lockDir: string): ResolvedEmbeddingRecover
       descriptor = openSync(metadataPath, flags);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') return undefined;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return null;
       // Windows cannot open with O_NOFOLLOW: an open of a dangling symlink
       // reports ENOENT, but that existing primary entry must prevent fallback.
       try {
         lstatSync(metadataPath);
-        return undefined;
+        return null;
       } catch (statError) {
         const statCode = (statError as NodeJS.ErrnoException).code;
-        if (statCode !== 'ENOENT' && statCode !== 'ENOTDIR') return undefined;
+        if (statCode !== 'ENOENT' && statCode !== 'ENOTDIR') return null;
       }
       metadataPath = path.join(lockDir, LEGACY_METADATA_FILE);
-      descriptor = openSync(metadataPath, flags);
+      try {
+        descriptor = openSync(metadataPath, flags);
+      } catch (legacyError) {
+        return (legacyError as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : null;
+      }
     }
     const opened = fstatSync(descriptor, { bigint: true });
     const entry = lstatSync(metadataPath, { bigint: true });
@@ -146,15 +164,47 @@ export const readEmbeddingRecovery = (lockDir: string): ResolvedEmbeddingRecover
       opened.dev !== entry.dev ||
       opened.ino !== entry.ino
     ) {
-      return undefined;
+      return null;
     }
     const meta: unknown = JSON.parse(readFileSync(descriptor, 'utf8'));
-    if (!isRecord(meta)) return undefined;
+    if (!isRecord(meta)) return null;
+    // One primary receipt can also pin the previous graph until a successful
+    // publication. Keeping its files does not authorize opening the graph.
+    const dirty = meta.incrementalInProgress;
+    if (
+      retained &&
+      metadataPath === path.join(lockDir, INDEX_METADATA_FILE) &&
+      isRecord(dirty) &&
+      isRecord(dirty.stagedSwap)
+    ) {
+      const swap = dirty.stagedSwap;
+      if (
+        swap.version === 1 &&
+        isNonemptyString(swap.id) &&
+        STAGING_FILENAME.test('lbug.staging.' + swap.id) &&
+        isNonemptyString(swap.inputs)
+      ) {
+        const staging = 'lbug.staging.' + swap.id;
+        if (
+          (dirty.writePlan === 'staging' && /^(linked|retained):/.test(swap.inputs)) ||
+          (dirty.writePlan === 'in-place' && swap.inputs.startsWith('retained:'))
+        ) {
+          const source = resolveSwapSource(swap.id, swap.inputs);
+          // Before rename the receipt needs both inputs. A later sweep
+          // reclaims the entire family once the publication is complete.
+          for (const suffix of FAMILY_SUFFIXES) {
+            retained.add(staging + '.previous' + suffix);
+            if (source?.inputs.startsWith('linked:'))
+              retained.add('lbug.staging.' + source.id + suffix);
+          }
+        }
+      }
+    }
     // storagePath describes the flat/cache root, including in branch-slot
     // metadata. The current locked directory is the generation boundary.
     return resolveEmbeddingRecovery(lockDir, meta.embeddingCheckpoint);
   } catch {
-    return undefined;
+    return null;
   } finally {
     if (descriptor !== undefined) {
       try {
@@ -164,4 +214,18 @@ export const readEmbeddingRecovery = (lockDir: string): ResolvedEmbeddingRecover
       }
     }
   }
+};
+
+export const readEmbeddingRecovery = (lockDir: string, retained?: Set<string>) =>
+  readRecoveryMetadata(lockDir, retained) ?? undefined;
+
+/** A failed read cannot make a valid staging family an orphan. Defer those
+ * files to the next successful sweep without authorizing them for use. */
+export const readStagingRetention = (lockDir: string) => {
+  const retained = new Set<string>();
+  const recovery = readRecoveryMetadata(lockDir, retained);
+  if (recovery === null)
+    return (name: string) => STAGING_FILENAME.test(name.split('.', 3).join('.'));
+  for (const name of recovery?.familyFiles ?? []) retained.add(name);
+  return (name: string) => retained.has(name);
 };

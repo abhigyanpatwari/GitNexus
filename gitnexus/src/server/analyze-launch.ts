@@ -49,11 +49,14 @@ export interface LaunchDeps {
   acquireRepoLock: (key: string) => string | null;
   releaseRepoLock: (key: string) => void;
   /**
-   * Drops the server's cached LadybugDB handle (closeLbug). The worker
-   * process rewrites the repo's DB files on disk, so a connection opened
-   * before the rewrite keeps reading the pre-rewrite state until evicted.
+   * Serialize reader changes with active requests. A successful publication
+   * can be verified here before the next job starts.
    */
-  closeDbHandle: () => Promise<void>;
+  closeDbHandle: (published?: {
+    path: string;
+    storagePath: string;
+    branch?: string;
+  }) => Promise<void>;
 }
 
 export interface LaunchOptions {
@@ -255,6 +258,14 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
       targetPath,
       opts.force ? ANALYZE_FORCE_STORAGE_REQUIREMENTS : ANALYZE_STORAGE_REQUIREMENTS,
     );
+    // A first analysis may join a shared store. Probe the worker's published
+    // slot at both handoffs while keeping the original launch lock.
+    const publicationFor = (storagePath?: string) => ({
+      path: targetPath,
+      storagePath:
+        storagePath && storeRootOfCheckoutSlot(storagePath) ? storagePath : analyzeLockKey,
+      branch: opts.branch,
+    });
     if (launchAborted(job.id)) return;
     // Acquire shared repo lock only after ownership validation. The same
     // resolved path is retained for finalization instead of being looked up
@@ -302,6 +313,9 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
     const analysisOptions = {
       ...opts,
       graphPublication: 'auto' as const,
+      // Keep the served graph intact during incremental writes where supported.
+      // Core honors GITNEXUS_ATOMIC_INCREMENTAL=0 and checks platform and sidecars.
+      atomicIncremental: true,
       resources,
       routeHookConfig,
     };
@@ -388,7 +402,7 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
         if (msg.type === 'graph-ready') {
           // Core has closed the writer and verified publication. Refresh readers
           // while this job is still active, then admit the independent vector phase.
-          void closeDbHandle()
+          void closeDbHandle(publicationFor(continuation?.prepared.handoff.storagePath))
             .then(() => backend.init())
             .then(() => {
               if (childExited) return;
@@ -442,9 +456,8 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
           // drops only after that short path finishes.
           //
           // Before marking complete: (1) wait for the worker's on-disk
-          // finalization to settle (see waitForSettledIndex), (2) evict the
-          // cached DB handle — same invalidation DELETE /api/repo performs, a
-          // handle opened before the rewrite reads pre-rewrite state — (3)
+          // finalization to settle (see waitForSettledIndex), (2) give the
+          // reader a chance to verify the new publication, (3)
           // decide the outcome, and only then (4) reinitialize the backend,
           // which is what PUBLISHES the index. This makes the ordering comment
           // below true in practice: the repo is actually queryable when the
@@ -456,16 +469,12 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
           // would spin the full 60s and hold the single global analyze slot.
           // ftsRepairedOnly DOES rewrite `lbug` (initLbug + createSearchFTSIndexes)
           // so it still waits.
+          const publication = publicationFor(msg.result.storagePath);
           const settle =
             continuation || graphVisible || msg.result.alreadyUpToDate
               ? Promise.resolve(true)
               : waitForSettledIndex(
-                  // A checkout's first analyze may write a shared-store slot the
-                  // launcher's pre-run lookup could not see yet (#3352); the
-                  // worker reports it.
-                  (msg.result.storagePath && storeRootOfCheckoutSlot(msg.result.storagePath)
-                    ? msg.result.storagePath
-                    : null) ?? analyzeLockKey,
+                  publication.storagePath,
                   jobStartMs,
                   opts.branch,
                   msg.result.isPrimaryBranch,
@@ -490,9 +499,14 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
                 });
                 return false;
               }
-              return closeDbHandle()
-                .catch(() => {}) // best-effort: eviction failure must not fail the job
-                .then(() => true);
+              const refresh =
+                !msg.result.graphWriteCollapsed &&
+                !msg.result.alreadyUpToDate &&
+                msg.result.isPrimaryBranch !== false;
+              // Only eviction is best effort. A failed probe of the new
+              // publication must reach the job's reload failure path.
+              const ready = refresh ? closeDbHandle(publication) : closeDbHandle().catch(() => {});
+              return ready.then(() => true);
             })
             .then((readyToPublish) => {
               if (!readyToPublish) return;
@@ -532,11 +546,9 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
               // backend un-registers a repo), so the only correct order is to
               // decide first and publish second.
               //
-              // `closeDbHandle()` above still runs on both paths, and must: the
-              // worker rewrote the DB files on disk, so a handle opened before
-              // the rewrite reads pre-rewrite state whatever the outcome was.
-              // Evicting it is not publication — it drops a cached connection,
-              // it does not add anything to the repo map.
+              // Reader retirement runs on both paths. The reader retains
+              // its verified handle for a collapsed or unprobed replacement.
+              // Only backend.init() adds the repository to the map.
               const collapse = msg.result.graphWriteCollapsed;
               if (collapse) {
                 // NOT published. `repoName` is reported even so: the success
@@ -568,7 +580,7 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
               });
             })
             .catch((err) => {
-              logger.error({ err }, 'backend.init() failed after analyze:');
+              logger.error({ err }, 'Server reload failed after analysis');
               jobManager.updateJob(job.id, {
                 status: 'failed',
                 error: 'Server failed to reload after analysis. Try again.',

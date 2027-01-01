@@ -94,16 +94,21 @@ import {
   runFullAnalysis,
 } from '../../src/core/run-analyze.js';
 import { getStoragePaths, loadMeta, readRegistry } from '../../src/storage/repo-manager.js';
-import { executeQuery } from '../../src/core/lbug/lbug-adapter.js';
+import { executeQuery, withLbugDb } from '../../src/core/lbug/lbug-adapter.js';
 import {
   initLbug as poolInit,
   executeQuery as poolQuery,
   closeLbug as poolClose,
 } from '../../src/core/lbug/pool-adapter.js';
 import { runWorkerAnalysis } from '../../src/server/analyze-worker-core.js';
+import { MAX_INCREMENTAL_WRITES } from '../../src/core/incremental/compaction-policy.js';
 import type { WorkerMessage } from '../../src/core/analyze-worker-protocol.js';
 import { createTempDir } from '../helpers/test-db.js';
-import { seedEmbeddingsForFiles, stampEmbeddingCount } from '../helpers/embedding-seed.js';
+import {
+  readEmbeddingNodeIds,
+  seedEmbeddingsForFiles,
+  stampEmbeddingCount,
+} from '../helpers/embedding-seed.js';
 
 const isWin = process.platform === 'win32';
 
@@ -181,6 +186,123 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
     return { repo, cleanup: tmp.cleanup };
   };
 
+  it.each([
+    'pdg',
+    'forced pdg',
+    'embeddings',
+    'compaction',
+    'large edit',
+    'parser invalidation rebuild',
+    'manual checkpoints disabled',
+    'dropping legacy embeddings',
+    'bypassing the parse cache',
+  ])(
+    'keeps the published graph readable when %s stops at staged COPY',
+    async (mode) => {
+      const { repo, cleanup } = await makeRepo();
+      try {
+        const options = { skipAgentsMd: true, skipSkills: true };
+        const callbacks = { onProgress: () => {} };
+        await runFullAnalysis(repo, options, callbacks);
+        const { lbugPath, storagePath } = getStoragePaths(repo);
+        if (mode === 'dropping legacy embeddings') {
+          const seeded = await seedEmbeddingsForFiles(repo, ['a.ts'], 2);
+          expect(seeded.get('a.ts')).toHaveLength(2);
+          await stampEmbeddingCount(storagePath, 2);
+        }
+        const meta = await loadMeta(storagePath);
+        if (!meta?.graphCompaction) throw new Error('Missing published graph baseline');
+        if (mode === 'compaction') {
+          if (!ctx.realSaveMeta) throw new Error('Missing metadata writer');
+          meta.graphCompaction.incrementalWrites = MAX_INCREMENTAL_WRITES;
+          await ctx.realSaveMeta(storagePath, meta);
+        }
+        if (mode === 'parser invalidation rebuild') {
+          if (!ctx.realSaveMeta) throw new Error('Missing metadata writer');
+          delete meta.parseCacheIdentity;
+          await ctx.realSaveMeta(storagePath, meta);
+        }
+        const prior = await fs.readFile(lbugPath);
+        const extra =
+          mode === 'large edit'
+            ? Array.from(
+                { length: 1050 },
+                (_, i) => `export function added${i}() { return replacement(); }\n`,
+              ).join('')
+            : '';
+        await fs.writeFile(
+          path.join(repo, 'a.ts'),
+          'export function replacement() { return 3; }\n' + extra,
+        );
+        execSync('git -c user.name=t -c user.email=t@t commit -am replacement', {
+          cwd: repo,
+          stdio: 'pipe',
+        });
+        const injected = new Error('interrupted staged COPY');
+        ctx.deleteMock.mockClear();
+        ctx.loadMock.mockImplementationOnce(async () => {
+          expect(await lingeringTemp(lbugPath)).not.toHaveLength(0);
+          expect(await loadMeta(storagePath)).toEqual(meta);
+          expect((await fs.readFile(lbugPath)).equals(prior)).toBe(true);
+          throw injected;
+        });
+        const flags = {
+          ...(mode === 'pdg' || mode === 'forced pdg'
+            ? { force: mode === 'forced pdg', pdg: true }
+            : {}),
+          ...(mode === 'embeddings' && { force: true, embeddings: true }),
+          ...(mode === 'dropping legacy embeddings' && { dropEmbeddings: true }),
+          ...(mode === 'bypassing the parse cache' && { useParseCache: false }),
+        };
+        if (mode === 'manual checkpoints disabled')
+          vi.stubEnv('GITNEXUS_WAL_MANUAL_CHECKPOINT', '0');
+        await expect(runFullAnalysis(repo, { ...options, ...flags }, callbacks)).rejects.toBe(
+          injected,
+        );
+        expect(ctx.deleteMock).not.toHaveBeenCalled();
+        expect(await lingeringTemp(lbugPath)).toEqual([]);
+        expect(await loadMeta(storagePath)).toEqual(meta);
+        const rows = await withLbugDb(
+          lbugPath,
+          () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+          { readOnly: true, skipFts: true },
+          (await readRegistry())[0],
+        );
+        expect(rows.map((row) => row.n).sort()).toEqual(['caller', 'greet']);
+        if (mode === 'dropping legacy embeddings') {
+          await ctx.realClose?.();
+          expect(await readEmbeddingNodeIds(repo)).toHaveLength(2);
+          await runFullAnalysis(repo, { ...options, ...flags }, callbacks);
+          expect(await readEmbeddingNodeIds(repo)).toEqual([]);
+        }
+        if (mode === 'parser invalidation rebuild') {
+          await ctx.realClose?.();
+          const retry = await runFullAnalysis(repo, options, callbacks);
+          expect(retry.rebuildReasons).toContain('parser-identity');
+          expect((await loadMeta(storagePath))?.parseCacheIdentity).toBeDefined();
+        }
+        if (mode === 'manual checkpoints disabled') {
+          await ctx.realClose?.();
+          await runFullAnalysis(repo, options, callbacks);
+          expect(ctx.deleteMock).not.toHaveBeenCalled();
+          const next = await withLbugDb(
+            lbugPath,
+            () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+            { readOnly: true, skipFts: true },
+            (await readRegistry())[0],
+          );
+          expect(next.map((row) => row.n)).toEqual(['replacement']);
+          expect(await lingeringTemp(lbugPath)).toEqual([]);
+        }
+      } finally {
+        if (mode === 'manual checkpoints disabled') vi.unstubAllEnvs();
+        await ctx.realClose?.();
+        await cleanup();
+      }
+    },
+    180_000,
+  );
+
   it('publishes one lbug with no temp leak; a repeat rebuild swaps the inode', async () => {
     const { repo, cleanup } = await makeRepo();
     try {
@@ -203,9 +325,12 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
     const { repo, cleanup } = await makeRepo();
     try {
       await runFullAnalysis(repo, {}, { onProgress: () => {} }); // v1
-      const { lbugPath } = getStoragePaths(repo);
+      const { lbugPath, storagePath } = getStoragePaths(repo);
       const before = await identity(lbugPath);
+      const receipt = await loadMeta(storagePath);
+      expect(receipt?.incrementalInProgress).toBeUndefined();
 
+      ctx.saveMetaMock.mockClear();
       ctx.loadMock.mockRejectedValueOnce(new Error('injected mid-rebuild failure'));
       await expect(
         runFullAnalysis(repo, { force: true }, { onProgress: () => {} }),
@@ -214,6 +339,8 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
       // The build failed in the temp; the swap (skipped on failure) never
       // published it, so the live index is byte-for-byte untouched.
       expect(await identity(lbugPath)).toBe(before);
+      expect(ctx.saveMetaMock).not.toHaveBeenCalled();
+      expect(await loadMeta(storagePath)).toEqual(receipt);
     } finally {
       await cleanup();
     }
@@ -482,7 +609,9 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
           runFullAnalysis(repo, { force: true }, { onProgress: () => {} }),
         ).rejects.toThrow(/checkpoint/i);
         expect((await fs.readFile(lbugPath)).equals(oldGraph)).toBe(true);
-        expect(await loadMeta(storagePath)).toMatchObject({
+        const receipt = await loadMeta(storagePath);
+        expect(receipt).toEqual(oldMeta);
+        expect(receipt).toMatchObject({
           lastCommit: oldMeta!.lastCommit,
           indexedAt: oldMeta!.indexedAt,
         });
@@ -649,8 +778,8 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
   }, 180_000);
 
   it.each(
-    (['full', 'incremental'] as const).flatMap((writeMode) =>
-      (['close', 'swap', 'metadata'] as const).map((failurePoint) => ({
+    (['full', 'incremental', 'compaction'] as const).flatMap((writeMode) =>
+      (['close', 'swap', 'uncertain', 'renamed', 'metadata'] as const).map((failurePoint) => ({
         writeMode,
         failurePoint,
       })),
@@ -661,15 +790,28 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
       const { repo, cleanup } = await makeRepo();
       const repoId = `atomic-publication-${writeMode}-${failurePoint}`;
       try {
-        await runFullAnalysis(repo, {}, { onProgress: () => {} });
+        // Keep the next write set to a.ts alone. Generated instructions
+        // would otherwise appear as two new files on the second scan.
+        await runFullAnalysis(
+          repo,
+          { skipAgentsMd: true, skipSkills: true },
+          { onProgress: () => {} },
+        );
         const { lbugPath, storagePath } = getStoragePaths(repo);
         const oldGraph = await fs.readFile(lbugPath);
         const oldMeta = await loadMeta(storagePath);
+        if (!oldMeta) throw new Error('Expected a published index before injecting a failure');
+        if (writeMode === 'compaction') {
+          if (!oldMeta.graphCompaction) throw new Error('Missing published graph baseline');
+          if (!ctx.realSaveMeta) throw new Error('Missing metadata writer');
+          oldMeta.graphCompaction.incrementalWrites = MAX_INCREMENTAL_WRITES;
+          await ctx.realSaveMeta(storagePath, oldMeta);
+        }
         const oldRegistry = await readRegistry();
         expect(oldRegistry).toHaveLength(1);
         expect(oldRegistry[0]).toMatchObject({
-          lastCommit: oldMeta!.lastCommit,
-          indexedAt: oldMeta!.indexedAt,
+          lastCommit: oldMeta.lastCommit,
+          indexedAt: oldMeta.indexedAt,
         });
 
         await fs.writeFile(
@@ -684,9 +826,21 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
           cwd: repo,
           encoding: 'utf8',
         }).trim();
-        expect(nextCommit).not.toBe(oldMeta!.lastCommit);
+        expect(nextCommit).not.toBe(oldMeta.lastCommit);
 
         const injected = new Error(`injected final ${failurePoint} failure`);
+        const query = 'MATCH (f:Function) RETURN f.name AS n';
+        const swapMarker = {
+          lastCommit: oldMeta.lastCommit,
+          indexedAt: oldMeta.indexedAt,
+          incrementalInProgress:
+            writeMode === 'full'
+              ? { phase: 'full-rebuild', toWriteCount: 0, reasons: [{ key: 'user-force' }] }
+              : writeMode === 'compaction'
+                ? { phase: 'escalated-full-write', toWriteCount: 0, directWriteCount: 1 }
+                : { phase: 'pre-write', toWriteCount: 1, directWriteCount: 1 },
+          processDetection: { uncertified: true },
+        };
         ctx.loadMock.mockClear();
         ctx.deleteMock.mockClear();
         if (failurePoint === 'close') {
@@ -696,12 +850,31 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
             await ctx.realClose!();
             if (ctx.loadMock.mock.calls.length > 0) throw injected;
           });
-        } else if (failurePoint === 'swap') {
+        } else if (failurePoint !== 'metadata') {
+          const rename = ctx.realRename;
+          if (!rename) throw new Error('Missing native rename');
           ctx.renameMock.mockImplementation(
             async (...args: Parameters<FsAtomic['retryRename']>) => {
               const [from, to] = args;
-              if (from.startsWith(`${lbugPath}.staging.`) && to === lbugPath) throw injected;
-              await ctx.realRename!(...args);
+              if (from.startsWith(`${lbugPath}.staging.`) && to === lbugPath) {
+                expect(await loadMeta(storagePath)).toMatchObject(swapMarker);
+                if (failurePoint === 'swap') {
+                  // The staged source still exists and both writer locks
+                  // are held. Exercise a cold registered read before rename.
+                  const rows = await withLbugDb(
+                    lbugPath,
+                    () => executeQuery(query),
+                    { readOnly: true, skipFts: true },
+                    oldRegistry[0],
+                  );
+                  expect(rows.map((row) => row.n).sort()).toEqual(['caller', 'greet']);
+                  await ctx.realClose?.();
+                }
+                if (failurePoint === 'renamed') await rename(...args);
+                if (failurePoint === 'uncertain') await fs.unlink(from);
+                throw injected;
+              }
+              await rename(...args);
             },
           );
         } else {
@@ -716,33 +889,633 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
 
         const failure = await runFullAnalysis(
           repo,
-          writeMode === 'full' ? { force: true } : { atomicIncremental: true },
+          writeMode === 'full'
+            ? { force: true }
+            : writeMode === 'incremental'
+              ? { atomicIncremental: true }
+              : {},
           { onProgress: () => {} },
         ).catch((error: unknown) => error);
         expect(failure).toBe(injected);
         expect(ctx.loadMock).toHaveBeenCalled();
         expect(ctx.deleteMock.mock.calls.length > 0).toBe(writeMode === 'incremental');
         expect(await readRegistry()).toEqual(oldRegistry);
-        expect(await loadMeta(storagePath)).toMatchObject({ lastCommit: oldMeta!.lastCommit });
-        expect(await lingeringTemp(lbugPath)).toEqual([]);
-
-        // A metadata failure occurs after the swap; close/swap failures keep
-        // the old bytes. Both cases must retain the old registry receipt.
-        const published = failurePoint === 'metadata';
-        expect(analyzeFailureMayHaveMutatedLiveIndex(failure)).toBe(published);
+        const receipt = await loadMeta(storagePath);
+        expect(receipt).toMatchObject({ lastCommit: oldMeta.lastCommit });
+        const published = failurePoint === 'metadata' || failurePoint === 'renamed';
+        const recovery = published || failurePoint === 'uncertain';
+        expect(analyzeFailureMayHaveMutatedLiveIndex(failure)).toBe(recovery);
         expect((await fs.readFile(lbugPath)).equals(oldGraph)).toBe(!published);
+        if (recovery) expect(receipt).toMatchObject(swapMarker);
+        else expect(receipt).toEqual(oldMeta);
+
+        const swap = receipt?.incrementalInProgress?.stagedSwap;
+        const uncertainAlias =
+          failurePoint === 'uncertain' && swap?.inputs.startsWith('linked:')
+            ? `${lbugPath}.staging.${swap.id}.previous`
+            : undefined;
+        if (uncertainAlias) {
+          // The source vanished. The dirty receipt pins this alias, but
+          // sharing the live inode is not evidence of an isolated graph.
+          const live = await fs.stat(lbugPath, { bigint: true });
+          expect(await fs.stat(uncertainAlias, { bigint: true })).toMatchObject({
+            dev: live.dev,
+            ino: live.ino,
+            nlink: 2n,
+          });
+          expect(await lingeringTemp(lbugPath)).toEqual([path.basename(uncertainAlias)]);
+        }
+        if (
+          swap &&
+          ((published && swap.inputs.startsWith('linked:')) ||
+            (recovery && swap.inputs.startsWith('retained:')))
+        ) {
+          const previous = `${lbugPath}.staging.${swap.id}.previous`;
+          expect(await lingeringTemp(lbugPath)).toEqual([path.basename(previous)]);
+          expect((await fs.readFile(previous)).equals(oldGraph)).toBe(true);
+          const rows = await withLbugDb(
+            lbugPath,
+            () => executeQuery(query),
+            { readOnly: true, skipFts: true },
+            oldRegistry[0],
+          );
+          expect(rows.map((row) => row.n).sort()).toEqual(['caller', 'greet']);
+          await ctx.realClose?.();
+          // A recovery writer may itself stop immediately after acquiring
+          // the slot. Its sweep must leave the completed graph available.
+          const { sweepStagingArtifacts } = await import('../../src/storage/index-lock.js');
+          await fs.writeFile(`${lbugPath}.staging.orphan`, 'orphan');
+          sweepStagingArtifacts(storagePath);
+          expect(await lingeringTemp(lbugPath)).toEqual([path.basename(previous)]);
+          const afterSweep = await withLbugDb(
+            lbugPath,
+            () => executeQuery(query),
+            { readOnly: true, skipFts: true },
+            oldRegistry[0],
+          );
+          expect(afterSweep.map((row) => row.n).sort()).toEqual(['caller', 'greet']);
+          await ctx.realClose?.();
+          // Simulate a missing predecessor for the refusal check below.
+          await fs.unlink(previous);
+        }
+        if (!uncertainAlias) expect(await lingeringTemp(lbugPath)).toEqual([]);
+
+        // The serve reader must not open an uncertified replacement. A
+        // missing staging file is inconclusive even if this fixture knows
+        // that the old graph is still there.
+        const operation = vi.fn(() => executeQuery(query));
+        const read = withLbugDb(
+          lbugPath,
+          operation,
+          { readOnly: true, skipFts: true },
+          oldRegistry[0],
+        );
+        if (recovery) {
+          await expect(read).rejects.toThrow(/interrupted|incomplete/);
+          expect(operation).not.toHaveBeenCalled();
+        } else {
+          const rows = await read;
+          expect(rows.map((row) => row.n).sort()).toEqual(['caller', 'greet']);
+          expect(operation).toHaveBeenCalledTimes(1);
+        }
+        await ctx.realClose?.();
         await poolInit(repoId, lbugPath);
-        const names = (await poolQuery(repoId, 'MATCH (f:Function) RETURN f.name AS n')).flatMap(
-          (row) => Object.values(row as Record<string, unknown>).map(String),
+        const names = (await poolQuery(repoId, query)).flatMap((row) =>
+          Object.values(row as Record<string, unknown>).map(String),
         );
         expect(names.sort()).toEqual(published ? ['replacement'] : ['caller', 'greet']);
+        if (uncertainAlias) {
+          await poolClose(repoId);
+          if (!ctx.realRename) throw new Error('Missing native rename');
+          ctx.renameMock.mockImplementation(ctx.realRename);
+          await runFullAnalysis(
+            repo,
+            { skipAgentsMd: true, skipSkills: true },
+            { onProgress() {} },
+          );
+          expect((await loadMeta(storagePath))?.incrementalInProgress).toBeUndefined();
+          expect(await lingeringTemp(lbugPath)).toEqual([]);
+        }
       } finally {
+        await ctx.realClose?.();
         await poolClose(repoId);
         await cleanup();
       }
     },
     180_000,
   );
+
+  it('keeps both inputs of an unconsumed swap when another writer sweeps the slot', async () => {
+    const { repo, cleanup } = await makeRepo();
+    const options = { force: true, skipAgentsMd: true, skipSkills: true };
+    const callbacks = { onProgress() {} };
+    const { randomUUID } = await import('node:crypto');
+    const { captureSwapInputs } = await import('../../src/core/lbug/db-identity.js');
+    const { acquireAnalysisSlotLock } = await import('../../src/storage/analysis-slot-lock.js');
+    try {
+      await runFullAnalysis(repo, options, callbacks);
+      const { lbugPath, storagePath } = getStoragePaths(repo);
+      const prior = await loadMeta(storagePath);
+      const [owner] = await readRegistry();
+      if (!prior || !owner || !ctx.realSaveMeta) throw new Error('Missing published graph');
+      const id = randomUUID();
+      const stage = lbugPath + '.staging.' + id;
+      await fs.copyFile(lbugPath, stage);
+      await fs.link(lbugPath, stage + '.previous');
+      const inputs = await captureSwapInputs(stage, lbugPath, true);
+      if (!inputs) throw new Error('Missing swap inputs');
+      await ctx.realSaveMeta(storagePath, {
+        ...prior,
+        incrementalInProgress: {
+          startedAt: Date.now(),
+          phase: 'full-rebuild',
+          toWriteCount: 0,
+          writePlan: 'staging',
+          stagedSwap: { version: 1, id, inputs },
+        },
+      });
+      await fs.writeFile(lbugPath + '.staging.' + randomUUID(), 'orphan');
+      (await acquireAnalysisSlotLock(storagePath)).release();
+      expect((await lingeringTemp(lbugPath)).sort()).toEqual([
+        path.basename(stage),
+        path.basename(stage) + '.previous',
+      ]);
+      const rows = await withLbugDb(
+        lbugPath,
+        () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+        { readOnly: true, skipFts: true },
+        owner,
+      );
+      expect(rows.map((row) => row.n).sort()).toEqual(['caller', 'greet']);
+      await ctx.realClose?.();
+      await runFullAnalysis(repo, options, callbacks);
+      expect(await lingeringTemp(lbugPath)).toEqual([]);
+    } finally {
+      await ctx.realClose?.();
+      await cleanup();
+    }
+  }, 180_000);
+
+  it('keeps the last completed graph when a subsequent swap cannot publish metadata', async () => {
+    const { repo, cleanup } = await makeRepo();
+    const options = { force: true, skipAgentsMd: true, skipSkills: true };
+    const callbacks = { onProgress() {} };
+    try {
+      await runFullAnalysis(repo, options, callbacks);
+      const { lbugPath, storagePath } = getStoragePaths(repo);
+      const source = path.join(repo, 'a.ts');
+      await fs.writeFile(source, 'export function completed() {}\n');
+      await runFullAnalysis(repo, options, callbacks);
+      const [owner] = await readRegistry();
+      const previous = await loadMeta(storagePath);
+      const failure = new Error('failed final receipt');
+      ctx.saveMetaMock.mockImplementation(async (...args: Parameters<RepoManager['saveMeta']>) => {
+        if (!args[1].incrementalInProgress && args[1].indexedAt !== previous?.indexedAt)
+          throw failure;
+        if (!ctx.realSaveMeta) throw new Error('Missing metadata writer');
+        await ctx.realSaveMeta(...args);
+      });
+      const query = () =>
+        withLbugDb(
+          lbugPath,
+          () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+          { readOnly: true, skipFts: true },
+          owner,
+        );
+      let retained: string | undefined;
+      for (const name of ['unpublished', 'interruptedRecovery']) {
+        await fs.writeFile(source, `export function ${name}() {}\n`);
+        await expect(runFullAnalysis(repo, options, callbacks)).rejects.toBe(failure);
+        expect(await loadMeta(storagePath)).toMatchObject({
+          indexedAt: previous?.indexedAt,
+          incrementalInProgress: { phase: 'full-rebuild' },
+        });
+        // Another writer can stop immediately after its initial sweep.
+        // An unreadable primary cannot establish that the predecessor is orphaned.
+        const { acquireAnalysisSlotLock } = await import('../../src/storage/analysis-slot-lock.js');
+        const primary = path.join(storagePath, 'gitnexus.json');
+        const saved = await fs.readFile(primary);
+        try {
+          await fs.writeFile(primary, '{');
+          (await acquireAnalysisSlotLock(storagePath)).release();
+        } finally {
+          await fs.writeFile(primary, saved);
+        }
+        expect((await query()).map((row) => row.n)).toEqual(['completed']);
+        const files = await lingeringTemp(lbugPath);
+        retained ??= files[0];
+        expect(files).toEqual([retained]);
+        await ctx.realClose?.();
+      }
+      if (!ctx.realSaveMeta) throw new Error('Missing metadata writer');
+      ctx.saveMetaMock.mockImplementation(ctx.realSaveMeta);
+      await runFullAnalysis(repo, options, callbacks);
+      expect((await query()).map((row) => row.n)).toEqual(['interruptedRecovery']);
+      expect(await lingeringTemp(lbugPath)).toEqual([]);
+    } finally {
+      await ctx.realClose?.();
+      await cleanup();
+    }
+  }, 180_000);
+
+  it.each([
+    'marker denied',
+    'marker installed',
+    'Windows marker installed',
+    'Windows forced marker installed',
+    'open denied',
+    'recovery interrupted',
+    'recovery rename failed',
+  ])(
+    'protects the pre-write boundary when an in-place update stops (%s)',
+    async (mode) => {
+      vi.stubEnv('GITNEXUS_ATOMIC_INCREMENTAL', undefined);
+      const { repo, cleanup } = await makeRepo();
+      const options = { skipAgentsMd: true, skipSkills: true };
+      const callbacks = { onProgress() {} };
+      const { lbugPath, storagePath } = getStoragePaths(repo);
+      const { acquireAnalysisSlotLock } = await import('../../src/storage/analysis-slot-lock.js');
+      const platform = process.platform;
+      const windows = mode.startsWith('Windows ');
+      const forced = mode === 'Windows forced marker installed';
+      try {
+        // Keep the runner and parser identities stable across both analyses.
+        if (windows) {
+          vi.stubEnv('GITNEXUS_ATOMIC_WINDOWS_SWAP', undefined);
+          Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        }
+        await runFullAnalysis(repo, options, callbacks);
+        const [owner] = await readRegistry();
+        const previous = await fs.readFile(lbugPath);
+        await fs.writeFile(path.join(repo, 'a.ts'), 'export function replacement() {}\n');
+        const save = ctx.realSaveMeta;
+        if (!save) throw new Error('Missing metadata writer');
+        const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+        const opening = vi.spyOn(adapter, 'initLbug');
+        const denied = Object.assign(new Error('pre-write permission denied'), { code: 'EACCES' });
+        ctx.saveMetaMock.mockImplementation(
+          async (...args: Parameters<RepoManager['saveMeta']>) => {
+            if (args[1].incrementalInProgress?.phase !== (forced ? 'full-rebuild' : 'pre-write'))
+              return save(...args);
+            if (mode === 'marker denied') throw denied;
+            await save(...args);
+            if (mode === 'marker installed' || windows) throw denied;
+            opening.mockRejectedValueOnce(denied);
+          },
+        );
+        try {
+          await expect(
+            runFullAnalysis(repo, forced ? { ...options, force: true } : options, callbacks),
+          ).rejects.toThrow('pre-write permission denied');
+        } finally {
+          opening.mockRestore();
+          ctx.saveMetaMock.mockImplementation(save);
+        }
+        expect((await fs.readFile(lbugPath)).equals(previous)).toBe(true);
+        (await acquireAnalysisSlotLock(storagePath)).release();
+        const pending = (await loadMeta(storagePath))?.incrementalInProgress?.stagedSwap;
+        if (mode === 'marker denied') expect(pending).toBeUndefined();
+        else expect(pending?.inputs).toMatch(/^retained:/);
+        expect(await lingeringTemp(lbugPath)).toEqual(
+          pending ? ['lbug.staging.' + pending.id + '.previous'] : [],
+        );
+        const read = () =>
+          withLbugDb(
+            lbugPath,
+            () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+            { readOnly: true, skipFts: true },
+            owner,
+          );
+        expect((await read()).map((row) => row.n).sort()).toEqual(['caller', 'greet']);
+        if (mode.startsWith('recovery') || windows) {
+          if (windows) expect(adapter.getDatabase()).toBeNull();
+          await ctx.realClose?.();
+          const install = fs.rename;
+          const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+            if (mode === 'recovery rename failed' && to === lbugPath) throw denied;
+            await install(from, to);
+          });
+          ctx.saveMetaMock.mockImplementation(
+            async (...args: Parameters<RepoManager['saveMeta']>) => {
+              if ((mode === 'recovery interrupted' || windows) && !args[1].incrementalInProgress)
+                throw denied;
+              await save(...args);
+            },
+          );
+          try {
+            await expect(runFullAnalysis(repo, options, callbacks)).rejects.toThrow(
+              'pre-write permission denied',
+            );
+          } finally {
+            rename.mockRestore();
+            ctx.saveMetaMock.mockImplementation(save);
+          }
+          expect((await read()).map((row) => row.n).sort()).toEqual(['caller', 'greet']);
+        }
+        await ctx.realClose?.();
+        await runFullAnalysis(repo, options, callbacks);
+        expect((await read()).map((row) => row.n)).toEqual(['replacement']);
+        expect(await lingeringTemp(lbugPath)).toEqual([]);
+      } finally {
+        if (windows)
+          Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+        vi.unstubAllEnvs();
+        await ctx.realClose?.();
+        await cleanup();
+      }
+    },
+    120_000,
+  );
+
+  it('reclaims a Windows predecessor released after the initial sweep', async () => {
+    const { repo, cleanup } = await makeRepo();
+    const { randomUUID } = await import('node:crypto');
+    const locks = await import('../../src/storage/index-lock.js');
+    const platform = process.platform;
+    const options = { force: true, skipAgentsMd: true, skipSkills: true };
+    const callbacks = { onProgress() {} };
+    try {
+      vi.stubEnv('GITNEXUS_ATOMIC_WINDOWS_SWAP', undefined);
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      await runFullAnalysis(repo, options, callbacks);
+      const { lbugPath, storagePath } = getStoragePaths(repo);
+      const prior = await loadMeta(storagePath);
+      const previous = lbugPath + '.staging.' + randomUUID() + '.previous';
+      await fs.copyFile(lbugPath, previous);
+      await fs.writeFile(path.join(repo, 'a.ts'), 'export function replacement() {}\n');
+      // The sweep swallows EBUSY. A stream held throughout both checks
+      // must still block a second copy and leave the receipt unchanged.
+      const busy = vi.spyOn(locks, 'sweepStagingArtifacts').mockImplementation(() => {});
+      try {
+        await expect(runFullAnalysis(repo, options, callbacks)).rejects.toThrow(
+          /previous staging file is reclaimed/,
+        );
+        expect(await lingeringTemp(lbugPath)).toEqual([path.basename(previous)]);
+        expect(await loadMeta(storagePath)).toEqual(prior);
+      } finally {
+        busy.mockRestore();
+      }
+      // This time the same file is free by the pre-write check.
+      const released = vi.spyOn(locks, 'sweepStagingArtifacts').mockImplementationOnce(() => {});
+      try {
+        await runFullAnalysis(repo, options, callbacks);
+      } finally {
+        released.mockRestore();
+      }
+      expect(await lingeringTemp(lbugPath)).toEqual([]);
+      const [owner] = await readRegistry();
+      expect(
+        await withLbugDb(
+          lbugPath,
+          () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+          { readOnly: true, skipFts: true },
+          owner,
+        ),
+      ).toEqual([{ n: 'replacement' }]);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+      vi.unstubAllEnvs();
+      await ctx.realClose?.();
+      await cleanup();
+    }
+  }, 120_000);
+
+  it('preserves a rejected swap when the metadata rollback also fails', async () => {
+    const { repo, cleanup } = await makeRepo();
+    const options = { force: true, skipAgentsMd: true, skipSkills: true };
+    const callbacks = { onProgress() {} };
+    const { lbugPath, storagePath } = getStoragePaths(repo);
+    const { acquireAnalysisSlotLock } = await import('../../src/storage/analysis-slot-lock.js');
+    try {
+      await runFullAnalysis(repo, options, callbacks);
+      const [owner] = await readRegistry();
+      const before = await fs.readFile(lbugPath);
+      await fs.writeFile(path.join(repo, 'a.ts'), 'export function replacement() {}\n');
+      const failure = new Error('rejected swap');
+      const rename = ctx.realRename;
+      if (!rename) throw new Error('Missing native rename');
+      ctx.renameMock.mockImplementation(async (...args: Parameters<FsAtomic['retryRename']>) => {
+        if (args[1] === lbugPath && args[0].startsWith(lbugPath + '.staging.')) {
+          ctx.saveMetaMock.mockRejectedValueOnce(new Error('metadata rollback failed'));
+          throw failure;
+        }
+        await rename(...args);
+      });
+      await expect(runFullAnalysis(repo, options, callbacks)).rejects.toBe(failure);
+      const pending = (await loadMeta(storagePath))?.incrementalInProgress?.stagedSwap;
+      expect(pending?.inputs).toMatch(/^linked:/);
+      expect((await fs.readFile(lbugPath)).equals(before)).toBe(true);
+      (await acquireAnalysisSlotLock(storagePath)).release();
+      const rows = await withLbugDb(
+        lbugPath,
+        () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+        { readOnly: true, skipFts: true },
+        owner,
+      );
+      expect(rows.map((row) => row.n).sort()).toEqual(['caller', 'greet']);
+      await ctx.realClose?.();
+      ctx.renameMock.mockImplementation(rename);
+      await runFullAnalysis(repo, options, callbacks);
+      expect((await loadMeta(storagePath))?.incrementalInProgress).toBeUndefined();
+      expect(await lingeringTemp(lbugPath)).toEqual([]);
+    } finally {
+      await ctx.realClose?.();
+      await cleanup();
+    }
+  }, 180_000);
+
+  it.each([false, true])(
+    'keeps the previous graph when there is no space for its retained copy (force=%s)',
+    async (force) => {
+      vi.stubEnv('GITNEXUS_ATOMIC_INCREMENTAL', undefined);
+      const { repo, cleanup } = await makeRepo();
+      const options = { skipAgentsMd: true, skipSkills: true };
+      const callbacks = { onProgress() {} };
+      const { lbugPath, storagePath } = getStoragePaths(repo);
+      try {
+        await runFullAnalysis(repo, options, callbacks);
+        const [owner] = await readRegistry();
+        const before = await fs.readFile(lbugPath);
+        const meta = await loadMeta(storagePath);
+        await fs.writeFile(path.join(repo, 'a.ts'), 'export function replacement() {}\n');
+        const link = fs.link;
+        const links = vi.spyOn(fs, 'link').mockImplementation(async (from, to) => {
+          if (from === lbugPath && String(to).endsWith('.previous'))
+            throw Object.assign(new Error('unsupported'), { code: 'ENOTSUP' });
+          await link(from, to);
+        });
+        const copy = fs.copyFile;
+        const full = vi.spyOn(fs, 'copyFile').mockImplementation(async (from, to, flags) => {
+          if (from === lbugPath && String(to).endsWith('.previous'))
+            throw Object.assign(new Error('no space for predecessor'), { code: 'ENOSPC' });
+          await copy(from, to, flags);
+        });
+        try {
+          await expect(runFullAnalysis(repo, { ...options, force }, callbacks)).rejects.toThrow(
+            /space.*previous.*graph/i,
+          );
+          expect((await fs.readFile(lbugPath)).equals(before)).toBe(true);
+          expect(await loadMeta(storagePath)).toEqual(meta);
+          expect(await lingeringTemp(lbugPath)).toEqual([]);
+          const read = () =>
+            withLbugDb(
+              lbugPath,
+              () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+              { readOnly: true, skipFts: true },
+              owner,
+            );
+          expect((await read()).map((row) => row.n).sort()).toEqual(['caller', 'greet']);
+          await ctx.realClose?.();
+          full.mockRestore();
+          await runFullAnalysis(repo, { ...options, force }, callbacks);
+          expect((await read()).map((row) => row.n)).toEqual(['replacement']);
+          expect(await lingeringTemp(lbugPath)).toEqual([]);
+        } finally {
+          full.mockRestore();
+          links.mockRestore();
+        }
+      } finally {
+        vi.unstubAllEnvs();
+        await ctx.realClose?.();
+        await cleanup();
+      }
+    },
+    120_000,
+  );
+
+  it('stops before the dirty receipt when initial swap identity inspection fails', async () => {
+    const { repo, cleanup } = await makeRepo();
+    const options = { force: true, skipAgentsMd: true, skipSkills: true };
+    const callbacks = { onProgress() {} };
+    const { lbugPath, storagePath } = getStoragePaths(repo);
+    const identities = await import('../../src/core/lbug/db-identity.js');
+    const capture = identities.captureSwapInputs;
+    try {
+      await runFullAnalysis(repo, options, callbacks);
+      const [owner] = await readRegistry();
+      const before = await fs.readFile(lbugPath);
+      const prior = await loadMeta(storagePath);
+      await fs.writeFile(path.join(repo, 'a.ts'), 'export function replacement() {}\n');
+      const inspect = vi
+        .spyOn(identities, 'captureSwapInputs')
+        .mockImplementationOnce(async (...args) => {
+          const error = Object.assign(new Error('failed stage inspection'), { code: 'EIO' });
+          const stat = vi.spyOn(fs, 'lstat').mockRejectedValueOnce(error);
+          try {
+            return await capture(...args);
+          } finally {
+            stat.mockRestore();
+          }
+        });
+      try {
+        ctx.saveMetaMock.mockClear();
+        await expect(runFullAnalysis(repo, options, callbacks)).rejects.toThrow(
+          /previous graph could not be verified/i,
+        );
+        expect(inspect).toHaveBeenCalledTimes(1);
+        expect(ctx.saveMetaMock.mock.calls.some(([, meta]) => meta.incrementalInProgress)).toBe(
+          false,
+        );
+      } finally {
+        inspect.mockRestore();
+      }
+      expect(await loadMeta(storagePath)).toEqual(prior);
+      expect((await fs.readFile(lbugPath)).equals(before)).toBe(true);
+      expect(await lingeringTemp(lbugPath)).toEqual([]);
+      const read = () =>
+        withLbugDb(
+          lbugPath,
+          () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+          { readOnly: true, skipFts: true },
+          owner,
+        );
+      expect((await read()).map((row) => row.n).sort()).toEqual(['caller', 'greet']);
+      await ctx.realClose?.();
+      await runFullAnalysis(repo, options, callbacks);
+      expect(await read()).toEqual([{ n: 'replacement' }]);
+      expect(await lingeringTemp(lbugPath)).toEqual([]);
+    } finally {
+      await ctx.realClose?.();
+      await cleanup();
+    }
+  }, 120_000);
+
+  it('still swaps normally when the filesystem does not support hard links', async () => {
+    const { repo, cleanup } = await makeRepo();
+    const options = { force: true, skipAgentsMd: true, skipSkills: true };
+    const callbacks = { onProgress() {} };
+    const { lbugPath, storagePath } = getStoragePaths(repo);
+    const link = fs.link;
+    const denied = vi.fn();
+    const links = vi.spyOn(fs, 'link').mockImplementation(async (from, to) => {
+      if (from === lbugPath && String(to).endsWith('.previous')) {
+        denied();
+        throw Object.assign(new Error('unsupported'), { code: 'ENOTSUP' });
+      }
+      await link(from, to);
+    });
+    try {
+      await runFullAnalysis(repo, options, callbacks);
+      const first = await fs.stat(lbugPath);
+      await fs.writeFile(path.join(repo, 'a.ts'), 'export function completed() {}\n');
+      await runFullAnalysis(repo, options, callbacks);
+      expect(denied).toHaveBeenCalledTimes(1);
+      expect((await fs.stat(lbugPath)).ino).not.toBe(first.ino);
+      expect((await loadMeta(storagePath))?.incrementalInProgress).toBeUndefined();
+      expect(await lingeringTemp(lbugPath)).toEqual([]);
+      const [owner] = await readRegistry();
+      const previous = await fs.readFile(lbugPath);
+      await fs.writeFile(path.join(repo, 'a.ts'), 'export function incomplete() {}\n');
+      const copy = fs.copyFile;
+      const full = vi.spyOn(fs, 'copyFile').mockImplementation(async (from, to, flags) => {
+        if (from === lbugPath && String(to).endsWith('.previous'))
+          throw Object.assign(new Error('no space for predecessor'), { code: 'ENOSPC' });
+        await copy(from, to, flags);
+      });
+      try {
+        await expect(runFullAnalysis(repo, options, callbacks)).rejects.toThrow(
+          /no space for predecessor/,
+        );
+      } finally {
+        full.mockRestore();
+      }
+      expect((await fs.readFile(lbugPath)).equals(previous)).toBe(true);
+      expect((await loadMeta(storagePath))?.incrementalInProgress).toBeUndefined();
+      expect(await lingeringTemp(lbugPath)).toEqual([]);
+      const failure = new Error('failed final receipt without hard links');
+      ctx.saveMetaMock.mockImplementation(async (...args: Parameters<RepoManager['saveMeta']>) => {
+        if (!args[1].incrementalInProgress && args[1].indexedAt !== owner.indexedAt) throw failure;
+        if (!ctx.realSaveMeta) throw new Error('Missing metadata writer');
+        await ctx.realSaveMeta(...args);
+      });
+      await expect(runFullAnalysis(repo, options, callbacks)).rejects.toBe(failure);
+      expect(denied).toHaveBeenCalledTimes(3);
+      const rows = await withLbugDb(
+        lbugPath,
+        () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+        { readOnly: true, skipFts: true },
+        owner,
+      );
+      expect(rows.map((row) => row.n)).toEqual(['completed']);
+      await ctx.realClose?.();
+      const files = await lingeringTemp(lbugPath);
+      expect(files).toHaveLength(1);
+      expect(files[0]).toMatch(/\.previous$/);
+      const saved = path.join(storagePath, files[0]);
+      expect((await fs.readFile(saved)).equals(previous)).toBe(true);
+      await fs.unlink(saved);
+      const operation = vi.fn(async () => {});
+      await expect(
+        withLbugDb(lbugPath, operation, { readOnly: true, skipFts: true }, owner),
+      ).rejects.toThrow(/interrupted|incomplete/);
+      expect(operation).not.toHaveBeenCalled();
+      expect(await lingeringTemp(lbugPath)).toEqual([]);
+    } finally {
+      links.mockRestore();
+      await ctx.realClose?.();
+      await cleanup();
+    }
+  }, 180_000);
 
   it('marks a failure after an atomic publish as potentially live-mutating', async () => {
     const { repo, cleanup } = await makeRepo();
@@ -842,7 +1615,16 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
 
   it.each([
     {
+      label: 'legacy-only receipt is reconciled before staging',
+      legacyOnly: true,
+      envValue: undefined,
+      expectStaged: true,
+      stagedLines: [expect.stringMatching(/staging copy: apparent \d+ B, allocated /)],
+      disabledNotices: [],
+    },
+    {
       label: 'unset keeps the caller request (staged)',
+      legacyOnly: false,
       envValue: undefined,
       expectStaged: true,
       // The same `staging copy` label the failure evidence uses (#3530).
@@ -851,6 +1633,7 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
     },
     {
       label: '=0 overrides the caller request (in place)',
+      legacyOnly: false,
       envValue: '0',
       expectStaged: false,
       stagedLines: [],
@@ -864,14 +1647,21 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
     },
   ])(
     'GITNEXUS_ATOMIC_INCREMENTAL $label when the caller passes atomicIncremental (#3530)',
-    async ({ envValue, expectStaged, stagedLines, disabledNotices }) => {
+    async ({ envValue, expectStaged, stagedLines, disabledNotices, legacyOnly }) => {
       const { repo, cleanup } = await makeRepo();
       const repoId = 'atomic-incr-switch';
       vi.stubEnv('GITNEXUS_ATOMIC_INCREMENTAL', envValue);
       try {
         await runFullAnalysis(repo, {}, { onProgress: () => {} });
-        const { lbugPath } = getStoragePaths(repo);
+        const { lbugPath, storagePath } = getStoragePaths(repo);
         const inodeBefore = (await fs.stat(lbugPath)).ino;
+        const primary = path.join(storagePath, 'gitnexus.json');
+        if (legacyOnly) {
+          const prior = await loadMeta(storagePath);
+          expect(prior?.indexedAt).toBeTruthy();
+          await fs.unlink(primary);
+          expect(await loadMeta(storagePath)).toEqual(prior);
+        }
 
         await fs.writeFile(
           path.join(repo, 'a.ts'),
@@ -897,6 +1687,12 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
         );
         expect((await fs.stat(lbugPath)).ino !== inodeBefore).toBe(expectStaged);
         expect(await lingeringTemp(lbugPath)).toEqual([]);
+        if (legacyOnly) {
+          expect(await fs.readFile(primary, 'utf8')).toBe(
+            await fs.readFile(path.join(storagePath, 'meta.json'), 'utf8'),
+          );
+          expect((await loadMeta(storagePath))?.incrementalInProgress).toBeUndefined();
+        }
 
         await poolInit(repoId, lbugPath);
         const names = (await poolQuery(repoId, 'MATCH (f:Function) RETURN f.name AS n')).flatMap(
@@ -910,6 +1706,120 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
       }
     },
     180_000,
+  );
+
+  it.each([
+    {
+      title: 'stages a requested Windows incremental write beside a held named generation',
+      request: true,
+      served: false,
+      staged: true,
+    },
+    {
+      title: 'stages an independently served Windows named generation by default',
+      request: undefined,
+      served: true,
+      staged: true,
+    },
+    {
+      title: 'updates an unserved Windows named generation in place',
+      request: undefined,
+      served: false,
+      staged: false,
+    },
+    {
+      title: 'respects explicit false for a served Windows named generation',
+      request: false,
+      served: true,
+      staged: false,
+    },
+  ])(
+    '$title',
+    async ({ request, served, staged }) => {
+      const { resolveAnalysisResourceBudget } =
+        await import('../../src/core/analysis-resource-budget.js');
+      const { repo, cleanup } = await makeRepo();
+      const { storagePath } = getStoragePaths(repo);
+      const platform = process.platform;
+      const options = {
+        resources: resolveAnalysisResourceBudget({
+          effectiveMemoryBytes: 4 * 1024 ** 3,
+          availableCpus: 2,
+          totalMb: 2048,
+          workers: 1,
+          graphPoolBytes: 256 * 1024 ** 2,
+          modelMemoryMb: 0,
+        }),
+        skipFts: true,
+        skipAgentsMd: true,
+        skipSkills: true,
+      };
+      const callbacks = { onProgress() {} };
+      const publication = await import('../../src/core/analysis-publication.js');
+      const attached = vi.spyOn(publication, 'hasIndependentServe').mockResolvedValue(served);
+      const copy = vi.spyOn(fs, 'copyFile');
+      try {
+        vi.stubEnv('GITNEXUS_ATOMIC_INCREMENTAL', undefined);
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        await runFullAnalysis(repo, { ...options, graphPublication: 'inline' }, callbacks);
+        const prior = await loadMeta(storagePath);
+        if (!prior?.graphPath || !prior.graphGeneration) throw new Error('Missing named graph');
+        const file = path.join(storagePath, prior.graphPath);
+        const update = {
+          ...options,
+          graphPublication: 'auto' as const,
+          atomicIncremental: request,
+        };
+        await fs.writeFile(path.join(repo, 'a.ts'), 'export function changed() { return 2; }\n');
+        attached.mockClear();
+        copy.mockClear();
+        ctx.saveMetaMock.mockClear();
+        if (!staged) {
+          const inode = (await fs.stat(file)).ino;
+          await runFullAnalysis(repo, update, callbacks);
+          expect((await loadMeta(storagePath))?.graphPath).toBe(prior.graphPath);
+          expect((await fs.stat(file)).ino).toBe(inode);
+          expect(copy.mock.calls.filter(([src]) => src === file)).toEqual([]);
+          if (request === undefined)
+            expect(attached).toHaveBeenCalledWith(repo, storagePath, { stageIfBirthUnknown: true });
+          else expect(attached).not.toHaveBeenCalled();
+          expect(await lingeringTemp(file)).toEqual([]);
+          return;
+        }
+        const held = await fs.open(file, 'r');
+        try {
+          const before = await fs.readFile(file);
+          const interrupted = new Error('stopped before selective delete');
+          ctx.deleteMock.mockRejectedValueOnce(interrupted);
+          await expect(runFullAnalysis(repo, update, callbacks)).rejects.toBe(interrupted);
+          if (request === undefined)
+            expect(attached).toHaveBeenCalledWith(repo, storagePath, { stageIfBirthUnknown: true });
+          else expect(attached).not.toHaveBeenCalled();
+          expect(ctx.saveMetaMock.mock.calls.some(([, meta]) => meta.incrementalInProgress)).toBe(
+            false,
+          );
+          expect(await loadMeta(storagePath)).toEqual(prior);
+          expect(await lingeringTemp(file)).toEqual([]);
+          await runFullAnalysis(repo, update, callbacks);
+          const next = await loadMeta(storagePath);
+          expect(next?.graphPath).toMatch(/^lbug\.generation\.[a-f0-9]{32}$/);
+          expect(next?.graphPath).not.toBe(prior.graphPath);
+          expect(await held.readFile()).toEqual(before);
+          expect(await fs.readFile(file)).toEqual(before);
+          expect(await lingeringTemp(file)).toEqual([]);
+        } finally {
+          await held.close();
+        }
+      } finally {
+        copy.mockRestore();
+        attached.mockRestore();
+        Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+        vi.unstubAllEnvs();
+        await ctx.realClose?.();
+        await cleanup();
+      }
+    },
+    120_000,
   );
 
   it('stays silent about GITNEXUS_ATOMIC_INCREMENTAL=0 unless an incremental run was asked to stage (#3530)', async () => {
