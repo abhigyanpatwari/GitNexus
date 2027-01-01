@@ -82,26 +82,29 @@ function decodeEscapes(body: string, preserveUnknownEscapes = false): string | u
     v: '\v',
   };
   let value = '';
-  for (let cursor = 0; cursor < body.length; cursor++) {
+  let cursor = 0;
+  while (cursor < body.length) {
     const token = body.charAt(cursor);
+    cursor++;
     if (token !== '\\') {
       value += token;
       continue;
     }
-    const escape = body[++cursor];
+    const escape = body[cursor];
     if (escape === undefined) return undefined;
     if (escape === '\r') {
-      if (body[cursor + 1] === '\n') cursor++;
+      cursor += body[cursor + 1] === '\n' ? 2 : 1;
       continue;
     }
     if (escapes[escape] !== undefined) {
       value += escapes[escape];
+      cursor++;
       continue;
     }
     const decoded = extendedEscape(body, cursor, preserveUnknownEscapes);
     if (!decoded) return undefined;
     value += decoded.text;
-    cursor = decoded.end;
+    cursor = decoded.end + 1;
   }
   return value;
 }

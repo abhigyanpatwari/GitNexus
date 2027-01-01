@@ -107,7 +107,7 @@ def short():
 
 
 @admin.route(
-    # One endpoint for both writes and reads.
+    # One endpoint accepts both PUT and DELETE.
     (SEARCH + "/\x64etails"),
     methods=(("PUT", "delete", "PUT")),
 )
