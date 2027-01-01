@@ -67,6 +67,12 @@ import { toDisplayLine } from './line-display.js';
 import { shapeQueryProcessAttaches } from './query-process-attaches.js';
 import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug/query-batch.js';
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
+import {
+  COMPACT_CANDIDATE_LIMIT,
+  compactQueryIdentifiers,
+  type CompactQueryHit,
+  type CompactQueryPreview,
+} from '../../core/search/compact-query.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
 import {
   pathInside,
@@ -4223,10 +4229,11 @@ export class LocalBackend {
       include_content?: boolean;
       chain_depth?: number;
     },
+    compact = false,
   ): Promise<any> {
     const release = pinRepo(repo.lbugPath);
     try {
-      const result = await this._queryImpl(repo, params);
+      const result = await this._queryImpl(repo, params, compact);
       if (!result.error) assertResponseIdentities(result);
       return result;
     } catch (err) {
@@ -4237,6 +4244,27 @@ export class LocalBackend {
     } finally {
       release();
     }
+  }
+
+  /** Direct CLI entry point. Resolve the checkout and branch once for all search lanes. */
+  async queryCompact(params: {
+    search_query: string;
+    task_context?: string;
+    goal?: string;
+    repo?: string;
+    branch?: string;
+  }): Promise<{ root: string; result: CompactQueryPreview }> {
+    const repo = await this.selectToolRepository(params.repo, params.branch, {
+      allowCwdDefault: true,
+    });
+    const result = await this.withToolStaleness(repo, await this.query(repo, params, true), true);
+    return {
+      root: repo.repoPath,
+      result: {
+        ...(result as CompactQueryPreview),
+        ...(params.branch && { indexedBranch: params.branch }),
+      },
+    };
   }
 
   private async _queryImpl(
@@ -4251,6 +4279,7 @@ export class LocalBackend {
       include_content?: boolean;
       chain_depth?: number;
     },
+    compact = false,
   ): Promise<any> {
     // #2175: each consumer resolves the search_query/query alias itself (there is no
     // chokepoint mutation in callTool). This also serves the GroupService port, which
@@ -4309,7 +4338,10 @@ export class LocalBackend {
     const ftsDisabledReason = getFtsDisabledReason(meta?.capabilities?.fts);
     const vectorDegraded: VectorSearchDiagnostics = {};
     const [bm25Outcome, semanticOutcome] = await Promise.allSettled([
-      timer.time('bm25', this.bm25Search(repo, searchQuery, searchLimit, ftsDisabledReason)),
+      timer.time(
+        'bm25',
+        this.bm25Search(repo, searchQuery, searchLimit, ftsDisabledReason, compact),
+      ),
       timer.time('vector', this.semanticSearch(repo, searchQuery, searchLimit, vectorDegraded)),
     ]);
     // A rejected lane must not let the other lane outlive query(). In particular,
@@ -4846,6 +4878,10 @@ export class LocalBackend {
       timer.stop();
     }
 
+    const { exactSymbols, exactLookupFailed } = compact
+      ? await timer.time('compact_identifiers', this.compactExactSymbols(repo, searchQuery))
+      : { exactSymbols: [], exactLookupFailed: false };
+
     // End-to-end wall time — deliberately a separate mark so callers can
     // compare sum(phases) vs wall to see how much Promise.all concurrency
     // saved. Must come before summary() so it's included.
@@ -5037,6 +5073,11 @@ export class LocalBackend {
         'Symbol enrichment partially failed — some process/cohesion/content data may be missing from these results (see server logs).',
       );
     }
+    if (exactLookupFailed) {
+      warnings.push(
+        'Compact query identifier lookup failed — exact symbol matches may be missing.',
+      );
+    }
     // #2767: a partial FTS failure (some tables ok, one or more real errors)
     // is as much a "results may be incomplete" signal as enrichmentDegraded —
     // flag it the same way rather than only via the warning string.
@@ -5047,15 +5088,100 @@ export class LocalBackend {
       process_symbols,
       definitions: returnedDefinitions,
       timing,
+      ...(compact && {
+        compactCandidates: {
+          filePaths: bm25SearchResult?.filePaths ?? [],
+          mergedFilePaths: bm25SearchResult?.mergedFilePaths ?? [],
+          symbols: merged
+            .map(([, { data }]) => data)
+            .filter((hit) => hit.nodeId && hit.filePath && hit.type !== 'File')
+            .slice(0, COMPACT_CANDIDATE_LIMIT)
+            .map((hit) => ({
+              id: hit.nodeId,
+              name: hit.name,
+              filePath: hit.filePath,
+              type: hit.type,
+              startLine: hit.startLine,
+            })),
+          exactSymbols,
+        },
+      }),
       ...(contentAvailability ? { contentAvailability } : {}),
       ...(warnings.length > 0 && { warning: warnings.join(' ') }),
       ...((enrichmentDegraded ||
         ftsPartial ||
+        exactLookupFailed ||
         vectorDegraded.semanticFailed ||
         vectorDegraded.metadataErrorCategory) && {
         partial: true,
       }),
     };
+  }
+
+  private async compactExactSymbols(
+    repo: RepoHandle,
+    query: string,
+  ): Promise<{ exactSymbols: CompactQueryHit[]; exactLookupFailed?: boolean }> {
+    const names = compactQueryIdentifiers(query);
+    if (names.length === 0) return { exactSymbols: [] };
+    const match = `MATCH (n)
+      WHERE n.name IN $names AND n.filePath <> '' AND n.startLine IS NOT NULL
+        AND (n.isDetail IS NULL OR n.isDetail = false)
+        AND NOT n.id STARTS WITH 'BasicBlock:'`;
+    const lookup = async (terms: string[], projection: string) => {
+      const rows = await executeParameterized(repo.lbugPath, `${match} ${projection}`, {
+        names: terms,
+      });
+      return rows.map((row) => {
+        assertSymbolRowIdentity(row);
+        return {
+          id: row.id ?? row[0],
+          name: row.name ?? row[1],
+          type: row.type ?? row[2],
+          filePath: row.filePath ?? row[3],
+          startLine: row.startLine ?? row[4],
+        };
+      });
+    };
+
+    let exactSymbols: CompactQueryHit[] = [];
+    try {
+      exactSymbols = await lookup(
+        names,
+        `RETURN n.id AS id, n.name AS name, labels(n) AS type,
+                n.filePath AS filePath, n.startLine AS startLine
+         ORDER BY name, filePath, startLine, id LIMIT ${COMPACT_CANDIDATE_LIMIT}`,
+      );
+      if (exactSymbols.length < COMPACT_CANDIDATE_LIMIT) return { exactSymbols };
+
+      // A common name can fill the page. Recover one row per missing name in a
+      // single grouped read, reserving the first hit of every name already seen.
+      const first = new Map<string, CompactQueryHit>();
+      const repeats: CompactQueryHit[] = [];
+      for (const hit of exactSymbols) {
+        if (first.has(hit.name)) repeats.push(hit);
+        else first.set(hit.name, hit);
+      }
+      const missing = names.filter((name) => !first.has(name));
+      if (!missing.length) return { exactSymbols };
+      const recovered = await lookup(
+        missing,
+        `WITH n.name AS sym, min(n.id) AS firstId
+         MATCH (m) WHERE m.id = firstId
+         RETURN m.id AS id, m.name AS name, labels(m) AS type,
+                m.filePath AS filePath, m.startLine AS startLine
+         ORDER BY name LIMIT ${COMPACT_CANDIDATE_LIMIT}`,
+      );
+      if (recovered.length) {
+        const ranked = [...first.values(), ...recovered, ...repeats];
+        exactSymbols = ranked.slice(0, COMPACT_CANDIDATE_LIMIT);
+      }
+      return { exactSymbols };
+    } catch (error) {
+      rethrowSymbolIdentityError(error);
+      logQueryError('query:compact-identifiers', error);
+      return { exactSymbols, exactLookupFailed: true };
+    }
   }
 
   /**
@@ -5066,9 +5192,12 @@ export class LocalBackend {
     query: string,
     limit: number,
     disabledReason?: FtsDisabledReason,
+    compact = false,
   ): Promise<{
     results: any[];
     ftsUsed: boolean;
+    filePaths?: string[];
+    mergedFilePaths?: string[];
     nonBenignErrors?: string[];
     missingIndexes?: string[];
   }> {
@@ -5087,7 +5216,9 @@ export class LocalBackend {
     }
     let ftsResponse;
     try {
-      ftsResponse = await searchFTSFromLbug(query, limit, repo.lbugPath);
+      ftsResponse = compact
+        ? await searchFTSFromLbug(query, limit, repo.lbugPath, undefined, COMPACT_CANDIDATE_LIMIT)
+        : await searchFTSFromLbug(query, limit, repo.lbugPath);
     } catch (err: any) {
       rethrowSymbolIdentityError(err);
       // Swallowed, gracefully-degraded failure: the search falls back to
@@ -5238,6 +5369,12 @@ export class LocalBackend {
     return {
       results,
       ftsUsed,
+      ...(ftsResponse?.filePaths && { filePaths: ftsResponse.filePaths }),
+      // BM25 already merges by path. Keep its ranking before three symbols per
+      // file can consume the compact symbol budget.
+      ...(compact && {
+        mergedFilePaths: bm25Results.slice(0, COMPACT_CANDIDATE_LIMIT).map((hit) => hit.filePath),
+      }),
       ...(nonBenignErrors && { nonBenignErrors }),
       ...(missingIndexes && { missingIndexes }),
     };
