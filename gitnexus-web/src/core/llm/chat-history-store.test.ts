@@ -3,6 +3,7 @@ import {
   CHAT_HISTORY_STORAGE_PREFIX,
   MAX_STORED_CHAT_MESSAGES,
   chatHistoryKey,
+  createChatHistorySession,
   loadChatHistory,
   saveChatHistory,
   trimChatHistory,
@@ -49,7 +50,7 @@ describe('chat-history-store', () => {
   });
 
   it('stores only the newest messages, starting at a user message', () => {
-    saveChatHistory(REPO, conversation(MAX_STORED_CHAT_MESSAGES + 11));
+    expect(saveChatHistory(REPO, conversation(MAX_STORED_CHAT_MESSAGES + 11))).toBe(true);
 
     const stored = loadChatHistory(REPO);
     expect(stored.length).toBeLessThanOrEqual(MAX_STORED_CHAT_MESSAGES);
@@ -59,7 +60,7 @@ describe('chat-history-store', () => {
 
   it('removes the entry when the conversation is cleared', () => {
     saveChatHistory(REPO, [msg(0), msg(1)]);
-    saveChatHistory(REPO, []);
+    expect(saveChatHistory(REPO, [])).toBe(true);
 
     expect(sessionStorage.getItem(KEY)).toBeNull();
   });
@@ -77,7 +78,7 @@ describe('chat-history-store', () => {
       realSetItem.call(this, key, value);
     });
 
-    saveChatHistory(REPO, conversation(40));
+    expect(saveChatHistory(REPO, conversation(40))).toBe(false);
 
     const stored = loadChatHistory(REPO);
     expect(stored.length).toBeGreaterThan(0);
@@ -272,6 +273,226 @@ describe('chat-history-store', () => {
 
     expect(() => saveChatHistory(REPO, [msg(0)])).not.toThrow();
     expect(loadChatHistory(REPO)).toEqual([]);
+  });
+});
+
+describe('pending chat copies', () => {
+  const original = chatHistoryKey('https://example.test', '/repo');
+  const alias = chatHistoryKey('https://example.test', '/resolved');
+  const latest = chatHistoryKey('https://example.test', '/renamed');
+  const savedKey = (key: string) => CHAT_HISTORY_STORAGE_PREFIX + key;
+
+  beforeEach(() => sessionStorage.clear());
+  afterEach(() => vi.restoreAllMocks());
+
+  const refuseWritesTo = (key: string, limit = 0) => {
+    const write = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      name,
+      value,
+    ) {
+      if (name === savedKey(key) && JSON.parse(value).length > limit)
+        throw new DOMException('full', 'QuotaExceededError');
+      write.call(this, name, value);
+    });
+  };
+
+  const enforceQuota = () => {
+    const size = (storage: Storage, except?: string) => {
+      let total = 0;
+      for (let index = 0; index < storage.length; index++) {
+        const name = storage.key(index);
+        if (name && name !== except) total += name.length + (storage.getItem(name)?.length ?? 0);
+      }
+      return total;
+    };
+    const limit = size(sessionStorage);
+    const write = Storage.prototype.setItem;
+    return vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      name,
+      value,
+    ) {
+      if (size(this, name) + name.length + value.length > limit)
+        throw new DOMException('full', 'QuotaExceededError');
+      write.call(this, name, value);
+    });
+  };
+
+  it('keeps intervening turns when only the newest turn would fit over their only copy', () => {
+    const saved = conversation(6);
+    saveChatHistory(original, saved.slice(0, 2));
+    saveChatHistory(alias, saved.slice(2));
+    sessionStorage.setItem(
+      'gitnexus-chat-aliases:v1',
+      JSON.stringify([{ keys: [original, alias], savedCount: 2 }]),
+    );
+    const session = createChatHistorySession();
+    const next = [...saved, msg(6), { ...msg(7), content: 'a longer reply'.repeat(5) }];
+    enforceQuota();
+    session.saveSnapshot(alias, next, 'settled');
+    expect(session.load(alias)).toEqual(next);
+    expect(createChatHistorySession().load(alias)).toEqual(saved);
+  });
+
+  it('preserves an unsaved middle turn when only the last turn fits a new alias', () => {
+    const saved = conversation(2);
+    const live = conversation(6);
+    saveChatHistory(original, saved);
+    const session = createChatHistorySession();
+    session.linkAliases(original, alias, live);
+    refuseWritesTo(alias, 2);
+    session.saveSnapshot(alias, live, 'settled');
+    expect(createChatHistorySession().load(alias)).toEqual(live);
+  });
+
+  it('keeps a continuous prefix when neither key can fit the missing turns until a retry', () => {
+    const saved = conversation(2);
+    const live = conversation(6);
+    saveChatHistory(original, saved);
+    sessionStorage.setItem(
+      'gitnexus-chat-aliases:v1',
+      JSON.stringify([{ keys: [original, alias], savedCount: 1 }]),
+    );
+    // Leave exactly enough space for the final turn under the new key.
+    saveChatHistory(alias, live.slice(4));
+    const blocked = enforceQuota();
+    saveChatHistory(alias, []);
+    const session = createChatHistorySession();
+    session.saveSnapshot(alias, live, 'settled');
+    expect(session.load(alias)).toEqual(live);
+    expect(createChatHistorySession().load(alias)).toEqual(saved);
+    blocked.mockRestore();
+    session.saveSnapshot(alias, live, 'settled');
+    expect(createChatHistorySession().load(alias)).toEqual(live);
+  });
+
+  it('can write only the final turn when earlier aliases already cover the prefix', () => {
+    const live = conversation(6);
+    saveChatHistory(original, live.slice(0, 2));
+    saveChatHistory(alias, live.slice(2, 4));
+    sessionStorage.setItem(
+      'gitnexus-chat-aliases:v1',
+      JSON.stringify([{ keys: [original, alias] }]),
+    );
+    const session = createChatHistorySession();
+    session.linkAliases(alias, latest, live);
+    refuseWritesTo(latest, 2);
+    session.saveSnapshot(latest, live, 'settled');
+    expect(loadChatHistory(latest)).toEqual(live.slice(4));
+    expect(createChatHistorySession().load(original)).toEqual(live);
+  });
+
+  it('can reload an alias when storage has no room for even its binding', () => {
+    const saved = conversation(4);
+    const previous = window.history.state;
+    const url = window.location.href;
+    window.history.replaceState({ page: 'repo' }, '');
+    try {
+      saveChatHistory(original, saved);
+      const session = createChatHistorySession();
+      const blocked = enforceQuota();
+      session.linkAliases(original, alias, saved);
+      session.saveSnapshot(alias, saved, 'settled');
+      expect(sessionStorage).toHaveLength(1);
+      expect(loadChatHistory(original)).toEqual(saved);
+      expect(window.location.href).toBe(url);
+      expect(window.history.state.page).toBe('repo');
+      expect(JSON.stringify(window.history.state)).not.toContain(saved[0].content);
+      const fresh = createChatHistorySession();
+      expect(fresh.load(alias)).toEqual(saved);
+      blocked.mockRestore();
+      fresh.saveSnapshot(alias, saved, 'settled');
+      expect(window.history.state).toEqual({ page: 'repo' });
+      expect(loadChatHistory(original)).toEqual([]);
+      expect(loadChatHistory(alias)).toEqual(saved);
+    } finally {
+      window.history.replaceState(previous, '');
+    }
+  });
+
+  it.each([
+    ['the original has aged out', conversation(2), conversation(MAX_STORED_CHAT_MESSAGES + 2)],
+    ['the first reply has arrived', [msg(0)], conversation(2)],
+    ['the first reply has changed', [msg(0), { ...msg(1), content: 'partial' }], conversation(2)],
+  ] as const)('keeps the first retained turn if %s', (_, originalMessages, messages) => {
+    saveChatHistory(original, originalMessages);
+    const session = createChatHistorySession();
+    session.linkAliases(original, alias, originalMessages);
+    refuseWritesTo(original);
+    session.saveSnapshot(original, messages, 'settled');
+    expect(loadChatHistory(original)).toEqual(originalMessages);
+    expect(createChatHistorySession().load(alias)).toEqual(trimChatHistory(messages));
+  });
+
+  it('refreshes the old copy when the retained window only fits there', () => {
+    const old = conversation(MAX_STORED_CHAT_MESSAGES);
+    const next = conversation(MAX_STORED_CHAT_MESSAGES * 2);
+    saveChatHistory(original, old);
+    const session = createChatHistorySession();
+    session.linkAliases(original, alias, old);
+    refuseWritesTo(alias, 2);
+    session.saveSnapshot(alias, next, 'settled');
+    expect(createChatHistorySession().load(alias)).toEqual(trimChatHistory(next));
+  });
+
+  it.each(['streaming', 'settled'] as const)(
+    'excludes a refused clear from a new %s conversation on reload',
+    (phase) => {
+      const old = conversation(2);
+      const next = [msg(2), msg(3)];
+      saveChatHistory(original, old);
+      const session = createChatHistorySession();
+      session.linkAliases(original, alias, old);
+      const remove = Storage.prototype.removeItem;
+      const blocked = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (
+        this: Storage,
+        key,
+      ) {
+        if (key === savedKey(original)) throw new Error('unavailable');
+        remove.call(this, key);
+      });
+      session.saveSnapshot(alias, [], 'settled');
+      session.saveSnapshot(alias, next, phase);
+      expect(loadChatHistory(original)).toEqual(old);
+      blocked.mockRestore();
+      const fresh = createChatHistorySession();
+      expect(fresh.load(original)).toEqual(next);
+      expect(fresh.load(alias)).toEqual(next);
+      fresh.saveSnapshot(alias, next, 'settled');
+      expect(loadChatHistory(original)).toEqual([]);
+    },
+  );
+
+  it('recovers the order when a later copy contains a longer suffix', () => {
+    const all = conversation(8);
+    saveChatHistory(original, all.slice(0, 2));
+    saveChatHistory(alias, all.slice(4, 6));
+    saveChatHistory(latest, all.slice(2));
+    sessionStorage.setItem(
+      'gitnexus-chat-aliases:v1',
+      JSON.stringify([{ keys: [original, alias, latest] }]),
+    );
+    expect(createChatHistorySession().load(alias)).toEqual(all);
+  });
+
+  it.each([0, 2])('orders overlapping replies by successful writes with a limit of %i', (limit) => {
+    const reply = (content: string) => [msg(2), { ...msg(3), content }];
+    saveChatHistory(original, conversation(2));
+    saveChatHistory(alias, reply('earlier'));
+    saveChatHistory(latest, reply('later'));
+    sessionStorage.setItem(
+      'gitnexus-chat-aliases:v1',
+      JSON.stringify([{ keys: [original, alias, latest] }]),
+    );
+    const session = createChatHistorySession();
+    refuseWritesTo(alias, limit);
+    session.saveSnapshot(alias, [...conversation(2), ...reply('current')], 'settled');
+    expect(createChatHistorySession().load(alias)).toEqual([
+      ...conversation(2),
+      ...reply(limit ? 'current' : 'later'),
+    ]);
   });
 });
 

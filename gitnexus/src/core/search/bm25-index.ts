@@ -22,6 +22,7 @@ import {
 } from '../lbug/lbug-adapter.js';
 import {
   assertSymbolIdentity,
+  assertSymbolFilePath,
   assertIdentityFields,
   rethrowSymbolIdentityError,
 } from '../lbug/query-result-integrity.js';
@@ -251,18 +252,16 @@ export const searchFTSFromLbug = async (
   // Collect all node scores per filePath to track which nodes actually matched
   const fileNodeScores = new Map<string, Array<{ score: number; nodeId: string }>>();
 
-  const addResults = (results: FTSHit[]) => {
-    for (const r of results) {
+  for (const [table, results] of resultsByIndex) {
+    for (const [index, r] of results.entries()) {
       assertSymbolIdentity(r.nodeId);
       assertIdentityFields(r.name, r.filePath);
+      if (filePathLimit > 0) assertSymbolFilePath(r.nodeId, r.filePath);
+      // Extra File rows are compact pointers only. Validate before splitting them off.
+      if (table === 'File' && filePathLimit > limit && index >= limit) continue;
       if (!fileNodeScores.has(r.filePath)) fileNodeScores.set(r.filePath, []);
       fileNodeScores.get(r.filePath)!.push({ score: r.score, nodeId: r.nodeId });
     }
-  };
-
-  // Extra File rows supply compact pointers only. Keep stock aggregation unchanged.
-  for (const [table, results] of resultsByIndex) {
-    addResults(table === 'File' && filePathLimit > limit ? results.slice(0, limit) : results);
   }
 
   // Sum the top-3 highest-scoring nodes per file and collect their nodeIds.

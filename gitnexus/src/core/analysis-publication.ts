@@ -2,13 +2,17 @@
  * are supplied by the coordinator, which holds the index-directory write lock. */
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { RepoMeta } from '../storage/repo-meta.js';
 import { INDEX_METADATA_FILE, LEGACY_METADATA_FILE } from '../storage/storage-constants.js';
 import { preserveVectorCoverage } from '../storage/vector-generation.js';
 import { embeddingJobDirectory, syncEmbeddingJobDirectory } from '../storage/embedding-job.js';
-import { readProcStartTime } from '../storage/index-lock.js';
+import { acquireIndexLock, readProcStartTime } from '../storage/index-lock.js';
+import { getGlobalDir } from '../storage/global-dir.js';
+import { writeFileAtomic } from '../storage/fs-atomic.js';
+import { isProcessAlive } from '../utils/process-identity.js';
 import {
   getAnalysisWriterProbeTimeoutMs,
   isAnalysisWriterBirth,
@@ -144,6 +148,197 @@ async function boundedRead(file: string, maximum: number): Promise<Buffer> {
   } finally {
     await handle.close();
   }
+}
+
+// A separate serve process may not have opened the latest named generation
+// yet. Its presence can request staging, never authorize a read. Keep one
+// bounded list per host and registry, outside the index and its receipts.
+interface ServeInstance {
+  id: string;
+  pid: number;
+  birth: AnalysisWriterBirth;
+}
+const serveDirectory = () => path.join(getGlobalDir(), 'locks', 'serve', hash(os.hostname()));
+const SERVERS = 'listeners-v1.json';
+const MAX_SERVERS = 32;
+
+async function readRegisteredServers(directory: string): Promise<ServeInstance[]> {
+  const file = path.join(directory, SERVERS);
+  if (!(await regularFile(file))) return [];
+  const records: unknown = JSON.parse((await boundedRead(file, 8192)).toString('utf8'));
+  if (
+    !Array.isArray(records) ||
+    records.length > MAX_SERVERS ||
+    !records.every(
+      (r) =>
+        typeof r?.id === 'string' &&
+        GENERATION.test(r.id) &&
+        Number.isSafeInteger(r.pid) &&
+        r.pid > 0 &&
+        isAnalysisWriterBirth(r.birth),
+    )
+  )
+    throw new Error('Unrecognized serve presence record');
+  return records;
+}
+
+/** Announce only a listening server. A failed registration or cleanup must
+ * not prevent serving a read-only installation. A dead process cannot opt in. */
+export async function registerServePresence() {
+  try {
+    const directory = serveDirectory();
+    const id = randomUUID().replaceAll('-', '');
+    const update = async (join?: AnalysisWriterBirth) => {
+      const lock = await acquireIndexLock(directory, { sweep: false, timeoutMs: 250 });
+      try {
+        if (lock.lockFree) return false;
+        const records = await readRegisteredServers(directory);
+        if (!join && !records.some((row) => row.id === id)) return false;
+        const remaining = records.filter((row) => row.id !== id && isProcessAlive(row.pid));
+        if (join) {
+          if (remaining.length >= MAX_SERVERS) return false;
+          remaining.push({ id, pid: process.pid, birth: join });
+        }
+        const file = path.join(directory, SERVERS);
+        if (remaining.length) await writeFileAtomic(file, JSON.stringify(remaining), 1);
+        else await fs.unlink(file);
+        return true;
+      } finally {
+        lock.release();
+      }
+    };
+    const birth = await readAnalysisWriterBirth(process.pid);
+    if (!birth) return;
+    await fs.mkdir(directory, { recursive: true });
+    if (!(await update(birth))) return;
+    let closing: Promise<boolean> | undefined;
+    return () => (closing ??= update().catch(() => false));
+  } catch {
+    return;
+  }
+}
+
+// Use the host's common temporary directory only when the registry cannot
+// accept a marker. A service account and an analyzer can have unrelated
+// home and temp directories. Each listener owns one empty, private marker;
+// no shared writable subdirectory or listener data is needed.
+const hostPresenceDirectory = () =>
+  process.platform === 'win32'
+    ? path.join(process.env.SystemRoot || String.raw`C:\Windows`, 'Temp')
+    : '/tmp';
+
+async function fallbackMarkerPrefix() {
+  const home = await fs.realpath(getGlobalDir()).catch(() => path.resolve(getGlobalDir()));
+  const key = process.platform === 'win32' ? home.toLowerCase() : home;
+  return 'gitnexus-serve-' + hash(JSON.stringify([os.hostname(), key])) + '-';
+}
+
+async function writeFallbackPresence(directory: string, prefix = '') {
+  try {
+    if (!prefix) {
+      await fs.mkdir(directory, { mode: 0o700, recursive: true });
+      if (!(await fs.lstat(directory)).isDirectory()) return;
+    }
+    const marker = await fs.mkdtemp(path.join(directory, prefix + 'listener-' + process.pid + '-'));
+    let closed: Promise<boolean> | undefined;
+    return () =>
+      (closed ??= fs.rmdir(marker).then(
+        () => true,
+        () => false,
+      ));
+  } catch {
+    return;
+  }
+}
+
+export async function registerServeListener() {
+  return (
+    (await registerServePresence()) ??
+    (await writeFallbackPresence(serveDirectory())) ??
+    (await writeFallbackPresence(hostPresenceDirectory(), await fallbackMarkerPrefix()))
+  );
+}
+
+async function hasFallbackPresence(directory: string, prefix = '') {
+  try {
+    if (!prefix && !(await fs.lstat(directory)).isDirectory()) return true;
+    const records = await fs.opendir(directory);
+    for await (const record of records) {
+      if (!record.name.startsWith(prefix) || !record.isDirectory()) continue;
+      const match = /^listener-([1-9]\d{0,9})-[a-zA-Z0-9]{6}$/.exec(
+        record.name.slice(prefix.length),
+      );
+      if (match && Number(match[1]) !== process.pid && isProcessAlive(Number(match[1])))
+        return true;
+    }
+    return false;
+  } catch (error) {
+    // An unreadable directory cannot disprove the presence of a listener.
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+}
+
+async function matchesServeSlot(repoPath: string, storagePath: string) {
+  const { canonicalizePath, registryPathEquals, readRegistry, findRegistryEntryByRepoPath } =
+    await import('../storage/repo-manager.js');
+  const entry = findRegistryEntryByRepoPath(await readRegistry(), repoPath);
+  if (!entry?.name?.trim() || !path.isAbsolute(entry.path) || !path.isAbsolute(entry.storagePath))
+    return false;
+  const root = canonicalizePath(entry.storagePath);
+  const slot = canonicalizePath(storagePath);
+  if (registryPathEquals(root, slot)) return true;
+  // A non-primary branch has its own metadata directory but shares the
+  // checkout's registry row. Only a recorded branch can select that slot.
+  if (!Array.isArray(entry.branches)) return false;
+  const { BRANCHES_DIR, branchSlug } = await import('../storage/branch-index.js');
+  return entry.branches.some(
+    (summary) =>
+      typeof summary?.branch === 'string' &&
+      summary.branch !== '' &&
+      registryPathEquals(slot, path.join(root, BRANCHES_DIR, branchSlug(summary.branch))),
+  );
+}
+
+async function hasLiveListener(servers: ServeInstance[], stageIfBirthUnknown = false) {
+  const deadline = Date.now() + getAnalysisWriterProbeTimeoutMs();
+  for (const server of servers) {
+    if (server.pid === process.pid || !isProcessAlive(server.pid)) continue;
+    const birth = await readAnalysisWriterBirth(server.pid, deadline - Date.now());
+    // A timeout cannot rule out a live registered listener. A writer can
+    // preserve the generation in that case, even at the cost of staging
+    // for a recycled PID. This is never evidence for admitting a reader.
+    if (!birth && stageIfBirthUnknown && isProcessAlive(server.pid)) return true;
+    if (birth?.kind === server.birth.kind && birth.value === server.birth.value) return true;
+  }
+  return false;
+}
+
+/** This registry is the set of repositories exposed by serve. Require the
+ * exact checkout and storage, and check process birth again for PID reuse. */
+export async function hasIndependentServe(
+  repoPath: string,
+  storagePath: string,
+  options?: { stageIfBirthUnknown?: boolean },
+): Promise<boolean> {
+  try {
+    const directory = serveDirectory();
+    const servers = await readRegisteredServers(directory).catch(() => undefined);
+    if (!servers?.length && !options?.stageIfBirthUnknown) return false;
+    if (!(await matchesServeSlot(repoPath, storagePath))) return false;
+    if (servers && (await hasLiveListener(servers, options?.stageIfBirthUnknown))) return true;
+    if (options?.stageIfBirthUnknown) {
+      if (await hasFallbackPresence(directory)) return true;
+      if (await hasFallbackPresence(hostPresenceDirectory(), await fallbackMarkerPrefix()))
+        return true;
+    }
+    // A malformed or unreadable list can prevent a live server from
+    // recording its birth. Preserve this registered generation only if
+    // the advisory file still exists. Never trust or overwrite its data.
+    if (!servers) return await regularFile(path.join(directory, SERVERS));
+  } catch {
+    // An unverified registration cannot request staging.
+  }
+  return false;
 }
 
 async function writeDurable(directory: string, name: string, bytes: Buffer): Promise<void> {
