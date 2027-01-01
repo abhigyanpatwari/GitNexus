@@ -50,6 +50,25 @@ describe('Graph-RAG explore connections', () => {
     expect(connections).not.toContain('more');
   });
 
+  it('adds the ID to connections that share a name', async () => {
+    const save = (file: string) => ({
+      id: `Function:${file}:save`,
+      name: 'save',
+      type: 'CALLS',
+      confidence: 0.85,
+    });
+    // The second one is not listed, but the first is still ambiguous.
+    const incoming = [save('admin.ts'), ...edges(4, 'user'), save('shop.ts')];
+
+    const { connections } = await connectionsOf([save('jobs.ts')], incoming);
+
+    expect(connections).toBe(
+      '-[CALLS 85%]-> save, <-[CALLS 85%]- save (Function:admin.ts:save), ' +
+        [0, 1, 2, 3].map((i) => `<-[CALLS 85%]- user${i}, `).join('') +
+        'and 1 more incoming',
+    );
+  });
+
   it('keeps callers with the same name apart when it counts them', async () => {
     const { queries } = await connectionsOf([], []);
 

@@ -863,14 +863,17 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           const outgoing = (rawOutgoing || []).filter((c: any) => c && c.name);
           const incoming = (rawIncoming || []).filter((c: any) => c && c.name);
 
-          const fmt = (c: any, dir: 'out' | 'in') => {
+          const fmt = (c: any, dir: 'out' | 'in', name: string) => {
             const conf = c.confidence ? Math.round(c.confidence * 100) : 100;
             return dir === 'out'
-              ? `-[${c.type} ${conf}%]-> ${c.name}`
-              : `<-[${c.type} ${conf}%]- ${c.name}`;
+              ? `-[${c.type} ${conf}%]-> ${name}`
+              : `<-[${c.type} ${conf}%]- ${name}`;
           };
           const list = (all: any[], dir: 'out' | 'in') => {
-            const lines = all.slice(0, MAX_CONNECTIONS).map((c) => fmt(c, dir));
+            const lines = all.slice(0, MAX_CONNECTIONS).map((c) => {
+              const shared = all.some((other) => other.name === c.name && other.id !== c.id);
+              return fmt(c, dir, shared ? `${c.name} (${c.id})` : c.name);
+            });
             const hidden = all.length - lines.length;
             if (hidden > 0)
               lines.push(`and ${hidden} more ${dir === 'out' ? 'outgoing' : 'incoming'}`);
