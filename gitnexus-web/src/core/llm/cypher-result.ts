@@ -123,11 +123,13 @@ export function fitRows(rows: Iterable<Cell[]>, budget = MAX_RESULT_LENGTH): str
   for (const cells of rows) {
     const available = budget - (3 * cells.length + 1); // table separators
     if (available < 0) break;
-    if (cells.reduce((sum, cell) => sum + cell.length, 0) > available) {
-      if (!lines.length) lines.push(formatRow(fitFirstRow(cells, available)));
-      break;
-    }
-    const line = formatRow(cells.map((cell) => renderCell(cell, available)));
+    const fits = cells.reduce((sum, cell) => sum + cell.length, 0) <= available;
+    if (!fits && lines.length > 0) break;
+    // Whole entries or a JSON placeholder can leave room for later rows.
+    const values = fits
+      ? cells.map((cell) => renderCell(cell, available))
+      : fitFirstRow(cells, available);
+    const line = formatRow(values);
     lines.push(line);
     budget -= line.length + 1; // newline before the next row
     if (budget <= 0) break;

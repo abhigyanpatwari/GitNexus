@@ -126,12 +126,17 @@ describe('cypher tool result size', () => {
     expect(await cypher(rows)).toContain('_(49 more rows)_');
   });
 
-  it('keeps a large node from leaving broken JSON beside an ID', async () => {
+  it('keeps the next row when a large node shrinks to a placeholder beside its ID', async () => {
     const node = Object.fromEntries(
       Array.from({ length: 10 }, (_, i) => ['field' + i, 'x'.repeat(5000)]),
     );
-    const output = await cypher([{ id: file.id, node }]);
-    expect(output).toContain(`| ${file.id} | "..." |`);
+    const next = { id: 'File:b.ts', node: { name: 'b.ts' } };
+    const output = await cypher([{ id: file.id, node }, next]);
+    expect(output).toContain(
+      `| ${file.id} | "..." |\n| ${next.id} | ${JSON.stringify(next.node)} |`,
+    );
+    expect(output).not.toContain('more row');
+    expect(output.length).toBeLessThanOrEqual(40_000);
   });
 
   it('keeps pipes and line breaks inside a node on one row', async () => {

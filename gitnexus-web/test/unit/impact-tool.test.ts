@@ -621,9 +621,11 @@ describe('Graph-RAG impact risk contract', () => {
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes(`CONTAINS '${missing}'`)) return [file(`src/${missing}`)];
       if (query.includes('MATCH (n)')) {
+        // ORDER BY ranks a match but cannot select a node.
+        const where = /\bWHERE\b(.*?)\bRETURN\b/s.exec(query)?.[1] ?? '';
         return nodes.filter(
           ({ id, name }) =>
-            query.includes(`n.id = '${id}'`) || query.includes(`n.name = '${name}'`),
+            where.includes(`n.id = '${id}'`) || where.includes(`n.name = '${name}'`),
         );
       }
       if (!query.includes('1 AS depth')) return [];
