@@ -48,7 +48,7 @@ import {
   runWildcardMatch,
   withoutDeclaredProvider,
 } from './matching.js';
-import type { WildcardMatchResult } from './matching.js';
+import type { RegistryLink, WildcardMatchResult } from './matching.js';
 import { detectServiceBoundaries, assignService } from './service-boundary-detector.js';
 import type { ContractExtractor, CypherExecutor } from './contract-extractor.js';
 import { applyDegradedFlag } from './normalization.js';
@@ -215,9 +215,8 @@ async function extractMemberContracts(
  * provider endpoint for the same contract. Preserves first-seen order so the
  * caller controls precedence (e.g., pass manifest links first).
  */
-function dedupeCrossLinks(links: CrossLink[]): CrossLink[] {
-  const seen = new Set<string>();
-  const out: CrossLink[] = [];
+function dedupeCrossLinks(links: CrossLink[]): RegistryLink[] {
+  const seen = new Map<string, RegistryLink>();
   // Without a UID, only the file and name tell two endpoints apart.
   const endpoint = ({ repo, symbolUid, symbolRef }: CrossLink['from']) =>
     symbolUid ? [repo, symbolUid] : [repo, '', symbolRef.filePath, symbolRef.name];
@@ -228,11 +227,16 @@ function dedupeCrossLinks(links: CrossLink[]): CrossLink[] {
       link.type,
       link.contractId,
     ]);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(link);
+    const prior = seen.get(key);
+    if (!prior) {
+      seen.set(key, link);
+    } else if (prior.matchType === 'manifest' && link.matchType === 'exact') {
+      // Only the exact pass proves a differently named provider matched.
+      // A declaration alone can also cover a path excluded from matching.
+      seen.set(key, { ...prior, alsoMatchedExactly: true });
+    }
   }
-  return out;
+  return [...seen.values()];
 }
 
 /**
