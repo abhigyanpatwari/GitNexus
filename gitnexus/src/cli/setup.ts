@@ -381,7 +381,7 @@ async function mergeJsoncFile(
     const formattingOptions = { tabSize: 2, insertSpaces: true };
     const edits = modify('{}', keyPath, resolveValue(), { formattingOptions });
     const result = applyEdits('{}', edits);
-    await fs.writeFile(filePath, result, 'utf-8');
+    await fs.writeFile(filePath, bom + result, 'utf-8');
     return true;
   }
 
@@ -571,7 +571,7 @@ async function mergeHooksJsonc(
     }
     const formattingOptions = { tabSize: 2, insertSpaces: true };
     const edits = modify('{}', ['hooks'], hooks, { formattingOptions });
-    await fs.writeFile(filePath, applyEdits('{}', edits), 'utf-8');
+    await fs.writeFile(filePath, bom + applyEdits('{}', edits), 'utf-8');
     return true;
   }
 

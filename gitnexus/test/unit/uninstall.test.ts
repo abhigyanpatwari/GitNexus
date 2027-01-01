@@ -70,6 +70,29 @@ describe('uninstallCommand', () => {
     await fs.rm(tempHome, { recursive: true, force: true });
   });
 
+  it('removes the gitnexus MCP entry from ~/.claude.json, preserving others', async () => {
+    const claudeJson = path.join(tempHome, '.claude.json');
+    await fs.writeFile(
+      claudeJson,
+      JSON.stringify({
+        existingKey: 'keep-me',
+        mcpServers: {
+          gitnexus: { command: 'gitnexus', args: ['mcp'] },
+          other: { command: 'foo' },
+        },
+      }),
+      'utf-8',
+    );
+
+    const uninstallCommand = await importUninstall();
+    await uninstallCommand({ force: true });
+
+    const config = JSON.parse(await fs.readFile(claudeJson, 'utf-8'));
+    expect(config.mcpServers.gitnexus).toBeUndefined();
+    expect(config.mcpServers.other).toEqual({ command: 'foo' });
+    expect(config.existingKey).toBe('keep-me');
+  });
+
   it('removes entries from files with a byte order mark and keeps it', async () => {
     const claudeJson = path.join(tempHome, '.claude.json');
     const settingsJson = path.join(tempHome, '.claude', 'settings.json');
@@ -94,29 +117,6 @@ describe('uninstallCommand', () => {
     expect(settings.startsWith('\ufeff{')).toBe(true);
     expect(JSON.parse(mcp.slice(1))).toEqual({ mcpServers: { other: { command: 'x' } } });
     expect(JSON.parse(settings.slice(1))).toEqual({ hooks: { PreToolUse: [mine] } });
-  });
-
-  it('removes the gitnexus MCP entry from ~/.claude.json, preserving others', async () => {
-    const claudeJson = path.join(tempHome, '.claude.json');
-    await fs.writeFile(
-      claudeJson,
-      JSON.stringify({
-        existingKey: 'keep-me',
-        mcpServers: {
-          gitnexus: { command: 'gitnexus', args: ['mcp'] },
-          other: { command: 'foo' },
-        },
-      }),
-      'utf-8',
-    );
-
-    const uninstallCommand = await importUninstall();
-    await uninstallCommand({ force: true });
-
-    const config = JSON.parse(await fs.readFile(claudeJson, 'utf-8'));
-    expect(config.mcpServers.gitnexus).toBeUndefined();
-    expect(config.mcpServers.other).toEqual({ command: 'foo' });
-    expect(config.existingKey).toBe('keep-me');
   });
 
   it('dry run (no --force) leaves files untouched', async () => {
