@@ -69,7 +69,6 @@ import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import {
   COMPACT_CANDIDATE_LIMIT,
-  COMPACT_IDENTIFIER_LIMIT,
   compactQueryIdentifiers,
   type CompactQueryHit,
   type CompactQueryPreview,
@@ -5176,7 +5175,7 @@ export class LocalBackend {
          MATCH (m) WHERE m.id = firstId
          RETURN m.id AS id, m.name AS name, labels(m) AS type,
                 m.filePath AS filePath, m.startLine AS startLine
-         ORDER BY name LIMIT ${COMPACT_IDENTIFIER_LIMIT}`,
+         ORDER BY name LIMIT ${COMPACT_CANDIDATE_LIMIT}`,
       );
       if (recovered.length) {
         const ranked = [...first.values(), ...recovered, ...repeats];

@@ -480,6 +480,7 @@ const FILESYSTEM = [
   // Windows, a directory symlink elsewhere. glob does not walk `**` into a
   // link, so the scan starts from the real path.
   'test/unit/filesystem-walker-linked-root.test.ts',
+  'test/unit/analyze-missing-path.test.ts',
   'test/integration/analyze-directory-symlinks.test.ts',
   'test/integration/analyze-linked-root.test.ts',
   'test/integration/watch-filesystem.test.ts',

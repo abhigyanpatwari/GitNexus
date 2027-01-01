@@ -131,9 +131,9 @@ describe('compact query pointers', () => {
         exactSymbols: [{ filePath: 'payments.ts', name: 'resolveInvoice', startLine: 2 }],
       },
     };
-    expect(formatCompactQuery(result, root, 1, root, 'resolveInvoice')).toBe(
-      'payments.ts:3 resolveInvoice',
-    );
+    for (const query of ['resolveInvoice', '`resolveInvoice`']) {
+      expect(formatCompactQuery(result, root, 1, root, query)).toBe('payments.ts:3 resolveInvoice');
+    }
   });
 
   it('keeps an explicit compound name in a longer query without overriding docs intent', () => {
@@ -165,33 +165,43 @@ describe('compact query pointers', () => {
     );
   });
 
-  it('keeps symbol punctuation and bare fallbacks separate from prose delimiters', () => {
-    expect(compactQueryIdentifiers('(~Vec), operator==. parse_JSON(input)')).toEqual([
+  it('keeps the identifiers and bare fallbacks ahead of alternate spellings', () => {
+    const names = compactQueryIdentifiers('(~Vec), operator==. parse_JSON(input)');
+    expect(names.slice(0, 6)).toEqual([
       '~Vec',
       'Vec',
       'operator==',
       'operator',
       'parse_JSON',
       'input',
-      '(~Vec), operator==. parse_JSON(input)',
     ]);
-    expect(compactQueryIdentifiers('left==right format=2')).toEqual([
+    expect(compactQueryIdentifiers('left==right format=2').slice(0, 3)).toEqual([
       'left',
       'right',
       'format',
-      'left==right format=2',
     ]);
   });
 
   it('keeps paired delimiters and punctuation attached to a symbol name', () => {
-    expect(compactQueryIdentifiers('operator[] operator() operator!= operator->')).toEqual([
+    const names = compactQueryIdentifiers('operator[] operator() operator!= operator->');
+    expect(names.slice(0, 5)).toEqual([
       'operator[]',
       'operator',
       'operator()',
       'operator!=',
       'operator->',
-      'operator[] operator() operator!= operator->',
     ]);
+  });
+
+  it('keeps both the literal token and the quoted name if punctuation is ambiguous', () => {
+    expect(compactQueryIdentifiers('foo-bar,')).toEqual([
+      'foo',
+      'bar',
+      'foo-bar,',
+      'foo-bar',
+      '`foo-bar`',
+    ]);
+    expect(compactQueryIdentifiers('%+%,')).toEqual(['%+%,', '%+%', '`%+%`']);
   });
 
   it.each(['operator +', 'operator new', 'operator new[]', 'operator const char*'])(
@@ -210,12 +220,75 @@ describe('compact query pointers', () => {
     },
   );
 
+  it.each([
+    ['Vector operator +', 'operator +'],
+    ['Vector operator new overload', 'operator new'],
+    ['Vector operator double() const', 'operator double() const'],
+    ['find print.foo', 'print.foo'],
+    ['find 404 section', '404'],
+    ['find operator new from one two three four five six seven eight', 'operator new'],
+    ['find operator, now', 'operator,'],
+    ['find foo-bar', '`foo-bar`'],
+    ['where is %+%, please', '`%+%`'],
+    ['find (foo-bar).', '`foo-bar`'],
+    ['find operator +, now', 'operator +'],
+    ['find %in%', '`%in%`'],
+    ['where is %+% used in the API and where is it used in the CLI', '`%+%`'],
+    [
+      'where is the function that handles all requests for our new internal api Vector operator +',
+      'operator +',
+    ],
+    ['find print.foo(x)', 'print.foo'],
+    ['Vector::operator +', 'operator +'],
+    ['find `odd name` now', '`odd name`'],
+    ['find `foo-bar`', '`foo-bar`'],
+    ['find `foo-bar`', 'foo-bar'],
+    ['`%+%`', '`%+%`'],
+    ['%+%', '`%+%`'],
+  ])('keeps the name inside %s', (query, expected) => {
+    expect(compactQueryIdentifiers(query)).toContain(expected);
+  });
+
+  it('retains every distinct identifier when the query exactly fills the budget', () => {
+    const query = 'one two three four five six seven eight nine ten eleven twelve';
+    const names = compactQueryIdentifiers(query);
+    expect(names.slice(0, 12)).toEqual(query.split(' '));
+    expect(names).toContain('two three');
+    expect(names).toContain('ten eleven twelve');
+  });
+
+  it('keeps longer names at both ends of a query with more pairs than lookup slots', () => {
+    const prose = Array.from({ length: 40 }, (_, i) => 'word' + i).join(' ');
+    const names = compactQueryIdentifiers(
+      'operator const char* ' + prose + ' operator double() const',
+    );
+    expect(names).toHaveLength(50);
+    expect(names).toContain('operator const char*');
+    expect(names).toContain('operator double() const');
+    expect(names).toContain('word0 word1');
+    expect(names).toContain('word38 word39');
+  });
+
+  it('keeps distinctive names and both ends of a long query within the lookup budget', () => {
+    const names = compactQueryIdentifiers(
+      'first where is the function that handles all our flushBuffer requests for an internal api with many other words last',
+    );
+    expect(names.filter((name) => !name.includes(' '))).toHaveLength(12);
+    expect(names.length).toBeLessThanOrEqual(50);
+    expect(names).toContain('flushBuffer');
+    expect(names).toContain('first');
+    expect(names).toContain('last');
+  });
+
   it('bounds and deduplicates raw identifiers without splitting compound names', () => {
     const identifiers = compactQueryIdentifiers(
       `flushBuffer flushBuffer parse_JSON ${'x'.repeat(129)} ${Array.from({ length: 30 }, (_, i) => `name${i}`).join(' ')}`,
     );
     expect(identifiers.slice(0, 3)).toEqual(['flushBuffer', 'parse_JSON', 'name0']);
-    expect(identifiers).toHaveLength(12);
+    expect(identifiers.filter((name) => !name.includes(' '))).toHaveLength(12);
+    expect(identifiers).toHaveLength(50);
+    expect(new Set(identifiers).size).toBe(identifiers.length);
+    expect(identifiers.every((name) => name.length <= 128)).toBe(true);
   });
 
   it('keeps the first hit in backend order, without double-converting lines', () => {

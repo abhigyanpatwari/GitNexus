@@ -125,9 +125,17 @@ function rankCandidates(
 
   // A complete declaration name takes precedence over a compound name within it.
   const exactNames = new Map<string, number>();
-  for (const name of compactQueryIdentifiers(text)) {
-    if (name === text) exactNames.set(name, 2);
-    else if (!wantsDocs && !wantsTests && terms(name).length > 1) exactNames.set(name, 1);
+  if (!wantsDocs && !wantsTests) {
+    for (const name of compactQueryIdentifiers(text)) {
+      if (/\s/u.test(name) || terms(name).length > 1) exactNames.set(name, 1);
+    }
+  }
+  if (text) {
+    exactNames.set(text, 2);
+    exactNames.set('`' + text + '`', 2);
+    if (text.length > 2 && text.startsWith('`') && text.endsWith('`')) {
+      exactNames.set(text.slice(1, -1), 2);
+    }
   }
 
   return [...files]

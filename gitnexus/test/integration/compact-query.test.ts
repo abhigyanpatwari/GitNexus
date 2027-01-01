@@ -36,6 +36,8 @@ describe('compact query against indexed repositories', () => {
     vi.stubEnv('GITNEXUS_STORAGE_ROOT', undefined);
     vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
     vi.stubEnv('GITNEXUS_CONTENT_RETENTION', 'full');
+    // Use the same offline policy for the probe and every analysis in this fixture.
+    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
     vi.stubEnv('GITNEXUS_SKIP_FTS', undefined);
     vi.stubEnv('GITNEXUS_LANG', 'en');
     await initLbug(path.join(root, 'fts-probe'));
@@ -157,8 +159,18 @@ describe('compact query against indexed repositories', () => {
       'struct Vector {\n' +
         '  Vector operator +(Vector rhs) const { return rhs; }\n' +
         '  void* operator new(unsigned long bytes) { return nullptr; }\n' +
+        '  operator double() const { return 1.0; }\n' +
+        '  Vector operator,(Vector rhs) const { return rhs; }\n' +
         '};\n',
     );
+    await write(
+      noFts,
+      'src/helpers.R',
+      '`%+%` <- function(a, b) a + b\n' +
+        'print.foo <- function(x, ...) x\n' +
+        '`foo-bar` <- function(x) x\n',
+    );
+    await write(noFts, 'docs/status.md', '# 404\n');
     initGitRepo(noFts);
     execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: noFts });
     commitAll(noFts, 'exact lookup fixture');
@@ -335,12 +347,51 @@ describe('compact query against indexed repositories', () => {
     );
   });
 
-  it.each(['operator +', 'operator new'])('finds %s without keyword search', async (name) => {
-    const { result } = await backend.queryCompact({ repo: noFts, search_query: name });
-    expect(result.compactCandidates?.exactSymbols).toContainEqual(
-      expect.objectContaining({ name, filePath: 'src/vector.cpp' }),
-    );
-  });
+  it.each([
+    ['operator +', 'operator +', 'src/vector.cpp', 1],
+    ['operator new', 'operator new', 'src/vector.cpp', 2],
+    ['Vector operator +', 'operator +', 'src/vector.cpp', 1],
+    ['Vector operator new', 'operator new', 'src/vector.cpp', 2],
+    ['Vector operator double() const', 'operator double() const', 'src/vector.cpp', 3],
+    [
+      Array.from({ length: 40 }, (_, i) => 'word' + i).join(' ') + ' operator double() const',
+      'operator double() const',
+      'src/vector.cpp',
+      3,
+    ],
+    ['find operator, now', 'operator,', 'src/vector.cpp', 4],
+    ['find print.foo', 'print.foo', 'src/helpers.R', 1],
+    ['find 404 section', '404', 'docs/status.md', 0],
+    [
+      'find operator new from one two three four five six seven eight',
+      'operator new',
+      'src/vector.cpp',
+      2,
+    ],
+    ['find foo-bar', '`foo-bar`', 'src/helpers.R', 2],
+    ['where is %+%, please', '`%+%`', 'src/helpers.R', 0],
+    ['find `foo-bar`', '`foo-bar`', 'src/helpers.R', 2],
+    [
+      'where is the function that handles all requests for our new internal api flushBuffer',
+      'flushBuffer',
+      'src/service.ts',
+      0,
+    ],
+    ['`%+%`', '`%+%`', 'src/helpers.R', 0],
+    ['%+%', '`%+%`', 'src/helpers.R', 0],
+    ['where is %+% used in the API and where is it used in the CLI', '`%+%`', 'src/helpers.R', 0],
+  ] as const)(
+    'recovers the declaration for %s without keyword search',
+    async (query, name, filePath, startLine) => {
+      const { root, result } = await backend.queryCompact({ repo: noFts, search_query: query });
+      expect(result.compactCandidates?.exactSymbols).toContainEqual(
+        expect.objectContaining({ name, filePath, startLine }),
+      );
+      expect(formatCompactQuery(result, root, 1, noFts, query)).toContain(
+        path.normalize(filePath) + ':' + (startLine + 1) + ' ' + name,
+      );
+    },
+  );
 
   it('retains the FTS warning while recovering an exact identifier in the selected repository', async () => {
     const query = 'flushBuffer';

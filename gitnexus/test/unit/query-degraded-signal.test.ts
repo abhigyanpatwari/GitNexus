@@ -191,8 +191,8 @@ describe('compact query: supplemental lookups', () => {
     const { result } = await b.backend.queryCompact({ search_query: 'get set zUnique' });
 
     expect(lookups).toEqual([
-      ['get', 'set', 'zUnique', 'get set zUnique'],
-      ['zUnique', 'get set zUnique'],
+      ['get', 'set', 'zUnique', 'get set zUnique', 'set zUnique', 'get set'],
+      ['zUnique', 'get set zUnique', 'set zUnique', 'get set'],
     ]);
     const hits = result.compactCandidates.exactSymbols;
     if (status === 'fails') {
