@@ -751,6 +751,7 @@ describe('automatic re-check', () => {
       fireEvent.change(input, { target: { value: 'RETURN 7' } });
       await act(async () => fireEvent.click(run));
       expect(run).toBeDisabled();
+      expect(screen.getByRole('alert')).toHaveTextContent('Query rate limit reached');
       expect.soft(screen.queryByRole('table')).not.toBeInTheDocument();
       expect.soft(highlights).toBeEmptyDOMElement();
       await act(async () => {

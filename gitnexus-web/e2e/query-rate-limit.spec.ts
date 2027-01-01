@@ -5,6 +5,21 @@ const probe = 'RETURN 1';
 const query = 'RETURN 42 AS answer';
 const message = 'Too many requests, please try again later.';
 
+// CI provisions an indexed fixture. Even with query interception the
+// local browser tests require live repo and heartbeat APIs.
+test.beforeAll(async () => {
+  if (process.env.E2E || process.env.CI) return;
+  const response = await fetch(backend + '/api/repos', {
+    signal: AbortSignal.timeout(5_000),
+  }).catch(() => undefined);
+  if (!response?.ok) {
+    test.skip(true, 'A running GitNexus backend is required');
+    return;
+  }
+  const repos = await response.json();
+  test.skip(Array.isArray(repos) && repos.length === 0, 'An indexed repository is required');
+});
+
 for (const limited of ['readiness', 'Run preflight', 'Run'] as const) {
   test(`a throttled ${limited} rechecks readiness without replaying the query`, async ({
     page,

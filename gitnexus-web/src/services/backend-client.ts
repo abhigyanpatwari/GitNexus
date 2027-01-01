@@ -1625,9 +1625,12 @@ export async function connectToServer(
   try {
     result = await loadRepo(base, superseded.signal, onProgress, signal, repoName, opts);
   } catch (error) {
-    // fetchWithTimeout maps cancellation to a network error. Connection
-    // callers distinguish their own cancellation from a backend failure.
+    // fetchWithTimeout maps cancellation to a network error. Until metadata
+    // arrives there is no ConnectResult on which to report supersession.
     signal?.throwIfAborted();
+    if (revision < selectedRevision && error instanceof BackendError && error.code === 'network') {
+      throw new DOMException('Connection aborted by a newer selection', 'AbortError');
+    }
     throw error;
   } finally {
     pendingConnections.delete(revision);

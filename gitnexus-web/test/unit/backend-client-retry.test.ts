@@ -432,10 +432,13 @@ describe('backend-client retry budget (method-aware)', () => {
       vi.stubGlobal('fetch', request);
       try {
         if (stage === 'before') controller.abort();
+        const progress: string[] = [];
         const pending = connectToServer(
           'http://other.test',
-          () => {
-            if (stage === 'validating') controller.abort();
+          (phase) => {
+            progress.push(phase);
+            if (stage === 'validating' || (stage === 'before graph' && phase === 'downloading'))
+              controller.abort();
           },
           controller.signal,
           'other',
@@ -447,7 +450,7 @@ describe('backend-client retry budget (method-aware)', () => {
           await vi.advanceTimersByTimeAsync(0);
           expect(request).toHaveBeenCalledOnce();
         }
-        controller.abort();
+        if (stage !== 'before graph') controller.abort();
         metadata.resolve(Response.json({ name: 'other', path: '/other' }));
         const settled = vi.fn();
         void result.then(settled);
@@ -455,6 +458,7 @@ describe('backend-client retry budget (method-aware)', () => {
         expect(settled).toHaveBeenCalledWith(expect.objectContaining({ name: 'AbortError' }));
         await vi.advanceTimersByTimeAsync(20_000);
         expect(request).toHaveBeenCalledTimes(stage === 'before' || stage === 'validating' ? 0 : 1);
+        expect(progress.includes('downloading')).toBe(stage === 'before graph');
         expect(getBackendUrl()).toBe(BASE);
       } finally {
         vi.useRealTimers();

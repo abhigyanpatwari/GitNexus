@@ -1778,6 +1778,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
         setChatOnlyNodeCount(built.graphMode === 'chatOnly' ? built.nodeCount : null);
         connectedChatOnly = built.graphMode === 'chatOnly';
       } catch (err: unknown) {
+        // The winning selection owns progress and any subsequent view changes.
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         console.error('Repo switch failed:', err);
         setProgress({
           phase: 'error',
@@ -1954,6 +1956,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       }
     } catch (err) {
       if (!loadGraphMountedRef.current || repoRef.current !== repo) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       console.error('Load graph anyway failed:', err);
       // Stay in chat-only mode (the overlay reappears) and return to the view.
       setProgress(null);

@@ -150,6 +150,7 @@ export const QueryFAB = () => {
         // The 429 is final. Readiness gates the next Run while the error body loads.
         if (!ownsRequest()) return;
         clearQueryHighlights();
+        setError(new BackendError(t('graph:queryFab.throttled'), 429, 'rate_limited'));
         setIsRunning(false);
       });
       if (!ownsRequest()) return;

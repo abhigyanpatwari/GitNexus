@@ -102,7 +102,7 @@ async function runAnalysisConnection(
       await connect();
       return;
     } catch (error) {
-      if (stale()) return;
+      if (stale() || (error instanceof DOMException && error.name === 'AbortError')) return;
       if (attempt === 0 && error instanceof BackendError && error.code !== 'rate_limited') {
         await new Promise((resolve) => setTimeout(resolve, 1500));
         continue;
@@ -413,6 +413,11 @@ const AppContent = () => {
       })
       .catch((err) => {
         if (hasConnected.current) return;
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setProgress(null);
+          setViewMode('onboarding');
+          return;
+        }
         console.error('Auto-connect failed:', err);
         setProgress({
           phase: 'error',
@@ -540,10 +545,11 @@ const AppContent = () => {
     const { signal } = controller;
     const shouldFocusDismiss = watchRetryFocus(restored, signal);
     let stage: 'connecting' | 'installed' | 'failed' = 'connecting';
-    let downloading = false;
     const key = backendCooldownKey(serverBaseUrl);
+    // A new analysis can replace an interrupted one on the same backend.
+    // Wait until the repository refresh and the graph are both eligible.
     const retryDeadline = () =>
-      downloading ? getGraphRetryAt(serverBaseUrl) : (repoRetryAt.current.get(key) ?? 0);
+      Math.max(getGraphRetryAt(serverBaseUrl), repoRetryAt.current.get(key) ?? 0);
     const onRetryAt = (deadline: number) => {
       repoRetryAt.current.set(key, Math.max(repoRetryAt.current.get(key) ?? 0, deadline));
     };
@@ -588,18 +594,11 @@ const AppContent = () => {
       if (!stale() && version === repoListVersion.current) publishRepos(repos);
     };
     const connect = async () => {
-      downloading = false;
       await refreshRepos();
       if (stale()) return;
-      const result = await connectToServer(
-        serverBaseUrl,
-        (phase) => {
-          downloading = phase === 'downloading';
-        },
-        signal,
-        repoName,
-        { onRetryAt },
-      );
+      const result = await connectToServer(serverBaseUrl, undefined, signal, repoName, {
+        onRetryAt,
+      });
       if (stale()) return;
       stage = 'installed';
       if (result.superseded) return;
@@ -619,7 +618,6 @@ const AppContent = () => {
       }
       console.error('Failed to connect after analyze:', err);
       refreshRepos().catch(() => {});
-      return;
     };
     await runAnalysisConnection(connect, stale, onFailure);
   };

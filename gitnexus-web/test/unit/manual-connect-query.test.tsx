@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { getBreaker } from 'gitnexus-shared';
@@ -7,7 +7,7 @@ import * as onboarding from '../../src/components/DropZone';
 import * as header from '../../src/components/Header';
 import { QueryFAB } from '../../src/components/QueryFAB';
 import { buildCodebaseContext, type CodebaseContext } from '../../src/core/llm/context-builder';
-import { useAppState } from '../../src/hooks/useAppState';
+import { AppStateProvider, useAppState } from '../../src/hooks/useAppState';
 import i18n, { i18nReady } from '../../src/i18n';
 import {
   BackendError,
@@ -236,6 +236,43 @@ it.each(['app', 'indexed'])(
   },
 );
 
+it('retires a superseded metadata request without resetting the winning switch', async () => {
+  const actual = await vi.importActual<typeof import('../../src/services/backend-client')>(
+    '../../src/services/backend-client',
+  );
+  vi.mocked(connectToServer).mockImplementation(actual.connectToServer);
+  const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const metadata = Promise.withResolvers<Response>();
+  const started = Promise.withResolvers<AbortSignal>();
+  const request = vi
+    .fn<typeof fetch>()
+    .mockImplementationOnce((_url, init) => {
+      if (!init?.signal) throw new Error('Expected a cancellable metadata request');
+      started.resolve(init.signal);
+      return metadata.promise;
+    })
+    .mockResolvedValueOnce(Response.json({ name: 'winner', path: '/work/winner' }))
+    .mockResolvedValueOnce(Response.json({ nodes: [], relationships: [] }));
+  vi.stubGlobal('fetch', request);
+  const { result } = renderHook(() => useAppState(), { wrapper: AppStateProvider });
+  act(() => result.current.setServerBaseUrl('http://metadata-switch.test'));
+  let first: Promise<void>;
+  act(() => {
+    first = result.current.switchRepo('/work/old');
+  });
+  const signal = await started.promise;
+  await act(async () => result.current.switchRepo('/work/winner'));
+  expect(signal.aborted).toBe(true);
+  await act(async () => {
+    metadata.reject(signal.reason);
+    await first;
+  });
+  expect(result.current.currentRepo).toBe('/work/winner');
+  expect(result.current.viewMode).toBe('exploring');
+  expect(result.current.progress).toBeNull();
+  expect(report).not.toHaveBeenCalledWith('Repo switch failed:', expect.anything());
+});
+
 it.each(['other server', 'same server', 'failed selection', 'installed', 'installed then 429'])(
   'only publishes the winning auto-connect graph (%s)',
   async (selection) => {
@@ -244,7 +281,7 @@ it.each(['other server', 'same server', 'failed selection', 'installed', 'instal
     );
     vi.mocked(connectToServer).mockImplementation(actual.connectToServer);
     const landing = vi.spyOn(onboarding, 'DropZone');
-    const first = 'http://first.test';
+    const first = 'http://first-' + selection.replaceAll(' ', '-') + '.test';
     const second = selection === 'same server' ? first : 'http://second.test';
     const graph = Promise.withResolvers<Response>();
     const downloading = Promise.withResolvers<void>();
@@ -828,14 +865,18 @@ it('retains an analysis completed offline for explicit retry after reconnecting'
   expect(runQuery).not.toHaveBeenCalled();
 });
 
-it.each([20, 45])(
-  'keeps an interrupted %is graph cooldown bound to the selected backend',
-  async (seconds) => {
+it.each([
+  { seconds: 20, replacement: false },
+  { seconds: 45, replacement: false },
+  { seconds: 20, replacement: true },
+])(
+  'keeps an interrupted $seconds s graph cooldown on its backend (replacement=$replacement)',
+  async ({ seconds, replacement }) => {
     const actual = await vi.importActual<typeof import('../../src/services/backend-client')>(
       '../../src/services/backend-client',
     );
     vi.mocked(connectToServer).mockImplementation(actual.connectToServer);
-    setBackendUrl('http://interrupted-' + seconds + '.test');
+    setBackendUrl('http://interrupted-' + seconds + '-' + replacement + '.test');
     const requests: string[] = [];
     vi.stubGlobal('fetch', async (input: string) => {
       const path = new URL(input).pathname;
@@ -855,9 +896,11 @@ it.each([20, 45])(
     await advance(1_000);
     expect(requests).toEqual(['/api/repo', '/api/graph']);
     act(() => disconnect());
+    if (replacement) await act(async () => fireEvent.click(screen.getByText('Finish candidate')));
     await advance(1_000);
     await act(async () => reconnect());
     const retry = screen.getByRole('button', { name: 'Retry' });
+    expect(screen.getByRole('alert')).toHaveTextContent(replacement ? 'candidate' : 'indexed');
     expect(retry).toBeDisabled();
     expect(screen.queryByText('Try again')).toBeNull();
     expect(screen.getByRole('timer')).toHaveTextContent(seconds - 2 + 's');
@@ -1636,13 +1679,11 @@ it('keeps the graph deadline across analysis completions without announcing ever
   expect(screen.getByRole('alert').textContent).toBe(alert);
   expect(screen.getByRole('timer')).toHaveTextContent('44s');
   screen.getByRole('button', { name: 'Dismiss' }).focus();
-  const list = Promise.withResolvers<Awaited<ReturnType<typeof fetchRepos>>>();
-  vi.mocked(fetchRepos).mockReturnValueOnce(list.promise);
+  const refreshes = vi.mocked(fetchRepos).mock.calls.length;
   await act(async () => fireEvent.click(screen.getByText('Finish candidate')));
-  expect(screen.queryByRole('alert')).toBeNull();
+  expect(fetchRepos).toHaveBeenCalledTimes(refreshes);
   expect.soft(finish).toHaveFocus();
   expect(finish).toBeEnabled();
-  await act(async () => list.resolve([]));
   expect(screen.getByRole('alert')).toHaveTextContent('candidate');
   expect.soft(finish).toHaveFocus();
   expect(screen.getByRole('timer')).toHaveTextContent('44s');

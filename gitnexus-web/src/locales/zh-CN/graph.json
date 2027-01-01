@@ -66,6 +66,7 @@
     "dbNotReady": "查询服务不可用。请检查后端连接后重试。",
     "checkAgain": "重新检查",
     "notSent": "查询未发送。服务就绪后，请再次点击“运行”。",
+    "throttled": "查询请求过于频繁。服务就绪后，请再次点击“运行”。",
     "executionFailed": "查询执行失败",
     "exampleLabels": {
       "functions": "所有函数",
