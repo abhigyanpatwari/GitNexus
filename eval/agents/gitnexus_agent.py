@@ -21,7 +21,6 @@ import re
 import shlex
 import time
 from enum import Enum
-from itertools import takewhile
 from pathlib import Path
 
 from constants import AUGMENT_TIMEOUT_SECONDS
@@ -34,41 +33,87 @@ logger = logging.getLogger("gitnexus_agent")
 PROMPTS_DIR = Path(__file__).parent.parent / "prompts"
 
 
-def _search_option(token: str, short_values: str) -> tuple[str, str | None]:
-    """Split an attached value, leaving None when the next word supplies it."""
+# Keep the tool-specific arities in sync with gitnexus/hooks/claude/search-command-pattern.cjs.
+_SHORT_VALUES = {"rg": "ABCEMTdgjmrt", "grep": "ABCDXdm", "ag": "ABCGm"}
+_COMMON_VALUES = {"--after-context", "--before-context", "--context", "--max-count"}
+_LONG_VALUES = {
+    "rg": _COMMON_VALUES | {
+        "--glob", "--iglob", "--type", "--type-not", "--type-add", "--type-clear", "--encoding",
+        "--engine", "--max-columns", "--max-depth", "--max-filesize", "--threads", "--replace",
+        "--color", "--colors", "--pre", "--pre-glob", "--ignore-file", "--sort", "--sortr",
+        "--context-separator", "--field-context-separator", "--field-match-separator",
+        "--path-separator", "--dfa-size-limit", "--regex-size-limit", "--hostname-bin", "--hyperlink-format",
+    },
+    "grep": _COMMON_VALUES | {
+        "--binary-files", "--devices", "--directories", "--exclude", "--exclude-dir",
+        "--exclude-from", "--group-separator", "--include", "--label",
+    },
+    "ag": _COMMON_VALUES | {"--ignore", "--ignore-dir", "--depth", "--file-search-regex"},
+}
+_SWITCHES = {
+    "--ignore-case", "--case-sensitive", "--smart-case", "--hidden", "--no-ignore", "--no-heading",
+    "--line-number", "--no-line-number", "--with-filename", "--no-filename", "--files-with-matches",
+    "--fixed-strings", "--word-regexp", "--line-regexp", "--invert-match", "--only-matching",
+    "--recursive", "--extended-regexp", "--perl-regexp", "--pcre2", "--multiline", "--count",
+    "--quiet", "--text", "--follow", "--json", "--column", "--no-config", "--no-messages",
+}
+
+
+def _long_option(tool: str, token: str) -> tuple[str, str | None]:
+    name, equals, value = token.partition("=")
+    if name in ("--", "--regexp"):
+        return "pattern", value if equals else None
+    if name in _LONG_VALUES[tool]:
+        return "value", value if equals else None
+    if name in _SWITCHES or (tool == "grep" and name in ("--color", "--colour")):
+        return "switch", None
+    return "stop", None
+
+
+def _search_option(tool: str, token: str) -> tuple[str, str | None]:
+    """Classify one option and keep attached values out of the flag cluster."""
     if token.startswith("--"):
-        option, equals, value = token.partition("=")
-        return option, value if equals else None
-    # The first option taking a value ends a short-option cluster (-nC3, -ne pattern).
-    match = re.search(f"[ef{short_values}]", token)
-    if not match:
-        return "", None
-    return f"-{match[0]}", token[match.end():] or None
+        return _long_option(tool, token)
+    for index, flag in enumerate(token[1:], 2):
+        if flag == ("g" if tool == "ag" else "f"):
+            return "stop", None
+        if flag == "e" or flag in _SHORT_VALUES[tool]:
+            value = token[index:] or None
+            if tool == "rg" and value:
+                value = value.removeprefix("=")
+            return ("pattern" if flag == "e" else "value"), value
+    return "switch", None
+
+
+def _search_words(arguments: str):
+    """Let shlex stop at unquoted operators before it removes the quotes."""
+    line = arguments.partition("\n")[0]
+    words = shlex.shlex(line, posix=True)
+    words.whitespace_split = True
+    # On a single line, a commenter consumes the rest of the command.
+    words.commenters = ";&|()<>`"
+    while True:
+        start = words.instream.tell()
+        word = words.get_token()
+        if word is None or line[start:words.instream.tell()].lstrip().startswith("#"):
+            return
+        yield word
 
 
 def _search_operand(tool: str, arguments: str) -> str | None:
-    """Read one search operand without treating a filter or context count as a pattern."""
-    short_values = "ABCm"
-    long_values = {"--after-context", "--before-context", "--context", "--max-count"}
-    if tool == "rg":
-        short_values += "gtT"
-        long_values.update({"--glob", "--iglob", "--type", "--type-not"})
-
-    tokens = shlex.shlex(arguments, posix=True, punctuation_chars=";&|()<>`\n")
-    tokens.whitespace_split = True
-    tokens.whitespace = " \t\r"
-    words = takewhile(lambda word: word and word[0] not in tokens.punctuation_chars, tokens)
+    """Read the first search term, stopping at comments and shell operators."""
+    if tool.endswith("grep"):
+        tool = "grep"
+    words = _search_words(arguments)
     for token in words:
         if not token.startswith("-"):
             return token
-        option, value = _search_option(token, short_values)
-        if not option:
-            continue
-        if option in ("--", "-e", "--regexp"):
-            return value if value is not None else next(words, None)
-        if option == "-f" or (option.startswith("--") and option not in long_values):
+        kind, value = _search_option(tool, token)
+        if kind == "stop":
             return None
-        if value is None:
+        if kind == "pattern":
+            return value if value is not None else next(words, None)
+        if kind == "value" and value is None:
             next(words, None)
     return None
 
@@ -176,6 +221,14 @@ class GitNexusAgent(DefaultAgent):
     @staticmethod
     def _extract_search_pattern(command: str) -> str | None:
         """Extract the search pattern from a grep-family, rg, or ag command."""
+        # Unwrap a standalone shell invocation before parsing its inner quotes.
+        if re.match(r"\s*(?:/\S*/)?(?:ba)?sh\s+-[a-z]*c\s+", command):
+            try:
+                args = shlex.split(command)
+            except ValueError:
+                return None
+            if len(args) == 3:
+                command = args[2]
         # Match a tool name, not the end of another word such as "tag" or "--arg".
         grep = r"(?:bz|xz|z)?[ef]?grep"
         search = rf"(?<![\w.-])({grep}|rg|ag)[ \t]+"
