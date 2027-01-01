@@ -129,18 +129,23 @@ function globalSeparator(before: string) {
   return /[\p{XID_Continue}>]$/u.test(before) ? '.' : '';
 }
 
+// A partial specialization can hide N in N::value. An out-of-line
+// member template's parameters need not occur in the owner at all.
+function templateShadowsOwner(scope: SyntaxNode, detachedOwner?: string) {
+  for (const param of scope.childForFieldName('parameters')?.namedChildren ?? []) {
+    if (param.type === 'comment') continue;
+    if (!detachedOwner) return true;
+    const name = cppTemplateParameterName(param);
+    if (name && mentionsBaseParameter(detachedOwner, name)) return true;
+  }
+  return false;
+}
+
 export function cppHasGlobalLookup(node: SyntaxNode, detachedOwner?: string) {
   for (let scope = node.parent; scope; scope = scope.parent) {
     if (cppScopeNodeTypes.includes(scope.type)) return false;
-    if (scope.type !== 'template_declaration') continue;
-    // A partial specialization can hide N in N::value. An out-of-line
-    // member template's parameters need not occur in the owner at all.
-    for (const param of scope.childForFieldName('parameters')?.namedChildren ?? []) {
-      if (param.type === 'comment') continue;
-      if (!detachedOwner) return false;
-      const name = cppTemplateParameterName(param);
-      if (name && mentionsBaseParameter(detachedOwner, name)) return false;
-    }
+    if (scope.type === 'template_declaration' && templateShadowsOwner(scope, detachedOwner))
+      return false;
   }
   return true;
 }
@@ -162,24 +167,33 @@ export function cppEnclosingTypeSegment(
   return `${name}<${written.join(',')}>`;
 }
 
+// A lambda can shadow a global. A subscript followed by a braced
+// initializer has no statement, and cannot introduce a local binding.
+function lambdaBodyScanner(written: string) {
+  const lastStatement = written.lastIndexOf(';');
+  if (lastStatement < 0) return;
+  let capture = false;
+  let bodyDepth = 0;
+  return (i: number) => {
+    if (written[i] === ']') capture = i < lastStatement;
+    if (written[i] === '{' && (capture || bodyDepth)) bodyDepth++;
+    if (written[i] === '}' && bodyDepth) bodyDepth--;
+    return bodyDepth > 0;
+  };
+}
+
 function enclosingArgument(written: string, atGlobalScope: boolean) {
   if (!written.includes('::') && !written.includes('.')) return written;
   let segment = '';
   let end = 0;
-  // A lambda can shadow a global. A subscript followed by a braced
-  // initializer has no statement, and cannot introduce a local binding.
-  const lastStatement = written.lastIndexOf(';');
-  let capture = false;
-  let bodyDepth = 0;
+  const scanLambda = lambdaBodyScanner(written);
   for (const i of syntaxOffsets(written)) {
     if (i < end) continue;
-    if (written[i] === ']') capture = i < lastStatement;
-    if (written[i] === '{' && (capture || bodyDepth)) bodyDepth++;
-    if (written[i] === '}' && bodyDepth) bodyDepth--;
+    const inLambda = scanLambda?.(i);
     const [separator] = /^(?:::|\.(?=[_\p{XID_Start}]))/u.exec(written.slice(i, i + 3)) ?? [];
     if (!separator) continue;
     const before = written.slice(end, i);
-    const scope = atGlobalScope && bodyDepth === 0 ? globalSeparator(before) : '.';
+    const scope = atGlobalScope && !inLambda ? globalSeparator(before) : '.';
     segment += before + (separator === '.' ? ' .' : scope);
     end = i + separator.length;
   }
