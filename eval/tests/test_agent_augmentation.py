@@ -121,3 +121,36 @@ def test_augmentation_keeps_a_quoted_pattern_as_one_literal_argument():
 
 def test_file_pattern_does_not_augment_the_search_path():
     assert GitNexusAgent._extract_search_pattern("grep -nf patterns.txt src") is None
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("ag -f needle src", "needle"),
+        ("ag -G pattern needle src", "needle"),
+        ("rg -rreplacement needle src", "needle"),
+        ("rg -nr replacement needle src", "needle"),
+        ("rg -E utf-8 needle src", "needle"),
+        ("grep -E utf-8 needle src", "utf-8"),
+        ("rg -M 200 -j 4 -d 2 needle src", "needle"),
+        ("grep -r -D skip -d recurse needle src", "needle"),
+        ("rg -e=needle src", "needle"),
+        ("grep -e=needle src", "=needle"),
+        ("rg --hidden --ignore-case --glob '*.py' needle", "needle"),
+        ("grep --ignore-case --exclude-dir build needle src", "needle"),
+        ("grep -E '(foo|bar)' src", "(foo|bar)"),
+        ("rg '|literal' src", "|literal"),
+        ("rg foo#bar src", "foo#bar"),
+        ("rg '#needle' src", "#needle"),
+        ("rg -g '*.py' # no pattern\necho done", None),
+        ("rg -g '*.py' && echo done", None),
+        ("rg -M 200", None),
+        ("rg --file patterns.txt src", None),
+        ("rg --unknown value needle", None),
+        ("sh -c 'grep \"needle\"'", "needle"),
+        ('bash -c "rg --hidden needle"', "needle"),
+        ("sh -c 'echo ok' && rg needle src", "needle"),
+    ],
+)
+def test_search_operand_respects_tool_and_shell_boundaries(command, expected):
+    assert GitNexusAgent._extract_search_pattern(command) == expected
