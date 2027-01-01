@@ -70,6 +70,105 @@ describe('uninstallCommand', () => {
     await fs.rm(tempHome, { recursive: true, force: true });
   });
 
+  it.each([0, 2])(
+    'keeps valid JSON when a hook is last in its list (indent %i)',
+    async (indent) => {
+      const settingsJson = path.join(tempHome, '.claude', 'settings.json');
+      const hook = (command: string) => ({ type: 'command', command });
+      const settings = (own: object[], shared: object[]) => ({
+        hooks: {
+          PreToolUse: [{ matcher: 'Write', hooks: [hook('mine')] }, ...own],
+          PostToolUse: [{ matcher: 'Bash', hooks: [hook('mine'), ...shared] }],
+        },
+      });
+      const ours = hook('node "gitnexus-hook.cjs"');
+      await fs.mkdir(path.dirname(settingsJson), { recursive: true });
+      await fs.writeFile(
+        settingsJson,
+        JSON.stringify(settings([{ matcher: 'Bash', hooks: [ours] }], [ours]), null, indent),
+      );
+
+      const uninstallCommand = await importUninstall();
+      await uninstallCommand({ force: true });
+
+      const raw = await fs.readFile(settingsJson, 'utf-8');
+      expect(raw).toBe(JSON.stringify(settings([], []), null, indent));
+    },
+  );
+
+  it.each([
+    ['after the comma', '{MINE}, // note, one\n      {OURS}\n    ]', '{MINE} // note, one\n    ]'],
+    ['before the comma', '{MINE} /* note, one */, {OURS}]', '{MINE} /* note, one */]'],
+    ['with a URL', '{MINE} /* http://x */, {OURS}]', '{MINE} /* http://x */]'],
+    ['and no line break after', '{MINE}, // note, one\n{OURS}]', '{MINE} // note, one\n]'],
+    ['and a CRLF', '{MINE}, // note, one\r\n{OURS}]', '{MINE} // note, one\r\n]'],
+  ])('keeps a comment %s when the last hook is removed', async (_label, before, after) => {
+    const settingsJson = path.join(tempHome, '.claude', 'settings.json');
+    const entry = (command: string) =>
+      `{ "hooks": [{ "type": "command", "command": "${command}" }] }`;
+    const settings = (list: string) =>
+      `{ "hooks": { "PreToolUse": [${list}`
+        .replace('{MINE}', entry('mine'))
+        .replace('{OURS}', entry('gitnexus-hook.cjs')) + ' } }\n';
+    await fs.mkdir(path.dirname(settingsJson), { recursive: true });
+    await fs.writeFile(settingsJson, settings(before));
+
+    const uninstallCommand = await importUninstall();
+    await uninstallCommand({ force: true });
+
+    expect(await fs.readFile(settingsJson, 'utf-8')).toBe(settings(after));
+  });
+
+  it.each([
+    [
+      'duplicate event with a non-array first value',
+      `{"hooks":{
+        "PreToolUse":{"matcher":"Read","hooks":[{"command":"mine"}]},
+        "PreToolUse":[{"hooks":[{"command":"other"}]},{"hooks":[{"command":"gitnexus-hook.cjs"}]}]
+      }}`,
+    ],
+    [
+      'duplicate root hooks',
+      `{
+        "hooks":{"PreToolUse":[{"hooks":[{"command":"mine"}]}]},
+        "hooks":{"PreToolUse":[{"hooks":[{"command":"gitnexus-hook.cjs"}]}]}
+      }`,
+    ],
+    [
+      'duplicate hooks on a whole entry',
+      `{"hooks":{"PreToolUse":[{
+        "hooks":[{"command":"mine"}],
+        "hooks":[{"command":"gitnexus-hook.cjs"}]
+      }]}}`,
+    ],
+    [
+      'duplicate hooks on a shared entry',
+      `{"hooks":{"PreToolUse":[{
+        "hooks":[{"command":"mine"},{"command":"other"}],
+        "hooks":[{"command":"keep"},{"command":"gitnexus-hook.cjs"}]
+      }]}}`,
+    ],
+    [
+      'duplicate command',
+      '{"hooks":{"PreToolUse":[{"hooks":[{"command":"mine","command":"gitnexus-hook.cjs"}]}]}}',
+    ],
+    ['non-array event', '{"hooks":{"PreToolUse":{"hooks":[{"command":"gitnexus-hook.cjs"}]}}}'],
+    ['non-array hooks', '{"hooks":{"PreToolUse":[{"hooks":{"command":"gitnexus-hook.cjs"}}]}}'],
+  ])('leaves settings and the hook script intact for %s', async (_label, raw) => {
+    const settings = path.join(tempHome, '.claude', 'settings.json');
+    const script = path.join(tempHome, '.claude', 'hooks', 'gitnexus', 'gitnexus-hook.cjs');
+    await fs.mkdir(path.dirname(script), { recursive: true });
+    await fs.writeFile(settings, raw);
+    await fs.writeFile(script, '// hook');
+
+    const uninstallCommand = await importUninstall();
+    await uninstallCommand({ force: true });
+
+    expect(await fs.readFile(settings)).toEqual(Buffer.from(raw));
+    expect(await fs.readFile(script, 'utf-8')).toBe('// hook');
+    expect(process.exitCode).toBe(1);
+  });
+
   it('removes the gitnexus MCP entry from ~/.claude.json, preserving others', async () => {
     const claudeJson = path.join(tempHome, '.claude.json');
     await fs.writeFile(
@@ -93,20 +192,19 @@ describe('uninstallCommand', () => {
     expect(config.existingKey).toBe('keep-me');
   });
 
-  it('removes entries from files with a byte order mark and keeps it', async () => {
+  it.each([0, 2])('keeps the byte order mark on uninstall (indent %i)', async (indent) => {
     const claudeJson = path.join(tempHome, '.claude.json');
     const settingsJson = path.join(tempHome, '.claude', 'settings.json');
     const mine = { matcher: 'Write', hooks: [{ type: 'command', command: 'mine' }] };
     const ours = { matcher: 'Bash', hooks: [{ type: 'command', command: 'gitnexus-hook.cjs' }] };
+    const withBom = (entries: object[]) =>
+      `\ufeff${JSON.stringify({ hooks: { PreToolUse: entries } }, null, indent)}`;
     await fs.mkdir(path.dirname(settingsJson), { recursive: true });
     await fs.writeFile(
       claudeJson,
       `\ufeff${JSON.stringify({ mcpServers: { gitnexus: { command: 'g' }, other: { command: 'x' } } })}`,
     );
-    await fs.writeFile(
-      settingsJson,
-      `\ufeff${JSON.stringify({ hooks: { PreToolUse: [mine, ours] } }, null, 2)}`,
-    );
+    await fs.writeFile(settingsJson, withBom([mine, ours]));
 
     const uninstallCommand = await importUninstall();
     await uninstallCommand({ force: true });
@@ -114,9 +212,8 @@ describe('uninstallCommand', () => {
     const mcp = await fs.readFile(claudeJson, 'utf-8');
     const settings = await fs.readFile(settingsJson, 'utf-8');
     expect(mcp.startsWith('\ufeff{')).toBe(true);
-    expect(settings.startsWith('\ufeff{')).toBe(true);
     expect(JSON.parse(mcp.slice(1))).toEqual({ mcpServers: { other: { command: 'x' } } });
-    expect(JSON.parse(settings.slice(1))).toEqual({ hooks: { PreToolUse: [mine] } });
+    expect(settings).toBe(withBom([mine]));
   });
 
   it('dry run (no --force) leaves files untouched', async () => {
