@@ -1,4 +1,4 @@
-import { useRef, useEffect, useCallback, useState } from 'react';
+import { useRef, useEffect, useLayoutEffect, useCallback, useState } from 'react';
 import Sigma, { DEFAULT_STYLES } from 'sigma';
 import { pathCurved, pathLoop } from 'sigma/rendering';
 import type { EdgeDisplayData, NodeDisplayData } from 'sigma/types';
@@ -472,8 +472,9 @@ export const useSigma = (options: UseSigmaOptions = {}): UseSigmaReturn => {
     [options.layoutMode, stopTreeLayout, stopCirclesLayout],
   );
 
-  // Initialize Sigma ONCE
-  useEffect(() => {
+  // Stop Sigma's layout and render frames before React detaches the canvas.
+  // A passive cleanup leaves a frame where the old container has zero width.
+  useLayoutEffect(() => {
     if (!containerRef.current) return;
 
     const graph = new Graph<SigmaNodeAttributes, SigmaEdgeAttributes>();
