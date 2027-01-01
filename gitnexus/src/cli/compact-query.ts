@@ -97,16 +97,20 @@ function mentionsPhrase(query: string, phrase: string): boolean {
 function declarationPriority(text: string, allowEmbedded: boolean) {
   const spellings = new Set(allowEmbedded ? compactQueryIdentifiers(text) : []);
   const query = text.replace(/\s+/gu, ' ');
+  // More matched words put a full declaration ahead of its fragments.
+  // Reserve the highest priority for an exact match of the entire query.
+  const wholeQuery = query.split(' ').length + 1;
 
   return (name: string, termCount: number): number => {
     if (!text) return 0;
-    if (name === text || name === '`' + text + '`' || text === '`' + name + '`') return 2;
+    if (name === text || name === '`' + text + '`' || text === '`' + name + '`') return wholeQuery;
     if (!allowEmbedded) return 0;
     // A plain prose word is weak evidence. Delimiters can distinguish declarations
     // even when they have the same search terms, as in operator() and operator[].
     if (termCount <= 1 && !/[^\p{L}\p{M}\p{N}]/u.test(name)) return 0;
     // A retrieved declaration can exceed the graph lookup's phrase budget.
-    return Number(spellings.has(name) || mentionsPhrase(query, name.replace(/\s+/gu, ' ')));
+    const phrase = name.replace(/\s+/gu, ' ');
+    return spellings.has(name) || mentionsPhrase(query, phrase) ? phrase.split(' ').length : 0;
   };
 }
 
@@ -149,16 +153,16 @@ function rankCandidates(
   const text = query.slice(0, 4096).trim();
   const queryTerms = [...new Set(terms(text))];
   // Keep names like runTests and generate_docs intact when inferring intent.
-  const words =
-    text.toLowerCase().match(/[\p{L}\p{M}\p{N}_$]+(?:[.-][\p{L}\p{M}\p{N}_$]+)*/gu) ?? [];
+  // File classification needs the original case. Only intent keywords ignore case.
+  const words = text.match(/[\p{L}\p{M}\p{N}_$]+(?:[.-][\p{L}\p{M}\p{N}_$]+)*/gu) ?? [];
   const wantsTests = words.some(
     (term) =>
-      /^(?:tests?|testing|specs?|fixtures?)$/.test(term) ||
+      /^(?:tests?|testing|specs?|fixtures?)$/iu.test(term) ||
       (term.includes('.') && isTestFilePath(term)),
   );
   const wantsDocs = words.some(
     (term) =>
-      /^(?:docs?|documentation|readme|guides?|markdown|mdx?)$/.test(term) ||
+      /^(?:docs?|documentation|readme|guides?|markdown|mdx?)$/iu.test(term) ||
       isIndexedDocumentationPath(term),
   );
 
