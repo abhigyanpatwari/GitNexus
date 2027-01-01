@@ -87,9 +87,20 @@ def _search_option(tool: str, token: str) -> tuple[str, str | None]:
     return ("pattern" if match[0] == "e" else "value"), value
 
 
+def _shell_escapes(match: re.Match[str]) -> str:
+    """Inside double quotes the shell also unescapes dollars and backticks."""
+    fragment = match[0]
+    if not fragment.startswith('"'):
+        return fragment
+    # Consume escape pairs together so a doubled backslash stays literal.
+    return re.sub(r"\\(.)", lambda pair: pair[1] if pair[1] in "$`" else pair[0], fragment)
+
+
 def _search_words(arguments: str):
     """Let shlex stop at unquoted operators before it removes the quotes."""
     line = arguments.partition("\n")[0]
+    # Match escaped characters and single quotes first to leave their contents alone.
+    line = re.sub(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*+"''', _shell_escapes, line)
     words = shlex.shlex(line, posix=True)
     words.whitespace_split = True
     # On a single line, a commenter consumes the rest of the command.
