@@ -385,11 +385,12 @@ function mergeStoredTurns(keys: Set<string>): ChatMessage[] {
   return trimChatHistory([...messages.values()]);
 }
 
-// Skip only whole turns that the protected copy can restore exactly.
+// Skip only whole turns that the other copies can restore exactly.
 // Keep the newest turn as a useful standalone snapshot even if all agree.
-function snapshotToStore(original: string | undefined, messages: ChatMessage[]) {
-  if (!original) return messages;
-  const source = loadChatHistory(original);
+function snapshotToStore(copies: Set<string>, destination: string, messages: ChatMessage[]) {
+  const remaining = new Set(copies);
+  remaining.delete(destination);
+  const source = mergeStoredTurns(remaining);
   const start = source.findIndex((m) => m.id === messages[0]?.id);
   if (start < 0) return messages;
   let turn = 0;
@@ -446,22 +447,22 @@ export function createChatHistorySession() {
     const alternate = aliases.at(-1) ?? [...history.keys].find((k) => k !== original);
     const destination = key === original ? alternate : key;
     if (!destination) return;
-    const snapshot = snapshotToStore(original, messages);
+    const snapshot = snapshotToStore(history.copies, destination, messages);
     const full = snapshot.length === messages.length;
-    // Replacing the old snapshot can fit even if duplicating it cannot.
-    if (original && key !== original && full && saveChatHistory(original, messages, 'preserve')) {
-      history.copies = new Set([original]);
-      storePendingAliases(pending);
-      return;
-    }
-    // An existing copy may hold the only record of intervening turns.
-    // Only a new destination can safely retry with a shorter suffix.
-    const minimum = history.copies.has(destination) ? snapshot.length : 0;
     const candidate = full ? messages : trimChatHistory(messages.slice(1));
-    const result = writeChatHistory(destination, candidate, minimum);
-    if (result === 'refused') return;
-    if (result === 'complete' && full) history.copies.clear();
-    recordSnapshot(history, destination);
+    // Even the first write to an alias must retain every uncovered turn.
+    const result = writeChatHistory(destination, candidate, snapshot.length);
+    if (result === 'refused') {
+      // Replacing the original can fit when duplicating it cannot. Never
+      // trim it or replace a split history with an incomplete snapshot.
+      const canRefresh = full || !history.copies.has(destination);
+      if (!original || key === original || !canRefresh) return;
+      if (!saveChatHistory(original, messages, 'preserve')) return;
+      history.copies = new Set([original]);
+    } else {
+      if (result === 'complete' && full) history.copies.clear();
+      recordSnapshot(history, destination);
+    }
     storePendingAliases(pending);
   };
 

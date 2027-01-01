@@ -336,6 +336,54 @@ describe('pending chat copies', () => {
     expect(createChatHistorySession().load(alias)).toEqual(saved);
   });
 
+  it('preserves an unsaved middle turn when only the last turn fits a new alias', () => {
+    const saved = conversation(2);
+    const live = conversation(6);
+    saveChatHistory(original, saved);
+    const session = createChatHistorySession();
+    session.linkAliases(original, alias, live);
+    refuseWritesTo(alias, 2);
+    session.saveSnapshot(alias, live, 'settled');
+    expect(createChatHistorySession().load(alias)).toEqual(live);
+  });
+
+  it('keeps a continuous prefix when neither key can fit the missing turns until a retry', () => {
+    const saved = conversation(2);
+    const live = conversation(6);
+    saveChatHistory(original, saved);
+    sessionStorage.setItem(
+      'gitnexus-chat-aliases:v1',
+      JSON.stringify([{ keys: [original, alias], savedCount: 1 }]),
+    );
+    // Leave exactly enough space for the final turn under the new key.
+    saveChatHistory(alias, live.slice(4));
+    const blocked = enforceQuota();
+    saveChatHistory(alias, []);
+    const session = createChatHistorySession();
+    session.saveSnapshot(alias, live, 'settled');
+    expect(session.load(alias)).toEqual(live);
+    expect(createChatHistorySession().load(alias)).toEqual(saved);
+    blocked.mockRestore();
+    session.saveSnapshot(alias, live, 'settled');
+    expect(createChatHistorySession().load(alias)).toEqual(live);
+  });
+
+  it('can write only the final turn when earlier aliases already cover the prefix', () => {
+    const live = conversation(6);
+    saveChatHistory(original, live.slice(0, 2));
+    saveChatHistory(alias, live.slice(2, 4));
+    sessionStorage.setItem(
+      'gitnexus-chat-aliases:v1',
+      JSON.stringify([{ keys: [original, alias] }]),
+    );
+    const session = createChatHistorySession();
+    session.linkAliases(alias, latest, live);
+    refuseWritesTo(latest, 2);
+    session.saveSnapshot(latest, live, 'settled');
+    expect(loadChatHistory(latest)).toEqual(live.slice(4));
+    expect(createChatHistorySession().load(original)).toEqual(live);
+  });
+
   it('can reload an alias when storage has no room for even its binding', () => {
     const saved = conversation(4);
     const previous = window.history.state;
@@ -347,7 +395,7 @@ describe('pending chat copies', () => {
       const blocked = enforceQuota();
       session.linkAliases(original, alias, saved);
       session.saveSnapshot(alias, saved, 'settled');
-      expect(sessionStorage.length).toBe(1);
+      expect(sessionStorage).toHaveLength(1);
       expect(loadChatHistory(original)).toEqual(saved);
       expect(window.location.href).toBe(url);
       expect(window.history.state.page).toBe('repo');
