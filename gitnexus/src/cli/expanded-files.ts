@@ -56,13 +56,7 @@ interface ScoredFile {
   pointer: Pointer;
 }
 
-function considerSymbol(
-  file: ScoredFile,
-  row: Pointer,
-  needle: string[],
-  index: number,
-  exact: boolean,
-) {
+function considerSymbol(file: ScoredFile, row: Pointer, needle: string[], index: number) {
   const { filePath, name, startLine } = row;
   if (!name) return;
   if (startLine == null || startLine < 0) {
@@ -70,8 +64,7 @@ function considerSymbol(
     return;
   }
   const score = matchScore(needle, name) + 1 / (index + 2);
-  // A tied stock hit can point inside a semantic chunk rather than at the declaration.
-  if (score > file.best || (exact && score === file.best && file.pointer.name === name)) {
+  if (score > file.best) {
     file.best = score;
     file.pointer = { filePath, name, startLine: toDisplayLine(startLine) };
   }
@@ -106,13 +99,22 @@ export function rankFiles(
         file.score += 6 / (6 + seen.size);
         seen.add(filePath);
       }
-      considerSymbol(file, row, needle, index, source === candidates.exact);
+      considerSymbol(file, row, needle, index);
       files.set(filePath, file);
     }
   }
   const results = [...files.values()];
   if (rank) results.sort((a, b) => b.score + b.best - (a.score + a.best));
-  return results.slice(0, limit).map((file) => file.pointer);
+  // Stock hits may point inside a semantic chunk. Lookup order is unrelated
+  // to the ranking above; use only unambiguous declarations for navigation.
+  return results.slice(0, limit).map(({ pointer }) => {
+    if (!pointer.name) return pointer;
+    const declarations = candidates.exact.filter(
+      (row) => row.filePath === pointer.filePath && row.name === pointer.name,
+    );
+    const line = declarations.length === 1 ? declarations[0].startLine : undefined;
+    return line == null || line < 0 ? pointer : { ...pointer, startLine: toDisplayLine(line) };
+  });
 }
 
 export function stockPointers(result: {

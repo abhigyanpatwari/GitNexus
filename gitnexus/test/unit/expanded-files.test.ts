@@ -22,11 +22,25 @@ const hit = { filePath: 'src/a', name: 'openSession', startLine: 0 };
 const other = { filePath: 'src/b', name: 'reopenSessions', startLine: 1 };
 
 describe('expanded file pointers', () => {
-  it('prefers the exact declaration over a tied semantic chunk for the same symbol', () => {
+  it('uses the exact declaration regardless of its position among lookup results', () => {
     const stock = [{ ...hit, startLine: 12 }];
-    expect(rankFiles('openSession', { ...empty, stock, exact: [hit] }, 5)).toEqual([
-      { ...hit, startLine: 1 },
-    ]);
+    const sibling = { ...hit, filePath: other.filePath, startLine: 8 };
+    for (const exact of [
+      [hit, sibling],
+      [sibling, hit],
+    ]) {
+      const files = rankFiles('openSession', { ...empty, stock, exact }, 5);
+      expect(files[0]).toEqual({ ...hit, startLine: 1 });
+    }
+  });
+  it('keeps the stock location when no single declaration identifies the symbol', () => {
+    const stock = [{ ...hit, startLine: 12 }];
+    const unrelated = { ...other, filePath: hit.filePath };
+    for (const exact of [[unrelated], [hit, { ...hit, startLine: 24 }]]) {
+      expect(rankFiles('openSession', { ...empty, stock, exact }, 5)).toEqual([
+        { ...hit, startLine: 13 },
+      ]);
+    }
   });
   it('retains a name without a line until a located symbol is available', () => {
     const pointer = { filePath: hit.filePath, name: hit.name };

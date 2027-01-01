@@ -10,8 +10,8 @@ import { expandedQuery, supplement } from '../../src/cli/expanded-query.js';
 import { stockPointers } from '../../src/cli/expanded-files.js';
 
 it('isolates colliding names and zero-based symbol lines in a real pinned branch', async () => {
-  const home = await createTempDir('expand-home-');
-  const repo = await createTempDir('expand-repo-');
+  const home = await createTempDir();
+  const repo = await createTempDir();
   vi.stubEnv('GITNEXUS_HOME', home.dbPath);
   vi.stubEnv('GITNEXUS_STORAGE_PATH', undefined);
   vi.stubEnv('GITNEXUS_STORAGE_ROOT', undefined);
