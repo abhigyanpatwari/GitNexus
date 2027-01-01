@@ -102,6 +102,9 @@ export interface GraphRAGBackend {
   readFile: (filePath: string) => Promise<string>;
 }
 
+/** Graph rows count lines from 0. Chat output and its [[file:line]] references count from 1. */
+const toDisplayLine = (graphLine: number): number => graphLine + 1;
+
 /**
  * Tool factory - creates tools bound to backend HTTP query functions
  */
@@ -166,7 +169,10 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         const name = r.name || r.filePath?.split('/').pop() || 'Unknown';
         const label = r.label || 'File';
         const filePath = r.filePath || '';
-        const location = r.startLine ? ` (lines ${r.startLine}-${r.endLine})` : '';
+        const location =
+          typeof r.startLine === 'number'
+            ? ` (lines ${toDisplayLine(r.startLine)}-${toDisplayLine(r.endLine ?? r.startLine)})`
+            : '';
         const sources = r.sources?.join('+') || 'hybrid';
         const score = r.score ? ` [score: ${r.score.toFixed(2)}]` : '';
 
@@ -1530,7 +1536,8 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       // Format helper: Type|Name|File:Line|EdgeType|Confidence
       const formatNode = (n: NodeInfo): string => {
         const fileName = n.filePath?.split('/').pop() || '';
-        const loc = n.startLine ? `${fileName}:${n.startLine}` : fileName;
+        const loc =
+          typeof n.startLine === 'number' ? `${fileName}:${toDisplayLine(n.startLine)}` : fileName;
         const confPct = Math.round((n.confidence ?? 1) * 100);
         const fuzzyMarker = confPct < 80 ? '[fuzzy]' : '';
         return `  ${n.nodeType}|${n.name}|${loc}|${n.edgeType}|${confPct}%${fuzzyMarker}`;
@@ -1538,15 +1545,14 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
 
       // Helper to get code snippet for a node (call site context)
       const getCallSiteSnippet = async (n: NodeInfo): Promise<string | null> => {
-        if (!n.filePath || !n.startLine) return null;
+        if (!n.filePath || typeof n.startLine !== 'number') return null;
 
         try {
           const content = await readFile(n.filePath);
           const lines = content.split('\n');
-          const lineIdx = n.startLine - 1;
-          if (lineIdx < 0 || lineIdx >= lines.length) return null;
+          if (n.startLine >= lines.length) return null;
 
-          let snippet = lines[lineIdx].trim();
+          let snippet = lines[n.startLine].trim();
           if (snippet.length > 80) snippet = snippet.slice(0, 77) + '...';
           return snippet;
         } catch {
