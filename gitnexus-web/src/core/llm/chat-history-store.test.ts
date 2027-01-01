@@ -298,6 +298,72 @@ describe('pending chat copies', () => {
     });
   };
 
+  const enforceQuota = () => {
+    const size = (storage: Storage, except?: string) => {
+      let total = 0;
+      for (let index = 0; index < storage.length; index++) {
+        const name = storage.key(index);
+        if (name && name !== except) total += name.length + (storage.getItem(name)?.length ?? 0);
+      }
+      return total;
+    };
+    const limit = size(sessionStorage);
+    const write = Storage.prototype.setItem;
+    return vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      name,
+      value,
+    ) {
+      if (size(this, name) + name.length + value.length > limit)
+        throw new DOMException('full', 'QuotaExceededError');
+      write.call(this, name, value);
+    });
+  };
+
+  it('keeps intervening turns when only the newest turn would fit over their only copy', () => {
+    const saved = conversation(6);
+    saveChatHistory(original, saved.slice(0, 2));
+    saveChatHistory(alias, saved.slice(2));
+    sessionStorage.setItem(
+      'gitnexus-chat-aliases:v1',
+      JSON.stringify([{ keys: [original, alias], savedCount: 2 }]),
+    );
+    const session = createChatHistorySession();
+    const next = [...saved, msg(6), { ...msg(7), content: 'a longer reply'.repeat(5) }];
+    enforceQuota();
+    session.saveSnapshot(alias, next, 'settled');
+    expect(session.load(alias)).toEqual(next);
+    expect(createChatHistorySession().load(alias)).toEqual(saved);
+  });
+
+  it('can reload an alias when storage has no room for even its binding', () => {
+    const saved = conversation(4);
+    const previous = window.history.state;
+    const url = window.location.href;
+    window.history.replaceState({ page: 'repo' }, '');
+    try {
+      saveChatHistory(original, saved);
+      const session = createChatHistorySession();
+      const blocked = enforceQuota();
+      session.linkAliases(original, alias, saved);
+      session.saveSnapshot(alias, saved, 'settled');
+      expect(sessionStorage.length).toBe(1);
+      expect(loadChatHistory(original)).toEqual(saved);
+      expect(window.location.href).toBe(url);
+      expect(window.history.state.page).toBe('repo');
+      expect(JSON.stringify(window.history.state)).not.toContain(saved[0].content);
+      const fresh = createChatHistorySession();
+      expect(fresh.load(alias)).toEqual(saved);
+      blocked.mockRestore();
+      fresh.saveSnapshot(alias, saved, 'settled');
+      expect(window.history.state).toEqual({ page: 'repo' });
+      expect(loadChatHistory(original)).toEqual([]);
+      expect(loadChatHistory(alias)).toEqual(saved);
+    } finally {
+      window.history.replaceState(previous, '');
+    }
+  });
+
   it.each([
     ['the original has aged out', conversation(2), conversation(MAX_STORED_CHAT_MESSAGES + 2)],
     ['the first reply has changed', [msg(0)], conversation(2)],

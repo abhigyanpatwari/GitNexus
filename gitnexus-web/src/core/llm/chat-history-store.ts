@@ -229,15 +229,12 @@ export const saveChatHistory = (
   messages: readonly ChatMessage[],
   onQuota: 'trim' | 'preserve' = 'trim',
 ): boolean => {
-  return writeChatHistory(repoKey, messages, onQuota) === 'complete';
+  const minimum = onQuota === 'preserve' ? messages.length : 0;
+  return writeChatHistory(repoKey, messages, minimum) === 'complete';
 };
 
 // A partial write updates the order of alias copies. A refused write does not.
-function writeChatHistory(
-  repoKey: string,
-  messages: readonly ChatMessage[],
-  onQuota: 'trim' | 'preserve',
-) {
+function writeChatHistory(repoKey: string, messages: readonly ChatMessage[], minimum: number) {
   const storage = getStorage();
   if (!storage || !repoKey) return 'refused';
   const key = storageKey(repoKey);
@@ -253,13 +250,14 @@ function writeChatHistory(
   // trimChatHistory starts at a user message, so each turn starts at one.
   const turnStarts = toStore.flatMap((m, i) => (m.role === 'user' ? [i] : []));
   for (const start of turnStarts) {
+    // Always try the complete retained history. During a migration
+    // only drop turns that are already recoverable from another copy.
+    if (start > 0 && toStore.length - start < minimum) break;
     try {
       storage.setItem(key, JSON.stringify(start === 0 ? toStore : toStore.slice(start)));
       return start === 0 ? 'complete' : 'partial';
     } catch {
-      // Returning to an old alias can target the only complete copy.
-      if (onQuota === 'preserve') return 'refused';
-      // Too big (or storage refused it): try again without the oldest turn.
+      // Retry with the next whole turn if the retention limit allows it.
     }
   }
   return 'refused';
@@ -304,10 +302,39 @@ function readCopies(record: Fields, keys: Set<string>) {
   return new Set([...keys].slice(0, count));
 }
 
+// If the tab quota is exhausted, the current history entry can carry
+// just the key binding through a reload. Never put messages in history
+// or change the bookmark to store this fallback.
+function readAliasFallback() {
+  try {
+    const state: unknown = window.history.state;
+    if (isObject(state) && typeof state[PENDING_ALIASES] === 'string')
+      return state[PENDING_ALIASES];
+  } catch {
+    // History access is optional.
+  }
+}
+
+function setAliasFallback(binding?: string) {
+  try {
+    const state: unknown = window.history.state;
+    if (state !== null && !isObject(state)) return;
+    if (state?.[PENDING_ALIASES] === binding) return;
+    const next = { ...state };
+    if (binding) next[PENDING_ALIASES] = binding;
+    else delete next[PENDING_ALIASES];
+    window.history.replaceState(next, '');
+  } catch {
+    // With both browser stores unavailable the session remains in memory.
+  }
+}
+
 function readPendingAliases() {
   const pending = new Map<string, PendingChatHistory>();
   try {
-    const records: unknown = JSON.parse(getStorage()?.getItem(PENDING_ALIASES) ?? '[]');
+    const records: unknown = JSON.parse(
+      readAliasFallback() ?? getStorage()?.getItem(PENDING_ALIASES) ?? '[]',
+    );
     if (!Array.isArray(records)) return pending;
     for (const record of records) {
       if (!isObject(record) || !validAliasKeys(record.keys)) continue;
@@ -326,18 +353,21 @@ function readPendingAliases() {
 }
 
 function storePendingAliases(pending: Map<string, PendingChatHistory>) {
+  const storage = getStorage();
+  if (!storage) return;
+  // Store each key once. Only the first savedCount entries contribute
+  // messages. A refused removal stays in the list solely for cleanup.
+  const records = Array.from(new Set(pending.values()), ({ keys, copies }) => ({
+    keys: [...new Set([...copies, ...keys])],
+    savedCount: copies.size,
+  }));
+  const binding = JSON.stringify(records);
   try {
-    // Store each key once. Only the first savedCount entries contribute
-    // messages. A refused removal stays in the list solely for cleanup.
-    const records = Array.from(new Set(pending.values()), ({ keys, copies }) => ({
-      keys: [...new Set([...copies, ...keys])],
-      savedCount: copies.size,
-    }));
-    const storage = getStorage();
-    if (records.length) storage?.setItem(PENDING_ALIASES, JSON.stringify(records));
-    else storage?.removeItem(PENDING_ALIASES);
+    if (records.length) storage.setItem(PENDING_ALIASES, binding);
+    else storage.removeItem(PENDING_ALIASES);
+    setAliasFallback();
   } catch {
-    // Even a small key list may be refused. Keep the live session usable.
+    setAliasFallback(binding);
   }
 }
 
@@ -355,17 +385,28 @@ function mergeStoredTurns(keys: Set<string>): ChatMessage[] {
   return trimChatHistory([...messages.values()]);
 }
 
-function firstTurnStored(original: string, messages: ChatMessage[], length: number) {
+// Skip only whole turns that the protected copy can restore exactly.
+// Keep the newest turn as a useful standalone snapshot even if all agree.
+function snapshotToStore(original: string | undefined, messages: ChatMessage[]) {
+  if (!original) return messages;
   const source = loadChatHistory(original);
   const start = source.findIndex((m) => m.id === messages[0]?.id);
-  if (start < 0) return false;
+  if (start < 0) return messages;
+  let turn = 0;
   try {
-    const saved = source.slice(start, start + length).map(toStoredMessage);
-    return JSON.stringify(saved) === JSON.stringify(messages.slice(0, length).map(toStoredMessage));
+    for (const [i, message] of messages.entries()) {
+      if (message.role === 'user') turn = i;
+      const saved = source[start + i];
+      if (
+        !saved ||
+        JSON.stringify(toStoredMessage(saved)) !== JSON.stringify(toStoredMessage(message))
+      )
+        break;
+    }
   } catch {
-    // Unserializable live state must not be mistaken for a saved turn.
-    return false;
+    // An unserializable turn cannot be treated as saved.
   }
+  return messages.slice(turn);
 }
 
 function recordSnapshot(history: PendingChatHistory, key: string) {
@@ -405,24 +446,21 @@ export function createChatHistorySession() {
     const alternate = aliases.at(-1) ?? [...history.keys].find((k) => k !== original);
     const destination = key === original ? alternate : key;
     if (!destination) return;
-    const tail = trimChatHistory(messages.slice(1));
-    // Once the retention window advances the original may no longer
-    // contain even the oldest retained turn. Give it a chance to fit.
-    const omitFirst =
-      original && firstTurnStored(original, messages, messages.length - tail.length);
+    const snapshot = snapshotToStore(original, messages);
+    const full = snapshot.length === messages.length;
     // Replacing the old snapshot can fit even if duplicating it cannot.
-    // Only a full write may replace the protected copy.
-    const refreshOriginal = original && key !== original && !omitFirst;
-    if (refreshOriginal && saveChatHistory(original, messages, 'preserve')) {
+    if (original && key !== original && full && saveChatHistory(original, messages, 'preserve')) {
       history.copies = new Set([original]);
       storePendingAliases(pending);
       return;
     }
-    const snapshot = omitFirst ? tail : messages;
-    if (!snapshot.length) return;
-    const result = writeChatHistory(destination, snapshot, 'trim');
+    // An existing copy may hold the only record of intervening turns.
+    // Only a new destination can safely retry with a shorter suffix.
+    const minimum = history.copies.has(destination) ? snapshot.length : 0;
+    const candidate = full ? messages : trimChatHistory(messages.slice(1));
+    const result = writeChatHistory(destination, candidate, minimum);
     if (result === 'refused') return;
-    if (result === 'complete' && !omitFirst) history.copies.clear();
+    if (result === 'complete' && full) history.copies.clear();
     recordSnapshot(history, destination);
     storePendingAliases(pending);
   };
