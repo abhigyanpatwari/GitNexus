@@ -1147,31 +1147,42 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
     }
   });
 
-  it.each(['before', 'after'])('does not retry a picker throttled %s deletion', async (timing) => {
-    await exploreRepoA();
-    const deletion = Promise.withResolvers<void>();
-    const download = Promise.withResolvers<ConnectResult>();
-    vi.mocked(deleteRepo).mockReturnValueOnce(deletion.promise);
-    vi.mocked(fetchRepos).mockResolvedValue([repoB]);
-    const read = vi.mocked(connectToServer).mockReturnValueOnce(download.promise);
-    fireEvent.click(screen.getByTestId('repo-switcher-trigger'));
-    fireEvent.click(screen.getByTitle('Delete repo-a'));
-    fireEvent.click(screen.getByRole('button', { name: repoB.name }));
-    vi.useFakeTimers();
-    try {
-      if (timing === 'after') await act(async () => deletion.resolve());
-      await act(async () => download.reject(new BackendError('Busy', 429, 'rate_limited', 45000)));
-      await act(async () => vi.advanceTimersByTimeAsync(ERROR_RESET_DELAY_MS + 1));
-      if (timing === 'before') await act(async () => deletion.resolve());
-      await act(async () => vi.advanceTimersByTimeAsync(ERROR_RESET_DELAY_MS + 1));
-    } finally {
-      vi.useRealTimers();
-    }
-    expect(read.mock.calls.map((call) => call[3])).toEqual([repoA.path, repoB.path]);
-    expect(screen.queryByTestId('repo-switcher-trigger')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('graph-canvas')).not.toBeInTheDocument();
-    expect(new URLSearchParams(location.search).has('repo')).toBe(false);
-  });
+  it.each([
+    ['before', repoB.path, repoB.path],
+    ['after', repoB.path, repoB.path],
+    ['before', '\\\\Host\\Share\\Repo', '//HOST/share/Repo'],
+    ['after', '//HOST/share/Repo', '\\\\Host\\Share\\Repo'],
+  ])(
+    'does not retry a picker throttled %s deletion (%s relisted as %s)',
+    async (timing, path, relisted) => {
+      vi.mocked(fetchRepos).mockResolvedValueOnce([repoA, { ...repoB, path, repoPath: path }]);
+      await exploreRepoA();
+      const deletion = Promise.withResolvers<void>();
+      const download = Promise.withResolvers<ConnectResult>();
+      vi.mocked(deleteRepo).mockReturnValueOnce(deletion.promise);
+      vi.mocked(fetchRepos).mockResolvedValue([{ ...repoB, path: relisted, repoPath: relisted }]);
+      const read = vi.mocked(connectToServer).mockReturnValueOnce(download.promise);
+      fireEvent.click(screen.getByTestId('repo-switcher-trigger'));
+      fireEvent.click(screen.getByTitle('Delete repo-a'));
+      fireEvent.click(screen.getByRole('button', { name: repoB.name }));
+      vi.useFakeTimers();
+      try {
+        if (timing === 'after') await act(async () => deletion.resolve());
+        await act(async () =>
+          download.reject(new BackendError('Busy', 429, 'rate_limited', 45000)),
+        );
+        await act(async () => vi.advanceTimersByTimeAsync(ERROR_RESET_DELAY_MS + 1));
+        if (timing === 'before') await act(async () => deletion.resolve());
+        await act(async () => vi.advanceTimersByTimeAsync(ERROR_RESET_DELAY_MS + 1));
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(read.mock.calls.map((call) => call[3])).toEqual([repoA.path, path]);
+      expect(screen.queryByTestId('repo-switcher-trigger')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('graph-canvas')).not.toBeInTheDocument();
+      expect(new URLSearchParams(location.search).has('repo')).toBe(false);
+    },
+  );
 
   it.each([
     ['C:\\Work\\Repo', 'c:\\work\\repo', false],
@@ -1262,30 +1273,50 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
     },
   );
 
-  it('discards a delayed identity for a deleted index before the fallback list arrives', async () => {
-    const list = vi.mocked(fetchRepos).mockRejectedValueOnce(new Error('No initial list'));
-    await exploreRepoA();
-    const stream = vi.mocked(streamAnalyzeProgress).mockImplementation(() => new AbortController());
-    await submitRepoUrl(repoA, true);
-    const identity = Promise.withResolvers<BackendRepo[]>();
-    const fallback = Promise.withResolvers<BackendRepo[]>();
-    list.mockReturnValueOnce(identity.promise).mockReturnValueOnce(fallback.promise);
-    await act(async () => stream.mock.calls[0][2]({ repoName: repoA.name, repoId: 'removed' }));
-    fireEvent.click(screen.getByTestId('repo-switcher-trigger'));
-    await act(async () => {
-      fireEvent.click(screen.getByTitle('Delete repo-a'));
-    });
-    expect(deleteRepo).toHaveBeenCalledWith(repoA.path);
-    await act(async () => identity.resolve([{ ...repoA, id: 'removed' }, repoB]));
-    expect(connectToServer).toHaveBeenCalledTimes(1);
-    await act(async () => fallback.resolve([repoB]));
-    expect(vi.mocked(connectToServer).mock.calls.map((call) => call[3])).toEqual([
-      repoA.path,
-      repoB.path,
-    ]);
-    expect(currentState().currentRepo).toBe(repoB.path);
-    expect(screen.getByTestId('graph-canvas')).toBeVisible();
-  });
+  it.each([
+    [repoA.path, repoA.path],
+    ['\\\\Host\\Share\\Repo', '//HOST/share/Repo'],
+    ['//HOST/share/Repo', '\\\\Host\\Share\\Repo'],
+  ])(
+    'discards a delayed identity for a deleted index before the fallback list arrives (%s relisted as %s)',
+    async (path, relisted) => {
+      const list = vi.mocked(fetchRepos).mockRejectedValueOnce(new Error('No initial list'));
+      if (path === repoA.path) await exploreRepoA();
+      else {
+        window.history.replaceState(null, '', '/?repo=' + encodeURIComponent(path));
+        vi.mocked(connectToServer).mockResolvedValueOnce({
+          ...connectResultA,
+          repoInfo: { ...repoA, path, repoPath: path },
+        });
+        render(<App />);
+        await screen.findByTestId('graph-canvas');
+      }
+      const stream = vi
+        .mocked(streamAnalyzeProgress)
+        .mockImplementation(() => new AbortController());
+      await submitRepoUrl(repoA, true);
+      const identity = Promise.withResolvers<BackendRepo[]>();
+      const fallback = Promise.withResolvers<BackendRepo[]>();
+      list.mockReturnValueOnce(identity.promise).mockReturnValueOnce(fallback.promise);
+      await act(async () => stream.mock.calls[0][2]({ repoName: repoA.name, repoId: 'removed' }));
+      fireEvent.click(screen.getByTestId('repo-switcher-trigger'));
+      await act(async () => {
+        fireEvent.click(screen.getByTitle('Delete repo-a'));
+      });
+      expect(deleteRepo).toHaveBeenCalledWith(path);
+      await act(async () =>
+        identity.resolve([{ ...repoA, path: relisted, repoPath: relisted, id: 'removed' }, repoB]),
+      );
+      expect(connectToServer).toHaveBeenCalledTimes(1);
+      await act(async () => fallback.resolve([repoB]));
+      expect(vi.mocked(connectToServer).mock.calls.map((call) => call[3])).toEqual([
+        path,
+        repoB.path,
+      ]);
+      expect(currentState().currentRepo).toBe(repoB.path);
+      expect(screen.getByTestId('graph-canvas')).toBeVisible();
+    },
+  );
 
   it.each([
     ['picker', 'analysis'],

@@ -232,6 +232,49 @@ describe('chat history persistence (#432)', () => {
     expect(storedFor(REPO_B)).toBeNull();
     expect(storedFor(REPO_A)).not.toBeNull();
   });
+
+  it.each(['available', 'quota exceeded'])(
+    'clears both spellings after moving a verified alias with storage %s',
+    (storage) => {
+      const alias = '/resolved/app';
+      const history = turn('question', 'answer', 1);
+      save(REPO_A, history);
+      save(REPO_A, turn('other server', 'answer', 2), OTHER_SERVER);
+      saveChatHistory(chatHistoryKey(SERVER, REPO_A, 'release'), turn('other branch', 'answer', 3));
+      const { result, unmount } = renderAppState();
+      act(() => result.current.restoreChatHistory(SERVER, REPO_A));
+      const write = vi.spyOn(Storage.prototype, 'setItem');
+      if (storage === 'quota exceeded')
+        write.mockImplementation(() => {
+          throw new DOMException('full', 'QuotaExceededError');
+        });
+      try {
+        act(() => {
+          result.current.setCurrentRepo(REPO_A, { name: 'app', path: alias, indexedAt: '' });
+          result.current.restoreChatHistory(SERVER, alias);
+        });
+        expect(result.current.chatMessages).toEqual(history);
+        if (storage === 'available') {
+          expect(storedFor(REPO_A)).toBeNull();
+          expect(storedContents(alias)).toEqual(contentsOf(history));
+        } else {
+          expect(storedContents(REPO_A)).toEqual(contentsOf(history));
+          expect(storedFor(alias)).toBeNull();
+        }
+      } finally {
+        write.mockRestore();
+      }
+      act(() => result.current.clearChat());
+      expect(storedFor(alias)).toBeNull();
+      expect(storedFor(REPO_A)).toBeNull();
+      expect(storedFor(REPO_A, OTHER_SERVER)).not.toBeNull();
+      expect(storedFor(REPO_A, SERVER, 'release')).not.toBeNull();
+      unmount();
+      const fresh = renderAppState();
+      act(() => fresh.result.current.restoreChatHistory(SERVER, REPO_A));
+      expect(fresh.result.current.chatMessages).toEqual([]);
+    },
+  );
 });
 
 const useStreamingAgent = () => {

@@ -1,11 +1,10 @@
 // Registry selectors on Windows may differ in spelling between the picker,
 // an installed bookmark and a subsequent publication.
 const windowsPath = /^(?:[a-z]:[/\\]|\\\\[^/\\])/i;
-export const localPathKey = (path: string, other?: string) => {
+export const localPathKey = (path: string, compareUnc = false) => {
   // "//host/share" can also be a case-sensitive POSIX path. Only fold it
   // when the other selector establishes that we're comparing UNC paths.
-  const windows =
-    windowsPath.test(path) || (/^\/\/[^/\\]/.test(path) && !!other?.startsWith('\\\\'));
+  const windows = windowsPath.test(path) || (compareUnc && /^\/\/[^/\\]/.test(path));
   // Match the registry's long-path comparison for drive and UNC roots.
   const normalized = windows
     ? path
@@ -31,16 +30,27 @@ export const localPathKey = (path: string, other?: string) => {
   return normalized.startsWith('/') ? '/' + key : key;
 };
 
-export const repoPathKey = (path: string) => (windowsPath.test(path) ? localPathKey(path) : path);
-
-export const sameLocalPath = (path: string, other: string) =>
-  localPathKey(path, other) === localPathKey(other, path);
+export const sameLocalPath = (path: string, other: string) => {
+  const compareUnc = path.startsWith('\\\\') || other.startsWith('\\\\');
+  return localPathKey(path, compareUnc) === localPathKey(other, compareUnc);
+};
 
 export const sameRepoPath = (path: string, selector?: string) =>
   path === selector ||
   (!!selector &&
     (windowsPath.test(path) || windowsPath.test(selector)) &&
     sameLocalPath(path, selector));
+
+// A forward-slash UNC alias is ambiguous until paired with its registry
+// spelling. Resolve against existing entries for reads, writes and removals.
+export function repoPathKey(path: string, entries?: ReadonlyMap<string, number>) {
+  const key = windowsPath.test(path) ? localPathKey(path) : path;
+  if (!entries || entries.has(key) || !(key.startsWith('//') || key.startsWith('\\\\'))) return key;
+  for (const candidate of entries.keys()) {
+    if (sameRepoPath(path, candidate)) return candidate;
+  }
+  return key;
+}
 
 /** A browser can reject a history update even though the graph is available. */
 export function replaceRepoBookmark(url: URL): void {

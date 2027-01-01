@@ -1424,6 +1424,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   }, [saveStreamingChat, stopChatResponse]);
 
   const lastChatRepo = useRef<{ path: string; selector?: string } | undefined>(undefined);
+  const previousChatKeys = useRef(new Set<string>());
   const restoreChatHistory = useCallback(
     (serverUrl: string, repoIdentity: string, branch?: string) => {
       leaveStreamingChat();
@@ -1435,7 +1436,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       lastChatRepo.current = { path: repoIdentity, selector };
       // Re-analysis reconnects the same index. Its stored copy may be stale
       // or unavailable, so keep the live messages for a matching key.
-      if (key && key === chatSnapshotRef.current.key) return;
+      const previousKey = chatSnapshotRef.current.key;
+      if (key && key === previousKey) return;
       // Carry live messages across verified aliases or Windows spelling
       // changes only on the same server and branch.
       if (
@@ -1444,11 +1446,13 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
         (sameRepoPath(repoIdentity, previous.path) ||
           sameRepoPath(repoIdentity, previous.selector) ||
           sameRepoPath(previous.path, selector)) &&
-        chatHistoryKey(serverUrl, previous.path, branch) === chatSnapshotRef.current.key
+        chatHistoryKey(serverUrl, previous.path, branch) === previousKey
       ) {
+        previousChatKeys.current.add(previousKey);
         setChatMessages(chatSnapshotRef.current.messages, key);
         return;
       }
+      previousChatKeys.current.clear();
       setChatMessages(loadChatHistory(key), key);
     },
     [isCurrentRepo, leaveStreamingChat, setChatMessages],
@@ -1459,7 +1463,13 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   // empty list, which removes the stored copy.
   useEffect(() => {
     if (!chatStorageKey || isChatLoading) return;
-    saveChatHistory(chatStorageKey, chatMessages);
+    const saved = saveChatHistory(chatStorageKey, chatMessages);
+    if (!saved || chatStorageKey !== chatSnapshotRef.current.key) return;
+    // Keep the last persisted turn if the destination write fails. A later
+    // successful save or clear can retire the old spellings of this history.
+    for (const key of previousChatKeys.current) {
+      if (key === chatStorageKey || saveChatHistory(key, [])) previousChatKeys.current.delete(key);
+    }
   }, [chatStorageKey, chatMessages, isChatLoading]);
 
   // While a reply streams, also save each time a message is added: the

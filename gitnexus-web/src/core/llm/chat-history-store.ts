@@ -216,33 +216,35 @@ export const loadChatHistory = (repoKey: string): ChatMessage[] => {
 
 /**
  * Store the newest messages for `repoKey`. An empty list removes the entry.
+ * Return whether storage accepted the change, so callers can safely move keys.
  *
  * If the write is refused (usually the storage quota), the oldest whole turns
  * are dropped one at a time until it fits. If not even the newest turn fits,
  * the entry saved last time is left as it is: a reload then shows the
  * conversation up to that point rather than losing all of it.
  */
-export const saveChatHistory = (repoKey: string, messages: readonly ChatMessage[]): void => {
+export const saveChatHistory = (repoKey: string, messages: readonly ChatMessage[]): boolean => {
   const storage = getStorage();
-  if (!storage || !repoKey) return;
+  if (!storage || !repoKey) return false;
   const key = storageKey(repoKey);
   const toStore = trimChatHistory(messages).map(toStoredMessage);
   if (toStore.length === 0) {
     try {
       storage.removeItem(key);
+      return true;
     } catch {
-      // Storage unavailable: nothing was stored, so nothing is left behind.
+      return false;
     }
-    return;
   }
   // trimChatHistory starts at a user message, so each turn starts at one.
   const turnStarts = toStore.flatMap((m, i) => (m.role === 'user' ? [i] : []));
   for (const start of turnStarts) {
     try {
       storage.setItem(key, JSON.stringify(start === 0 ? toStore : toStore.slice(start)));
-      return;
+      return true;
     } catch {
       // Too big (or storage refused it): try again without the oldest turn.
     }
   }
+  return false;
 };

@@ -201,11 +201,11 @@ const AppContent = () => {
   // its deadline independent of the visible Retry action and other downloads.
   const recordRepoThrottle = (repo: string, error: BackendError) => {
     const until = Date.now() + (error.retryAfterMs ?? Infinity);
-    setThrottledPicker((repos) => new Map(repos).set(repoPathKey(repo), until));
+    setThrottledPicker((repos) => new Map(repos).set(repoPathKey(repo, repos), until));
   };
   const clearRepoThrottle = useCallback((repo: string) => {
-    const key = repoPathKey(repo);
     setThrottledPicker((repos) => {
+      const key = repoPathKey(repo, repos);
       if (!repos?.has(key)) return repos;
       const remaining = new Map(repos);
       remaining.delete(key);
@@ -316,7 +316,7 @@ const AppContent = () => {
       if (deleted) {
         // Keep a usable fallback across overlapping deletions, even before
         // React renders or if the newest list request fails.
-        deletedAt.current.set(repoPathKey(deleted), order);
+        deletedAt.current.set(repoPathKey(deleted, deletedAt.current), order);
         pickerRepos.current = pickerRepos.current.filter(
           (r) => !sameRepoPath(getRepoIdentity(r), deleted),
         );
@@ -979,7 +979,8 @@ const AppContent = () => {
         if (confirmed && listed) {
           // A successful deletion cancels earlier decisions for this index,
           // even if its fallback list has already arrived.
-          if ((deletedAt.current.get(repoPathKey(getRepoIdentity(confirmed))) ?? 0) > order) {
+          const key = repoPathKey(getRepoIdentity(confirmed), deletedAt.current);
+          if ((deletedAt.current.get(key) ?? 0) > order) {
             publication.ignored = true;
           } else if ((latestRepoList.current?.order ?? 0) < order) {
             void refreshRepoList(undefined, listed, order);

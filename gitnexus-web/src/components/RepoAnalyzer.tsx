@@ -383,8 +383,9 @@ function resolveAnalysisIdentity({
   const cached = repoId && (byId(repos) ?? same?.repoPath ?? same?.path);
   // Legacy completions without an ID still have the submitted selector.
   // An opaque ID must be checked before falling back to an unverified path.
-  const path = data.repoPath || cached || (!local?.id && local?.path) || (!repoId && requestedPath);
-  const fallback = local?.path ?? requestedPath ?? displayName;
+  const submitted = local?.path ?? requestedPath;
+  const path = data.repoPath || cached || (!repoId && submitted);
+  const fallback = submitted ?? displayName;
   const picker = !requestedPath && download?.metadata && !download.receipt ? download : undefined;
   // An in-flight picker also needs the published version.
   const checkPicker = picker && cached && sameRepoPath(cached, picker.previous?.path);

@@ -385,7 +385,7 @@ export const Header = ({
     setFallback(null);
     if (!deletedActive) return;
 
-    if (next && (throttledPicker?.get(repoPathKey(next)) ?? 0) > Date.now()) {
+    if (next && (throttledPicker?.get(repoPathKey(next, throttledPicker)) ?? 0) > Date.now()) {
       // A manual selection already hit the server's limit while deletion
       // was pending. Let the user choose again from the landing page.
       setViewMode('onboarding');
