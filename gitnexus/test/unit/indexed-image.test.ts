@@ -271,6 +271,27 @@ describe('classifyIndexedImages', () => {
     expect((await classify(dir, 'unstaged', { 'f.ts': sha256(analyzed) })).pre).toEqual(['f.ts']);
   });
 
+  it.each([
+    ['added before CRLF', 'a\r\nb', 'a\r\r\nb'],
+    ['removed before CRLF', 'a\r\r\nb', 'a\r\nb'],
+    ['added inside a line', 'ab', 'a\rb'],
+  ])('preserves a literal CR %s in a staged template', async (_case, indexed, staged) => {
+    const dir = tempDirs.dir();
+    initRepo(dir);
+    const file = path.join(dir, 'f.ts');
+    writeFileSync(file, 'export const s = 0;\n');
+    commitAll(dir, 'init');
+    const source = (body: string) => `export const s = \`${body}\`;\n`;
+    writeFileSync(file, source(staged));
+    execFileSync('git', ['add', 'f.ts'], { cwd: dir });
+
+    const classifySource = (text: string) => classify(dir, 'staged', { 'f.ts': sha256(text) });
+    expect(await classifySource(source(indexed))).toEqual({ pre: [], neither: ['f.ts'] });
+    const post = { pre: [], neither: [] };
+    expect(await classifySource(source(staged))).toEqual(post);
+    expect(await classifySource(source(staged).replace(';\n', ';\r\n'))).toEqual(post);
+  });
+
   // An editor can save other line endings than a checkout writes.
   const crlf = (text: string) => text.replaceAll('\n', '\r\n');
   it.each([
