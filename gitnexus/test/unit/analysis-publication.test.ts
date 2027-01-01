@@ -68,9 +68,15 @@ describe('independent serve presence', () => {
     await expect(fs.stat(home)).rejects.toMatchObject({ code: 'ENOENT' });
     await fs.mkdir(home);
     await fs.mkdir(slot);
+    const branch = 'feature/serve';
+    const branchSlot = path.dirname(getStoragePaths(root, branch, slot).metaPath);
+    const otherSlot = path.dirname(getStoragePaths(root, 'other', slot).metaPath);
+    await fs.mkdir(branchSlot, { recursive: true });
+    await fs.mkdir(otherSlot, { recursive: true });
+    const branches = [{ branch, indexedAt: metadata.indexedAt, lastCommit: metadata.lastCommit }];
     await fs.writeFile(
       path.join(home, 'registry.json'),
-      JSON.stringify([{ name: 'example', path: root, storagePath: slot }]),
+      JSON.stringify([{ name: 'example', path: root, storagePath: slot, branches }]),
     );
     const local = await registerServePresence();
     expect(local).toBeDefined();
@@ -121,6 +127,10 @@ describe('independent serve presence', () => {
     try {
       await next('ready');
       expect(await attached()).toBe(true);
+      const staging = { stageIfBirthUnknown: true };
+      expect(await hasIndependentServe(root, branchSlot, staging)).toBe(true);
+      expect(await hasIndependentServe(root, otherSlot, staging)).toBe(false);
+      expect(await hasIndependentServe(home, branchSlot, staging)).toBe(false);
       expect(await hasIndependentServe(home, slot)).toBe(false);
       expect(await hasIndependentServe(root, home)).toBe(false);
       await next('one');

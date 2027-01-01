@@ -438,9 +438,11 @@ describe('shared sibling store analyze (#3352)', () => {
 
   it
     .skipIf(process.platform === 'win32')
-    .each(['private swap', 'private retry', 'new target', 'reuse target'])(
+    .for(['private swap', 'private retry', 'new target', 'reuse target'])(
     'serves the completed graph after a failed final metadata save (%s)',
-    async (mode) => {
+    async (mode, context) => {
+      if (mode === 'private retry' && !(await supportsHardLinks(tmpHome.dbPath)))
+        context.skip('Fixture filesystem cannot create hard links');
       const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
       const { withLbugDb, closeLbug, executeQuery } =
         await import('../../src/core/lbug/lbug-adapter.js');
@@ -460,47 +462,51 @@ describe('shared sibling store analyze (#3352)', () => {
           `export function ${name}() { return b(); }\nexport function b() { return 1; }\n`,
         );
       const privateGraph = mode.startsWith('private');
-      let interrupted: RepoMeta | undefined;
-      if (privateGraph) {
-        await change('first');
-        await analyze();
-        const stalled = path.join(tmpHome.dbPath, 'stalled');
-        if (mode === 'private retry') await fs.copyFile(own, stalled);
-        await change('completed');
-        await analyze();
-        expect((await loadMeta(slot))?.graphPath).toBeUndefined();
-        if (mode === 'private retry') {
-          // An interrupted writer left both its stage and the preceding
-          // graph in place. The following rebuild will replace the live name.
-          const { randomUUID } = await import('node:crypto');
-          const { captureSwapInputs } = await import('../../src/core/lbug/db-identity.js');
-          const prior = await loadMeta(slot);
-          if (!prior) throw new Error('Missing published graph');
-          const id = randomUUID();
-          const stage = own + '.staging.' + id;
-          await fs.rename(stalled, stage);
-          await fs.link(own, stage + '.previous');
-          const inputs = await captureSwapInputs(stage, own, true);
-          if (!inputs) throw new Error('Missing swap inputs');
-          interrupted = {
-            ...prior,
-            incrementalInProgress: {
-              phase: 'full-rebuild',
-              startedAt: Date.now(),
-              toWriteCount: 0,
-              writePlan: 'staging',
-              stagedSwap: { version: 1, id, inputs },
-            },
-          };
-          await saveMeta(slot, interrupted);
+      const prepareInitialGraph = async () => {
+        let interrupted: RepoMeta | undefined;
+        if (privateGraph) {
+          await change('first');
+          await analyze();
+          const stalled = path.join(tmpHome.dbPath, 'stalled');
+          if (mode === 'private retry') await fs.copyFile(own, stalled);
+          await change('completed');
+          await analyze();
+          expect((await loadMeta(slot))?.graphPath).toBeUndefined();
+          if (mode === 'private retry') {
+            // An interrupted writer left both its stage and the preceding
+            // graph in place. The following rebuild will replace the live name.
+            const { randomUUID } = await import('node:crypto');
+            const { captureSwapInputs } = await import('../../src/core/lbug/db-identity.js');
+            const prior = await loadMeta(slot);
+            if (!prior) throw new Error('Missing published graph');
+            const id = randomUUID();
+            const stage = own + '.staging.' + id;
+            await fs.rename(stalled, stage);
+            await fs.link(own, stage + '.previous');
+            const inputs = await captureSwapInputs(stage, own, true);
+            if (!inputs) throw new Error('Missing swap inputs');
+            interrupted = {
+              ...prior,
+              incrementalInProgress: {
+                phase: 'full-rebuild',
+                startedAt: Date.now(),
+                toWriteCount: 0,
+                writePlan: 'staging',
+                stagedSwap: { version: 1, id, inputs },
+              },
+            };
+            await saveMeta(slot, interrupted);
+          }
+          await change('unpublished');
+        } else if (mode === 'reuse target') {
+          await analyze();
+          expect(resolveGraphPath(slot)).not.toBe(own);
+          expect(await ensurePrivateSharedGraph(slot, () => {})).toBe(true);
+          expect(resolveGraphPath(slot)).toBe(own);
         }
-        await change('unpublished');
-      } else if (mode === 'reuse target') {
-        await analyze();
-        expect(resolveGraphPath(slot)).not.toBe(own);
-        expect(await ensurePrivateSharedGraph(slot, () => {})).toBe(true);
-        expect(resolveGraphPath(slot)).toBe(own);
-      }
+        return interrupted;
+      };
+      const interrupted = await prepareInitialGraph();
 
       const failure = new Error('failed final metadata save');
       const realRename = fs.rename;

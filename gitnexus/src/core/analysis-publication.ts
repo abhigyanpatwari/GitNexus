@@ -278,11 +278,20 @@ async function matchesServeSlot(repoPath: string, storagePath: string) {
   const { canonicalizePath, registryPathEquals, readRegistry, findRegistryEntryByRepoPath } =
     await import('../storage/repo-manager.js');
   const entry = findRegistryEntryByRepoPath(await readRegistry(), repoPath);
-  return (
-    !!entry?.name?.trim() &&
-    path.isAbsolute(entry.path) &&
-    path.isAbsolute(entry.storagePath) &&
-    registryPathEquals(canonicalizePath(entry.storagePath), canonicalizePath(storagePath))
+  if (!entry?.name?.trim() || !path.isAbsolute(entry.path) || !path.isAbsolute(entry.storagePath))
+    return false;
+  const root = canonicalizePath(entry.storagePath);
+  const slot = canonicalizePath(storagePath);
+  if (registryPathEquals(root, slot)) return true;
+  // A non-primary branch has its own metadata directory but shares the
+  // checkout's registry row. Only a recorded branch can select that slot.
+  if (!Array.isArray(entry.branches)) return false;
+  const { BRANCHES_DIR, branchSlug } = await import('../storage/branch-index.js');
+  return entry.branches.some(
+    (summary) =>
+      typeof summary?.branch === 'string' &&
+      summary.branch !== '' &&
+      registryPathEquals(slot, path.join(root, BRANCHES_DIR, branchSlug(summary.branch))),
   );
 }
 

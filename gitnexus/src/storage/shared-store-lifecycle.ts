@@ -568,7 +568,7 @@ type ManagedCheckout = {
 
 type RemovalSlot = {
   target?: string;
-  verify: () => Promise<void>;
+  verify: (location?: string) => Promise<void>;
 };
 
 const resolveSlot = (storagePath: string) =>
@@ -615,8 +615,8 @@ const withRemovalSlot = async (
   if (!target) {
     // A file lock would create the missing slot.
     return use({
-      verify: async () => {
-        if (await resolveSlot(storagePath))
+      verify: async (location = storagePath) => {
+        if (await resolveSlot(location))
           throw new Error('Index storage appeared during removal. Retry the delete.');
       },
     });
@@ -625,8 +625,8 @@ const withRemovalSlot = async (
   if (held?.target && registryPathEquals(held.target, lockPath)) {
     return use({
       target: lockPath,
-      verify: async () => {
-        if ((await resolveSlot(storagePath)) !== lockPath)
+      verify: async (location = storagePath) => {
+        if ((await resolveSlot(location)) !== lockPath)
           throw new Error('Index storage changed during removal. Retry the delete.');
         await held.verify();
       },
@@ -648,13 +648,13 @@ const withRemovalSlot = async (
       const original = await (pin?.stat({ bigint: true }) ?? fs.stat(lockPath, { bigint: true }));
       await use({
         target: lockPath,
-        verify: async () => {
-          const current = await fs.stat(storagePath, { bigint: true });
+        verify: async (location = storagePath) => {
+          const current = await fs.stat(location, { bigint: true });
           if (
             current.dev !== original.dev ||
             current.ino !== original.ino ||
             (!pin && current.birthtimeNs !== original.birthtimeNs) ||
-            (await fs.realpath(storagePath)) !== lockPath
+            (await fs.realpath(location)) !== lockPath
           )
             throw new Error('Index storage changed during removal. Retry the delete.');
         },
@@ -665,6 +665,18 @@ const withRemovalSlot = async (
   } finally {
     lock.release();
   }
+};
+
+// Resolve only the parent before the move. A linked ancestor can leave a
+// registered index outside the retired checkout, but a link at the final
+// component must itself be removed without following it to its target.
+const externalStorageName = async (storagePath: string, managed?: ManagedCheckout) => {
+  if (!managed?.present || managed.externalRemoved) return storagePath;
+  const parent = await fs.realpath(path.dirname(storagePath));
+  const relative = path.relative(await fs.realpath(managed.directory), parent);
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
+    return path.join(parent, path.basename(storagePath));
+  return undefined;
 };
 
 /**
@@ -696,12 +708,6 @@ export const removeCheckoutStorage = async (
   // Compare the path we delete, not its realpath. A link in the checkout
   // can point at an externally registered directory that we must remove.
   const local = !!localPath && registryPathEquals(localPath, path.resolve(storagePath));
-  const relative = managed && path.relative(managed.directory, storagePath);
-  const inCheckout =
-    !!relative &&
-    relative !== '..' &&
-    !relative.startsWith('..' + path.sep) &&
-    !path.isAbsolute(relative);
   await withRemovalSlot(storagePath, shared, local ? managed : undefined, async (registered) => {
     if (managed?.externalRemoved && registered.target)
       throw new Error('External storage reappeared during checkout cleanup.');
@@ -711,12 +717,14 @@ export const removeCheckoutStorage = async (
       unregistered = true;
       if (!managed && checkoutPath) await removeSharedStorePointer(checkoutPath);
     };
+    const external = shared || local ? undefined : await externalStorageName(storagePath, managed);
     const removeFlatStorage = async () => {
-      if (managed)
-        await withRegisteredCheckout(managed.entry, managed.directory, registered.verify);
-      else await registered.verify();
+      if (!external) return;
+      const verify = () => registered.verify(external);
+      if (managed) await withRegisteredCheckout(managed.entry, managed.directory, verify);
+      else await verify();
       if (!managed?.externalRemoved)
-        await fs.rm(storagePath, { recursive: !!registered.target, force: true });
+        await fs.rm(external, { recursive: !!registered.target, force: true });
     };
     const removeFiles = async (checkout: RemovalSlot) => {
       await managed?.verify();
@@ -733,20 +741,20 @@ export const removeCheckoutStorage = async (
         if (managed) {
           await checkout.verify();
           if (checkout !== registered) await registered.verify();
-          if (managed.present) {
-            // Check again under the registration lock. A dangling local link has
-            // no lockable target. If a writer filled the slot during the move,
-            // restore the checkout before deleting anything.
-            await managed.retire(
-              async (location) => {
-                if (location === managed.directory) return checkout.verify();
-                if (!checkout.target && (await resolveSlot(path.join(location, GITNEXUS_DIR))))
-                  throw new Error('Index storage appeared during removal. Retry the delete.');
-              },
-              shared || inCheckout ? undefined : removeFlatStorage,
-            );
-          } else if (!shared && !inCheckout) await removeFlatStorage();
-        } else if (!shared) await removeFlatStorage();
+        }
+        if (managed?.present) {
+          // Check again under the registration lock. A dangling local link has
+          // no lockable target. If a writer filled the slot during the move,
+          // restore the checkout before deleting anything.
+          await managed.retire(
+            async (location) => {
+              if (location === managed.directory) return checkout.verify();
+              if (!checkout.target && (await resolveSlot(path.join(location, GITNEXUS_DIR))))
+                throw new Error('Index storage appeared during removal. Retry the delete.');
+            },
+            external ? removeFlatStorage : undefined,
+          );
+        } else await removeFlatStorage();
         if (!shared) return unregister();
         if (managed) await unregisterShared();
         await fs.rm(storagePath, { recursive: true, force: true });

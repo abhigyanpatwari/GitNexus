@@ -734,6 +734,43 @@ describe('DELETE /api/repo (#3374)', () => {
     return { directory, clone, external, source, lookup };
   };
 
+  it.each(['directory', 'link'])(
+    'removes the registered %s reached through a linked checkout subdirectory',
+    async (kind) => {
+      const clone = path.dirname(await registerFlat(true));
+      await unregisterRepo(clone);
+      const parent = path.join(path.dirname(clone), 'indexes');
+      const cache = path.join(clone, 'cache');
+      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+      await fs.mkdir(parent);
+      await fs.symlink(parent, cache, linkType);
+      const registered = path.join(cache, 'index');
+      await publishFlat(registered);
+      const destination = path.join(parent, 'target');
+      if (kind === 'link') {
+        await fs.rename(registered, destination);
+        await fs.symlink(destination, registered, linkType);
+      }
+      const real = await vi.importActual<typeof import('../../src/storage/storage-resolver.js')>(
+        '../../src/storage/storage-resolver.js',
+      );
+      const lookup = vi.spyOn(gitClone, 'getCloneDir').mockReturnValue(clone);
+      const validate = vi.mocked(requireDeletableStoragePath);
+      try {
+        validate.mockImplementation(real.requireDeletableStoragePath);
+        expect((await invokeDeleteRepo('local')).statusCode).toBe(200);
+        expect(await fs.readdir(parent)).toEqual(kind === 'link' ? ['target'] : []);
+        if (kind === 'link')
+          expect(await fs.readFile(path.join(destination, 'lbug'), 'utf8')).toBe('new graph');
+        expect(existsSync(clone)).toBe(false);
+        expect(await readRegistry()).toEqual([]);
+      } finally {
+        lookup.mockRestore();
+        validate.mockReset();
+      }
+    },
+  );
+
   it('restores and retries a moved clone registered through a symlink', async () => {
     const { clone, external, source, lookup } = await externalCheckout();
     const alias = clone + '-alias';
@@ -833,13 +870,12 @@ describe('DELETE /api/repo (#3374)', () => {
   );
 
   it.skipIf(process.platform === 'win32')(
-    'cleans a restore reservation when opening it fails',
+    'restores the checkout without needing a spare directory handle',
     async () => {
       const { clone, external, lookup } = await externalCheckout();
       const realOpen = fs.open;
       const realRm = fs.rm;
       let restoring = false;
-      let refused = false;
       const rm = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
         if (file !== external) return realRm(file, options);
         restoring = true;
@@ -847,15 +883,14 @@ describe('DELETE /api/repo (#3374)', () => {
       });
       const open = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
         if (restoring && args[0] === clone) {
-          refused = true;
           throw Object.assign(new Error('file handles exhausted'), { code: 'EMFILE' });
         }
         return realOpen(...args);
       });
       try {
         expect((await invokeDeleteRepo('local')).statusCode).toBe(500);
-        expect(refused).toBe(true);
-        expect(existsSync(clone)).toBe(false);
+        expect(restoring).toBe(true);
+        expect(await fs.readFile(path.join(clone, 'source.txt'), 'utf8')).toBe('original');
         expect(await fs.readFile(path.join(external, 'lbug'), 'utf8')).toBe('new graph');
       } finally {
         open.mockRestore();
