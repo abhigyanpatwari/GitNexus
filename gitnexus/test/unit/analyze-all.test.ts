@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import {
   analyzeAllCommand,
@@ -18,9 +18,16 @@ import {
 } from '../../src/storage/storage-resolver.js';
 
 const ORIGINAL_EXIT_CODE = process.exitCode;
+const ORIGINAL_STORAGE_PATH = process.env[STORAGE_PATH_ENV];
+
+beforeEach(() => {
+  delete process.env[STORAGE_PATH_ENV];
+});
 
 afterEach(() => {
   process.exitCode = ORIGINAL_EXIT_CODE;
+  if (ORIGINAL_STORAGE_PATH === undefined) delete process.env[STORAGE_PATH_ENV];
+  else process.env[STORAGE_PATH_ENV] = ORIGINAL_STORAGE_PATH;
 });
 
 function deps(overrides: Partial<AnalyzeAllDeps> = {}) {
