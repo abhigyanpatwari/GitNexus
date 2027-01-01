@@ -29,6 +29,7 @@ import {
   type SearchResponse,
 } from '../../services/backend-client';
 import { debugLog } from '../../lib/debug';
+import { fitRows, shortenValue } from './cypher-result';
 
 /**
  * Tool names registered by createGraphRAGTools — kept in sync with each tool's `name`
@@ -388,26 +389,34 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
           const header = `| ${columnNames.join(' | ')} |`;
           const separator = `|${columnNames.map(() => '---').join('|')}|`;
 
-          const rows = results
-            .slice(0, 50)
-            .map((row) => {
+          const rows = fitRows(
+            results.slice(0, 50).map((row) => {
               const values = columnNames.map((col) => {
                 const val = row[col];
                 if (val === null || val === undefined) return '';
-                if (typeof val === 'object') return JSON.stringify(val);
+                // A node holds its whole source code. Items of a list have only an index
+                // as their key, so the column says what they are.
+                if (typeof val === 'object') {
+                  return JSON.stringify(val, (key, item) =>
+                    typeof item === 'string'
+                      ? shortenValue(/^\d+$/.test(key) ? col : key, item, 200)
+                      : item,
+                  );
+                }
                 // Truncate long values and escape pipe characters. Escape
                 // backslashes FIRST so the subsequent pipe escape isn't
                 // unescaped by a trailing backslash (CodeQL
                 // js/incomplete-sanitization).
                 const str = String(val).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
-                return str.length > 60 ? str.slice(0, 57) + '...' : str;
+                return shortenValue(col, str, 60);
               });
-              return `| ${values.join(' | ')} |`;
-            })
-            .join('\n');
+              return values;
+            }),
+          );
 
-          const truncated = results.length > 50 ? `\n\n_(${results.length - 50} more rows)_` : '';
-          return `**${results.length} results:**\n\n${header}\n${separator}\n${rows}${truncated}`;
+          const hidden = results.length - rows.length;
+          const truncated = hidden > 0 ? `\n\n_(${hidden} more rows)_` : '';
+          return `**${results.length} results:**\n\n${header}\n${separator}\n${rows.join('\n')}${truncated}`;
         }
 
         // Fallback for non-object results
@@ -1065,8 +1074,10 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           : 'Dependencies this RELIES ON';
 
       // Try to find the target node first
-      // If target contains '/', search by filePath; otherwise by name
-      const isPathQuery = target.includes('/');
+      // An ID, as the other tools print it, names one node. Otherwise a target
+      // with '/' is searched by filePath and any other by name.
+      const isIdQuery = target.includes(':') && validLabel(target.split(':')[0]);
+      const isPathQuery = !isIdQuery && target.includes('/');
       const escapedTarget = escapeCypherString(target);
 
       const findTargetQuery = isPathQuery
@@ -1078,8 +1089,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         `
         : `
           MATCH (n) 
-          WHERE n.name = '${escapedTarget}'
-          RETURN n.id AS id, label(n) AS nodeType, n.filePath AS filePath
+          WHERE ${isIdQuery ? 'n.id' : 'n.name'} = '${escapedTarget}'
+          RETURN n.id AS id, label(n) AS nodeType, n.filePath AS filePath, n.name AS name
+          ORDER BY id
           LIMIT 10
         `;
 
@@ -1101,7 +1113,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
 
       // If multiple matches and target doesn't look like a specific path, ask for clarification
       if (targetResults.length > 1 && !target.includes('/')) {
-        return `⚠️ AMBIGUOUS TARGET: Multiple files named "${target}" found:\n\n${allPaths.map((p: string, i: number) => `${i + 1}. ${p}`).join('\n')}\n\nPlease specify which file you mean by using a more specific path, e.g.:\n- impact("${allPaths[0].split('/').slice(-3).join('/')}")\n- impact("${allPaths[1]?.split('/').slice(-3).join('/') || allPaths[0]}")`;
+        const ids = targetResults.map((r: any) => (Array.isArray(r) ? r[0] : r.id));
+        const limitNote = ids.length >= 10 ? ' There can be more than these 10.' : '';
+        return `⚠️ AMBIGUOUS TARGET: Multiple matches for "${target}" found:\n\n${ids.map((id: string, i: number) => `${i + 1}. ${id}`).join('\n')}\n\nPlease use the ID of the one you mean, e.g. impact("${ids[0]}").${limitNote}`;
       }
 
       // If target contains a path, pick the File node for that path. The
@@ -1152,6 +1166,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       const targetId = Array.isArray(targetNode) ? targetNode[0] : targetNode.id;
       const targetType = Array.isArray(targetNode) ? targetNode[1] : targetNode.nodeType;
       const targetFilePath = Array.isArray(targetNode) ? targetNode[2] : targetNode.filePath;
+      const targetName = Array.isArray(targetNode) ? targetNode[3] : targetNode.name;
 
       debugLog(
         'impact',
@@ -1765,7 +1780,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       ) {
         lines.push(`✅ GRAPH ANALYSIS COMPLETE (trusted)`);
       }
-      lines.push(`⚠️ Optional: grep("${target}") for dynamic patterns`);
+      lines.push(
+        `⚠️ Optional: grep("${(isIdQuery && targetName) || target}") for dynamic patterns`,
+      );
       if (multipleMatchWarning) {
         lines.push(multipleMatchWarning);
       }
@@ -1803,7 +1820,7 @@ Additional output sections:
 - Shared-axes risk compares File and symbol targets using direct/total counts only; it never waives the RISK gate
 - riskScale notes unavailable process/module axes. This Graph-RAG tool expands File targets to in-file symbols; MCP File impact does not`,
       schema: z.object({
-        target: z.string().describe('Name of the function, class, or file to analyze'),
+        target: z.string().describe('Name or ID of the function, class, or file to analyze'),
         direction: z
           .enum(['upstream', 'downstream'])
           .describe('upstream = what depends on this; downstream = what this depends on'),

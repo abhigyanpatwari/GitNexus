@@ -594,6 +594,64 @@ describe('Graph-RAG impact risk contract', () => {
     expect(output).not.toContain('enrichment-budget-exhausted');
   });
 
+  describe('when several symbols share a name', () => {
+    const symbols = ['Function:shop/a.ts:save', 'Class:shop/a.ts:save', 'Macro:jobs/b.rs:save'].map(
+      (id) => ({
+        id,
+        nodeType: id.split(':')[0],
+        filePath: id.split(':')[1],
+        name: 'save',
+      }),
+    );
+    const caller = { id: 'Function:c.ts:go', name: 'go', filePath: 'c.ts', edgeType: 'CALLS' };
+    const executeQuery = vi.fn(async (query: string) => {
+      if (query.includes("n.name = 'save'")) return symbols;
+      const byId = /WHERE n\.id = '([^']+)'/.exec(query)?.[1];
+      if (byId === 'File:shop/a.ts') {
+        return [{ id: byId, nodeType: 'File', filePath: 'shop/a.ts', name: 'a.ts' }];
+      }
+      if (byId) return symbols.filter(({ id }) => id === byId);
+      return query.includes('1 AS depth') ? [caller] : [];
+    });
+    const impact = (target: string) => {
+      executeQuery.mockClear();
+      return impactTool({ ...noOpBackend, executeQuery }).invoke({ target, direction: 'upstream' });
+    };
+    const walks = () =>
+      executeQuery.mock.calls.map(([query]) => query).filter((query) => / AS depth/.test(query));
+
+    it('lists the ID of each one, and every listed ID can be analyzed', async () => {
+      const output = String(await impact('save'));
+      const ids = [...output.matchAll(/^\d+\. (.+)$/gm)].map(([, id]) => id);
+      expect(output).toContain('AMBIGUOUS TARGET: Multiple matches for "save"');
+      expect(ids).toEqual(symbols.map(({ id }) => id));
+      expect(walks()).toEqual([]);
+
+      for (const id of ids) {
+        expect(await impact(id)).toContain(`IMPACT: ${id} | upstream | 1 affected`);
+        expect(walks()).not.toHaveLength(0);
+        for (const query of walks()) expect(query).toContain(`{id: '${id}'}`);
+      }
+    });
+
+    it('suggests a text search for the name, not for the ID', async () => {
+      expect(await impact('Function:shop/a.ts:save')).toContain('Optional: grep("save")');
+    });
+
+    it('analyzes the whole file for the ID of a file', async () => {
+      await impact('File:shop/a.ts');
+      expect(walks()).not.toHaveLength(0);
+      for (const query of walks()) {
+        expect(query).toContain("'shop/a.ts'");
+        expect(query).not.toContain('{id: ');
+      }
+    });
+
+    it('says so when no symbol has the ID', async () => {
+      expect(await impact('Function:shop/a.ts:gone')).toContain('Could not find');
+    });
+  });
+
   it('does not treat a filename substring as a unique File suffix', async () => {
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes('filePath CONTAINS')) {

@@ -177,10 +177,13 @@ export async function getFolderTree(
   }
 }
 
+/** About 7,500 tokens. The model gets the tree with every request. */
+const MAX_FOLDER_TREE_LENGTH = 30_000;
+
 /**
  * Format paths as indented tree (TOON-style, no ASCII box chars)
  * Uses indentation only for hierarchy - more token efficient than ASCII tree
- * Shows complete structure with no truncation
+ * Shows the complete structure, or as many folder levels as fit into MAX_FOLDER_TREE_LENGTH
  *
  * Example output:
  * src/
@@ -227,7 +230,8 @@ function formatAsHybridAscii(paths: string[], maxDepth: number): string {
   }
 
   // Render tree with indentation only (no ASCII box chars)
-  const lines: string[] = [];
+  let lines: string[] = [];
+  let depthLimit = maxDepth;
 
   function renderNode(node: TreeNode, indent: string, depth: number): void {
     const entries = [...node.children.entries()];
@@ -247,8 +251,8 @@ function formatAsHybridAscii(paths: string[], maxDepth: number): string {
         const childCount = childNode.children.size;
         const fileCount = childNode.fileCount;
 
-        // Only collapse if beyond maxDepth
-        if (depth >= maxDepth) {
+        // Only collapse if beyond the depth limit
+        if (depth >= depthLimit) {
           lines.push(`${indent}${name}/ (${fileCount} files)`);
         } else {
           lines.push(`${indent}${name}/`);
@@ -258,9 +262,20 @@ function formatAsHybridAscii(paths: string[], maxDepth: number): string {
     }
   }
 
-  renderNode(root, '', 0);
+  for (; depthLimit >= 0; depthLimit--) {
+    lines = [];
+    renderNode(root, '', 0);
+    const tree = lines.join('\n');
+    if (tree.length <= MAX_FOLDER_TREE_LENGTH) return tree;
+  }
 
-  return lines.join('\n');
+  // Even the entries of the root folder do not fit. The last 40 characters are for the note.
+  const shown = lines
+    .join('\n')
+    .slice(0, MAX_FOLDER_TREE_LENGTH - 40)
+    .split('\n')
+    .slice(0, -1);
+  return [...shown, `... (${lines.length - shown.length} more)`].join('\n');
 }
 
 /**
