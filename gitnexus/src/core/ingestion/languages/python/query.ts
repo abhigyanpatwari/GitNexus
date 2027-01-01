@@ -105,6 +105,20 @@ export const PYTHON_SCOPE_QUERY = `
       (dotted_name) @type-binding.type))
   (identifier) @type-binding.name) @type-binding.constructor
 
+;; With target: \`with Pool() as s:\` binds \`s\` to what \`Pool().__enter__()\`
+;; returns, not to the \`Pool\`. Captures the manager expression as the type;
+;; \`typeByContextManagerEntry\` turns it into that entry call's callee.
+(with_item
+  value: [
+    (as_pattern
+      [(call) (identifier) (attribute)] @type-binding.type @_context-manager
+      alias: (as_pattern_target (identifier) @type-binding.name)) @type-binding.constructor
+    (parenthesized_expression
+      (as_pattern
+        [(call) (identifier) (attribute)] @type-binding.type @_context-manager
+        alias: (as_pattern_target (identifier) @type-binding.name)) @type-binding.constructor)
+  ])
+
 ;; Assignment chain: \`alias = user\` — the new name inherits the
 ;; RHS-identifier's type. The pattern emits a TypeRef whose rawName is
 ;; the RHS identifier's text; the scope-extractor's post-pass follows

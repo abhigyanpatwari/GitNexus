@@ -40,6 +40,7 @@ import {
 } from './index-declarations.js';
 import { pythonProvider } from '../python.js';
 import { pythonResultType } from './interpret.js';
+import { isEntryOfCallResult, pythonManagerEntryType } from './context-managers.js';
 import { expandPythonWildcardNames, pythonModuleExports } from './expand-wildcards.js';
 import { pythonUnionClasses } from './union-receiver.js';
 import {
@@ -240,16 +241,22 @@ const pythonScopeResolver: ScopeResolver = {
   // "unreachable by instance dispatch" for this provider.
   isStaticOnly: () => false,
 
-  // Subscript route only — Python spells collection views as method calls
+  bindsImplicitCallResult: isEntryOfCallResult,
+
+  // The accessor route types only what entering a generator-based context
+  // manager returns — Python spells collection views as method calls
   // (`.values()`), which the compound resolver's call branch already handles.
   //
-  // The hook receives the annotation AS WRITTEN (`List[User]`, `Dict[str, User]`),
+  // The subscript route receives the annotation AS WRITTEN (`List[User]`, `Dict[str, User]`),
   // not the name `interpret.ts`'s `stripGeneric` reduced it to, so `undefined`
   // here means "this spelling is not a container" — which is what stops
   // `cfg['k'].run()` on a `__getitem__`-bearing class from folding onto the
   // class itself. Answering the route at all is what keeps `repos[0].save()`
   // resolving.
-  elementTypeOf: pythonIndexedElement,
+  elementTypeOf: (container, via) =>
+    via.kind === 'accessor'
+      ? pythonManagerEntryType(container, via.name)
+      : pythonIndexedElement(container, via),
   indexValidationElementType: pythonNamedIndexValidation,
   indexedTypeName: pythonIndexedTypeName,
   qualifiedTypeLookupSpelling(ref, scopes) {

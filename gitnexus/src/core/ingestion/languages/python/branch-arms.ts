@@ -1,5 +1,6 @@
 /**
- * Branches around a parameter's rebinding (#4483).
+ * Branches around the rebinding of a parameter (#4483) or of a reused `with`
+ * target.
  *
  * Python variables are function-scoped, so a local that reuses a parameter's
  * name owns it from its declaration on. Inside one arm of an `if`/`elif`/
@@ -274,14 +275,29 @@ function regionHolding(regions: readonly Region[], node: SyntaxNode): Region | u
   return found !== undefined && node.endIndex <= found.node.endIndex ? found : undefined;
 }
 
-/**
- * The branches around `declaration`, innermost first (nested arms end in that
- * order too); empty unless `declaration` sits in a function that has a
- * parameter named `name`. A class body binds no parameter of its function.
- */
+/** `bindingBranchArms` for a declaration that rebinds a parameter of its
+ * function; empty for any other. A class body binds no parameter of its function. */
 export function parameterBranchArms(declaration: SyntaxNode, name: string): BranchArm[] {
+  const position = positionOf(declaration);
+  return isParameterOf(position.owner, name) ? branchArmsAt(position, declaration, name) : [];
+}
+
+/** The branches around `declaration`, which binds `name`, innermost first
+ * (nested arms end in that order too). */
+export function bindingBranchArms(declaration: SyntaxNode, name: string): BranchArm[] {
+  return branchArmsAt(positionOf(declaration), declaration, name);
+}
+
+/** The function, class or module that owns a declaration, and the arms in it
+ * that hold the declaration, innermost first. */
+interface DeclarationPosition {
+  readonly owner: Region;
+  readonly arms: readonly HeldArm[];
+}
+
+function positionOf(declaration: SyntaxNode): DeclarationPosition {
   const { root, loops } = regionsFor(declaration.tree);
-  let fn: Region | undefined;
+  let owner = root;
   let arms: HeldArm[] = [];
   for (
     let region = regionHolding(root.children, declaration);
@@ -294,17 +310,27 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
       arms.unshift(...region.arms);
       continue;
     }
-    fn = region.fn === true ? region : undefined;
+    owner = region;
     arms = [];
   }
   // A `for` loop (the declaration of its target) binds the target in its own
   // body first: the body may run zero times.
   const ownLoop = loops.get(declaration.id);
   if (ownLoop !== undefined) arms.unshift(ownLoop);
-  if (fn === undefined) return [];
-  const owner = fn;
+  return { owner, arms };
+}
+
+function isParameterOf(owner: Region, name: string): boolean {
+  if (owner.fn !== true) return false;
   owner.parameterNames ??= new Set(computePythonArityMetadata(owner.node).parameterNames);
-  if (!owner.parameterNames.has(name)) return [];
+  return owner.parameterNames.has(name);
+}
+
+function branchArmsAt(
+  { owner, arms }: DeclarationPosition,
+  declaration: SyntaxNode,
+  name: string,
+): BranchArm[] {
   const splits = walrusBranches(
     declaration,
     name,
@@ -318,7 +344,7 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
     if (!arm || !interruptibleArm(held.branch)) continue;
     const guarded = guardedBindingArm(arm, declaration);
     if (guarded?.skipped) return [guarded];
-    splits.push(guarded ?? parameterStatementArm(owner, held, arm, declaration, name, state));
+    splits.push(guarded ?? statementArm(owner, held, arm, declaration, name, state));
   }
   return splits;
 }
@@ -365,7 +391,7 @@ function jumpContinuation(
   return { escapes: true };
 }
 
-function parameterStatementArm(
+function statementArm(
   owner: Region,
   held: HeldArm,
   arm: SyntaxNode,
@@ -755,7 +781,7 @@ function withArmsOf(node: SyntaxNode, branch: BranchFactory): HeldBranches {
   return body ? branch([body], body, false, { kind: 'suppress', manager: node }) : [];
 }
 
-/** Resolve a manager only when the suite actually rebinds a parameter. */
+/** Resolve a manager only when the suite actually rebinds a name. */
 function interruptibleArm(branch: Branch): boolean {
   if (!branch.manager) return true;
   if (branch.interruptible !== undefined) return branch.interruptible;

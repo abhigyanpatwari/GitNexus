@@ -573,17 +573,34 @@ function returnOrigin(
     : undefined;
 }
 
-/** Every normal exit must return the same proven result. The caller separately
- * proves that the access binds this method and that its arguments fit. */
+/** A coroutine function's call gives an awaitable instead of its returned value. */
 export function pythonImplicitMethodResult(
   fnNode: SyntaxNode,
   acceptsEmptyCall: InitializerCheck,
 ): MethodResultOrigin | undefined {
-  if (
-    fnNode.childForFieldName('return_type') ||
-    fnNode.parent?.type === 'decorated_definition' ||
-    fnNode.children.some((child) => child.type === 'async')
-  )
+  return isPythonCoroutineFunction(fnNode)
+    ? undefined
+    : pythonImplicitReturnedValue(fnNode, acceptsEmptyCall);
+}
+
+export function isPythonCoroutineFunction(fnNode: SyntaxNode): boolean {
+  return fnNode.children.some((child) => child.type === 'async');
+}
+
+/** Does every normal exit of the unannotated method, plain or `async`, return
+ * the instance it is called on? */
+export function returnsPythonInstanceReceiver(fnNode: SyntaxNode): boolean {
+  const provesNoConstruction: InitializerCheck = () => false;
+  return pythonImplicitReturnedValue(fnNode, provesNoConstruction) === 'receiver';
+}
+
+/** Every normal exit must return the same proven result. The caller separately
+ * proves that the access binds this method and that its arguments fit. */
+function pythonImplicitReturnedValue(
+  fnNode: SyntaxNode,
+  acceptsEmptyCall: InitializerCheck,
+): MethodResultOrigin | undefined {
+  if (fnNode.childForFieldName('return_type') || fnNode.parent?.type === 'decorated_definition')
     return undefined;
   const receiver = classifyPythonBoundReceiver(fnNode);
   const body = fnNode.childForFieldName('body');

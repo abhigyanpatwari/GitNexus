@@ -37,6 +37,7 @@ import {
   synthesizeConstructorFieldTypeBindings,
   synthesizeReceiverTypeBinding,
 } from './receiver-binding.js';
+import { synthesizeEntryReceiverResult, typeByContextManagerEntry } from './context-managers.js';
 import { pythonResourceLifetime } from './resource-lifetime.js';
 import { synthesizeDependsReferences } from './depends-references.js';
 import { computePythonArityMetadata } from './arity-metadata.js';
@@ -70,7 +71,7 @@ import {
   synthesizePythonCallResultAssignment,
 } from './module-accessors.js';
 import { synthesizePythonInstanceFieldCaptures } from './instance-fields.js';
-import { parameterBranchArms, type BranchArm } from './branch-arms.js';
+import { bindingBranchArms, parameterBranchArms, type BranchArm } from './branch-arms.js';
 
 const PYTHON_CALLABLE_CAPTURE_OPTIONS = {
   functionNodeTypes: new Set(['function_definition', 'lambda']),
@@ -198,6 +199,7 @@ export function emitPythonScopeCaptures(
     if (Object.keys(grouped).length === 0) continue;
 
     narrowForTargetAnchor(grouped, nodeMap['@type-binding.alias']);
+    typeByContextManagerEntry(grouped, nodeMap['@_context-manager']);
 
     const bareRead = nodeMap['@reference.read.identifier'];
     if (bareRead !== undefined && isPythonTypeAnnotation(bareRead)) continue;
@@ -319,6 +321,8 @@ export function emitPythonScopeCaptures(
         }
         const synth = synthesizeReceiverTypeBinding(fnNode);
         if (synth !== null) out.push(synth);
+        const entryResult = synthesizeEntryReceiverResult(fnNode);
+        if (entryResult !== null) out.push(entryResult);
         out.push(...synthesizeConstructorFieldTypeBindings(fnNode));
         for (const depRef of synthesizeDependsReferences(fnNode)) {
           out.push(depRef);
@@ -418,12 +422,16 @@ export function emitPythonScopeCaptures(
             !dependsCalleeSites.has(`${value.range.startLine}:${value.range.startCol}`)
           );
         });
-  const lexicalCaptures = confineBranchRebindings(
-    applyPythonLexicalBindings(
-      references,
+  const lexicalCaptures = spanReusedWithTargets(
+    confineBranchRebindings(
+      applyPythonLexicalBindings(
+        references,
+        tree.rootNode,
+        filePath,
+        notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
+      ),
       tree.rootNode,
-      filePath,
-      notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
+      parameterBranchArms,
     ),
     tree.rootNode,
   );
@@ -474,8 +482,11 @@ const NON_LOCAL_BINDING_TAGS = [
   '@type-binding.instance-field',
 ] as const;
 
-/** Find the parameter write and the branches that contain it. */
-function parameterRebinding(match: CaptureMatch, root: SyntaxNode) {
+/** Finds the branches around the declaration that binds a name. */
+type BranchArmLookup = (declaration: SyntaxNode, name: string) => BranchArm[];
+
+/** Find a local's write and the branches that contain it. */
+function branchRebinding(match: CaptureMatch, root: SyntaxNode, armsAround: BranchArmLookup) {
   const tag = LOCAL_BINDING_TAGS.find((candidate) => match[candidate] !== undefined);
   const name = match['@type-binding.name']?.text;
   const anchor = tag === undefined ? undefined : match[tag];
@@ -490,7 +501,7 @@ function parameterRebinding(match: CaptureMatch, root: SyntaxNode) {
     { row: range.startLine - 1, column: range.startCol },
     { row: range.endLine - 1, column: range.endCol },
   );
-  const splits = parameterBranchArms(declaration, name);
+  const splits = armsAround(declaration, name);
   if (splits.length === 0) return undefined;
   return { declaration, splits, tag };
 }
@@ -519,12 +530,17 @@ function pythonSettledArms(boundTypes: ReadonlyMap<number, ReadonlySet<string>>)
   };
 }
 
-function pythonResume(match: CaptureMatch, out: CaptureMatch[]) {
-  // Each continuation carries only the binding, never the match's other facts.
+/** The match's type binding alone, without the other facts it carries. */
+function typeBindingOnly(match: CaptureMatch): CaptureMatch {
   const binding: Record<string, Capture> = {};
   for (const [key, capture] of Object.entries(match))
     if (key.startsWith('@type-binding.') || key.startsWith('@type.') || key.startsWith('@binding.'))
       binding[key] = capture;
+  return binding;
+}
+
+function pythonResume(match: CaptureMatch, out: CaptureMatch[]) {
+  const binding = typeBindingOnly(match);
   /** The binding again from the end of `from` to the end of `until`. */
   return (from: SyntaxNode, typed: boolean, until: SyntaxNode | undefined): void => {
     out.push({
@@ -620,12 +636,12 @@ function pythonBranchContinuations(
 }
 
 /**
- * Confine the type fact of a parameter's rebinding to the branch arm that
- * holds it (#4483; see `branch-arms.ts`). The fact owns the name to the end
- * of its arm (`@type-binding.extent`), so later sibling arms keep the
- * parameter. After the statement that joins the arms
+ * Confine the type fact of a rebinding to the branch arm that holds it (#4483;
+ * see `branch-arms.ts`). `armsAround` picks the rebindings to confine. The fact
+ * owns the name to the end of its arm (`@type-binding.extent`), so later
+ * sibling arms keep the earlier binding. After the statement that joins the arms
  * (`@type-binding.resume`) the arm may not have run, so the name continues
- * with no type (`@type-binding.untyped`): neither the parameter's nor the
+ * with no type (`@type-binding.untyped`): neither the earlier binding's nor the
  * arm's. Only when every arm of a branch that always runs one, and reaches
  * the join, ends by assigning the name the same way does the type continue
  * past the join. An arm that jumps out continues only where the jump lands,
@@ -640,12 +656,13 @@ function pythonBranchContinuations(
 function confineBranchRebindings(
   matches: readonly CaptureMatch[],
   root: SyntaxNode,
+  armsAround: BranchArmLookup,
 ): readonly CaptureMatch[] {
   const rebindings = new Map<CaptureMatch, { declaration: SyntaxNode; splits: BranchArm[] }>();
   // What each rebinding declaration's matches bind, to compare settling arms.
   const boundTypes = new Map<number, Set<string>>();
   for (const match of matches) {
-    const rebinding = parameterRebinding(match, root);
+    const rebinding = branchRebinding(match, root, armsAround);
     if (rebinding === undefined) continue;
     const { declaration, tag } = rebinding;
     rebindings.set(match, rebinding);
@@ -677,6 +694,56 @@ function confineBranchRebindings(
     pythonBranchContinuations(splits, declaration, settles, resume, awaited);
   }
   return out;
+}
+
+/**
+ * Let each binding of a reused `with` target own the name from its own end on,
+ * within the branch arm that holds it. A scope keeps one type per name, so
+ * without these spans `with A() as s: ...` followed by `with B() as s: ...`
+ * types only the calls after the last one. The scope's own type stays, for a
+ * nested function that reads the name later.
+ */
+function spanReusedWithTargets(
+  matches: readonly CaptureMatch[],
+  root: SyntaxNode,
+): readonly CaptureMatch[] {
+  const bindingsByName = new Map<string, CaptureMatch[]>();
+  for (const match of matches) {
+    const name = match['@type-binding.name']?.text;
+    const scope = match['@binding.scope']?.text;
+    if (name === undefined || scope === undefined) continue;
+    const key = `${scope}\n${name}`;
+    const bindings = bindingsByName.get(key);
+    if (bindings === undefined) bindingsByName.set(key, [match]);
+    else bindings.push(match);
+  }
+  const extent = nodeToCapture('@type-binding.extent', root);
+  const reused = [...bindingsByName.values()].filter(isReusedWithTarget).flat();
+  if (reused.length === 0) return matches;
+  const spans = confineBranchRebindings(reused, root, bindingBranchArms).map((match) => ({
+    '@type-binding.extent': extent,
+    ...typeBindingOnly(match),
+  }));
+  return [...matches, ...spans];
+}
+
+/** A declared type outranks every write, and a parameter's rebindings already
+ * have their spans (`confineBranchRebindings`). */
+function isReusedWithTarget(bindings: readonly CaptureMatch[]): boolean {
+  return (
+    bindings.length > 1 &&
+    bindings.some((match) => match['@_context-manager'] !== undefined) &&
+    bindings.every(isUnconfinedInferredBinding)
+  );
+}
+
+function isUnconfinedInferredBinding(match: CaptureMatch): boolean {
+  return (
+    (match['@type-binding.constructor'] ?? match['@type-binding.alias']) !== undefined &&
+    match['@type-binding.extent'] === undefined &&
+    match['@type-binding.resume'] === undefined &&
+    NON_LOCAL_BINDING_TAGS.every((tag) => match[tag] === undefined)
+  );
 }
 
 /** The names a written type reads (`models.User`, `list[User]`, `"User"`). */
