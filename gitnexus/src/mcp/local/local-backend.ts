@@ -4878,7 +4878,21 @@ export class LocalBackend {
       timer.stop();
     }
 
-    const { exactSymbols, exactLookupFailed } = compact
+    // Unhealthy keyword results must not reorder the stock fallback. An index
+    // deliberately built without FTS can still answer exact identifier queries.
+    const ftsPartial = ftsUsed && (!!ftsQueryErrors || !!ftsMissingIndexes?.length);
+    const unavailable = compact && !ftsUsed && !ftsDisabledReason;
+    const partial =
+      enrichmentDegraded ||
+      ftsPartial ||
+      unavailable ||
+      vectorDegraded.semanticFailed ||
+      vectorDegraded.metadataErrorCategory;
+    // With FTS disabled and no semantic hits there is no fallback order to preserve.
+    // The graph can still supply a pointer while the response remains partial.
+    const exactFallback = ftsDisabledReason !== undefined && merged.length === 0;
+    const expand = compact && (!partial || exactFallback);
+    const { exactSymbols, exactLookupFailed } = expand
       ? await timer.time('compact_identifiers', this.compactExactSymbols(repo, searchQuery))
       : { exactSymbols: [], exactLookupFailed: false };
 
@@ -5078,24 +5092,23 @@ export class LocalBackend {
         'Compact query identifier lookup failed — exact symbol matches may be missing.',
       );
     }
-    // #2767: a partial FTS failure (some tables ok, one or more real errors)
-    // is as much a "results may be incomplete" signal as enrichmentDegraded —
-    // flag it the same way rather than only via the warning string.
-    const ftsPartial = ftsUsed && (!!ftsQueryErrors || !!ftsMissingIndexes?.length);
-
+    const useCandidates = expand && (!exactLookupFailed || exactSymbols.length > 0);
     return {
       processes,
       process_symbols,
       definitions: returnedDefinitions,
       timing,
-      ...(compact && {
+      ...(useCandidates && {
         compactCandidates: {
           filePaths: bm25SearchResult?.filePaths ?? [],
           mergedFilePaths: bm25SearchResult?.mergedFilePaths ?? [],
           symbols: merged
             .map(([, { data }]) => data)
-            .filter((hit) => hit.nodeId && hit.filePath && hit.type !== 'File')
-            .slice(0, COMPACT_CANDIDATE_LIMIT)
+            .filter(
+              (hit) => hit.nodeId && hit.filePath && hit.type !== 'File' && hit.startLine != null,
+            )
+            // Allow all three hydrated matches from each of the first 50 files.
+            .slice(0, 3 * COMPACT_CANDIDATE_LIMIT)
             .map((hit) => ({
               id: hit.nodeId,
               name: hit.name,
@@ -5108,13 +5121,7 @@ export class LocalBackend {
       }),
       ...(contentAvailability ? { contentAvailability } : {}),
       ...(warnings.length > 0 && { warning: warnings.join(' ') }),
-      ...((enrichmentDegraded ||
-        ftsPartial ||
-        exactLookupFailed ||
-        vectorDegraded.semanticFailed ||
-        vectorDegraded.metadataErrorCategory) && {
-        partial: true,
-      }),
+      ...((partial || exactLookupFailed) && { partial: true }),
     };
   }
 
@@ -5134,6 +5141,7 @@ export class LocalBackend {
       });
       return rows.map((row) => {
         assertSymbolRowIdentity(row);
+        assertSymbolFilePath(row.id ?? row[0], row.filePath ?? row[3]);
         return {
           id: row.id ?? row[0],
           name: row.name ?? row[1],
