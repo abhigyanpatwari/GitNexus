@@ -28,25 +28,39 @@ const NULL_BLOB = /^0+$/;
 /** Hash checks in flight at once: each is a file read or one `git` process. */
 const HASH_CONCURRENCY = 8;
 
+const sha256 = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
+
 /**
- * The bytes a checkout of `blob` at `filePath` writes (smudge and EOL filters
- * applied, as `analyze` read them from disk), hashed. `null` when git cannot
- * produce them.
+ * Is `indexedHash` the hash of the bytes a checkout of `blob` at `filePath`
+ * writes (smudge and EOL filters applied, as `analyze` read them from disk)?
+ * The file `analyze` read may have other line endings than a checkout: with
+ * `core.autocrlf=true`, the default of Git for Windows, an editor can still save
+ * LF. Its lines are the same, so both EOL forms count. `false` when git cannot
+ * produce the bytes.
  */
-async function hashCheckedOutBlob(
+async function indexHoldsBlob(
   cwd: string,
   blob: string,
   filePath: string,
-): Promise<string | null> {
+  indexedHash: string,
+): Promise<boolean> {
   try {
     const { stdout } = await execFileAsync(
       'git',
       ['cat-file', '--filters', `--path=${filePath}`, blob],
       { cwd, encoding: 'buffer', maxBuffer: 256 * 1024 * 1024, timeout: 30_000, windowsHide: true },
     );
-    return createHash('sha256').update(stdout).digest('hex');
+    if (sha256(stdout) === indexedHash) return true;
+    // latin1 keeps every other byte as it is, whatever the file's encoding.
+    const text = stdout.toString('latin1');
+    // In CRCRLF the first CR is content. Folding the pair to LF would
+    // turn that literal CR into part of a new line ending.
+    const lf = text.replaceAll(/(?<!\r)\r\n/g, '\n');
+    if (lf !== text && sha256(Buffer.from(lf, 'latin1')) === indexedHash) return true;
+    const crlf = text.replaceAll(/(?<!\r)\n/g, '\r\n');
+    return crlf !== text && sha256(Buffer.from(crlf, 'latin1')) === indexedHash;
   } catch {
-    return null;
+    return false;
   }
 }
 
@@ -190,23 +204,23 @@ export async function classifyIndexedImages(
     async ({ file, hunks, oldBlob, newBlob, rename }): Promise<'post' | 'neither' | DiffHunk[]> => {
       const indexedNew = recorded(file.filePath);
       if (indexedNew !== undefined) {
-        const newHash =
+        const holdsNew =
           scope === 'staged'
-            ? await hashCheckedOutBlob(cwd, newBlob, file.filePath)
-            : await computeFileHash(path.join(cwd, file.filePath));
-        if (newHash === indexedNew) return 'post';
+            ? await indexHoldsBlob(cwd, newBlob, file.filePath, indexedNew)
+            : (await computeFileHash(path.join(cwd, file.filePath))) === indexedNew;
+        if (holdsNew) return 'post';
       }
       const oldPath = rename?.source ?? file.oldFilePath ?? file.filePath;
       const indexedOld = recorded(oldPath);
       if (indexedOld === undefined) return 'neither';
       // The staging area may have changed since the unstaged diff was read.
       if (rename && !rename.stagedBlob.startsWith(oldBlob)) return 'neither';
-      if (!rename && (await hashCheckedOutBlob(cwd, oldBlob, oldPath)) === indexedOld) return hunks;
+      if (!rename && (await indexHoldsBlob(cwd, oldBlob, oldPath, indexedOld))) return hunks;
       // Git compares unstaged edits to the staged blob. If GitNexus indexed
       // HEAD, carry those ranges back through the staged diff at the old path.
       if (scope !== 'unstaged') return 'neither';
       const headBlob = rename?.headBlob ?? (await headBlobAt(cwd, oldPath));
-      if (!headBlob || (await hashCheckedOutBlob(cwd, headBlob, oldPath)) !== indexedOld)
+      if (!headBlob || !(await indexHoldsBlob(cwd, headBlob, oldPath, indexedOld)))
         return 'neither';
       if (rename?.stagedBlob === headBlob) return hunks;
       const staged = await stagedHunkHeaders(cwd, headBlob, rename?.stagedBlob ?? oldBlob);
