@@ -56,9 +56,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { retryRename } from '../storage/fs-atomic.js';
 import { forceGc } from '../storage/parsedfile-store.js';
 import { assertLbugPublicationReady, consolidateLbugForPublication } from './lbug/publication.js';
+import { capturePrivateGraph, captureSwapInputs, copyPrivateGraph } from './lbug/db-identity.js';
 import { requireExclusiveIndexLock, sweepStagingArtifacts } from '../storage/index-lock.js';
 import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
-import { resolveEmbeddingRecovery } from '../storage/embedding-recovery.js';
+import { readStagingRetention, resolveEmbeddingRecovery } from '../storage/embedding-recovery.js';
 import { invalidateNodeWorkspacePackages } from './ingestion/languages/typescript/workspace-packages.js';
 import {
   logNameFallbackSummary,
@@ -118,6 +119,7 @@ import {
   queryImportersBatch,
   loadFTSExtension,
   wipeLbugDbFiles,
+  retainedSwapForRecovery,
   LbugWipeError,
   DELETE_FILES_CHUNK_SIZE,
 } from './lbug/lbug-adapter.js';
@@ -241,6 +243,7 @@ import {
 } from './analysis-parse-cache.js';
 import {
   beginInPlaceAnalysis,
+  hasIndependentServe,
   prepareAnalysisPublication,
   publishPreparedAnalysis,
   readPreparedAnalysis,
@@ -251,6 +254,8 @@ import { DEFAULT_PDG_MAX_FUNCTION_LINES } from './ingestion/cfg/collect.js';
 import { parseTruthyEnv, parsePositiveIntEnv } from './ingestion/utils/env.js';
 import { computeFileHashes, diffFileHashes } from '../storage/file-hash.js';
 import {
+  collectEmptiedFolders,
+  collectNewFolders,
   extractChangedSubgraph,
   computeEffectiveWriteSet,
 } from './incremental/subgraph-extract.js';
@@ -259,7 +264,10 @@ import {
   type PersistedSpringConfigConsumerRow,
 } from './incremental/spring-config-drift.js';
 import { shadowCandidatesFor } from './incremental/shadow-candidates.js';
-import { shouldEscalateIncrementalWrite } from './incremental/escalation-gate.js';
+import {
+  INCREMENTAL_ESCALATION_MIN_FILES,
+  shouldEscalateIncrementalWrite,
+} from './incremental/escalation-gate.js';
 import {
   computeFileRowDigests,
   nextFileRowDigests,
@@ -711,8 +719,8 @@ export interface AnalyzeOptions {
   /**
    * Stage an incremental write in a copy of the live index before publishing
    * it. Used by long-lived watch mode so a failed refresh leaves the previous
-   * graph readable. Currently supported on POSIX, where an open DB can be
-   * atomically renamed; Windows retains the established in-place path.
+   * graph readable. Windows can stage a coordinated named generation.
+   * An explicit false disables automatic staging for a served generation.
    */
   atomicIncremental?: boolean;
 }
@@ -2213,21 +2221,43 @@ async function runFullAnalysisInner(
   // Shared-store pointer slots (#3352) get a private graph just before the
   // first graph open: here for the paths that open it before the up-to-date
   // check, and below once that check falls through.
-  const ensurePrivateGraph = async (copy = true): Promise<void> => {
+  const ensurePrivateGraph = async (copy = true, retainPointer = false): Promise<void> => {
     await admitGraphResources();
     if (!writeTarget.sharedStore || placement.branch) return;
-    if (!(await ensurePrivateSharedGraph(metaDir, log, { copy }))) {
+    // The writer can retain the commit when rebuilding or when the private
+    // copy will become a stage for a separate publication.
+    if (
+      !(await ensurePrivateSharedGraph(metaDir, log, {
+        copy,
+        retainPointer: retainPointer || !copy || !!recoveredImmutable,
+      }))
+    ) {
       collector.add({
         key: 'private-graph-unavailable',
         text: 'this checkout could not get a private copy of the shared graph — building a fresh one.',
       });
     }
-    // Later dirty-flag writes spread the in-memory metadata; keep them from
-    // re-recording the pointer this slot just left.
-    if (loadedMeta?.graphPath !== path.basename(lbugPath)) delete loadedMeta?.graphPath;
+    // Later metadata writes must not revive a detached pointer or discard
+    // a certified one during coordinated recovery.
+    if (!coordinatedRecovery && loadedMeta?.graphPath !== path.basename(lbugPath))
+      delete loadedMeta?.graphPath;
   };
   const loadedMeta = await loadMeta(metaDir);
-  if (loadedMeta?.incrementalInProgress || options.repairFts) await ensurePrivateGraph();
+  // A failed shared rebuild can still point to a verified immutable commit.
+  // Keep that reference pinned for readers and store reclamation throughout
+  // recovery. The analyzer itself continues to use the private write path.
+  const recoveredImmutable =
+    writeTarget.sharedStore &&
+    !placement.branch &&
+    loadedMeta?.incrementalInProgress?.stagedSwap &&
+    loadedMeta.graphPath &&
+    path.isAbsolute(loadedMeta.graphPath) &&
+    (await retainedSwapForRecovery(lbugPath, repoPath))
+      ? loadedMeta.graphPath
+      : undefined;
+  const coordinatedRecovery = !!options.graphPublication && !!recoveredImmutable;
+  if (loadedMeta?.incrementalInProgress || options.repairFts)
+    await ensurePrivateGraph(!recoveredImmutable);
   if (options.preserveExistingPdg && options.pdg === undefined) {
     if (loadedMeta) {
       options = { ...options, pdg: pdgForExistingIndex(options, loadedMeta) };
@@ -2666,6 +2696,10 @@ async function runFullAnalysisInner(
         vectorSearch: existingMeta.capabilities?.vectorSearch ?? DEFAULT_VECTOR_SEARCH_CAPABILITY,
       };
       await saveMeta(metaDir, existingMeta);
+      // The lock-entry sweep kept this predecessor for the dirty receipt.
+      // Recheck it after recovery publishes the checkpoint, before a new
+      // incremental write needs the slot's single predecessor allowance.
+      if (dirty.writePlan === 'in-place' && dirty.stagedSwap) sweepStagingArtifacts(metaDir, log);
     };
 
     if (allowsFtsCrashWalPark(dirty)) {
@@ -2839,13 +2873,14 @@ async function runFullAnalysisInner(
   // wrote, on every run, forever. A stamp is only named when it has the shape
   // SCHEMA_FINGERPRINT produces; anything else degrades to a neutral
   // placeholder, and a non-git repo is additionally told WHY it has no stamp.
-  if (existingMeta && schemaFingerprintMismatch(existingMeta.schemaFingerprint)) {
+  const schemaMatches = !schemaFingerprintMismatch(existingMeta?.schemaFingerprint);
+  const unstampedNonGit = !repoHasGit && existingMeta?.schemaFingerprint === undefined;
+  if (existingMeta && !schemaMatches) {
     const stamped = existingMeta.schemaFingerprint;
     const origin = isSchemaFingerprintShaped(stamped) ? stamped : 'an unidentified GitNexus build';
-    const nonGitNote =
-      stamped === undefined && !repoHasGit
-        ? ' Non-git repositories never record a schema fingerprint, so this run rebuilds regardless.'
-        : '';
+    const nonGitNote = unstampedNonGit
+      ? ' Non-git repositories never record a schema fingerprint, so this run rebuilds regardless.'
+      : '';
     addGateReason({
       key: 'schema-fingerprint',
       text:
@@ -3461,12 +3496,47 @@ async function runFullAnalysisInner(
   // none to carry, copying the shared graph would be thrown away unread.
   const forcedRebuildReadsOldGraph =
     resumeEmbeddingCheckpoint ||
-    _deriveEmbeddingMode(options, existingMeta?.stats?.embeddings ?? 0).shouldLoadCache;
-  await ensurePrivateGraph(!options.force || forcedRebuildReadsOldGraph);
-  if (existingMeta?.graphPath !== path.basename(lbugPath)) delete existingMeta?.graphPath;
+    _deriveEmbeddingMode(options, existingMeta?.stats?.embeddings ?? 0).shouldLoadCache ||
+    // Coordinated recovery previously cloned before parsing. Defer this
+    // until legacy vector rescue, including rows absent from old counts.
+    (coordinatedRecovery && !options.dropEmbeddings && !existingMeta?.graphGeneration);
+  const sharedCommit =
+    writeTarget.sharedStore &&
+    !placement.branch &&
+    existingMeta?.graphPath &&
+    existingMeta.graphPath !== lbugPath &&
+    path.isAbsolute(existingMeta.graphPath) &&
+    resolveGraphPath(metaDir, existingMeta) === existingMeta.graphPath
+      ? existingMeta.graphPath
+      : undefined;
+  // A coordinated writer can use the private clone itself as the stage.
+  // Keep the immutable commit selected until the new generation is ready.
+  const copySharedGraph = !options.force || forcedRebuildReadsOldGraph;
+  const atomicIncrementalEnv = process.env.GITNEXUS_ATOMIC_INCREMENTAL;
+  const stageSharedClone =
+    !!sharedCommit &&
+    copySharedGraph &&
+    !!options.graphPublication &&
+    !!existingMeta?.graphGeneration &&
+    options.atomicIncremental !== false &&
+    atomicIncrementalEnv !== '0';
+  await ensurePrivateGraph(copySharedGraph, stageSharedClone);
+  if (!coordinatedRecovery && existingMeta?.graphPath !== path.basename(lbugPath))
+    delete existingMeta?.graphPath;
   // Checkpoint 1, final read: a graph copy that just failed forces the rebuild
   // before the embedding plan, the parse cache, and the emit mode are decided.
   applyCollectedForce();
+  // A failed clone can leave a usable commit selected. Verify the source
+  // itself before retaining it across the resulting full rebuild.
+  const retainedSharedGraph =
+    options.force &&
+    !forcedRebuildReadsOldGraph &&
+    !!sharedCommit &&
+    resolveGraphPath(metaDir) === sharedCommit &&
+    (!copySharedGraph ||
+      (!!(await capturePrivateGraph(sharedCommit)) &&
+        (await inspectLbugSidecars(sharedCommit)).kind === 'clean'));
+  const sharedPredecessor = retainedSharedGraph ? sharedCommit : recoveredImmutable;
 
   // Where the swap is allowed:
   //  - POSIX renames an open file, so the usual skip-native-close (#2264) is
@@ -3529,6 +3599,7 @@ async function runFullAnalysisInner(
 
   const stagedRecovery = resolveEmbeddingRecovery(metaDir, existingMeta?.embeddingCheckpoint);
   const stagedCheckpoint = existingMeta?.embeddingCheckpoint;
+  let hasRecoveredEmbeddings = false;
   const inheritedUnsafeNodeIds = new Set([
     ...pendingEmbeddingNodeIds,
     ...(stagedRecovery?.unsafeNodeIds ?? []),
@@ -3574,7 +3645,26 @@ async function runFullAnalysisInner(
     !options.dropEmbeddings &&
     !existingMeta?.graphGeneration &&
     (options.force || Boolean(storageCompactionReason));
-  if ((shouldLoadCache || rescueLegacyBeforeRebuild) && existingMeta && existsSync(lbugPath)) {
+  // A failed Windows retirement can leave an unrelated private file beside
+  // the selected commit. Only a verified no-copy rebuild can ignore it.
+  const discardedPrivateGraph =
+    rescueLegacyBeforeRebuild &&
+    retainedSharedGraph &&
+    sharedPredecessor &&
+    existsSync(lbugPath) &&
+    !existingMeta?.incrementalInProgress &&
+    !existingMeta?.graphWriteCollapsed &&
+    !existingMeta?.embeddingCheckpoint &&
+    (publishedGraphBytes ?? 0) > 0 &&
+    resolveGraphPath(metaDir) === sharedPredecessor &&
+    !!(await capturePrivateGraph(sharedPredecessor)) &&
+    (await inspectLbugSidecars(sharedPredecessor)).kind === 'clean';
+  let verifiedCacheRead = false;
+  if (
+    (shouldLoadCache || (rescueLegacyBeforeRebuild && !discardedPrivateGraph)) &&
+    existingMeta &&
+    existsSync(lbugPath)
+  ) {
     // Preserve/recover sidecars before reading the prior graph. The cache
     // open itself is read-only: failure during staging must leave the
     // published file intact. Preservation failures must stop analysis.
@@ -3623,6 +3713,7 @@ async function runFullAnalysisInner(
       }
       adoptCachedEmbeddings(await loadCachedEmbeddings());
       await closeLbug();
+      verifiedCacheRead = true;
     } catch (err: any) {
       discardCachedEmbeddings();
       try {
@@ -3728,6 +3819,7 @@ async function runFullAnalysisInner(
           const merged = mergeRecoveredEmbeddings(cachedSnapshot, recovered);
           disposeEmbeddingSpill(cachedSnapshot.spill);
           adoptCachedEmbeddings(merged);
+          hasRecoveredEmbeddings = true;
         }
         log(
           `Recovered ${recovered.rows.length} complete staged embedding chunk(s) ` +
@@ -3792,12 +3884,13 @@ async function runFullAnalysisInner(
   // deferred phases must not write into a finalized emit sink.
   const skipDerivedGraphPhases =
     !streamGraphEmitActive &&
+    !hasRecoveredEmbeddings &&
     !options.force &&
     !!existingMeta &&
     !!existingMeta.fileHashes &&
     Object.keys(existingMeta.fileHashes).length > 0 &&
     repoHasGit &&
-    !schemaFingerprintMismatch(existingMeta.schemaFingerprint);
+    schemaMatches;
 
   // The one pre-pipeline announcement (#3137): the reason inline, several as a
   // numbered block, nothing for an incremental or structural build.
@@ -3993,13 +4086,16 @@ async function runFullAnalysisInner(
   // could skip the embedding cache load and then take the full-rebuild
   // path, silently losing embeddings).
   const incrementalEligible =
+    // A selective write restores vectors only for deleted paths. A recovered
+    // stage can hold the only complete groups even for unchanged files.
+    !hasRecoveredEmbeddings &&
     !options.sourceWorktree &&
     !options.force &&
     !!existingMeta &&
     // Belt and braces, not a second gate: the guard above already set `force`
     // on exactly this condition, and `!options.force` short-circuits before
     // this conjunct is reached. Kept so the eligibility contract reads whole.
-    !schemaFingerprintMismatch(existingMeta.schemaFingerprint) &&
+    schemaMatches &&
     currentAnalysisFeatureMismatches.length === 0 &&
     !!existingMeta.fileHashes &&
     Object.keys(existingMeta.fileHashes).length > 0 &&
@@ -4068,12 +4164,24 @@ async function runFullAnalysisInner(
   // caller's request (watch and auto-sync cannot be reconfigured, #3530). It
   // only governs this opt-in staging: a full rebuild and the #2841 escalation
   // below still stage because they set `useAtomicSwap` independently.
-  const atomicIncrementalEnv = process.env.GITNEXUS_ATOMIC_INCREMENTAL;
-  const atomicIncrementalEligible = isIncremental && !!hashDiff && process.platform !== 'win32';
+  // A coordinated publisher installs a new generation after release of
+  // the stage. It never renames over the generation Windows readers hold.
+  const namedPublication =
+    !!options.graphPublication &&
+    !!existingMeta?.graphGeneration &&
+    path.basename(lbugPath) !== LBUG_DIRECTORY &&
+    existingMeta.graphPath === path.basename(lbugPath);
+  const atomicIncrementalEligible =
+    isIncremental && !!hashDiff && (posixSwap || namedPublication || stageSharedClone);
   const wantAtomicIncremental =
     atomicIncrementalEligible &&
     atomicIncrementalEnv !== '0' &&
-    (options.atomicIncremental === true || atomicIncrementalEnv === '1');
+    (stageSharedClone ||
+      options.atomicIncremental === true ||
+      atomicIncrementalEnv === '1' ||
+      (namedPublication &&
+        options.atomicIncremental === undefined &&
+        (await hasIndependentServe(repoPath, metaDir, { stageIfBirthUnknown: true }))));
   if (
     atomicIncrementalEligible &&
     atomicIncrementalEnv === '0' &&
@@ -4098,6 +4206,60 @@ async function runFullAnalysisInner(
   if (wantAtomicIncremental && !atomicIncremental) {
     log('atomic-incremental: live index carries orphan sidecars — using in-place writeback');
   }
+  // Record incompatible schemas before the first wipe. A non-git index
+  // omits the stamp by design and can remain readable during replacement.
+  const canRetainSchema = schemaMatches || unstampedNonGit;
+  const canKeepFlatGraph =
+    !options.graphPublication &&
+    !placement.branch &&
+    !!existingMeta &&
+    canRetainSchema &&
+    !existingMeta.graphPath &&
+    !existingMeta.graphGeneration &&
+    !existingMeta.incrementalInProgress &&
+    !existingMeta.graphWriteCollapsed &&
+    !existingMeta.embeddingCheckpoint &&
+    (publishedGraphBytes ?? 0) > 0 &&
+    (retainedSharedGraph || verifiedCacheRead || (!shouldLoadCache && !rescueLegacyBeforeRebuild));
+  // Opening the live file writable can change it even before row DML.
+  // If the direct edit alone already requires a full COPY, plan read-only
+  // until the escalation valve selects its target. Importers and boundary
+  // rows only expand this set. Leave selective writes and recovery alone.
+  const mutationLimit = incrementalMutationLimit(pipelineResult.graph);
+  let directMutationRows: number | undefined;
+  let readOnlyPlanning = false;
+  if (
+    posixSwap &&
+    canKeepFlatGraph &&
+    !writeTarget.sharedStore &&
+    isIncremental &&
+    hashDiff &&
+    !atomicIncremental &&
+    atomicIncrementalEnv !== '0' &&
+    !shouldGenerateEmbeddings &&
+    !shouldLoadCache &&
+    isGraphCompactionState(existingMeta.graphCompaction)
+  ) {
+    const direct = new Set(hashDiff.toWrite);
+    const requiresCopy =
+      !!storageCompactionReason ||
+      (direct.size + hashDiff.deleted.length >= INCREMENTAL_ESCALATION_MIN_FILES &&
+        shouldEscalateIncrementalWrite(
+          new Set([...direct, ...hashDiff.deleted]).size,
+          direct.size,
+          allFilePaths.length,
+        ));
+    if (
+      !requiresCopy &&
+      direct.size > 0 &&
+      pipelineResult.graph.nodeCount + pipelineResult.graph.relationshipCount >= mutationLimit
+    ) {
+      directMutationRows = incrementalMutationRows(pipelineResult.graph, direct, mutationLimit);
+    }
+    readOnlyPlanning =
+      (requiresCopy || (directMutationRows ?? 0) >= mutationLimit) &&
+      (await inspectLbugSidecars(lbugPath)).kind === 'clean';
+  }
   // `let` (#2841 review H2): an escalation discovered ~440 lines below — from
   // EITHER cause, a blocked extension or an oversized write set — can upgrade
   // an in-place incremental write to a staged one, because that valve's plan is
@@ -4120,8 +4282,36 @@ async function runFullAnalysisInner(
   let buildPath = useAtomicSwap ? `${lbugPath}.staging.${randomUUID()}` : lbugPath;
   let inPlaceAttempt: string | undefined;
   let inPlaceVectorCoverage: RepoMeta['vectorGeneration'];
+  let pendingFullRebuild: RepoMeta['incrementalInProgress'];
+  let linkedRecovery: NonNullable<RepoMeta['incrementalInProgress']>['stagedSwap'];
+  let retainedInPlace: NonNullable<RepoMeta['incrementalInProgress']>['stagedSwap'];
+  let retainInterruptedStage = false;
+  // Keep at most one predecessor in this slot. A link is safe only if
+  // the next write replaces the live inode instead of mutating its bytes.
+  const ensurePrivatePredecessorSlot = async () => {
+    const occupied = async () =>
+      (await fs.readdir(metaDir)).some(
+        (name) => name.startsWith(`${LBUG_DIRECTORY}.staging.`) && name.endsWith('.previous'),
+      );
+    if (!(await occupied())) return;
+    // A Windows stream can release its file while parsing runs. Retry the
+    // guarded sweep once, only when there is no active build stage.
+    if (!posixSwap && buildPath === lbugPath) {
+      sweepStagingArtifacts(metaDir, log);
+      if (!(await occupied())) return;
+    }
+    throw new Error('Cannot retain another index until the previous staging file is reclaimed.');
+  };
   const saveGraphDirtyState = async (metadata: RepoMeta): Promise<void> => {
+    if (readOnlyPlanning) {
+      pendingFullRebuild = metadata.incrementalInProgress;
+      return;
+    }
     if (!options.graphPublication || buildPath !== lbugPath) {
+      if (retainedInPlace && metadata.incrementalInProgress) {
+        metadata.incrementalInProgress.writePlan = 'in-place';
+        metadata.incrementalInProgress.stagedSwap = retainedInPlace;
+      }
       await saveMeta(metaDir, metadata);
       return;
     }
@@ -4146,6 +4336,36 @@ async function runFullAnalysisInner(
     });
   };
 
+  // Both an ordinary incremental update and a Windows full rebuild can
+  // modify the live file. Preserve its last completed contents before
+  // either dirty marker, never a private duplicate of a shared pointer.
+  const saveInPlaceStart = async (metadata: RepoMeta): Promise<void> => {
+    if (
+      useAtomicSwap ||
+      !canKeepFlatGraph ||
+      readOnlyPlanning ||
+      (!isFullRebuild && atomicIncrementalEnv === '0') ||
+      (writeTarget.sharedStore && resolveGraphPath(metaDir) !== lbugPath) ||
+      (await inspectLbugSidecars(lbugPath)).kind !== 'clean'
+    )
+      return saveGraphDirtyState(metadata);
+
+    const id = randomUUID();
+    const previous = `${lbugPath}.staging.${id}.previous`;
+    await ensurePrivatePredecessorSlot();
+    const inputs = 'retained:' + (await copyPrivateGraph(lbugPath, previous));
+    retainedInPlace = { version: 1, id, inputs };
+    try {
+      await saveGraphDirtyState(metadata);
+    } catch (error) {
+      // A rejected save may have installed its marker. Use the same
+      // retention decision as a restarted writer before removing a copy.
+      if (!readStagingRetention(metaDir)(path.basename(previous)))
+        await fs.unlink(previous).catch(() => {});
+      throw error;
+    }
+  };
+
   if (isIncremental && hashDiff) {
     log(
       `Incremental: changed=${hashDiff.changed.length}, ` +
@@ -4160,18 +4380,17 @@ async function runFullAnalysisInner(
     // POSIX atomic incremental mutates the copy, so a live dirty stamp would
     // force-rebuild a healthy index after a crash before swap.
     if (!atomicIncremental) {
+      if (!existingMeta) throw new Error('Missing metadata for incremental writeback.');
       const now = Date.now();
-      await saveGraphDirtyState({
-        ...existingMeta!,
-        incrementalInProgress: {
-          startedAt: now,
-          updatedAt: now,
-          phase: 'pre-write',
-          toWriteCount: hashDiff.toWrite.length,
-          directWriteCount: hashDiff.toWrite.length,
-          ...storedRebuildReasons(),
-        },
-      });
+      const marker: RepoMeta['incrementalInProgress'] = {
+        startedAt: now,
+        updatedAt: now,
+        phase: 'pre-write',
+        toWriteCount: hashDiff.toWrite.length,
+        directWriteCount: hashDiff.toWrite.length,
+        ...storedRebuildReasons(),
+      };
+      await saveInPlaceStart({ ...existingMeta, incrementalInProgress: marker });
     }
     if (atomicIncremental) {
       // Stage the live index into the temp so the in-place delete/writeback
@@ -4180,16 +4399,24 @@ async function runFullAnalysisInner(
       // consolidated single-file live index.
       await wipeLbugDbFiles(buildPath);
       const copyStartedAt = Date.now();
-      await fs.copyFile(lbugPath, buildPath, fsConstants.COPYFILE_FICLONE);
+      if (stageSharedClone) {
+        if (resolveGraphPath(metaDir) !== sharedCommit)
+          throw new Error('The shared graph changed before staging its private clone.');
+        await retryRename(lbugPath, buildPath);
+      } else {
+        await fs.copyFile(lbugPath, buildPath, fsConstants.COPYFILE_FICLONE);
+      }
       log(
         `atomic-incremental: staged ${lbugPath} in ${Date.now() - copyStartedAt}ms ` +
-          '(copy-on-write requested; filesystem fallback is allowed); ' +
+          (stageSharedClone
+            ? '(reused the private shared-store clone); '
+            : '(copy-on-write requested; filesystem fallback is allowed); ') +
           (await describeFileEvidence('staging copy', buildPath)),
       );
     }
   } else {
     // Full rebuild path: wipe DB files first.
-    // Set the dirty flag BEFORE the wipe whenever a prior meta exists,
+    // Set the dirty flag BEFORE any wipe of the published graph,
     // mirroring the incremental branch above (#2099 F1, KTD2b). Without it a
     // full rebuild crashing between the wipe and the end-of-run saveMeta
     // leaves a meta that vouches for a DB it no longer matches — the next
@@ -4198,16 +4425,51 @@ async function runFullAnalysisInner(
     // toWriteCount: 0 is the full-path sentinel (no incremental write set).
     if (existingMeta && (!options.graphPublication || !useAtomicSwap)) {
       const now = Date.now();
-      await saveGraphDirtyState({
-        ...existingMeta,
-        incrementalInProgress: {
-          startedAt: now,
-          updatedAt: now,
-          phase: 'full-rebuild',
-          toWriteCount: 0,
-          ...storedRebuildReasons(),
-        },
-      });
+      const marker: RepoMeta['incrementalInProgress'] = {
+        startedAt: now,
+        updatedAt: now,
+        phase: 'full-rebuild',
+        toWriteCount: 0,
+        ...storedRebuildReasons(),
+      };
+      // A private POSIX stage cannot change the published graph before
+      // the swap. Defer the dirty receipt until that boundary regardless
+      // of why a complete replacement was chosen.
+      if (useAtomicSwap && posixSwap && canKeepFlatGraph) {
+        pendingFullRebuild = marker;
+      } else {
+        if (
+          !options.graphPublication &&
+          !placement.branch &&
+          existingMeta.incrementalInProgress?.stagedSwap
+        ) {
+          const retained = await retainedSwapForRecovery(lbugPath, repoPath);
+          if (retained) {
+            marker.writePlan = useAtomicSwap ? 'staging' : 'in-place';
+            marker.stagedSwap = retained;
+            if (!useAtomicSwap) retainedInPlace = retained;
+            if (retained.inputs.startsWith('linked:')) linkedRecovery = retained;
+          }
+        } else if (!useAtomicSwap && canKeepFlatGraph && sharedPredecessor) {
+          // The store graph remains authoritative even if Windows could
+          // not retire its private duplicate. Pin it through both receipts.
+          if (
+            !path.isAbsolute(sharedPredecessor) ||
+            resolveGraphPath(metaDir) !== sharedPredecessor
+          )
+            throw new Error('The shared graph changed before the private rebuild.');
+          await assertLbugPublicationReady(sharedPredecessor);
+          const inputs = await capturePrivateGraph(sharedPredecessor);
+          if (!inputs) throw new Error('The previous shared graph could not be verified.');
+          retainedInPlace = { version: 1, id: randomUUID(), inputs };
+          marker.stagedSwap = retainedInPlace;
+        }
+        await saveInPlaceStart({
+          ...existingMeta,
+          ...(sharedPredecessor && marker.stagedSwap && { graphPath: sharedPredecessor }),
+          incrementalInProgress: marker,
+        });
+      }
     }
     await closeLbug();
     // Shared loud wipe (#2409 + tri-review 4669518496 P2-4). The 4-file
@@ -4259,7 +4521,7 @@ async function runFullAnalysisInner(
   // Full rebuild (POSIX) builds into the temp `buildPath`; incremental and
   // Windows use `buildPath === lbugPath` in place.
   try {
-    await initAnalysisLbug(buildPath);
+    await initAnalysisLbug(buildPath, readOnlyPlanning);
   } catch (error) {
     // Opening a truncated staging copy or an oversized index fails with the same
     // classified messages a write does, so it carries the same diagnosis (#3530).
@@ -4288,7 +4550,9 @@ async function runFullAnalysisInner(
   // paths continue to rely on the close-time CHECKPOINT in `safeClose`.
   // `let`: the incremental branch's escalation valve (#2409) stops this driver
   // around its close→wipe→reopen strategy switch and starts a fresh one.
-  let walCheckpointDriver: WalCheckpointDriver = startWalCheckpointDriver();
+  let walCheckpointDriver: WalCheckpointDriver = readOnlyPlanning
+    ? { stop: async () => {} }
+    : startWalCheckpointDriver();
   // #2409 escalation valve outcome, hoisted above the incremental branch so
   // the vector-index recreation seam in Phase 4 below can tell "surgical
   // incremental" (DB files survived — the HNSW index with them) apart from
@@ -4686,11 +4950,23 @@ async function runFullAnalysisInner(
           );
         }
       }
+      if (hashDiff.added.length > 0) {
+        const folderRows = await executeQuery('MATCH (f:Folder) RETURN f.filePath AS filePath');
+        const persistedFolders = new Set(folderRows.map(({ filePath }) => String(filePath)));
+        for (const folder of collectNewFolders(hashDiff.added, persistedFolders))
+          effectiveWriteSet.add(folder);
+      }
       // Deduped: deleted entries may already appear via importer-BFS
       // expansion (the importer BFS can return a now-deleted path), which
       // would otherwise hand deleteNodesForFiles the same path twice in one
       // batch (Bugbot LOW finding on PR #1479).
-      const filesToDelete = [...new Set([...effectiveWriteSet, ...hashDiff.deleted])];
+      const filesToDelete = [
+        ...new Set([
+          ...effectiveWriteSet,
+          ...hashDiff.deleted,
+          ...collectEmptiedFolders(pipelineResult.graph, hashDiff.deleted),
+        ]),
+      ];
       surgicalWriteSet = effectiveWriteSet;
       await saveIncrementalDirtyState('effective-write-set', {
         importerExpansion,
@@ -4745,12 +5021,22 @@ async function runFullAnalysisInner(
       );
       // Compare the old/new source-file footprints, including removed files.
       // Count/growth receipts separately bound graph-wide derived-layer churn.
-      const mutationLimit = incrementalMutationLimit(pipelineResult.graph);
       const preselectedFullWrite =
         extensionForcedRebuild || sizeForcedRebuild || Boolean(storageCompactionReason);
-      let mutationRows = preselectedFullWrite
-        ? 0
-        : incrementalMutationRows(pipelineResult.graph, effectiveWriteSet, mutationLimit);
+      // Reuse the early count unless expansion could change the decision.
+      let mutationRows = preselectedFullWrite ? 0 : directMutationRows;
+      if (
+        mutationRows === undefined ||
+        (!preselectedFullWrite &&
+          mutationRows < mutationLimit &&
+          effectiveWriteSet.size !== directlyChangedCount)
+      ) {
+        mutationRows = incrementalMutationRows(
+          pipelineResult.graph,
+          effectiveWriteSet,
+          mutationLimit,
+        );
+      }
       if (!preselectedFullWrite && mutationRows < mutationLimit) {
         mutationRows = Math.max(
           mutationRows,
@@ -4961,6 +5247,13 @@ async function runFullAnalysisInner(
           forcing: false,
         });
         announceFollowUp();
+        // A broken catalog still takes the diagnostic in-place path. Persist
+        // its dirty marker before closing the reader or wiping anything.
+        const catalogWasReadable = indexCatalogRows !== INDEX_CATALOG_UNREADABLE;
+        if (readOnlyPlanning && !catalogWasReadable) {
+          readOnlyPlanning = false;
+          pendingFullRebuild = undefined;
+        }
         // toWriteCount: 0 is the established full-path dirty-flag sentinel;
         // the real counters ride along for crash diagnostics.
         await saveIncrementalDirtyState('escalated-full-write', {
@@ -5020,7 +5313,6 @@ async function runFullAnalysisInner(
         // `analyze-wal-checkpoint-failure.test.ts` pins). Staging protects a
         // HEALTHY live index from a machine-level cause; it must not be used to
         // route around a damaged one.
-        const catalogWasReadable = indexCatalogRows !== INDEX_CATALOG_UNREADABLE;
         if (catalogWasReadable && !useAtomicSwap && (posixSwap || windowsSwapOk)) {
           useAtomicSwap = true;
           buildPath = `${lbugPath}.staging.${randomUUID()}`;
@@ -6651,23 +6943,173 @@ async function runFullAnalysisInner(
         )
       : false;
     if (!options.graphPublication && useAtomicSwap && builtDbExists) {
-      const liveMeta = (await loadMeta(metaDir)) ?? existingMeta;
-      if (liveMeta) {
-        // The new graph is not metadata-certified until the later save. If a
-        // reader or crash lands between the swap and that save, it must not
-        // reuse counters from the previous graph generation.
-        await saveMeta(metaDir, {
-          ...liveMeta,
-          processDetection: uncertifyProcessDetectionStamp(liveMeta.processDetection),
-        });
-      }
+      const prior = await loadMeta(metaDir);
+      const liveMeta = prior ?? existingMeta;
+      // Staging a copy leaves the live graph intact. At the swap, both
+      // incremental and full replacements need a dirty receipt until their
+      // final metadata is durable. Preserve an earlier recovery marker.
+      const pending =
+        pendingFullRebuild ??
+        (atomicIncremental && hashDiff && !liveMeta?.incrementalInProgress
+          ? {
+              startedAt: Date.now(),
+              phase: 'pre-write',
+              toWriteCount: hashDiff.toWrite.length,
+              directWriteCount: hashDiff.toWrite.length,
+              ...storedRebuildReasons(),
+            }
+          : undefined);
+      const beforeSwap = liveMeta && {
+        ...liveMeta,
+        ...(pending && { incrementalInProgress: pending }),
+        processDetection: uncertifyProcessDetectionStamp(liveMeta.processDetection),
+      };
+      if (beforeSwap && !pending) await saveMeta(metaDir, beforeSwap);
       await assertLbugPublicationReady(buildPath);
       const releaseInitLock = await acquireInitLock(lbugPath);
+      const previous = linkedRecovery
+        ? `${lbugPath}.staging.${linkedRecovery.id}.previous`
+        : `${buildPath}.previous`;
+      let linked = false;
+      let copied = false;
+      let renamed = false;
       try {
         await assertLbugPublicationReady(lbugPath);
-        await retryRename(buildPath, lbugPath);
+        let inputs =
+          pending &&
+          prior &&
+          !prior.incrementalInProgress &&
+          !prior.graphWriteCollapsed &&
+          existsSync(path.join(metaDir, INDEX_METADATA_FILE)) &&
+          resolveGraphPath(metaDir, prior) === lbugPath
+            ? await captureSwapInputs(buildPath, lbugPath)
+            : undefined;
+        if (linkedRecovery && beforeSwap?.incrementalInProgress) {
+          // The earlier writer stopped before rename. Its old link still
+          // names the published graph. Bind this replacement to that exact
+          // predecessor without copying it or creating a second link.
+          await assertLbugPublicationReady(previous);
+          inputs = await captureSwapInputs(buildPath, lbugPath, true, undefined, previous);
+          if (
+            !inputs?.includes('/') ||
+            inputs.split('/')[1] !== linkedRecovery.inputs.split('/')[1]
+          )
+            throw new Error('The retained graph changed during recovery.');
+          const source = buildPath.slice(lbugPath.length + '.staging.'.length);
+          beforeSwap.incrementalInProgress = {
+            ...beforeSwap.incrementalInProgress,
+            stagedSwap: {
+              ...linkedRecovery,
+              inputs: 'linked:' + source + ':' + inputs.slice('linked:'.length),
+            },
+          };
+          await saveMeta(metaDir, beforeSwap);
+        } else if (beforeSwap && pending) {
+          let certified: string | undefined;
+          // Retain one predecessor for a private POSIX swap. Rebuilds of
+          // already interrupted slots carry forward the verified one above.
+          if (posixSwap && !placement.branch && !prior?.graphPath && !prior?.graphGeneration) {
+            if (!inputs)
+              throw new Error('The previous graph could not be verified before publication.');
+            await ensurePrivatePredecessorSlot();
+            try {
+              await fs.link(lbugPath, previous);
+              linked = true;
+            } catch {
+              // A filesystem without links can still use one private copy.
+            }
+            if (linked) {
+              inputs = await captureSwapInputs(buildPath, lbugPath, true, inputs);
+              if (!inputs) throw new Error('The graph changed while retaining the prior index.');
+              certified = inputs;
+            } else {
+              certified = 'retained:' + (await copyPrivateGraph(lbugPath, previous));
+              copied = true;
+              if (inputs !== (await captureSwapInputs(buildPath, lbugPath)))
+                throw new Error('The graph changed while copying the prior index.');
+            }
+          } else if (
+            posixSwap &&
+            retainedSharedGraph &&
+            !placement.branch &&
+            prior?.graphPath &&
+            !prior.incrementalInProgress &&
+            !prior.graphWriteCollapsed &&
+            path.isAbsolute(prior.graphPath) &&
+            resolveGraphPath(metaDir, prior) === prior.graphPath &&
+            existsSync(path.join(metaDir, INDEX_METADATA_FILE))
+          ) {
+            // This private replacement leaves the published commit graph
+            // untouched, including the interval after recording the marker.
+            certified = await capturePrivateGraph(prior.graphPath);
+            if (!certified) throw new Error('The previous shared graph could not be verified.');
+          }
+          if (certified) {
+            beforeSwap.incrementalInProgress = {
+              ...pending,
+              writePlan: 'staging',
+              stagedSwap: {
+                version: 1,
+                id: buildPath.slice(lbugPath.length + '.staging.'.length),
+                inputs: certified,
+              },
+            };
+          }
+          await saveMeta(metaDir, beforeSwap);
+        }
+        try {
+          await retryRename(buildPath, lbugPath);
+          renamed = true;
+        } catch (error) {
+          // A rejected rename can have taken effect. Never clear the marker
+          // on the replacement or on an uncertain outcome.
+          if (pending) liveIndexMutationStarted = true;
+          if (
+            inputs &&
+            prior &&
+            inputs ===
+              (await captureSwapInputs(
+                buildPath,
+                lbugPath,
+                linked || !!linkedRecovery,
+                undefined,
+                previous,
+              ))
+          ) {
+            try {
+              await assertLbugPublicationReady(lbugPath);
+              await saveMeta(metaDir, prior);
+              liveIndexMutationStarted = false;
+            } catch {
+              // Preserve the original failure and leave recovery to analyze.
+            }
+          }
+          throw error;
+        }
         liveIndexMutationStarted = true;
       } finally {
+        if (!renamed && (linked || copied || linkedRecovery)) {
+          // A failed rollback can leave a durable marker requiring both
+          // its stage and its old link. Honor the same receipt as the sweep.
+          const retained = readStagingRetention(metaDir);
+          retainInterruptedStage = retained(path.basename(buildPath));
+          if (copied && !retained(path.basename(previous)))
+            await fs.unlink(previous).catch(() => {});
+        }
+        if (linked && !renamed && !retainInterruptedStage) {
+          // A rejected rename can have succeeded. Only a redundant alias
+          // of the still-live file may be removed.
+          try {
+            const [live, saved] = await Promise.all([
+              fs.lstat(lbugPath, { bigint: true }),
+              fs.lstat(previous, { bigint: true }),
+            ]);
+            if (live.ino && live.ino === saved.ino && live.dev === saved.dev)
+              await fs.unlink(previous);
+          } catch {
+            // Staging cleanup under the slot lock remains the backstop.
+          }
+        }
         await releaseInitLock();
       }
     }
@@ -6675,9 +7117,8 @@ async function runFullAnalysisInner(
     // #2614 F1: stamp the freshness metadata now that the index is published.
     // When meta.indexedAt becomes visible, lbugPath already resolves to the new
     // inode, so a reader reiniting on the stamp opens the fresh graph rather
-    // than latching on the old one. Leaving the dirty flag set across the swap
-    // is a crash-safety improvement: a failed swap leaves the previous index
-    // live and the next run recovers via the full-rebuild path.
+    // than latching on the old one. An interruption across the swap leaves
+    // the dirty marker for recovery by the next full rebuild.
     if (options.graphPublication === 'inline') {
       const { verifyPublishedAnalysisGraph } = await import('./analysis-graph-verification.js');
       const published = await publishPreparedAnalysis(metaDir, {
@@ -6883,7 +7324,7 @@ async function runFullAnalysisInner(
     // and the live index is never that path. Best-effort by construction — the
     // rethrow below is the surface, and the lock's sweep remains the backstop.
     const retainPrepared = options.graphPublication && (await retainsPreparedGraph(metaDir));
-    if (stagedBuild && !retainPrepared) {
+    if (stagedBuild && !retainPrepared && !retainInterruptedStage) {
       try {
         const recovery = resolveEmbeddingRecovery(
           metaDir,

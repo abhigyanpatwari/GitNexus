@@ -1052,6 +1052,27 @@ interface LanguageProviderConfig {
   readonly decoratorRouteHandlerName?: (decoratorNode: SyntaxNode) => string | undefined;
 
   /**
+   * HTTP methods a route decorator captured by the worker's generic `@decorator`
+   * query declares in its arguments rather than in its name. The worker emits
+   * one route per method; `*` marks a route whose method is not known.
+   *
+   * Return undefined when the decorator's name is the verb (`@app.post`).
+   *
+   * Default: undefined (the verb comes from the decorator name, else `GET`).
+   */
+  readonly decoratorRouteMethods?: (decoratorNode: SyntaxNode) => readonly string[] | undefined;
+
+  /** Interpret the captured path or recover one from the decorator's arguments.
+   * Return a decoded literal, a constant expression for later resolution, or
+   * undefined to skip this route. Without this hook the generic captures apply. */
+  readonly decoratorRoutePath?: (
+    decoratorNode: SyntaxNode,
+    captured: SyntaxNode | undefined,
+  ) =>
+    | Pick<ExtractedDecoratorRoute, 'routePath' | 'routePathExpr' | 'routePathOperands'>
+    | undefined;
+
+  /**
    * Resolve a route's `handlerName` to a symbol node id, for routes this
    * language extracted. When defined, the routes phase asks this hook instead of
    * looking the name up in the route's own file — for languages whose handlers

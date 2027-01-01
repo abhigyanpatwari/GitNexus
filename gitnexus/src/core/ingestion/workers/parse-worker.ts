@@ -1605,11 +1605,10 @@ export function extractORMQueries(
 
 import { extractFastAPIRouterBindings } from '../route-extractors/fastapi-router-bindings.js';
 import {
-  parseConstOperands,
+  unfoldableDeclarationsOf,
   type ModuleConstants,
   type Operand,
-} from '../route-extractors/python-const-resolver.js';
-import { unfoldableDeclarationsOf } from '../route-extractors/constant-resolver.js';
+} from '../route-extractors/constant-resolver.js';
 
 /**
  * Report a non-fatal worker issue to the pool over IPC so a caught error is not
@@ -1678,6 +1677,16 @@ function assignedMethodName(
   if (assignment && claims.has(key)) return localIdentity(assignment, name);
   claims.add(key);
   return name;
+}
+
+function appendDecoratorRoutes(
+  target: ExtractedDecoratorRoute[],
+  routes: ExtractedDecoratorRoute[],
+  sourceRow?: (row: number) => number,
+) {
+  for (const route of routes) {
+    target.push(sourceRow ? { ...route, lineNumber: sourceRow(route.lineNumber) } : route);
+  }
 }
 
 const processFileGroupFiles = (
@@ -2118,37 +2127,25 @@ const processFileGroupFiles = (
           const httpMethod = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'].includes(method)
             ? method
             : 'GET';
+          // An empty literal can still carry a router prefix.
+          const literalPath = decoratorArgStr ? { routePath: decoratorArg ?? '' } : undefined;
+          const path = provider.decoratorRoutePath
+            ? provider.decoratorRoutePath(decoratorNode, decoratorArgStr ?? decoratorArgExpr)
+            : literalPath;
+          if (!path) continue;
+          const httpMethods = provider.decoratorRouteMethods?.(decoratorNode) ?? [httpMethod];
           const handlerName = provider.decoratorRouteHandlerName?.(decoratorNode);
-          const base = {
-            filePath: file.path,
-            httpMethod,
-            decoratorName,
-            lineNumber: mapRow(decoratorNode.startPosition.row),
-            ...(decoratorReceiver ? { decoratorReceiver } : {}),
-            ...(handlerName ? { handlerName } : {}),
-          };
-          if (decoratorArgStr) {
-            // String-literal path (the fast path, unchanged). Empty-string
-            // literal `""` has no `string_content` → `decoratorArg` undefined →
-            // routePath '' (a valid path under an APIRouter prefix).
-            result.decoratorRoutes.push({ ...base, routePath: decoratorArg ?? '' });
-          } else if (decoratorArgExpr) {
-            // #2391 non-literal path (imported/composed constant). Emit the raw
-            // expression + its operands for cross-file resolution in parse-impl;
-            // `routePath` stays empty until resolved (or the route is dropped).
-            const operands: Operand[] | null =
-              decoratorArgExpr.type === 'identifier'
-                ? [{ kind: 'ref', name: decoratorArgExpr.text }]
-                : parseConstOperands(decoratorArgExpr);
+          for (const httpMethod of httpMethods) {
             result.decoratorRoutes.push({
-              ...base,
-              routePath: '',
-              routePathExpr: decoratorArgExpr.text,
-              ...(operands ? { routePathOperands: operands } : {}),
+              filePath: file.path,
+              httpMethod,
+              decoratorName,
+              lineNumber: mapRow(decoratorNode.startPosition.row),
+              ...(decoratorReceiver ? { decoratorReceiver } : {}),
+              ...(handlerName ? { handlerName } : {}),
+              ...path,
             });
           }
-          // Otherwise the first arg is absent or an unsupported shape
-          // (attribute access, call, …) → skip; never a phantom `POST /`.
         }
         // MCP/RPC tool detection: @mcp.tool(), @app.tool(), @server.tool()
         if (decoratorName === 'tool') {
@@ -3479,7 +3476,8 @@ const processFileGroupFiles = (
     // appended to decoratorRoutes for the routes phase to emit as Route nodes.
     if (provider.extractDecoratorRoutes) {
       const frameworkRoutes = provider.extractDecoratorRoutes(tree, file.path, lineOffset);
-      for (const r of frameworkRoutes) result.decoratorRoutes.push(r);
+      // Notebook cells have a non-linear source map and no fixed line offset.
+      appendDecoratorRoutes(result.decoratorRoutes, frameworkRoutes, notebookSegments && mapRow);
     }
 
     // Project-wide route-inheritance type collection via provider hook (#2288).

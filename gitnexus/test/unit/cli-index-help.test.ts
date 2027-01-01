@@ -155,7 +155,9 @@ describe('CLI help surface', () => {
     expect(result.stdout).toContain('用法： gitnexus query [options] [search_query]');
     expect(result.stdout).toContain('搜索知识图谱中与概念相关的执行流程');
     expect(result.stdout).toContain('-r, --repo <name>     目标仓库（仅有一个已索引仓库时可省略）');
-    expect(result.stdout).toContain('-l, --limit <n>       最多返回的流程数（默认：5）');
+    expect(result.stdout).toContain(
+      '-l, --limit <n>       最多返回的流程数，使用 --compact 时为文件数',
+    );
     expect(result.stdout).toContain('-h, --help            显示命令帮助');
     expect(result.stdout).not.toContain('Target repository (omit if only one indexed)');
   });
@@ -166,6 +168,17 @@ describe('CLI help surface', () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('gitnexus setup [options]');
     expect(result.stdout).toContain('-c, --coding-agent <agents>');
+  });
+
+  it.each([
+    ['en', 'default: localhost'],
+    ['zh-CN', '默认：localhost'],
+  ])('serve help names the real default host (%s)', (language, expected) => {
+    const result = runHelp('serve', { GITNEXUS_LANG: language });
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain(expected);
+    expect(result.stdout).not.toContain('127.0.0.1');
   });
 
   it('localizes every registered CLI command and option description in zh-CN help', () => {
@@ -248,6 +261,7 @@ describe('CLI help surface', () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('--context <text>');
     expect(result.stdout).toContain('--goal <text>');
+    expect(result.stdout).toContain('Max processes, or files with --compact');
     expect(result.stdout).toContain('--content');
     expect(result.stderr).not.toContain('tree-sitter-kotlin');
   });

@@ -2451,6 +2451,17 @@ export function findAllCallableBindingsInScope(
 }
 
 /**
+ * A variable declared in a method body is a local, not a member of the class.
+ * Owned, it would answer `this.query()` in place of an inherited `query()`.
+ *
+ * `Property` is not listed: a constructor parameter such as
+ * `constructor(private repo: Repo)` is declared in the function scope and is a
+ * real member.
+ */
+const isLocalValue = (def: SymbolDefinition): boolean =>
+  def.type === 'Variable' || def.type === 'Const' || def.type === 'Static';
+
+/**
  * Populate `ownerId` on every def structurally owned by a Class
  * scope — methods (defs in Function scopes whose parent is Class)
  * and class-body fields (defs directly in Class scopes).
@@ -2520,7 +2531,11 @@ export function populateClassOwnedMembers(parsed: ParsedFile): void {
         const classDef = parentScope.ownedDefs.find((d) => isShapeLike(d.type));
         if (classDef !== undefined) {
           for (const def of scope.ownedDefs) {
-            (def as { ownerId?: string }).ownerId = classDef.nodeId;
+            // A local keeps the qualified name: under its bare name it would
+            // compete with a class or function of that name in other files.
+            if (scope.kind !== 'Function' || !isLocalValue(def)) {
+              (def as { ownerId?: string }).ownerId = classDef.nodeId;
+            }
             qualify(def, classDef);
           }
         }
