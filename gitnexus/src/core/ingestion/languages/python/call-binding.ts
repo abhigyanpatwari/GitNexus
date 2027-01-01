@@ -102,7 +102,7 @@ type ParameterRole =
   | 'named';
 
 /** Splat parameters sit directly or under a type annotation. */
-function roleOf(parameter: SyntaxNode): ParameterRole {
+export function roleOf(parameter: SyntaxNode): ParameterRole {
   if (parameter.type === 'positional_separator') return 'positional-separator';
   if (parameter.type === 'keyword_separator') return 'keyword-separator';
   const inner = parameter.type === 'typed_parameter' ? parameter.firstNamedChild : parameter;
