@@ -55,6 +55,25 @@ describe('scanGrepFiles', () => {
     expect(out.results.map((r) => r.line)).toEqual([1, 2]);
   });
 
+  it('hands over the hits found so far before it looks for the last one', async () => {
+    const dir = await mkTempDir('grep-last-');
+    await fs.writeFile(path.join(dir, 'last.ts'), 'needle 1\nneedle 2\nhay\nneedle 3\n', 'utf-8');
+    const seen: number[][] = [];
+    const out = await scanGrepFiles(
+      {
+        repoRoot: dir,
+        filePaths: ['last.ts'],
+        pattern: 'needle',
+        flags: '',
+        limit: 3,
+        deadlineMs: Date.now() + 5_000,
+      },
+      (partial) => seen.push(partial.results.map((r) => r.line)),
+    );
+    expect(seen).toEqual([[1, 2]]);
+    expect(out.results.map((r) => r.line)).toEqual([1, 2, 4]);
+  });
+
   it('matches $-anchored patterns on CRLF-encoded files', async () => {
     const dir = await mkTempDir('grep-crlf-');
     const crlf = 'import path from "path";\r\nexport function f() {\r\n  return null;\r\n}\r\n';
