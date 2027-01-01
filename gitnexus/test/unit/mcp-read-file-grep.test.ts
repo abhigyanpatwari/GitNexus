@@ -182,6 +182,9 @@ describe('LocalBackend read_file and grep', () => {
     const most = await grep({ pattern: 'needle', limit: 500 });
     expect(most.results).toHaveLength(200);
     expect(most.truncated).toBe(true);
+    // A higher limit would be clamped back to the cap, so it is not advised.
+    expect(most.suggestion).toContain('re-issue narrower');
+    expect(most.suggestion).not.toContain('higher limit');
 
     // As many hits as the limit allows is a complete list.
     const whole = await grep({ pattern: 'needle 20[01]$', limit: 2 });

@@ -11900,7 +11900,11 @@ export class LocalBackend {
           }
         : truncated
           ? {
-              suggestion: `More lines match — re-issue with a higher limit (max ${GREP_MAX_LIMIT}) or narrower (fileFilter or a tighter pattern).`,
+              // At the cap a higher limit is clamped back, so only narrowing helps.
+              suggestion:
+                parsed.limit < GREP_MAX_LIMIT
+                  ? `More lines match — re-issue with a higher limit (max ${GREP_MAX_LIMIT}) or narrower (fileFilter or a tighter pattern).`
+                  : 'More lines match — re-issue narrower (fileFilter or a tighter pattern).',
             }
           : {}),
     };
