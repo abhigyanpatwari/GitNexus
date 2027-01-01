@@ -382,7 +382,14 @@ ${write}`;
     ['docs.bind(app) is True is True', ['GET', 'POST']],
     ['True is docs.bind(app) is True', ['GET', 'POST']],
     ['False is True is docs.bind(app)', []],
-    ['flag and docs.bind(app) is True', []],
+    ['flag and docs.bind(app) is True', ['GET', 'POST']],
+    ['flag and (other and docs.bind(app))', ['GET', 'POST']],
+    ['False or (flag and docs.bind(app))', ['GET', 'POST']],
+    ['not (flag or not docs.bind(app))', ['GET', 'POST']],
+    ['flag or docs.bind(app)', []],
+    ['(flag and docs.bind(app)) or other', []],
+    ['flag and (False and docs.bind(app))', []],
+    ['False and (flag and docs.bind(app))', []],
     ['True or docs.bind(app) is None', []],
     ['True if flag else docs.bind(app) is None', []],
     ['(True or docs.bind(app)) is True', []],
@@ -401,6 +408,32 @@ if ${condition}:
 `);
     const [route] = tree.rootNode.descendantsOfType('decorator');
     expect(pythonDecoratorRouteMethods(route)).toEqual(expected);
+  });
+
+  it.each([
+    ['and', 'True', ['POST'], []],
+    ['or', 'False', [], ['PUT']],
+  ])('only applies a setter in %s to the branch that requires it', (op, value, yes, no) => {
+    const tree = parser.parse(`class Docs:
+    ${identity}
+    def bind(self, app):
+        self.route = app.route
+        return ${value}
+docs = Docs()
+if flag ${op} docs.bind(app):
+    @docs.route("/yes", methods=["POST"])
+    def yes(): pass
+else:
+    @docs.route("/no", methods=["PUT"])
+    def no(): pass
+@docs.route("/later")
+def later(): pass
+`);
+    expect(tree.rootNode.hasError).toBe(false);
+    const [consequence, alternative, later] = tree.rootNode.descendantsOfType('decorator');
+    expect(pythonDecoratorRouteMethods(later)).toEqual([]);
+    expect(pythonDecoratorRouteMethods(alternative)).toEqual(no);
+    expect(pythonDecoratorRouteMethods(consequence)).toEqual(yes);
   });
 
   it.each([
@@ -1336,7 +1369,7 @@ if True:
       ['GET', 'POST'],
     ],
     ['def enable(target): return lambda: setattr(target, "route", app.route)\nenable(docs)', []],
-    ['def enable(target): return\n    setattr(target, "route", app.route)\nenable(docs)', []],
+    ['def enable(target):\n    return\n    setattr(target, "route", app.route)\nenable(docs)', []],
     ['def enable(target): target = other; target.route = app.route\nenable(docs)', []],
     ['def enable(target): return; target.route = app.route\nenable(docs)', []],
     ['def enable(docs): docs.route = app.route\nenable(other)', []],
@@ -1868,6 +1901,11 @@ describe('Python route paths from the production decorator query', () => {
     [String.raw`@app.route(rule=r"/\x70ay")`, String.raw`/\x70ay`],
     [String.raw`@app.post("/\x70ay")`, '/pay'],
     ['@router.get("")', ''],
+    ['@router.get(f"/items")', '/items'],
+    ['@app.route(rule=F"/archive/{{id}}")', '/archive/{id}'],
+    ['@app.route(rule="/api" f"/items")', '/api/items'],
+    ['@app.post(f"/\\x70ay")', '/pay'],
+    ['@router.get(rF"/\\x70ay/{{id}}")', '/\\x70ay/{id}'],
   ])('extracts exactly one path from %s', (decorator, expected) => {
     expect(pathsOf(decorator)).toEqual([expected]);
   });
@@ -1875,6 +1913,9 @@ describe('Python route paths from the production decorator query', () => {
   it.each([
     '@app.route(rule=f"/{user}", methods=["GET"])',
     '@app.route(f"/{user}", methods=["GET"])',
+    '@router.get(f"/{{{user}}}")',
+    '@router.get(fr"/{user!r}")',
+    '@app.route(rule=f"/{2 + 2}")',
     '@app.route(rule=settings.PATH, methods=["PUT"])',
     '@app.route(rule="/api" + ("/" f"{user}"))',
     '@app.route(rule="/api" + (make_path()))',

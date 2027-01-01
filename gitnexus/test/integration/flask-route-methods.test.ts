@@ -3,6 +3,7 @@ import path from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
 import type { PipelineResult } from '../../src/types/pipeline.js';
+import { parseFilesWithWorkers } from '../helpers/worker-parse.js';
 
 const FIXTURE = path.resolve(__dirname, '..', 'fixtures', 'flask-route-methods-app');
 
@@ -117,3 +118,32 @@ describe('Flask route methods (#4873)', () => {
     expect(links.sort()).toEqual(expected.sort());
   });
 });
+
+it('maps both normalized and ASCII decorators back to notebook source rows', async () => {
+  const cells = [
+    { cell_type: 'code', source: ['from flask import Flask\n', 'app = Flask(__name__)\n'] },
+    { cell_type: 'markdown', source: ['Example routes\n'] },
+    {
+      cell_type: 'code',
+      source: [
+        '@app.route("/plain")\n',
+        'def plain(): pass\n',
+        '@app.ｒoute("/mapped", methods=["GET", "POST"])\n',
+        'def mapped(): pass\n',
+      ],
+    },
+  ];
+  const metadata = { kernelspec: { language: 'python', name: 'python3' } };
+  const content = JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata, cells }, null, 2);
+  const row = (text: string) => content.split('\n').findIndex((line) => line.includes(text));
+  const { data } = await parseFilesWithWorkers([{ path: 'views.ipynb', content }]);
+  const routes = data.decoratorRoutes.map(({ routePath, httpMethod, lineNumber }) => [
+    routePath,
+    httpMethod,
+    lineNumber,
+  ]);
+  expect(routes).toHaveLength(3);
+  expect(routes).toContainEqual(['/plain', 'GET', row('@app.route')]);
+  expect(routes).toContainEqual(['/mapped', 'GET', row('@app.ｒoute')]);
+  expect(routes).toContainEqual(['/mapped', 'POST', row('@app.ｒoute')]);
+}, 60_000);

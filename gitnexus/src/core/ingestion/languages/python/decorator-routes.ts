@@ -3,14 +3,14 @@ import { pythonDecoratorRouteHandlerName } from '../../route-extractors/python-d
 import { pythonValueBindingsInScope, pythonWrittenScope } from './builtin-descriptors.js';
 import { roleOf as parameterRole } from './call-binding.js';
 import { hasPythonProvenCallShape, isPythonStaticLikeMethod } from './receiver-binding.js';
-import { pythonStringLiteral } from './string-literal.js';
+import { pythonRouteStringLiteral, pythonStringLiteral } from './string-literal.js';
 import { parseConstOperands, type Operand } from '../../route-extractors/python-const-resolver.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { normalizeRouteMethod } from '../../route-extractors/route-path.js';
 
 /** Use the same grouping and literal rules for inline paths and module constants. */
 export function pythonRouteOperands(node: SyntaxNode | null): Operand[] | null {
-  return parseConstOperands(node, 0, pythonStringLiteral, unwrapped);
+  return parseConstOperands(node, 0, pythonRouteStringLiteral, unwrapped);
 }
 
 /** The worker already handles ASCII spellings. Only recover Python identifiers
@@ -98,7 +98,7 @@ export function pythonDecoratorRoutePath(
     if (!operands) return;
     return { routePath: '', routePathExpr: path.text, routePathOperands: operands };
   }
-  const routePath = pythonStringLiteral(path);
+  const routePath = pythonRouteStringLiteral(path);
   return routePath === undefined ? undefined : { routePath };
 }
 
@@ -1266,6 +1266,16 @@ const eagerOperands = new Set([
   'dictionary_splat',
 ]);
 
+function booleanOperands(node: SyntaxNode) {
+  const left = node.childForFieldName('left');
+  const literal = left && unwrapped(left).type;
+  const isAnd = node.childForFieldName('operator')?.type === 'and';
+  const falsy = literal === 'false' || literal === 'none';
+  const eager = isAnd ? literal === 'true' : falsy;
+  const skipped = isAnd ? falsy : literal === 'true';
+  return { left, isAnd, eager, skipped };
+}
+
 /** Only descend through eager operands. Reading a method evaluates its
  * receiver, and calling it evaluates the callee and ordinary arguments. */
 function setterExpressions(node: SyntaxNode): SyntaxNode[] {
@@ -1276,19 +1286,45 @@ function setterExpressions(node: SyntaxNode): SyntaxNode[] {
   // Follow the context expression before the "as" target.
   if (node.type === 'as_pattern') return [node.firstNamedChild];
   if (node.type === 'boolean_operator') {
-    const left = node.childForFieldName('left');
+    const { left, eager } = booleanOperands(node);
     if (!left) return [];
-    const literal = unwrapped(left).type;
-    const isAnd = node.childForFieldName('operator')?.type === 'and';
-    const eager = isAnd ? literal === 'true' : literal === 'false' || literal === 'none';
     return eager ? [left, node.childForFieldName('right')] : [left];
   }
   if (node.type === 'not_operator') return [node.childForFieldName('argument')];
   return [];
 }
 
+function branchForCondition(condition: SyntaxNode, truth: boolean) {
+  const statement = condition.parent;
+  if (statement?.type !== 'if_statement' && statement?.type !== 'elif_clause') return;
+  if (statement.childForFieldName('condition')?.id !== condition.id) return;
+  if (truth) return statement.childForFieldName('consequence');
+  const alternative = statement.childForFieldName('alternative');
+  if (alternative?.type === 'else_clause') return alternative.childForFieldName('body');
+}
+
+/** Reaching a true AND or a false OR requires evaluating its right operand.
+ * Carry that fact through grouping, negation and compatible outer conditions. */
+function shortCircuitBranch(operator: SyntaxNode) {
+  const { isAnd, skipped } = booleanOperands(operator);
+  if (skipped) return;
+  let truth = isAnd;
+  let condition = operator;
+  for (let parent = condition.parent; parent; parent = condition.parent) {
+    if (parent.type === 'not_operator') truth = !truth;
+    else if (parent.type === 'boolean_operator') {
+      const outer = booleanOperands(parent);
+      const right = outer.left?.id !== condition.id;
+      if (right && outer.skipped) return;
+      if (outer.isAnd !== truth && !(right && outer.eager)) return;
+    } else if (parent.type !== 'parenthesized_expression') break;
+    condition = parent;
+  }
+  return branchForCondition(condition, truth);
+}
+
 /** Find the statement evaluating a call before considering any kind of setter. */
-function callExpression(call: SyntaxNode) {
+function callExpression(call: SyntaxNode, allowBranch = false) {
   let expression = call;
   let parent = call.parent;
   while (
@@ -1301,6 +1337,7 @@ function callExpression(call: SyntaxNode) {
     expression = parent;
     parent = parent.parent;
   }
+  if (allowBranch && parent?.type === 'boolean_operator') return shortCircuitBranch(parent);
   if (
     parent?.type === 'expression_statement' ||
     parent?.type === 'return_statement' ||
@@ -1426,7 +1463,7 @@ function directAttributeChange(
 
 // Cache the first write after each deletion per binding. A direct deletion
 // restores class lookup, but a conditional deletion may never execute.
-type RouteWrite = { startIndex: number; deletion: boolean };
+type RouteWrite = { startIndex: number; deletion: boolean; branch?: SyntaxNode };
 type RouteWrites = ReadonlyMap<number, readonly RouteWrite[]>;
 const routeWrites = new WeakMap<SyntaxNode['tree'], Map<number, RouteWrites>>();
 
@@ -1434,10 +1471,8 @@ function blockSetterUses(
   block: SyntaxNode,
   node: SyntaxNode,
   methods: MethodHistory,
+  statement: SyntaxNode,
 ): Iterable<SetterUse> {
-  // Builtins and local helpers must pass the same evaluation check.
-  const statement = node.type === 'call' ? callExpression(node) : node.parent;
-  if (!statement) return [];
   const change = directAttributeChange(block, node, statement);
   if (change && change.name !== 'route' && change.receiver.type === 'identifier') {
     const binding = localBinding(block, change.receiver.text, node);
@@ -1460,6 +1495,7 @@ function recordRouteWrite(
   block: SyntaxNode,
   node: SyntaxNode,
   { name, before, lexical, rebind, deletion = false }: SetterUse,
+  branch?: SyntaxNode,
 ) {
   // Key name changes by the identifier, attribute changes by the object.
   const binding = rebind
@@ -1469,9 +1505,30 @@ function recordRouteWrite(
     return;
   const history = writes.get(binding.id);
   // Use the point the change takes effect to keep nested writes in lookup order.
-  const write = { startIndex: node.endIndex, deletion };
+  const write = { startIndex: node.endIndex, deletion, branch };
   if (!history) writes.set(binding.id, [write]);
-  else if (deletion !== history.at(-1)?.deletion) history.push(write);
+  else if (branch || history.at(-1)?.branch || deletion !== history.at(-1)?.deletion)
+    history.push(write);
+}
+
+function collectRouteWrites(
+  writes: Map<number, RouteWrite[]>,
+  block: SyntaxNode,
+  node: SyntaxNode,
+  methods: MethodHistory,
+) {
+  // Function bodies do not run at definition time.
+  const scope = node.closest(['function_definition', 'lambda', 'class_definition']);
+  const nested = scope && scope.startIndex >= block.startIndex;
+  if (nested && scope.type !== 'class_definition') return;
+  // Builtins and local helpers must pass the same evaluation check.
+  const statement = node.type === 'call' ? callExpression(node, true) : node.parent;
+  if (!statement) return;
+  const branch = node.type === 'call' && statement.type === 'block' ? statement : undefined;
+  for (const use of blockSetterUses(block, node, methods, statement)) {
+    if (!use.lexical && nested && pythonValueBindingsInScope(scope, use.name).length) continue;
+    recordRouteWrite(writes, block, node, use, branch);
+  }
 }
 
 function firstRouteWrites(block: SyntaxNode): RouteWrites {
@@ -1486,17 +1543,20 @@ function firstRouteWrites(block: SyntaxNode): RouteWrites {
   const methods: MethodHistory = { writes: new Map() };
   const kinds = ['assignment', 'augmented_assignment', 'call', 'delete_statement'];
   for (const node of inWriteOrder(block.descendantsOfType(kinds))) {
-    // Function bodies do not run at definition time.
-    const scope = node.closest(['function_definition', 'lambda', 'class_definition']);
-    const nested = scope && scope.startIndex >= block.startIndex;
-    if (nested && scope.type !== 'class_definition') continue;
-    for (const use of blockSetterUses(block, node, methods)) {
-      if (!use.lexical && nested && pythonValueBindingsInScope(scope, use.name).length) continue;
-      recordRouteWrite(writes, block, node, use);
-    }
+    collectRouteWrites(writes, block, node, methods);
   }
   blocks.set(block.id, writes);
   return writes;
+}
+
+/** A short-circuit write is only guaranteed inside its own branch. */
+function applicableWrite(history: readonly RouteWrite[], before: SyntaxNode, includeLater = false) {
+  const end = includeLater ? history.length : firstAtOrAfter(history, before);
+  for (let i = end - 1; i >= 0; i--) {
+    const { branch } = history[i];
+    if (!branch || (branch.startIndex <= before.startIndex && before.endIndex <= branch.endIndex))
+      return history[i];
+  }
 }
 
 /** Undefined means untouched. A definite deletion (false) removes just this
@@ -1507,18 +1567,18 @@ function replacesRoute(
   before: SyntaxNode,
 ): boolean | undefined {
   const history = firstRouteWrites(block).get(binding.id);
-  const local = history && lastBefore(history, before);
+  const local = history && applicableWrite(history, before);
   if (local) return !local.deletion;
   if (binding.startIndex >= block.startIndex) return;
   const historyOutside = firstRouteWrites(block.tree.rootNode).get(binding.id);
   if (!historyOutside) return;
   if (block.parent?.type === 'class_definition') {
-    const prior = lastBefore(historyOutside, before);
+    const prior = applicableWrite(historyOutside, before);
     return prior && !prior.deletion;
   }
   // A later module write could run before the factory is called. Only
   // rely on a deletion that already precedes the factory definition.
-  const outer = historyOutside.at(-1);
+  const outer = applicableWrite(historyOutside, before, true);
   return outer && (!outer.deletion || outer.startIndex > before.startIndex);
 }
 

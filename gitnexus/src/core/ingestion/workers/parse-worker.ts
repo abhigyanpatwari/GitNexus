@@ -1669,6 +1669,16 @@ const processFileGroup = (
   }
 };
 
+function appendDecoratorRoutes(
+  target: ExtractedDecoratorRoute[],
+  routes: ExtractedDecoratorRoute[],
+  sourceRow?: (row: number) => number,
+) {
+  for (const route of routes) {
+    target.push(sourceRow ? { ...route, lineNumber: sourceRow(route.lineNumber) } : route);
+  }
+}
+
 const processFileGroupFiles = (
   files: ParseWorkerInput[],
   language: SupportedLanguages,
@@ -3437,7 +3447,8 @@ const processFileGroupFiles = (
     // appended to decoratorRoutes for the routes phase to emit as Route nodes.
     if (provider.extractDecoratorRoutes) {
       const frameworkRoutes = provider.extractDecoratorRoutes(tree, file.path, lineOffset);
-      for (const r of frameworkRoutes) result.decoratorRoutes.push(r);
+      // Notebook cells have a non-linear source map and no fixed line offset.
+      appendDecoratorRoutes(result.decoratorRoutes, frameworkRoutes, notebookSegments && mapRow);
     }
 
     // Project-wide route-inheritance type collection via provider hook (#2288).
