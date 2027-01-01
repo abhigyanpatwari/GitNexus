@@ -74,15 +74,17 @@ def _search_option(tool: str, token: str) -> tuple[str, str | None]:
     """Classify one option and keep attached values out of the flag cluster."""
     if token.startswith("--"):
         return _long_option(tool, token)
-    for index, flag in enumerate(token[1:], 2):
-        if flag == ("g" if tool == "ag" else "f"):
-            return "stop", None
-        if flag == "e" or flag in _SHORT_VALUES[tool]:
-            value = token[index:] or None
-            if tool == "rg" and value:
-                value = value.removeprefix("=")
-            return ("pattern" if flag == "e" else "value"), value
-    return "switch", None
+    stop = "g" if tool == "ag" else "f"
+    # Only the first value-taking flag can be part of the cluster.
+    match = re.search(f"[e{stop}{_SHORT_VALUES[tool]}]", token)
+    if not match:
+        return "switch", None
+    if match[0] == stop:
+        return "stop", None
+    value = token[match.end():] or None
+    if tool == "rg" and value:
+        value = value.removeprefix("=")
+    return ("pattern" if match[0] == "e" else "value"), value
 
 
 def _search_words(arguments: str):
