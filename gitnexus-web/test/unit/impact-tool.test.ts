@@ -163,6 +163,46 @@ describe('Graph-RAG impact risk contract', () => {
     expect(output).toContain('RISK: HIGH');
   });
 
+  it.each([
+    { aggregate: 'failed', classification: 'direct', count: 'at least 2' },
+    { aggregate: 'limited', classification: 'direct', count: '22' },
+    { aggregate: 'limited', classification: 'classification-unavailable', count: '22' },
+  ])(
+    'labels a reached community $classification when the aggregate query is $aggregate',
+    async ({ aggregate, classification, count }) => {
+      const target = 'src/target.ts';
+      const executeQuery = async (query: string) => {
+        if (query.includes('filePath CONTAINS'))
+          return [{ id: 'file', nodeType: 'File', filePath: target }];
+        if (query.includes('1 AS depth'))
+          return [
+            { id: 'ui', name: 'UI', nodeType: 'Community', edgeType: 'MEMBER_OF' },
+            { id: 'fn', name: 'run', nodeType: 'Function', edgeType: 'CALLS' },
+          ];
+        if (query.includes('2 AS depth'))
+          return [{ id: 'core', name: 'Core', nodeType: 'Community', edgeType: 'MEMBER_OF' }];
+        if (query.includes('RETURN DISTINCT c.id')) {
+          if (classification === 'classification-unavailable') throw new Error('lookup failed');
+          return [{ id: 'core' }];
+        }
+        if (query.includes('MEMBER_OF')) {
+          if (aggregate === 'failed') throw new Error('aggregate failed');
+          return Array.from({ length: 20 }, (_, i) => ({ id: `c${i}`, label: `C${i}`, hits: 2 }));
+        }
+        return [];
+      };
+      const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target,
+        direction: 'downstream',
+        relationTypes: ['CALLS', 'MEMBER_OF'],
+        maxDepth: 2,
+      });
+      expect(output).toContain('- UI (direct)');
+      expect(output).toContain(`- Core (${classification})`);
+      expect(output).toContain(`- Clusters affected: ${count}`);
+    },
+  );
+
   it('withholds a low verdict when direct callers are unavailable but depth two succeeds', async () => {
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes("WHERE n.name = 'target'"))
