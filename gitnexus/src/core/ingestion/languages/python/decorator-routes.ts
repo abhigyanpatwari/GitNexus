@@ -1093,7 +1093,9 @@ type ResolvedSetter = {
   implicitReceiver?: SyntaxNode;
 };
 
-function namedSetter(lookup: SetterLookup): ResolvedSetter | SetterLookup | undefined {
+type SetterResolution = ResolvedSetter | SetterLookup | undefined;
+
+function namedSetter(lookup: SetterLookup): SetterResolution {
   const { block, target, capture, dispatch } = lookup;
   let binding = localBinding(block, target.text, capture);
   if (!binding && dispatch) {
@@ -1174,7 +1176,7 @@ function assignedSetter(
   override: SyntaxNode,
   method: SetterMethod,
   lookup: SetterLookup,
-): ResolvedSetter | SetterLookup | undefined {
+): SetterResolution {
   const block = lookup.dispatch?.block ?? lookup.block;
   const target = unwrapped(value);
   // Only a plain function stored on a class binds a new receiver.
@@ -1194,10 +1196,7 @@ function methodOverrideValue(override: SyntaxNode) {
   return args ? partsOf(args)[2] : override.childForFieldName('right');
 }
 
-function methodSetter(
-  lookup: SetterLookup,
-  methods: MethodHistory,
-): ResolvedSetter | SetterLookup | undefined {
+function methodSetter(lookup: SetterLookup, methods: MethodHistory): SetterResolution {
   const method = setterMethodReceiver(lookup);
   if (!method) return;
   // An instance attribute wins over the nearest class. Deletion resumes
