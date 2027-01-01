@@ -75,6 +75,8 @@ describe('group remove', () => {
   });
 
   it.each([
+    ['constructor', 'Repo path "constructor" not found'],
+    ['toString', 'Repo path "toString" not found'],
     ['web', 'links[0].from'],
     ['services/api', 'links[0].to'],
     ['services/events', 'socketio_servers entry for services/events/src/main.ts'],

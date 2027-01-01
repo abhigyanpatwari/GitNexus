@@ -122,7 +122,7 @@ export function registerGroupCommands(program: Command): void {
       const groupDir = getGroupDir(getDefaultGitnexusDir(), groupName);
       const config = await loadConfiguredGroup(groupDir, groupName);
       if (!config) return;
-      if (!(repoPath in config.repos)) {
+      if (!Object.hasOwn(config.repos, repoPath)) {
         logger.error(`Repo path "${repoPath}" not found in group "${groupName}"`);
         process.exitCode = 1;
         return;
