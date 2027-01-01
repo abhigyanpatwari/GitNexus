@@ -183,6 +183,24 @@ def _in_shell_comment(command: str, end: int) -> bool:
     return comment
 
 
+def _in_shell_quote(command: str, end: int) -> bool:
+    """Return whether *end* falls inside an unclosed shell quote."""
+    single = double = escaped = False
+    for char in command[:end]:
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and not single:
+            escaped = True
+            continue
+        if char == "'" and not double:
+            single = not single
+            continue
+        if char == '"' and not single:
+            double = not double
+    return single or double
+
+
 def _unwrap_shell(command: str) -> str:
     """A shell's first argument after -c is the script. Later ones supply $0, $1, etc."""
     shell = re.match(r"\s*(?:/\S*/)?(?:ba)?sh\s+-[a-z]*c\s+", command)
@@ -194,7 +212,10 @@ def _unwrap_shell(command: str) -> str:
     except ValueError:
         return _after_shell_command(arguments)
     # Keep searching the outer command when the script is not itself a search.
-    return script if re.search(r"(?:grep|rg|ag)[ \t]", script) else command
+    suffix = _after_shell_command(arguments).lstrip(";&| \t")
+    if re.search(r"(?:grep|rg|ag)[ \t]", script):
+        return f"{script} ; {suffix}" if suffix else script
+    return command
 
 
 def _search_operand(tool: str, arguments: str) -> str | None:
@@ -325,7 +346,7 @@ class GitNexusAgent(DefaultAgent):
         grep = r"(?:bz|xz|z)?[ef]?grep"
         search = rf"(?<![\w.-])({grep}|rg|ag)[ \t]+"
         for match in re.finditer(search, command):
-            if _in_shell_comment(command, match.start()):
+            if _in_shell_comment(command, match.start()) or _in_shell_quote(command, match.start()):
                 continue
             try:
                 result = _search_operand(match.group(1), command[match.end():])
@@ -383,3 +404,4 @@ class GitNexusMetrics:
             "augmentation_time_seconds": round(self.augmentation_time, 2),
             "index_time_seconds": round(self.index_time, 2),
         }
+  
