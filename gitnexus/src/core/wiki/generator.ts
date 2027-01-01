@@ -1290,10 +1290,12 @@ export class WikiGenerator {
     const moduleTree = existingMeta.moduleTree;
     let treeToSave: ModuleTreeNode[] | null = null;
     let newOtherPage: string | undefined;
-    if (newFiles.length > 0) {
-      const reviewedTree = (await this.keepsSavedTree(existingMeta))
+    const deleted = new Set(this.getDeletedFiles(existingMeta.fromCommit, currentCommit));
+    const reviewedTree =
+      (newFiles.length > 0 || deleted.size > 0) && (await this.keepsSavedTree(existingMeta))
         ? await this.readSavedTree('module_tree.json')
         : null;
+    if (newFiles.length > 0) {
       const filenames = await fs.readdir(this.wikiDir);
       const occupied = new Set(filenames.map((name) => name.toLowerCase()));
       const { leaves, parents } = this.flattenModuleTree([...moduleTree, ...(reviewedTree ?? [])]);
@@ -1397,6 +1399,15 @@ export class WikiGenerator {
       treeToSave = reviewedTree ?? moduleTree;
     }
 
+    // After the new files were added, so a catch-all they went to keeps its page.
+    const { changed: lostFiles, emptied } = this.dropFiles(moduleTree, deleted);
+    const reviewLostFiles = reviewedTree ? this.dropFiles(reviewedTree, deleted).changed : false;
+    if (lostFiles || reviewLostFiles) {
+      existingMeta.moduleFiles = this.extractModuleFiles(moduleTree);
+      treeToSave = reviewedTree ?? moduleTree;
+    }
+    for (const { name } of emptied) affectedModules.delete(name);
+
     // Regenerate affected module pages (parallel)
     let pagesGenerated = 0;
     const affectedArray = Array.from(affectedModules);
@@ -1452,7 +1463,7 @@ export class WikiGenerator {
     });
 
     // Refresh the overview when pages changed, or restore it if it was removed.
-    if (pagesGenerated > 0 || missingPages?.overview) {
+    if (pagesGenerated > 0 || emptied.length > 0 || missingPages?.overview) {
       this.onProgress('incremental', 85, 'Updating overview...');
       try {
         await this.generateOverview(moduleTree);
@@ -1463,6 +1474,7 @@ export class WikiGenerator {
       }
       pagesGenerated++;
     }
+    await inSeries(emptied, removePage);
 
     // Save updated metadata
     this.onProgress('incremental', 95, 'Saving metadata...');
@@ -1537,7 +1549,8 @@ export class WikiGenerator {
     }
 
     try {
-      return this.diffPaths(fromCommit, toCommit);
+      // With rename detection, Git would leave out the old path of a moved file.
+      return this.diffPaths(fromCommit, toCommit, ['--no-renames']);
     } catch {
       return null; // Treat git errors as needing full regen
     }
@@ -1547,6 +1560,15 @@ export class WikiGenerator {
   private getAddedFiles(fromCommit: string, toCommit: string): string[] {
     try {
       return this.diffPaths(fromCommit, toCommit, ['--no-renames', '--diff-filter=A']);
+    } catch {
+      return [];
+    }
+  }
+
+  /** The paths that no longer exist at `toCommit`, a moved file's old path included. */
+  private getDeletedFiles(fromCommit: string, toCommit: string): string[] {
+    try {
+      return this.diffPaths(fromCommit, toCommit, ['--no-renames', '--diff-filter=D']);
     } catch {
       return [];
     }
@@ -1656,6 +1678,32 @@ export class WikiGenerator {
       }
     }
     return result;
+  }
+
+  /**
+   * Take the `deleted` files out of a tree, and the modules that have nothing
+   * left to document without them. Those modules are returned as `emptied`.
+   */
+  private dropFiles(
+    tree: ModuleTreeNode[],
+    deleted: Set<string>,
+  ): { changed: boolean; emptied: ModuleTreeNode[] } {
+    const emptied: ModuleTreeNode[] = [];
+    let changed = false;
+    const size = (node: ModuleTreeNode) => (node.files?.length ?? 0) + (node.children?.length ?? 0);
+    const prune = (nodes: ModuleTreeNode[]): ModuleTreeNode[] =>
+      nodes.filter((node) => {
+        const before = size(node);
+        if (node.files) node.files = node.files.filter((file) => !deleted.has(file));
+        if (node.children) node.children = prune(node.children);
+        if (size(node) === before) return true;
+        changed = true;
+        if (size(node) > 0) return true;
+        emptied.push(node);
+        return false;
+      });
+    tree.splice(0, tree.length, ...prune(tree));
+    return { changed, emptied };
   }
 
   private countModules(tree: ModuleTreeNode[]): number {

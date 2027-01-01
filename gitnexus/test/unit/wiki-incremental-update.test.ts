@@ -232,6 +232,98 @@ describe('incremental wiki update of a module with sub-modules', () => {
     expect(await page('commerce')).toContain('Commerce page, revision 1.');
   });
 
+  describe('files that are gone', () => {
+    async function commitAll(...indexed: string[]): Promise<void> {
+      git('-c', 'user.name=Wiki Test', '-c', 'user.email=wiki@example.test', 'commit', '-qm', 'x');
+      vi.mocked(getAllFiles).mockResolvedValue(indexed);
+    }
+    const json = async (file: string) =>
+      JSON.parse(await fs.readFile(path.join(wikiPath, file), 'utf8'));
+    const moduleFiles = async () => (await json('meta.json')).moduleFiles;
+    const pages = async () => (await fs.readdir(wikiPath)).filter((f) => f.endsWith('.md')).sort();
+    const pagesAsked = () => requests.map((request) => request.page);
+
+    afterEach(async () => {
+      // The viewer and the next run read the same tree.
+      expect(await json('module_tree.json')).toEqual((await json('meta.json')).moduleTree);
+      expect(requests.filter(({ prompt }) => prompt.includes('not readable'))).toEqual([]);
+      requests = [];
+      expect((await run()).mode).toBe('up-to-date');
+    });
+
+    it('removes the page of a module whose only file was deleted', async () => {
+      git('rm', '-q', 'notes.ts');
+      await commitAll('billing.ts', 'shipping.ts');
+
+      expect(await run()).toEqual({ pagesGenerated: 1, mode: 'incremental', failedModules: [] });
+
+      expect(pagesAsked()).toEqual(['overview']);
+      expect(await pages()).toEqual(['billing.md', 'commerce.md', 'overview.md', 'shipping.md']);
+      expect(Object.keys(await moduleFiles())).toEqual(['Commerce', 'Billing', 'Shipping']);
+    });
+
+    it('moves a renamed file out of the page that listed its old path', async () => {
+      git('mv', 'notes.ts', 'memos.ts');
+      await commitAll('billing.ts', 'shipping.ts', 'memos.ts');
+
+      await run();
+
+      expect(pagesAsked()).toEqual(['Other', 'overview']);
+      expect(await pages()).not.toContain('notes.md');
+      expect(await moduleFiles()).toMatchObject({ Other: ['memos.ts'] });
+      expect(await moduleFiles()).not.toHaveProperty('Notes');
+    });
+
+    it('rewrites a parent page without its deleted sub-module, then removes the parent', async () => {
+      git('rm', '-q', 'billing.ts');
+      await commitAll('shipping.ts', 'notes.ts');
+      await run();
+
+      expect(pagesAsked()).toEqual(['Commerce', 'overview']);
+      expect(requests[0].prompt).not.toContain('Billing');
+      expect(await pages()).toEqual(['commerce.md', 'notes.md', 'overview.md', 'shipping.md']);
+
+      git('rm', '-q', 'shipping.ts');
+      await commitAll('notes.ts');
+      await run();
+
+      expect(await pages()).toEqual(['notes.md', 'overview.md']);
+      expect(await moduleFiles()).toEqual({ Notes: ['notes.ts'] });
+    });
+
+    it('keeps the catch-all page when its only file is replaced', async () => {
+      git('mv', 'notes.ts', 'memos.ts');
+      await commitAll('billing.ts', 'shipping.ts', 'memos.ts');
+      await run();
+      requests = [];
+      git('mv', 'memos.ts', 'letters.ts');
+      await commitAll('billing.ts', 'shipping.ts', 'letters.ts');
+
+      await run();
+
+      expect(pagesAsked()).toEqual(['Other', 'overview']);
+      expect(requests[0].prompt).not.toContain('memos.ts');
+      expect(await pages()).toContain('other.md');
+      expect(await moduleFiles()).toMatchObject({ Other: ['letters.ts'] });
+    });
+  });
+
+  it('takes a deleted file out of a tree that waits to be applied', async () => {
+    const treePath = path.join(wikiPath, 'module_tree.json');
+    const tree: ModuleTreeNode[] = JSON.parse(await fs.readFile(treePath, 'utf8'));
+    tree[0].name = 'Shop';
+    tree[1].files.push('billing.ts');
+    await fs.writeFile(treePath, JSON.stringify(tree));
+    git('rm', '-q', 'notes.ts');
+    git('-c', 'user.name=Wiki Test', '-c', 'user.email=wiki@example.test', 'commit', '-qm', 'x');
+    vi.mocked(getAllFiles).mockResolvedValue(['billing.ts', 'shipping.ts']);
+
+    await run();
+
+    tree[1].files = ['billing.ts'];
+    expect(JSON.parse(await fs.readFile(treePath, 'utf8'))).toEqual(tree);
+  });
+
   /** Runs an update whose Billing answer is cut off, so Commerce is held back. */
   async function failBilling(): Promise<void> {
     await commitChange('billing.ts');
