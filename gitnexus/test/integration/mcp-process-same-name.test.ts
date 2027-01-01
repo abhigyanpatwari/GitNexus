@@ -1,4 +1,5 @@
 /** Process names are built from two function names, so several processes can share one. */
+import { load } from 'js-yaml';
 import { expect, it, vi } from 'vitest';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { readResource } from '../../src/mcp/resources.js';
@@ -40,8 +41,10 @@ withTestLbugDB(
       const detail = await read('Run → Save');
 
       expect(detail).toContain('  1: run (a.ts)');
-      expect(detail).toContain('# 1 more process has this name.');
-      expect(detail).toContain('#   proc_b (steps: 1, starts at Function:b.ts:run)');
+      expect(load(detail)).toMatchObject({
+        same_name_count: 1,
+        same_name: [{ id: 'proc_b', steps: 1, starts_at: 'Function:b.ts:run' }],
+      });
     });
 
     it('reads one of them by its ID', async () => {
@@ -56,7 +59,7 @@ withTestLbugDB(
       const detail = await read('Run → Load');
 
       expect(detail).toContain('  1: run (c.ts)');
-      expect(detail).not.toContain('this name');
+      expect(detail).not.toContain('same_name');
     });
   },
   {

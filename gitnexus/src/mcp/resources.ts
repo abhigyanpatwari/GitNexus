@@ -677,13 +677,18 @@ async function getProcessDetailResource(
 
     const sameName = result.sameName ?? [];
     if (sameName.length > 0) {
-      const count =
-        sameName.length === 1 ? '1 more process has' : `${sameName.length} more processes have`;
-      lines.push('', `# ${count} this name. Use the ID instead of the name to read one:`);
+      lines.push(
+        '',
+        `same_name_count: ${sameName.length}`,
+        'same_name: # other processes with this name, use the ID instead of the name to read one',
+      );
       for (const other of sameName.slice(0, 20)) {
-        lines.push(`#   ${other.id} (steps: ${other.stepCount}, starts at ${other.entryPointId})`);
+        lines.push(
+          `  - id: ${JSON.stringify(other.id)}`,
+          `    steps: ${other.stepCount}`,
+          `    starts_at: ${JSON.stringify(other.entryPointId)}`,
+        );
       }
-      if (sameName.length > 20) lines.push(`#   ... and ${sameName.length - 20} more`);
     }
 
     return lines.join('\n');
