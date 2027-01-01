@@ -128,13 +128,18 @@ function removeArrayElement(
     const gapStart = previous.offset + previous.length;
     const gap = raw.slice(gapStart, last.offset);
     const scanner = createScanner(gap);
-    do scanner.scan();
-    while (gap[scanner.getTokenOffset()] !== ',' && scanner.getPosition() < gap.length);
-    const comma = scanner.getTokenOffset();
+    let comma = 0;
+    let endsWithLineComment = false;
+    while (scanner.getPosition() < gap.length) {
+      scanner.scan();
+      const start = scanner.getTokenOffset();
+      if (gap[start] === ',') comma = start;
+      if (gap[start] === '/') endsWithLineComment = gap[start + 1] === '/';
+    }
     const comments = (gap.slice(0, comma) + gap.slice(comma + 1)).trimEnd();
     const rest = raw.slice(last.offset + last.length);
     // A line comment must not swallow the closing bracket.
-    const lineBreak = comments.includes('//') && !/^[ \t]*\r?\n/.test(rest) ? '\n' : '';
+    const lineBreak = endsWithLineComment && !/^[ \t]*\r?\n/.test(rest) ? '\n' : '';
     return raw.slice(0, gapStart) + comments + lineBreak + rest;
   }
   return applyEdits(raw, modify(raw, [...arrayPath, index], undefined, { formattingOptions }));

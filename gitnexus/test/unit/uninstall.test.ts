@@ -99,6 +99,7 @@ describe('uninstallCommand', () => {
   it.each([
     ['after the comma', '{MINE}, // note, one\n      {OURS}\n    ]', '{MINE} // note, one\n    ]'],
     ['before the comma', '{MINE} /* note, one */, {OURS}]', '{MINE} /* note, one */]'],
+    ['with a URL', '{MINE} /* http://x */, {OURS}]', '{MINE} /* http://x */]'],
     ['and no line break after', '{MINE}, // note, one\n{OURS}]', '{MINE} // note, one\n]'],
   ])('keeps a comment %s when the last hook is removed', async (_label, before, after) => {
     const settingsJson = path.join(tempHome, '.claude', 'settings.json');
