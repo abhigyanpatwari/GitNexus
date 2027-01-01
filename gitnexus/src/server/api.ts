@@ -464,6 +464,83 @@ const GRAPH_RELATIONSHIP_QUERY =
 
 const quoteNodeTable = (table: string): string => `\`${table.replace(/`/g, '``')}\``;
 
+interface SearchHitDetails {
+  symbol: { label: string; name?: string; startLine?: number; endLine?: number };
+  connections?: { outgoing: unknown[]; incoming: unknown[] };
+  cluster?: string;
+  processes?: { id: string; label: string; step?: number; stepCount?: number }[];
+}
+
+/**
+ * What the graph knows about the nodes on one page of search results.
+ *
+ * All queries wait for the same connection lock, so the nodes are read in one set of
+ * queries per label and not one per node. A query that fails leaves out its part only.
+ */
+export const loadSearchHitDetails = async (
+  nodeIds: readonly string[],
+): Promise<Map<string, SearchHitDetails>> => {
+  const details = new Map<string, SearchHitDetails>();
+  const idsByLabel = new Map<string, string[]>();
+  for (const nodeId of nodeIds) {
+    const label = nodeId.split(':')[0];
+    // The label goes into the query text, so it must be a known table.
+    if (details.has(nodeId) || !(NODE_TABLES as readonly string[]).includes(label)) continue;
+    details.set(nodeId, { symbol: { label } });
+    idsByLabel.set(label, [...(idsByLabel.get(label) ?? []), nodeId]);
+  }
+
+  const loadLabel = async ([label, nids]: [string, string[]]): Promise<void> => {
+    const read = async (query: string) => {
+      const cypher = `MATCH (n:${quoteNodeTable(label)}) WHERE n.id IN $nids ${query}`;
+      const rows = await executePrepared(cypher, { nids }).catch(() => []);
+      return rows.filter(({ nid }) => details.has(nid));
+    };
+    // The File and Route tables have no line columns.
+    const lines = ['File', 'Route'].includes(label)
+      ? ''
+      : ', n.startLine AS startLine, n.endLine AS endLine';
+    // A route is the entry point of its processes and not one of their steps.
+    const processEdge = label === 'Route' ? 'ENTRY_POINT_OF' : 'STEP_IN_PROCESS';
+
+    const [symbols, connections, clusters, processes] = await Promise.all([
+      read(`RETURN n.id AS nid, n.name AS name${lines}`),
+      read(`
+        OPTIONAL MATCH (n)-[r1:CodeRelation]->(dst)
+        WITH n, collect(DISTINCT {name: dst.name, type: r1.type, confidence: r1.confidence}) AS outgoing
+        OPTIONAL MATCH (src)-[r2:CodeRelation]->(n)
+        RETURN n.id AS nid, outgoing,
+          collect(DISTINCT {name: src.name, type: r2.type, confidence: r2.confidence}) AS incoming
+      `),
+      read(`
+        MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
+        RETURN n.id AS nid, c.label AS label
+        ORDER BY c.id
+      `),
+      read(`
+        MATCH (n)-[rel:CodeRelation {type: '${processEdge}'}]->(p:Process)
+        RETURN n.id AS nid, p.id AS id, p.label AS label, rel.step AS step, p.stepCount AS stepCount
+        ORDER BY step, id
+      `),
+    ]);
+
+    for (const { nid, ...symbol } of symbols) Object.assign(details.get(nid)!.symbol, symbol);
+    for (const { nid, outgoing, incoming } of connections) {
+      const firstNamed = (refs: { name?: string }[]) => refs.filter((ref) => ref?.name).slice(0, 5);
+      details.get(nid)!.connections = {
+        outgoing: firstNamed(outgoing),
+        incoming: firstNamed(incoming),
+      };
+    }
+    for (const { nid, label: cluster } of clusters) details.get(nid)!.cluster ??= cluster;
+    for (const { nid, ...process } of processes) {
+      if (process.id && process.label) (details.get(nid)!.processes ??= []).push(process);
+    }
+  };
+  await Promise.all([...idsByLabel].map(loadLabel));
+  return details;
+};
+
 export const getNodeQuery = (table: string, includeContent: boolean): string => {
   const tableLabel = quoteNodeTable(table);
 
@@ -2066,102 +2143,20 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           };
           if (!enrich) return { searchResults, ...diagnostics };
 
-          // Server-side enrichment: add connections, cluster, processes per result
-          // Uses parameterized queries to prevent Cypher injection via nodeId
-          const validLabel = (label: string): boolean =>
-            (NODE_TABLES as readonly string[]).includes(label);
-
-          const enriched = await Promise.all(
-            searchResults.slice(0, limit).map(async (r: any) => {
-              // A keyword hit is a file with the ids of its best matches.
-              const nodeId: string = r.nodeId || r.id || r.nodeIds?.[0] || '';
-              const nodeLabel = nodeId.split(':')[0];
-              const enrichment: { connections?: any; cluster?: string; processes?: any[] } = {};
-
-              if (!nodeId || !validLabel(nodeLabel)) return { ...r, ...enrichment };
-              const table = quoteNodeTable(nodeLabel);
-              const isKeywordHit = !r.nodeId && !r.id;
-              // The File and Route tables have no line columns.
-              const symbolColumns = ['File', 'Route'].includes(nodeLabel)
-                ? 'n.name AS name'
-                : 'n.name AS name, n.startLine AS startLine, n.endLine AS endLine';
-
-              // Run connections, cluster, and process queries in parallel
-              // Label is validated against NODE_TABLES (compile-time safe identifiers);
-              // nodeId uses $nid parameter binding to prevent injection
-              const [connRes, clusterRes, procRes, symbolRes] = await Promise.all([
-                // determinism: probe — aggregate singleton. Both projections are
-                // `collect(...)` with no grouping key, which yields exactly one
-                // row, and `n` is PK-anchored on `$nid`; the LIMIT never chooses.
-                executePrepared(
-                  `
-              MATCH (n:${table} {id: $nid})
-              OPTIONAL MATCH (n)-[r1:CodeRelation]->(dst)
-              OPTIONAL MATCH (src)-[r2:CodeRelation]->(n)
-              RETURN
-                collect(DISTINCT {name: dst.name, type: r1.type, confidence: r1.confidence}) AS outgoing,
-                collect(DISTINCT {name: src.name, type: r2.type, confidence: r2.confidence}) AS incoming
-              LIMIT 1
-            `,
-                  { nid: nodeId },
-                ).catch(() => []),
-                executePrepared(
-                  `
-              MATCH (n:${table} {id: $nid})
-              MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
-              RETURN c.label AS label, c.description AS description
-              ORDER BY c.id
-              LIMIT 1
-            `,
-                  { nid: nodeId },
-                ).catch(() => []),
-                executePrepared(
-                  `
-              MATCH (n:${table} {id: $nid})
-              MATCH (n)-[rel:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
-              RETURN p.id AS id, p.label AS label, rel.step AS step, p.stepCount AS stepCount
-              ORDER BY rel.step
-            `,
-                  { nid: nodeId },
-                ).catch(() => []),
-                isKeywordHit
-                  ? executePrepared(`MATCH (n:${table} {id: $nid}) RETURN ${symbolColumns}`, {
-                      nid: nodeId,
-                    }).catch(() => [])
-                  : [],
-              ]);
-
-              if (connRes.length > 0) {
-                const row = connRes[0];
-                const outgoing = (Array.isArray(row) ? row[0] : row.outgoing || [])
-                  .filter((c: any) => c?.name)
-                  .slice(0, 5);
-                const incoming = (Array.isArray(row) ? row[1] : row.incoming || [])
-                  .filter((c: any) => c?.name)
-                  .slice(0, 5);
-                enrichment.connections = { outgoing, incoming };
-              }
-
-              if (clusterRes.length > 0) {
-                const row = clusterRes[0];
-                enrichment.cluster = Array.isArray(row) ? row[0] : row.label;
-              }
-
-              if (procRes.length > 0) {
-                enrichment.processes = procRes
-                  .map((row: any) => ({
-                    id: Array.isArray(row) ? row[0] : row.id,
-                    label: Array.isArray(row) ? row[1] : row.label,
-                    step: Array.isArray(row) ? row[2] : row.step,
-                    stepCount: Array.isArray(row) ? row[3] : row.stepCount,
-                  }))
-                  .filter((p: any) => p.id && p.label);
-              }
-
-              const symbol = isKeywordHit ? { nodeId, label: nodeLabel, ...symbolRes[0] } : {};
-              return { ...r, ...symbol, ...enrichment };
-            }),
-          );
+          // Server-side enrichment: add connections, cluster, processes per result.
+          // A keyword hit is a file with the ids of its best matches.
+          const hits = searchResults.slice(0, limit).map((result: any) => ({
+            result,
+            nodeId: String(result.nodeId || result.id || result.nodeIds?.[0] || ''),
+          }));
+          const detailsById = await loadSearchHitDetails(hits.map(({ nodeId }) => nodeId));
+          const enriched = hits.map(({ result, nodeId }) => {
+            const details = detailsById.get(nodeId);
+            if (!details) return result;
+            const { symbol, ...enrichment } = details;
+            const isKeywordHit = !result.nodeId && !result.id;
+            return { ...result, ...(isKeywordHit && { nodeId, ...symbol }), ...enrichment };
+          });
 
           return { searchResults: enriched, ...diagnostics };
         },

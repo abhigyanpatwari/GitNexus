@@ -1086,15 +1086,16 @@ describe('/api/search search-lane degradation', () => {
 });
 
 describe('/api/search enrichment of keyword hits', () => {
-  const answer = async (query: string) => {
+  const answer = async (query: string, { nids: [nid] }: Record<string, any>) => {
     if (query.includes('collect(')) {
-      return [{ outgoing: [], incoming: [{ name: 'main', type: 'CALLS', confidence: 1 }] }];
+      return [{ nid, outgoing: [], incoming: [{ name: 'main', type: 'CALLS', confidence: 1 }] }];
     }
-    if (query.includes('Community')) return [{ label: 'Auth' }];
-    if (query.includes('Process')) return [{ id: 'proc_1', label: 'Login', step: 2, stepCount: 3 }];
-    if (!query.includes('startLine')) return [{ name: 'login' }];
-    if (/n:(File|Route)\b/.test(query)) throw new Error('Cannot find property startLine for n.');
-    return [{ name: 'login', startLine: 4, endLine: 9 }];
+    if (query.includes('Community')) return [{ nid, label: 'Auth' }];
+    if (query.includes('Process'))
+      return [{ nid, id: 'proc_1', label: 'Login', step: 2, stepCount: 3 }];
+    if (!query.includes('startLine')) return [{ nid, name: 'login' }];
+    if (/n:`(File|Route)`/.test(query)) throw new Error('Cannot find property startLine for n.');
+    return [{ nid, name: 'login', startLine: 4, endLine: 9 }];
   };
   const search = async (nodeIds: string[] | undefined, body: object = {}) => {
     mocks.loadMeta.mockResolvedValue({});
@@ -1137,7 +1138,7 @@ describe('/api/search enrichment of keyword hits', () => {
     await search(['Macro:auth.rs:login']);
 
     expect(queries()).toHaveLength(4);
-    for (const query of queries()) expect(query).toContain('(n:`Macro` {id: $nid})');
+    for (const query of queries()) expect(query).toContain('(n:`Macro`)');
   });
 
   it.each([
