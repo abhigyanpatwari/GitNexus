@@ -368,7 +368,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
                 const str = String(val).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
                 return shortenValue(col, str, 60);
               });
-              return `| ${values.join(' | ')} |`;
+              return values;
             }),
           );
 
