@@ -335,7 +335,7 @@ gitnexus update                  # Install the latest published GitNexus (`npm i
 
 # Direct graph queries — the same tools the MCP server exposes, no MCP daemon needed
 gitnexus query "<concept>"                                    # Process-grouped hybrid search
-gitnexus query "buffer flush" --compact -l 2                  # First two distinct files, one pointer each
+gitnexus query "buffer flush" --compact -l 2                  # Top two ranked files, one pointer each
 gitnexus context <symbol> [--uid <uid> | --file <path>]       # 360° symbol view; flags disambiguate a shared name
 gitnexus context FrameReader.flushBuffer --compact --file frame.ts  # Preview up to three entries per group
 gitnexus status --compact --repo example                      # Check the registered index and search capabilities

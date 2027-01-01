@@ -1,0 +1,34 @@
+[
+  {
+    "name": "express",
+    "repo": "expressjs/express",
+    "commit": "cd7d4397c398a3f3ecadeaf9ef6ac1377bd414c4",
+    "directory": "lib",
+    "cases": [
+      ["response redirect location", "lib/response.js"],
+      ["trust proxy client address", "lib/request.js"],
+      ["compileTrust", "lib/utils.js"],
+      ["View lookup index extension", "lib/view.js"],
+      ["application settings defaults", "lib/application.js"],
+      ["createApplication", "lib/express.js"],
+      ["acceptsEncodings", "lib/request.js"],
+      ["sendFile download", "lib/response.js"]
+    ]
+  },
+  {
+    "name": "flask",
+    "repo": "pallets/flask",
+    "commit": "7fff56f5172c48b6f3aedf17ee14ef5c2533dfd1",
+    "directory": "src/flask",
+    "cases": [
+      ["SecureCookieSessionInterface", "src/flask/sessions.py"],
+      ["session cookie expiration", "src/flask/sessions.py"],
+      ["Config from_mapping", "src/flask/config.py"],
+      ["FlaskClient session_transaction", "src/flask/testing.py"],
+      ["render_template_string", "src/flask/templating.py"],
+      ["request context push pop", "src/flask/ctx.py"],
+      ["dispatch_request", "src/flask/app.py"],
+      ["app factory locate_app", "src/flask/cli.py"]
+    ]
+  }
+]

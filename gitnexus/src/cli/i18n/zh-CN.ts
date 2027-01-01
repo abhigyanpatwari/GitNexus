@@ -368,7 +368,7 @@ export const zhCN = {
   'help.option.repo.targetOmitOne': '目标仓库（仅有一个已索引仓库时可省略）',
   'help.option.query.context': '用于提升排序质量的任务上下文',
   'help.option.query.goal': '你想查找的目标',
-  'help.option.query.limit': '最多返回的流程数（默认：5）',
+  'help.option.query.limit': '最多返回的流程数，使用 --compact 时为文件数（1–20 个文件，默认 5）',
   'help.option.content': '包含完整符号源码',
   'help.option.repo.target': '目标仓库',
   'help.option.branch': '将查询限定到指定分支的索引（多分支仓库）',

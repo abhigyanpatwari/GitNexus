@@ -9,7 +9,8 @@
  * publishing or pointing at a graph is never raced.
  */
 
-import fsSync, { existsSync } from 'fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import { acquireIndexLock, requireExclusiveIndexLock, type IndexLockHandle } from './index-lock.js';
@@ -24,7 +25,10 @@ import {
   findRegistryEntryByRepoPath,
   readRegistryStrictIfPresent,
   registryPathEquals,
+  withRegisteredCheckout,
+  type RegistryEntry,
 } from './repo-manager.js';
+import { requireDeletableStoragePath } from './storage-resolver.js';
 import { isMissingFilesystemError, loadMeta, type RepoMeta } from './repo-meta.js';
 import {
   SHARED_STORE_POINTER,
@@ -551,12 +555,141 @@ export const removeLegacyLocalIndex = async (
   return legacy;
 };
 
+type ManagedCheckout = {
+  entry: RegistryEntry;
+  readonly externalRemoved?: boolean;
+  present: boolean;
+  directory: string;
+  verify: () => Promise<void>;
+  retire: (
+    verifySlot: (location: string) => Promise<void>,
+    removeExternal?: () => Promise<void>,
+  ) => Promise<void>;
+};
+
+type RemovalSlot = {
+  target?: string;
+  verify: (location?: string) => Promise<void>;
+};
+
+const resolveSlot = (storagePath: string) =>
+  fs.realpath(storagePath).catch((error: unknown) => {
+    if (!isMissingFilesystemError(error)) throw error;
+    return undefined;
+  });
+
+// A managed checkout can lack a local index. Reserve its slot before
+// waiting for readers. Never create a checkout or change a successor's link.
+const reserveMissingSlot = (storagePath: string, owner: ManagedCheckout) =>
+  withRegisteredCheckout(owner.entry, owner.directory, async () => {
+    await owner.verify();
+    try {
+      await fs.mkdir(storagePath);
+    } catch (error) {
+      if (isMissingFilesystemError(error)) return undefined;
+      if (
+        (error as NodeJS.ErrnoException).code !== 'EEXIST' ||
+        !(await fs.lstat(storagePath)).isSymbolicLink() ||
+        (await resolveSlot(storagePath))
+      )
+        throw error;
+      // Leave a dangling link with its checkout, including on rollback.
+      // There is no target to lock. The missing-slot verifier rejects a
+      // target that appears while waiting for readers to finish.
+      await owner.verify();
+      return undefined;
+    }
+    return fs.realpath(storagePath);
+  });
+
+// Lock the resolved directory but remove only the registered name. A
+// checkout alias may already be covered by the outer storage reservation.
+const withRemovalSlot = async (
+  storagePath: string,
+  shared: boolean,
+  owner: ManagedCheckout | undefined,
+  use: (slot: RemovalSlot) => Promise<void>,
+  held?: RemovalSlot,
+): Promise<void> => {
+  let target = shared ? storagePath : await resolveSlot(storagePath);
+  if (!target && owner) target = await reserveMissingSlot(storagePath, owner);
+  if (!target) {
+    // A file lock would create the missing slot.
+    return use({
+      verify: async (location = storagePath) => {
+        if (await resolveSlot(location))
+          throw new Error('Index storage appeared during removal. Retry the delete.');
+      },
+    });
+  }
+  const lockPath = target;
+  if (held?.target && registryPathEquals(held.target, lockPath)) {
+    return use({
+      target: lockPath,
+      verify: async (location = storagePath) => {
+        if ((await resolveSlot(location)) !== lockPath)
+          throw new Error('Index storage changed during removal. Retry the delete.');
+        await held.verify();
+      },
+    });
+  }
+  const lock = await acquireIndexLock(
+    lockPath,
+    // A partial file must survive the one-second recovery grace. A live
+    // writer (including socket contention) still gets an immediate conflict.
+    shared ? undefined : { sweep: false, failIfHeld: true, timeoutMs: 2000, pollMs: 50 },
+  );
+  try {
+    requireExclusiveIndexLock(lock, `Cannot acquire the index lock at ${storagePath}.`);
+    if (shared) return await use({ target: lockPath, verify: async () => {} });
+    // Pin the original directory to prevent immediate inode reuse on POSIX.
+    // Windows holds a pipe reservation for the resolved name.
+    const pin = process.platform === 'win32' ? undefined : await fs.open(lockPath, 'r');
+    try {
+      const original = await (pin?.stat({ bigint: true }) ?? fs.stat(lockPath, { bigint: true }));
+      await use({
+        target: lockPath,
+        verify: async (location = storagePath) => {
+          const current = await fs.stat(location, { bigint: true });
+          if (
+            current.dev !== original.dev ||
+            current.ino !== original.ino ||
+            (!pin && current.birthtimeNs !== original.birthtimeNs) ||
+            (await fs.realpath(location)) !== lockPath
+          )
+            throw new Error('Index storage changed during removal. Retry the delete.');
+        },
+      });
+    } finally {
+      await pin?.close();
+    }
+  } finally {
+    lock.release();
+  }
+};
+
+// Resolve only the parent before the move. A linked ancestor can leave a
+// registered index outside the retired checkout, but a link at the final
+// component must itself be removed without following it to its target.
+const externalStorageName = async (storagePath: string, managed?: ManagedCheckout) => {
+  if (!managed?.present || managed.externalRemoved) return storagePath;
+  const parent = await fs.realpath(path.dirname(storagePath));
+  const relative = path.relative(await fs.realpath(managed.directory), parent);
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
+    return path.join(parent, path.basename(storagePath));
+  return undefined;
+};
+
 /**
- * Delete an index directory. A file that another program holds open stops the
- * delete halfway. Without metadata the rest is no longer recognized as an index,
- * so put the metadata back: `clean` and `remove` can then retry.
+ * A locked file can stop recursive rm before its other unlinks have finished.
+ * Move the identifying file within the slot so a late unlink cannot target
+ * the name we restore for a retry. Never move files through a directory link.
  */
-const removeIndexDirectory = async (storagePath: string): Promise<void> => {
+const removeIndexDirectory = async (storagePath: string, verify: () => Promise<void>) => {
+  if (!(await fs.lstat(storagePath)).isDirectory()) {
+    await verify();
+    return fs.rm(storagePath, { force: true });
+  }
   const read = async (name: string) => {
     const file = path.join(storagePath, name);
     try {
@@ -568,14 +701,27 @@ const removeIndexDirectory = async (storagePath: string): Promise<void> => {
   };
   // The legacy file identifies an index only when there is no current one.
   const metadata = (await read(INDEX_METADATA_FILE)) ?? (await read(LEGACY_METADATA_FILE));
+  await verify();
+  if (!metadata) return fs.rm(storagePath, { recursive: true, force: true });
+
+  const pending = path.join(storagePath, `.gitnexus-delete-${randomUUID()}`);
+  await fs.rename(metadata.file, pending);
   try {
-    // Async recursive rm can reject while a sibling unlink is still pending.
-    // Finish all deletion work before restoring metadata for a CLI retry.
-    fsSync.rmSync(storagePath, { recursive: true, force: true });
+    await verify();
+    await fs.rm(storagePath, { recursive: true, force: true });
   } catch (err) {
-    if (metadata) {
-      // `wx` keeps a file that is still there. The delete error is the one to report.
-      await fs.writeFile(metadata.file, metadata.content, { flag: 'wx' }).catch(() => {});
+    try {
+      await verify();
+      // Reuse the original file if it survived. Both recovery paths leave
+      // any newer metadata intact.
+      await fs.link(pending, metadata.file).catch(async (error: NodeJS.ErrnoException) => {
+        if (error.code === 'EEXIST') return;
+        await verify();
+        await fs.writeFile(metadata.file, metadata.content, { flag: 'wx' });
+      });
+      await fs.rm(pending, { force: true });
+    } catch {
+      // A replacement slot is off limits. Report the original deletion error.
     }
     throw err;
   }
@@ -590,25 +736,90 @@ const removeIndexDirectory = async (storagePath: string): Promise<void> => {
  * first and the slot directory goes last: the file lock backend keeps its
  * lock file inside that directory, so nothing may depend on the lock after
  * it is deleted. Other storage is deleted, then unregistered, as before.
+ * Both CLI and server removal reserve the slot before deleting files. The
+ * server can then wait for its native readers without losing the file lock
+ * to a concurrent CLI cleanup.
+ * When the server owns a checkout that contains a flat index, it can retire
+ * that directory under the same lock instead of deleting the path twice.
+ * A writer conflict must leave both the registration and its readers intact.
  */
 export const removeCheckoutStorage = async (
   storagePath: string,
   unregister: () => Promise<void> = async () => {},
   checkoutPath?: string,
+  removeWithReadersClosed: (remove: () => Promise<void>) => Promise<void> = (remove) => remove(),
+  managed?: ManagedCheckout,
 ): Promise<void> => {
-  if (!storeRootOfCheckoutSlot(storagePath)) {
-    await removeIndexDirectory(storagePath);
-    await unregister();
-    return;
-  }
-  const lock = await acquireIndexLock(storagePath);
-  try {
-    requireExclusiveIndexLock(lock, `Cannot acquire the index lock at ${storagePath}.`);
-    await unregister();
-    if (checkoutPath) await removeSharedStorePointer(checkoutPath);
+  await managed?.verify();
+  const shared = !!storeRootOfCheckoutSlot(storagePath);
+  const localPath = managed && path.join(managed.directory, GITNEXUS_DIR);
+  // Compare the path we delete, not its realpath. A link in the checkout
+  // can point at an externally registered directory that we must remove.
+  const local = !!localPath && registryPathEquals(localPath, path.resolve(storagePath));
+  await withRemovalSlot(storagePath, shared, local ? managed : undefined, async (registered) => {
+    if (managed?.externalRemoved && registered.target)
+      throw new Error('External storage reappeared during checkout cleanup.');
+    let unregistered = false;
+    const unregisterShared = async () => {
+      await unregister();
+      unregistered = true;
+      if (!managed && checkoutPath) await removeSharedStorePointer(checkoutPath);
+    };
+    const external = shared || local ? undefined : await externalStorageName(storagePath, managed);
+    const removeFlatStorage = async () => {
+      if (!external) return;
+      const verify = () => registered.verify(external);
+      if (managed) await withRegisteredCheckout(managed.entry, managed.directory, verify);
+      else await verify();
+      if (managed?.externalRemoved) return;
+      if (registered.target) await removeIndexDirectory(external, verify);
+      else await fs.rm(external, { recursive: false, force: true });
+    };
+    const removeFiles = async (checkout: RemovalSlot) => {
+      await managed?.verify();
+      await removeWithReadersClosed(async () => {
+        // The slot may already have changed hands before we acquired its lock.
+        if (
+          !shared &&
+          checkoutPath &&
+          registered.target &&
+          path.relative(path.join(checkoutPath, GITNEXUS_DIR), storagePath) !== ''
+        ) {
+          await requireDeletableStoragePath({ path: checkoutPath, storagePath });
+        }
+        if (managed) {
+          await checkout.verify();
+          if (checkout !== registered) await registered.verify();
+        }
+        if (managed?.present) {
+          // Check again under the registration lock. A dangling local link has
+          // no lockable target. If a writer filled the slot during the move,
+          // restore the checkout before deleting anything.
+          await managed.retire(
+            async (location) => {
+              if (location === managed.directory) return checkout.verify();
+              if (!checkout.target && (await resolveSlot(path.join(location, GITNEXUS_DIR))))
+                throw new Error('Index storage appeared during removal. Retry the delete.');
+            },
+            external ? removeFlatStorage : undefined,
+          );
+        } else await removeFlatStorage();
+        if (!shared) return unregister();
+        if (managed) await unregisterShared();
+        await fs.rm(storagePath, { recursive: true, force: true });
+      });
+    };
     try {
-      await fs.rm(storagePath, { recursive: true, force: true });
+      if (shared && !managed) await unregisterShared();
+      // The retry owns only a placeholder. Never create or adopt a local index
+      // there. Its contents are checked both before and after the move.
+      if (managed && localPath && !local && !managed.externalRemoved) {
+        await withRemovalSlot(localPath, false, managed, removeFiles, registered);
+      } else {
+        await removeFiles(registered);
+      }
     } catch (err) {
+      if (!unregistered) throw err;
       // The checkout is already unregistered, so a plain `clean` can no longer
       // find this slot. It is now an orphan member, which `clean --gc` removes.
       const reason = err instanceof Error ? err.message : String(err);
@@ -618,7 +829,5 @@ export const removeCheckoutStorage = async (
         { cause: err },
       );
     }
-  } finally {
-    lock.release();
-  }
+  });
 };
