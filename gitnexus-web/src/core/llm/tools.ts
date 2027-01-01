@@ -898,6 +898,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
   // TOOL 7: IMPACT (Impact analysis)
   // ============================================================================
 
+  // One query per level; deeper levels are not walked.
+  const MAX_IMPACT_DEPTH = 3;
+
   const impactTool = tool(
     async ({
       target,
@@ -914,7 +917,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       includeTests?: boolean;
       minConfidence?: number;
     }) => {
-      const depth = Math.min(maxDepth ?? 3, 10);
+      const depth = Math.min(maxDepth ?? MAX_IMPACT_DEPTH, MAX_IMPACT_DEPTH);
       const showTests = includeTests ?? false; // Default: exclude test files
       const minConf = minConfidence ?? 0.7; // Default: exclude fuzzy matches (<70% confidence)
 
@@ -1318,6 +1321,10 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         traversalNotes.push(
           `Row limit exceeded at ${cappedDepths.map((d) => 'd=' + d).join(', ')}. Counts are lower bounds.`,
         );
+      if ((maxDepth ?? 0) > MAX_IMPACT_DEPTH && byDepth.has(MAX_IMPACT_DEPTH))
+        traversalNotes.push(
+          `Only ${MAX_IMPACT_DEPTH} levels are checked, not the requested ${maxDepth}. Counts are lower bounds.`,
+        );
       const incompleteWalk = traversalNotes.length > 0;
       const traversalNote = `Incomplete traversal. ${traversalNotes.join(' ')}`;
       if (totalAffected === 0) {
@@ -1649,7 +1656,7 @@ Additional output sections:
           .number()
           .optional()
           .nullable()
-          .describe('Max traversal depth (default: 3, max: 10)'),
+          .describe(`Max traversal depth (default: ${MAX_IMPACT_DEPTH}, max: ${MAX_IMPACT_DEPTH})`),
         relationTypes: z
           .array(z.string())
           .optional()

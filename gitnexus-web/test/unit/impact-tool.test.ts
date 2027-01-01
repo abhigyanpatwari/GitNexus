@@ -220,6 +220,31 @@ describe('Graph-RAG impact risk contract', () => {
     expect(output).toContain('- Clusters affected: unavailable');
   });
 
+  it.each([
+    { maxDepth: 3, levels: 3, incomplete: false },
+    { maxDepth: 4, levels: 3, incomplete: true },
+    { maxDepth: 10, levels: 2, incomplete: false },
+  ])(
+    'reports levels it does not walk for maxDepth $maxDepth and $levels levels',
+    async ({ maxDepth, levels, incomplete }) => {
+      const executeQuery = vi.fn(async (query: string) => {
+        if (query.includes("WHERE n.name = 'target'"))
+          return [{ id: 'target-id', nodeType: 'Function', filePath: 'target.ts' }];
+        const level = Number(/(\d) AS depth/.exec(query)?.[1]);
+        return level <= levels
+          ? [{ id: 'level' + level, name: 'level' + level, filePath: level + '.ts' }]
+          : [];
+      });
+      const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target: 'target',
+        direction: 'upstream',
+        maxDepth,
+      });
+      expect(output.includes('Only 3 levels are checked')).toBe(incomplete);
+      expect(output.includes('GRAPH ANALYSIS COMPLETE')).toBe(!incomplete);
+    },
+  );
+
   it('does not invent direct/indirect cluster classification after its query fails', async () => {
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes("WHERE n.name = 'target'")) {
