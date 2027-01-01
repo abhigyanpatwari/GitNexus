@@ -62,6 +62,56 @@ const CONSTANTS = [
 ].join('\n');
 
 describe('group FastAPI composed-constant providers (#2391)', () => {
+  it('preserves backslashes in unrecognized escapes for app and router paths', async () => {
+    const { providers } = await run({
+      'routes.py': String.raw`BASE = "/api\_"
+@app.get('/api\_status')
+def status(): pass
+@router.post("/api\_pay")
+def pay(): pass
+@app.put(BASE + "update")
+def update(): pass
+`,
+    });
+    expect(providers).toHaveLength(3);
+    expect(providers).toContainEqual({ method: 'GET', path: String.raw`/api\_status` });
+    expect(providers).toContainEqual({ method: 'POST', path: String.raw`/api\_pay` });
+    expect(providers).toContainEqual({ method: 'PUT', path: String.raw`/api\_update` });
+  });
+
+  it('shares ingestion rules for grouped, adjacent, escaped and static formatted paths', async () => {
+    const { providers } = await run({
+      'routes.py': String.raw`BASE = ("/api")
+ADJACENT = "/v" "1"
+ESCAPED = "/\x70ay"
+STATIC = f"/archive/{{id}}"
+DYNAMIC = f"/{user}"
+@app.get(BASE)
+def base(): pass
+@router.get(ADJACENT)
+def adjacent(): pass
+@app.post(ESCAPED)
+def pay(): pass
+@app.get(STATIC)
+def archive(): pass
+@app.put(BASE + ("/" "items"))
+def update(): pass
+@app.get(DYNAMIC)
+def unknown(): pass
+@router.get(BASE + f"/{user}")
+def profile(): pass
+@router.get(f"/{user}")
+def interpolated(): pass
+`,
+    });
+    expect(providers).toHaveLength(5);
+    expect(providers).toContainEqual({ method: 'GET', path: '/api' });
+    expect(providers).toContainEqual({ method: 'GET', path: '/v1' });
+    expect(providers).toContainEqual({ method: 'POST', path: '/pay' });
+    expect(providers).toContainEqual({ method: 'GET', path: '/archive/{id}' });
+    expect(providers).toContainEqual({ method: 'PUT', path: '/api/items' });
+  });
+
   it('keeps unresolved router aliases in their precise or basename fallback maps', async () => {
     const files: Record<string, string> = {
       'main.py': `from external import users as routes

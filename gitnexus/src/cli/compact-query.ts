@@ -1,10 +1,11 @@
 import path from 'node:path';
 import { isIndexedDocumentationPath } from '../core/ingestion/utils/documentation-path.js';
 import { isTestFilePath } from '../core/ingestion/utils/test-file-path.js';
-import type {
-  CompactQueryCandidates,
-  CompactQueryHit,
-  CompactQueryPreview,
+import {
+  compactQueryIdentifiers,
+  type CompactQueryCandidates,
+  type CompactQueryHit,
+  type CompactQueryPreview,
 } from '../core/search/compact-query.js';
 import { compareCodeUnits } from '../lib/utils.js';
 import { toDisplayLine } from '../mcp/local/line-display.js';
@@ -53,7 +54,8 @@ function addHits(
     const { filePath, name, startLine } = hit;
     if (!filePath) continue;
     const line = validDisplayLine(displayLines ? startLine : toDisplayLine(startLine));
-    const isFile = !name || hit.type === 'File';
+    // A File node or an unlocated hit can name a file, never a declaration.
+    const isFile = !name || hit.type === 'File' || line === undefined;
     const symbolKey = hit.id ?? JSON.stringify([name, line]);
     const key = JSON.stringify([filePath, isFile ? null : symbolKey]);
     if (seen.has(key)) continue;
@@ -79,18 +81,49 @@ function addHits(
   }
 }
 
-function namePriority(name: string, query: string): number {
-  if (!query) return 0;
-  if (name === query || name === '`' + query + '`' || query === '`' + name + '`') return 2;
-  // Prefer a complete multiword declaration over a single context word from its file.
-  return Number(/\s/u.test(name) && (' ' + query + ' ').includes(' ' + name + ' '));
+// Match the literal spelling, including punctuation inside a declaration.
+// Only whitespace or surrounding prose delimiters can separate it from the query.
+function mentionsPhrase(query: string, phrase: string): boolean {
+  for (let i = query.indexOf(phrase); i !== -1; i = query.indexOf(phrase, i + 1)) {
+    const before = query[i - 1] ?? ' ';
+    const after = query[i + phrase.length] ?? ' ';
+    if (/[ ,;:"'`\p{Ps}\p{Pi}]/u.test(before) && /[ ,.;:!?"'`\p{Pe}\p{Pf}]/u.test(after)) {
+      return true;
+    }
+  }
+  return false;
 }
 
-function bestPointer(file: RankedFile, queryTerms: readonly string[], identifier: string) {
+function declarationPriority(text: string, allowEmbedded: boolean) {
+  const spellings = new Set(allowEmbedded ? compactQueryIdentifiers(text) : []);
+  const query = text.replace(/\s+/gu, ' ');
+  // More matched words put a full declaration ahead of its fragments.
+  // Reserve the highest priority for an exact match of the entire query.
+  const wholeQuery = query.split(' ').length + 1;
+
+  return (name: string, termCount: number): number => {
+    if (!text) return 0;
+    if (name === text || name === '`' + text + '`' || text === '`' + name + '`') return wholeQuery;
+    if (!allowEmbedded) return 0;
+    // A plain prose word is weak evidence. Delimiters can distinguish declarations
+    // even when they have the same search terms, as in operator() and operator[].
+    if (termCount <= 1 && !/[^\p{L}\p{M}\p{N}]/u.test(name)) return 0;
+    // A retrieved declaration can exceed the graph lookup's phrase budget.
+    const phrase = name.replace(/\s+/gu, ' ');
+    return spellings.has(name) || mentionsPhrase(query, phrase) ? phrase.split(' ').length : 0;
+  };
+}
+
+function bestPointer(
+  file: RankedFile,
+  queryTerms: readonly string[],
+  priority?: (name: string, termCount: number) => number,
+) {
   let best = { hit: file.fileHit, score: 0, exact: 0 };
   for (const { hit, rankScore } of file.symbols.values()) {
-    const exact = namePriority(hit.name, identifier);
-    const score = termCoverage(queryTerms, terms(hit.name)) + rankScore;
+    const nameTerms = terms(hit.name);
+    const exact = priority?.(hit.name, nameTerms.length) ?? 0;
+    const score = termCoverage(queryTerms, nameTerms) + rankScore;
     if (exact > best.exact || (exact === best.exact && score > best.score)) {
       best = { hit, score, exact };
     }
@@ -119,10 +152,20 @@ function rankCandidates(
 
   const text = query.slice(0, 4096).trim();
   const queryTerms = [...new Set(terms(text))];
-  const wantsTests = queryTerms.some((term) => /^(?:tests?|testing|specs?|fixtures?)$/.test(term));
-  const wantsDocs = queryTerms.some((term) =>
-    /^(?:docs?|documentation|readme|guides?|markdown|mdx?)$/.test(term),
+  // Check full paths for test conventions and individual words for intent.
+  // Keep the original case and identifiers like runTests and generate_docs intact.
+  const tokens = text.match(/[\p{L}\p{M}\p{N}_$]+(?:[./\\-][\p{L}\p{M}\p{N}_$]+)*/gu) ?? [];
+  const words = tokens.flatMap((token) => token.split(/[/\\]/u));
+  const wantsTests =
+    tokens.some((token) => /[./\\]/u.test(token) && isTestFilePath(token)) ||
+    words.some((word) => /^(?:tests?|testing|specs?|fixtures?)$/iu.test(word));
+  const wantsDocs = words.some(
+    (term) =>
+      /^(?:docs?|documentation|readme|guides?|markdown|mdx?)$/iu.test(term) ||
+      isIndexedDocumentationPath(term),
   );
+
+  const priority = declarationPriority(text, !wantsDocs && !wantsTests);
 
   return [...files]
     .map(([filePath, file]) => {
@@ -132,7 +175,7 @@ function rankCandidates(
         termCoverage(queryTerms, terms(filePath)) * 0.5 + termCoverage(queryTerms, stemTerms);
       // An indexed heading can match an entire phrase without being a declaration.
       const indexedDoc = isIndexedDocumentationPath(filePath);
-      const best = bestPointer(file, queryTerms, indexedDoc ? '' : text);
+      const best = bestPointer(file, queryTerms, indexedDoc ? undefined : priority);
       const isDoc = indexedDoc || /(?:^|\/)docs?\//i.test(filePath) || /^readme$/i.test(stem);
       const isTest = isTestFilePath(filePath);
       const penalty = (!wantsTests && isTest) || (!wantsDocs && isDoc) ? 0.5 : 1;
