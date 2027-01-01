@@ -1085,7 +1085,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name, 
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1102,7 +1102,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name, 
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1121,7 +1121,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name, 
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1138,7 +1138,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name, 
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1165,7 +1165,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r2')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name, 
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1185,7 +1185,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r2')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name, 
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1214,7 +1214,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r3')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name, 
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1236,7 +1236,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r3')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name, 
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,

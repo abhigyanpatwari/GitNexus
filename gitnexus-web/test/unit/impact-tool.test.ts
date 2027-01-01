@@ -80,6 +80,7 @@ describe('Graph-RAG impact risk contract', () => {
           .find((sql) => sql.includes(depth + ' AS depth'));
         expect(query).not.toContain(file.id);
         expect(query).toContain("target.filePath = 'src/target.ts'");
+        expect(query).toContain('coalesce(affected.name, affected.label) AS name');
         for (const node of others)
           expect(query).toContain(
             `(${node}.filePath IS NULL OR ${node}.filePath <> 'src/target.ts')`,
@@ -88,6 +89,7 @@ describe('Graph-RAG impact risk contract', () => {
       const direct = executeQuery.mock.calls
         .map(([sql]) => sql)
         .find((sql) => sql.includes('1 AS depth'));
+      expect(direct).toContain('coalesce(affected.name, affected.label) AS name');
       expect(direct).toContain(
         "(affected.filePath IS NULL OR affected.filePath <> 'src/target.ts')",
       );
