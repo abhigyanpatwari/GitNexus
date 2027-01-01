@@ -43,7 +43,7 @@ export interface AutoSyncRunDeps {
   cloneOrPull: typeof cloneOrPull;
   getCurrentBranch: (repoPath: string, timeoutMs: number) => Promise<string | undefined>;
   getCurrentCommit: (repoPath: string, timeoutMs: number) => Promise<string>;
-  getExistingPdgMode: (repoPath: string, branch: string) => Promise<boolean>;
+  getExistingPdgMode: (repoPath: string, branch: string, graphExists: boolean) => Promise<boolean>;
   hasGraph: (repoPath: string, branch: string) => Promise<boolean>;
   runAnalysis: AutoSyncAnalysisRunner;
   registerRepo: typeof registerRepo;
@@ -83,27 +83,24 @@ const DEFAULT_DEPS: AutoSyncRunDeps = {
   },
   getCurrentCommit: async (repoPath, timeoutMs) =>
     (await runGit(['rev-parse', 'HEAD'], repoPath, { timeoutMs })).trim(),
-  getExistingPdgMode: async (repoPath, branch) => {
+  getExistingPdgMode: async (repoPath, branch, graphExists) => {
     const placement = await resolveBranchPlacement(repoPath, branch);
     const paths = getStoragePaths(repoPath, placement.branch);
     const meta = await loadMeta(path.dirname(paths.metaPath));
     if (meta) return meta.pdg !== undefined;
-
-    try {
-      await fs.stat(paths.lbugPath);
-    } catch (error: unknown) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') return false;
-      throw error;
-    }
+    if (!graphExists) return false;
     throw new Error(
       `Cannot determine whether the existing index at ${paths.lbugPath} contains PDG data because its metadata is missing or unreadable.`,
     );
   },
   hasGraph: async (repoPath, branch) => {
     const placement = await resolveBranchPlacement(repoPath, branch);
+    const { lbugPath } = getStoragePaths(repoPath, placement.branch);
     try {
-      return (await fs.stat(getStoragePaths(repoPath, placement.branch).lbugPath)).isFile();
+      if (!(await fs.stat(lbugPath)).isFile()) {
+        throw new Error(`Expected a regular graph file at ${lbugPath}.`);
+      }
+      return true;
     } catch (error: unknown) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ENOTDIR') return false;
@@ -199,9 +196,11 @@ export async function runAutoSyncOnce(
         const currentCommit = await deps.getCurrentCommit(targetDir, config.repoGitTimeoutMs);
         const stateKey = buildStateKey(targetDir, currentBranch);
         const previous = state[stateKey];
+        // A PDG override or changed commit must never bypass an invalid graph path.
+        const graphExists = await deps.hasGraph(targetDir, currentBranch);
         let existingPdg: boolean | undefined;
         try {
-          existingPdg = await deps.getExistingPdgMode(targetDir, currentBranch);
+          existingPdg = await deps.getExistingPdgMode(targetDir, currentBranch, graphExists);
         } catch (error: unknown) {
           if (item.project.pdg === undefined) {
             throw new Error(
@@ -255,7 +254,7 @@ export async function runAutoSyncOnce(
             previousStatus: previous?.lastAnalyzeStatus,
           }) ||
           // The state can outlive the graph (`gitnexus clean`, a deleted clone).
-          !(await deps.hasGraph(targetDir, currentBranch))
+          !graphExists
         ) {
           try {
             const rcEmbeddings = await embeddingsFromGitnexusRc(targetDir);

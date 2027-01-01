@@ -380,7 +380,8 @@ describe('auto-sync runner', () => {
     },
   );
 
-  describe('when the commit was already analyzed', () => {
+  describe('checking the graph on disk', () => {
+    const metadata = { branch: 'main', lastCommit: 'commit-1' };
     const previous: AutoSyncCommitStateEntry = {
       codeCommitId: 'commit-1',
       analyzedCommitId: 'commit-1',
@@ -407,15 +408,25 @@ describe('auto-sync runner', () => {
       expect(runAnalysis).toHaveBeenCalledTimes(1);
     });
 
-    it('does not take a leftover directory for the graph', async () => {
-      const { result, runAnalysis } = await runWithOnDiskPdgState({
-        previous,
-        metadata: { branch: 'main' },
+    it.each([
+      ['matching state', { previous, metadata }],
+      ['a PDG change', { previous, metadata, pdg: true }],
+      ['no state', { metadata }],
+      ['stale state', { previous: { ...previous, analyzedCommitId: 'commit-0' }, metadata }],
+      ['missing metadata and a PDG override', { pdg: false }],
+    ] as const)('rejects a directory at the graph path with %s', async (_label, options) => {
+      const { result, runAnalysis, logger, targetDir } = await runWithOnDiskPdgState({
+        ...options,
         createLbug: 'directory',
       });
 
-      expect(result).toEqual({ synced: 1, analyzed: 1, skippedAnalysis: 0, failed: 0 });
-      expect(runAnalysis).toHaveBeenCalledTimes(1);
+      expect(result).toEqual({ synced: 0, analyzed: 0, skippedAnalysis: 0, failed: 1 });
+      expect(runAnalysis).not.toHaveBeenCalled();
+      const lbugPath = path.join(targetDir, '.gitnexus', 'lbug');
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.stringContaining(`Expected a regular graph file at ${lbugPath}`),
+      );
+      expect(logger.warn).not.toHaveBeenCalled();
     });
 
     it('still skips when the index exists', async () => {
