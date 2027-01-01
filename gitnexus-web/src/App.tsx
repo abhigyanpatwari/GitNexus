@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { AppStateProvider, useAppState } from './hooks/useAppState';
+import { GraphVerificationContext, useGraphVerification } from './hooks/useGraphRequest';
 import { DropZone } from './components/DropZone';
 import { LoadingOverlay } from './components/LoadingOverlay';
 import { Header } from './components/Header';
+import type { AnalysisReceipt } from './components/RepoAnalyzer';
 import { GraphCanvas, GraphCanvasHandle } from './components/GraphCanvas';
 import { RightPanel } from './components/RightPanel';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -12,16 +15,19 @@ import { CodeReferencesPanel } from './components/CodeReferencesPanel';
 import { ExecutionDashboard } from './components/ExecutionDashboard';
 import { getActiveProviderConfig } from './core/llm/settings-service';
 import { buildGraphFromConnectResult } from './lib/apply-connect-result';
+import { replaceRepoBookmark, repoPathKey, sameRepoPath } from './lib/repo-bookmark';
 import {
   connectToServer,
   fetchRepos,
   fetchServerInfo,
   getBackendUrl,
+  getAnalyzeStatus,
+  repoIdentity as getRepoIdentity,
   normalizeServerUrl,
   connectHeartbeat,
   BackendError,
-  type ConnectResult,
   type BackendRepo,
+  type ConnectResult,
   type ServerInfo,
 } from './services/backend-client';
 import {
@@ -52,11 +58,94 @@ const isOpsView = (): boolean => {
   return new URLSearchParams(window.location.search).get('view') === 'ops';
 };
 
+async function loadAnalyzedGraph(
+  url: string,
+  repo: string,
+  signal: AbortSignal,
+  isCurrent: () => boolean,
+) {
+  for (let attempt = 0; attempt < 2 && isCurrent(); attempt++) {
+    try {
+      // Auto-detect graph size again. The old URL's skipGraph override
+      // belongs to the previous index (#2178).
+      return await connectToServer(url, undefined, signal, repo);
+    } catch (err) {
+      if (!isCurrent()) return;
+      // The server may still be registering or reopening the new database.
+      if (attempt !== 0 || !(err instanceof BackendError) || err.status === 429) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
+  }
+}
+
+type AnalysisTarget = { repo: string; receipt: AnalysisReceipt };
+type GraphCheck = {
+  repo?: BackendRepo;
+  owner?: GraphOwner;
+  publication?: AnalysisReceipt['publication'];
+  check: Promise<unknown>;
+  verified?: boolean;
+  // A pending retry keeps the same button mounted for keyboard users.
+  retry?: ((resume: boolean) => void) | null;
+};
+type GraphOwner = {
+  repo: string;
+  resolved?: string;
+  controller: AbortController;
+  previous?: BackendRepo;
+  metadata?: Promise<BackendRepo | undefined>;
+  identities?: Set<Promise<unknown>>;
+  checking?: Promise<boolean>;
+};
+type AnalysisDownload = AnalysisTarget &
+  GraphOwner & {
+    session: number;
+    pending: boolean;
+  };
+type PickerSwitch = GraphOwner & {
+  replaced?: boolean;
+  throttled?: BackendError;
+};
+
+// Keep the requested selector and the path returned for this download.
+// A picker row can predate the request and cannot prove an alias.
+function graphMetadata(owner: GraphOwner, info?: BackendRepo) {
+  owner.previous ??= info;
+  owner.resolved = info?.repoPath ?? info?.path;
+  return info;
+}
+
+function matchesRepo(owner: GraphOwner, repo: string) {
+  return sameRepoPath(repo, owner.repo) || sameRepoPath(repo, owner.resolved);
+}
+
+// A completed response can be large. Stop holding it as soon as the picker
+// or another analysis supersedes the download, even if a lookup is stalled.
+async function waitForGraphChecks(owner: GraphOwner) {
+  const { signal } = owner.controller;
+  let cancel: (() => void) | undefined;
+  const promise = new Promise<void>((resolve) => {
+    cancel = resolve;
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+  try {
+    while (!signal.aborted && (owner.checking || owner.identities?.size)) {
+      await Promise.race([
+        promise,
+        Promise.allSettled([owner.checking, ...(owner.identities ?? [])]),
+      ]);
+    }
+  } finally {
+    if (cancel) signal.removeEventListener('abort', cancel);
+  }
+}
+
 const AppContent = () => {
   const { t } = useTranslation(['common', 'errors']);
   const {
     viewMode,
     setViewMode,
+    graph,
     setGraph,
     setGraphMode,
     setChatOnlyNodeCount,
@@ -77,9 +166,13 @@ const AppContent = () => {
     availableRepos,
     setAvailableRepos,
     switchRepo,
+    currentRepo,
     setCurrentRepo,
+    getInstalledRepo,
+    graphVerification,
     resetRepoState,
     getRepoSession,
+    isCurrentRepo,
     restoreChatHistory,
     serverDisconnected,
     setQueryServerConnected,
@@ -87,6 +180,85 @@ const AppContent = () => {
 
   const graphCanvasRef = useRef<GraphCanvasHandle>(null);
   const [repoSessionKey, setRepoSessionKey] = useState(0);
+  const mounted = useRef(true);
+  const analyzeReconnect = useRef<AnalysisDownload | null>(null);
+  // An unrelated download can fail or be deleted without replacing the
+  // installed graph. Keep its publication until the graph actually changes.
+  const installedAnalysis = useRef<AnalysisDownload | null>(null);
+  const switching = useRef<{ done: Promise<void>; owner: PickerSwitch } | null>(null);
+  const lastPickerSession = useRef(0);
+  const lastInstalledPicker = useRef(0);
+  const [reconnect, setReconnect] = useState<{
+    repo: string;
+    receipt: AnalysisReceipt;
+    pending: boolean;
+    throttled?: BackendError;
+  } | null>(null);
+  const [retiredRepo, setRetiredRepo] = useState<AnalysisTarget | null>(null);
+  const [throttledPicker, setThrottledPicker] = useState<ReadonlyMap<string, number>>();
+  // A graph request can come from the picker or a completed analysis. Keep
+  // its deadline independent of the visible Retry action and other downloads.
+  const recordRepoThrottle = (repo: string, error: BackendError) => {
+    const until = Date.now() + (error.retryAfterMs ?? Infinity);
+    setThrottledPicker((repos) => new Map(repos).set(repoPathKey(repo), until));
+  };
+  const clearRepoThrottle = useCallback((repo: string) => {
+    const key = repoPathKey(repo);
+    setThrottledPicker((repos) => {
+      if (!repos?.has(key)) return repos;
+      const remaining = new Map(repos);
+      remaining.delete(key);
+      return remaining;
+    });
+  }, []);
+  const [verifying, setVerifying] = useState<GraphCheck[]>([]);
+  // A picker opened after the terminal frame already reads the published
+  // graph. Until it succeeds, recovery still belongs to the installed index.
+  const pickerFor = (repo: string, publishedSession = Infinity) => {
+    if (publishedSession < lastPickerSession.current) return;
+    const owner = switching.current?.owner;
+    return owner && matchesRepo(owner, repo) ? owner : undefined;
+  };
+  const getPendingGraph = () => {
+    const download = analyzeReconnect.current;
+    return (
+      switching.current?.owner ??
+      (download?.pending && !download.controller.signal.aborted ? download : undefined)
+    );
+  };
+  const focusBeforeCheck = useRef<{ element: HTMLElement; repo: BackendRepo } | null>(null);
+  const checkingGraph = verifying.some(
+    ({ repo, verified }) => !verified && repo && repo === getInstalledRepo(),
+  );
+  useGraphVerification(checkingGraph, graphVerification);
+  const activeCheck = ({ repo, owner, publication }: GraphCheck) =>
+    (repo && repo === getInstalledRepo()) ||
+    (owner && owner === getPendingGraph()) ||
+    !!publication?.confirmation;
+  const retryCheck = verifying.find(
+    (entry) =>
+      entry.retry !== undefined &&
+      activeCheck(entry) &&
+      // An explicit download owns Retry while its old graph stays paused.
+      (!entry.publication || entry.publication !== reconnect?.receipt.publication) &&
+      (viewMode !== 'loading' || !switching.current || entry.owner === switching.current.owner),
+  );
+  // Once the user has moved on, release any identity lookup still waiting
+  // for a manual retry instead of retaining its job and graph checks.
+  useLayoutEffect(() => {
+    for (const entry of verifying) if (entry.retry && !activeCheck(entry)) entry.retry(false);
+  });
+  useLayoutEffect(() => {
+    if (checkingGraph) return;
+    const focus = focusBeforeCheck.current;
+    focusBeforeCheck.current = null;
+    if (
+      focus?.element.isConnected &&
+      focus.repo === getInstalledRepo() &&
+      document.activeElement === document.body
+    )
+      focus.element.focus({ preventScroll: true });
+  }, [checkingGraph, getInstalledRepo]);
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => {
     try {
@@ -97,6 +269,88 @@ const AppContent = () => {
   });
   const wasDisconnectedRef = useRef(false);
   const refreshSeqRef = useRef(0);
+  const listOrder = useRef(0);
+  const appliedListOrder = useRef(0);
+  const deletedAt = useRef(new Map<string, number>());
+  const latestRepoList = useRef<{ order: number; request: Promise<BackendRepo[] | null> } | null>(
+    null,
+  );
+  const releaseRepoList = useRef<(() => void) | null>(null);
+  const pickerRepos = useRef(availableRepos);
+  useLayoutEffect(() => {
+    pickerRepos.current = availableRepos;
+  }, [availableRepos]);
+
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      analyzeReconnect.current?.controller.abort();
+      switching.current?.owner.controller.abort();
+    };
+  }, []);
+
+  // A confirmed index stays selectable even if a full listing is unavailable.
+  const includePickerRepo = useCallback(
+    (candidate: BackendRepo) => {
+      const identity = getRepoIdentity(candidate);
+      setAvailableRepos((repos) =>
+        repos.some((repo) => sameRepoPath(getRepoIdentity(repo), identity))
+          ? repos
+          : [...repos, candidate],
+      );
+    },
+    [setAvailableRepos],
+  );
+
+  // The picker belongs to the server. Deletion callbacks still need the
+  // newest list to select a fallback when their own response is obsolete.
+  const refreshRepoList = useCallback(
+    (
+      deleted?: string,
+      listed?: BackendRepo[] | Promise<BackendRepo[] | null>,
+      order = ++listOrder.current,
+    ) => {
+      const server = getBackendUrl();
+      if (deleted) {
+        // Keep a usable fallback across overlapping deletions, even before
+        // React renders or if the newest list request fails.
+        deletedAt.current.set(repoPathKey(deleted), order);
+        pickerRepos.current = pickerRepos.current.filter(
+          (r) => !sameRepoPath(getRepoIdentity(r), deleted),
+        );
+        setAvailableRepos(pickerRepos.current);
+      }
+      // Let pending deletion callbacks follow this request immediately, even
+      // when an obsolete list response is still in flight.
+      releaseRepoList.current?.();
+      const superseded = new Promise<null>((resolve) => {
+        releaseRepoList.current = () => resolve(null);
+      });
+      const request: Promise<BackendRepo[] | null> = Promise.race([
+        listed ?? fetchRepos(),
+        superseded,
+      ])
+        .catch((err) => {
+          console.warn('Failed to fetch repo list:', err);
+          return null;
+        })
+        .then((repos) => {
+          if (!mounted.current || server !== getBackendUrl()) return null;
+          if (request !== latestRepoList.current?.request) {
+            return latestRepoList.current?.request ?? null;
+          }
+          if (repos) {
+            appliedListOrder.current = order;
+            setAvailableRepos(repos);
+          }
+          return repos ?? pickerRepos.current;
+        });
+      latestRepoList.current = { order, request };
+      return request;
+    },
+    [setAvailableRepos],
+  );
 
   const refreshServerInfo = useCallback(async (): Promise<void> => {
     const seq = ++refreshSeqRef.current;
@@ -130,8 +384,13 @@ const AppContent = () => {
   }, [serverInfo?.latestVersion]);
 
   const handleServerConnect = useCallback(
-    async (result: ConnectResult, opts?: { dropSkipGraph?: boolean }): Promise<boolean> => {
-      resetRepoState();
+    async (
+      result: ConnectResult,
+      opts?: { dropSkipGraph?: boolean; sessionAlreadyReset?: boolean; requestedRepo?: string },
+    ): Promise<void> => {
+      // A reload retires the active graph before downloading. Installing its
+      // replacement must not invalidate jobs started during that download.
+      if (!opts?.sessionAlreadyReset) resetRepoState();
       const session = getRepoSession();
       setRepoSessionKey(session);
 
@@ -144,8 +403,9 @@ const AppContent = () => {
         (repoPath || '').replace(/\\/g, '/').split('/').filter(Boolean).pop() ||
         'server-project';
       const repoIdentity = repoPath || projectName;
+      clearRepoThrottle(repoIdentity);
       setProjectName(projectName);
-      setCurrentRepo(repoIdentity);
+      setCurrentRepo(opts?.requestedRepo ?? repoIdentity, result.repoInfo);
       // Bring back this index's conversation after a reload (#432), keyed by
       // the server connectToServer just loaded it from, the repo, and the
       // branch that tells apart two indexes of one repo path (#3199).
@@ -173,28 +433,32 @@ const AppContent = () => {
       if (opts?.dropSkipGraph) {
         urlObj.searchParams.delete('skipGraph');
       }
-      window.history.replaceState(null, '', urlObj.toString());
+      replaceRepoBookmark(urlObj);
 
-      // Transition directly to exploring view
+      // Once the graph is visible the user may start another download,
+      // even while agent setup for this connection is still pending.
+      setProgress(null);
       setViewMode('exploring');
 
-      // Initialize agent with backend queries, then start embeddings. Pass the
-      // chat-only flag so the agent's prompt matches the loaded/skipped graph (#2178).
+      if (repoPath) includePickerRepo({ ...result.repoInfo, path: repoPath, name: projectName });
+
+      // Embeddings belong to the installed graph. A failed picker attempt can
+      // invalidate agent setup while leaving this graph and its jobs in place.
+      startEmbeddingsWithFallback();
       try {
         if (getActiveProviderConfig()) {
           await initializeAgent(projectName, { chatOnly: result.graphSkipped, repo: repoIdentity });
         }
-        // A later switch owns progress and embedding work, even at the same path.
-        if (session !== getRepoSession()) return false;
-        startEmbeddingsWithFallback();
       } catch (err) {
         console.warn('Failed to initialize agent:', err);
       }
-      return session === getRepoSession();
     },
     [
       resetRepoState,
       getRepoSession,
+      clearRepoThrottle,
+      setProgress,
+      includePickerRepo,
       setViewMode,
       setGraph,
       setGraphMode,
@@ -278,19 +542,18 @@ const AppContent = () => {
 
     tryConnect()
       .then(async (result) => {
+        if (!mounted.current) return;
         // Set serverBaseUrl BEFORE handleServerConnect: the latter transitions
         // to 'exploring' (rendering the chat-only overlay + its "Load graph
         // anyway" button) and then awaits agent init, leaving a window where
         // loadGraphAnyway would silently no-op on a still-null serverBaseUrl.
         setServerBaseUrl(baseUrl);
         void refreshServerInfo();
-        if (!(await handleServerConnect(result))) return;
-        setProgress(null);
-        fetchRepos()
-          .then((repos) => setAvailableRepos(repos))
-          .catch((e) => console.warn('Failed to fetch repo list:', e));
+        void refreshRepoList();
+        await handleServerConnect(result);
       })
       .catch((err) => {
+        if (!mounted.current) return;
         console.error('Auto-connect failed:', err);
         setProgress({
           phase: 'error',
@@ -306,10 +569,10 @@ const AppContent = () => {
   }, [
     handleServerConnect,
     refreshServerInfo,
+    refreshRepoList,
     setProgress,
     setViewMode,
     setServerBaseUrl,
-    setAvailableRepos,
   ]);
 
   const handleFocusNode = useCallback((nodeId: string) => {
@@ -355,98 +618,540 @@ const AppContent = () => {
     return cleanup;
   }, [viewMode, refreshServerInfo, setQueryServerConnected]);
 
+  // An explicit picker switch already owns the session and loading overlay.
+  // Retire the graph immediately even if its replacement is still undecided.
+  const retireGraph = (retryRepo: AnalysisTarget | null) => {
+    installedAnalysis.current = null;
+    if (!switching.current) {
+      resetRepoState();
+      setProgress(null);
+      setViewMode('exploring');
+    }
+    setRetiredRepo(retryRepo);
+    setGraph(null);
+    setGraphMode('full');
+    setChatOnlyNodeCount(null);
+  };
+
+  // Several publications can be checking the same graph. Only release the
+  // panels when every identity and server-order check for it has settled.
+  const verifyGraph = (
+    targets: BackendRepo[],
+    check: Promise<unknown>,
+    publication?: AnalysisReceipt['publication'],
+  ) => {
+    const installed = getInstalledRepo();
+    const repo = installed && targets.includes(installed) ? installed : undefined;
+    const download = getPendingGraph();
+    // A picker row alone cannot rule out an alias. The graph response can.
+    const owner =
+      publication &&
+      download &&
+      (switching.current || !download.previous || targets.includes(download.previous))
+        ? download
+        : undefined;
+    // A visible confirmation can outlive the graph it initially checked.
+    const entry = { repo, owner, publication, check };
+    const register = () => setVerifying((checks) => [...checks, entry]);
+    if (owner) (owner.identities ??= new Set()).add(check);
+    if (repo) {
+      const focus = document.activeElement;
+      if (focus instanceof HTMLElement && focus.closest('main, header input'))
+        focusBeforeCheck.current = { element: focus, repo };
+      // Block stream and query delivery before the next microtask, even
+      // when React batches the publication with the final response.
+      flushSync(register);
+    } else register();
+    const release = () => {
+      owner?.identities?.delete(check);
+      if (!mounted.current) return;
+      setVerifying((checks) => checks.filter((item) => item.check !== check));
+    };
+    void check.then(release, release);
+    return (verified = false) =>
+      new Promise<boolean>((retry) => {
+        if (!mounted.current) return retry(false);
+        void publication?.confirmation?.then(() => {
+          if (!activeCheck(entry)) retry(false);
+        });
+        setVerifying((checks) =>
+          checks.map((item) => (item.check === check ? { ...item, retry, verified } : item)),
+        );
+      });
+  };
+
+  // Preserve an explicit picker choice. An earlier automatic download can
+  // finish while a new destination is being analyzed. Only a refresh of the
+  // original index must stay behind if that index is no longer active.
+  const renderedSession = getRepoSession();
+  const handleAnalyzeComplete = async (repo: string, receipt: AnalysisReceipt) => {
+    if (receipt.publication.ignored) return;
+    const publishedSession = receipt.publication.publishedSession ?? Infinity;
+    const picker = pickerFor(repo, publishedSession);
+    // A switch may fail and leave this index active. Recheck the destination
+    // after each status read, including a newer analysis received mid-read.
+    let checked: AnalysisReceipt | undefined;
+    for (;;) {
+      const pending = switching.current;
+      const replacing =
+        pending && pending.owner === picker && receipt.publication.claimed === undefined;
+      if (pending && !replacing) await pending.done;
+      if (
+        !mounted.current ||
+        receipt.publication.ignored ||
+        publishedSession < lastInstalledPicker.current
+      )
+        return;
+      const current =
+        installedAnalysis.current && matchesRepo(installedAnalysis.current, repo)
+          ? installedAnalysis.current
+          : analyzeReconnect.current;
+      const owner = receipt.publication.claimed;
+      if (owner !== undefined && owner !== receipt.order) {
+        if (!current || owner > receipt.order) return;
+        // A later confirmation of the same job owns the destination. Reuse
+        // its download while keeping the latest order for other publications.
+        if (current.receipt.publication === receipt.publication) {
+          if (receipt.order > current.receipt.order) current.receipt = receipt;
+          return;
+        }
+      }
+      // A committed picker read or deletion detached the old target.
+      if (checked && !current) return;
+      // A later picker choice cancels navigation from an old submission,
+      // but it can still refresh the displayed or currently requested index.
+      const requested = current && matchesRepo(current, repo) && !current.controller.signal.aborted;
+      const canNavigate =
+        renderedSession >= lastPickerSession.current && !sameRepoPath(repo, currentRepo);
+      if (!replacing && !isCurrentRepo(repo) && !requested && !canNavigate) return;
+      // Only overlapping jobs for one index can reach the single server slot
+      // or deliver their terminal events in a different order.
+      if (
+        !current ||
+        !matchesRepo(current, repo) ||
+        current.receipt === checked ||
+        current.receipt === receipt ||
+        !receipt.jobId ||
+        !current.receipt.jobId ||
+        receipt.order > (current.receipt.submittedThrough ?? 0)
+      ) {
+        // Only a winning publication can retire the picker's response. A
+        // delayed success may predate the download cancelled by this switch.
+        if (replacing) {
+          pending.owner.replaced = true;
+          await pending.done;
+          continue;
+        }
+        break;
+      }
+      // A job submitted after this terminal frame is newer, even if a
+      // failed picker switch aborted its controller after installation.
+      if (current.receipt.order > (receipt.submittedThrough ?? Infinity)) return;
+      // The backend may already serve a different index. Pause this graph's
+      // panels and pending queries until we know which job published last.
+      const checking = current.checking;
+      if (!checking) {
+        const installed = isCurrentRepo(repo) ? getInstalledRepo() : undefined;
+        current.checking = Promise.all([
+          getAnalyzeStatus(receipt.jobId),
+          getAnalyzeStatus(current.receipt.jobId),
+        ])
+          .then(([candidate, previous]) => candidate.startedAt < previous.startedAt)
+          .catch(() => false); // Read the selected index if the job history expired.
+        if (installed) verifyGraph([installed], current.checking);
+      }
+      if (replacing) pending.owner.checking = current.checking;
+      const older = await current.checking;
+      if (replacing) pending.owner.checking = undefined;
+      if (checking) continue;
+      current.checking = undefined;
+      if (older) {
+        if (replacing) pending.owner.replaced ??= false;
+        receipt.publication.ignored = true;
+        return;
+      }
+      checked = current.receipt;
+    }
+    const prior = analyzeReconnect.current;
+    const newer =
+      prior &&
+      !prior.controller.signal.aborted &&
+      prior.receipt !== checked &&
+      receipt.order < prior.receipt.order
+        ? prior
+        : null;
+    const refreshing = isCurrentRepo(repo);
+    // If the active index already failed to load, preserve its manual retry.
+    if (newer && (!refreshing || matchesRepo(newer, repo) || !getInstalledRepo())) return;
+    // Keep a stable version for identity checks on any incoming graph, even
+    // when a different repository is still displayed.
+    const previous =
+      (refreshing ? getInstalledRepo() : undefined) ??
+      (prior && matchesRepo(prior, repo) ? prior.previous : undefined) ??
+      pickerRepos.current.find((entry) => sameRepoPath(getRepoIdentity(entry), repo));
+    // Once the server has replaced this index, live queries no longer match
+    // its old graph. Retire it even if another download supersedes this one.
+    if (refreshing) {
+      retireGraph({ repo, receipt });
+      // A page refresh during a failed or pending download must auto-detect
+      // the new graph size too.
+      const bookmark = new URL(window.location.href);
+      if (bookmark.searchParams.has('skipGraph')) {
+        bookmark.searchParams.delete('skipGraph');
+        replaceRepoBookmark(bookmark);
+      }
+    } else if (receipt.publication.stale && receipt.publication.stale === getInstalledRepo()) {
+      // Only a confirmed switch can take over recovery of a stale graph.
+      retireGraph(null);
+    }
+    // A slow identity lookup can reveal that the displayed index was replaced
+    // before a new destination started loading. Keep its newer download alive.
+    if (newer?.pending) {
+      newer.session = getRepoSession();
+      return;
+    }
+    // Claim the publication only when this submission owns the download.
+    // A later confirmation of the same job can supersede a different destination.
+    receipt.publication.claimed = receipt.order;
+    if (!receipt.publication.pickerRefreshed) void refreshRepoList();
+    analyzeReconnect.current?.controller.abort();
+    const request: AnalysisDownload = {
+      repo,
+      receipt,
+      previous,
+      session: getRepoSession(),
+      pending: true,
+      controller: new AbortController(),
+    };
+    analyzeReconnect.current = request;
+    setReconnect({ repo, receipt, pending: true });
+    // The picker stays usable during the download. Only the latest analysis
+    // in this session may replace the graph or report a failure.
+    const isCurrent = () =>
+      !request.controller.signal.aborted && request.session === getRepoSession();
+    const url = serverBaseUrl ?? getBackendUrl();
+    let result: ConnectResult | undefined;
+    try {
+      if (picker?.throttled) throw picker.throttled;
+      const download = loadAnalyzedGraph(url, repo, request.controller.signal, isCurrent);
+      request.metadata = download.then(
+        (response) => graphMetadata(request, response?.repoInfo),
+        () => undefined,
+      );
+      result = await download;
+      // A completion can arrive during this download. Do not expose the
+      // graph to live queries until its publication order is known.
+      if (request.checking || request.identities?.size) await waitForGraphChecks(request);
+    } catch (err) {
+      if (!isCurrent()) return;
+      console.error('Failed to connect after analyze:', err);
+      const throttled = err instanceof BackendError && err.status === 429 ? err : undefined;
+      if (throttled && !picker?.throttled) recordRepoThrottle(repo, throttled);
+      setReconnect({ repo, receipt, pending: false, throttled });
+      return;
+    } finally {
+      request.pending = false;
+    }
+    if (!result || !isCurrent()) return;
+    setReconnect(null);
+    installedAnalysis.current = request;
+    await handleServerConnect(result, {
+      dropSkipGraph: true,
+      sessionAlreadyReset: refreshing,
+      requestedRepo: repo,
+    });
+  };
+
   // Render based on view mode
   if (viewMode === 'onboarding') {
     return (
       <DropZone
         onServerConnect={async (result, serverUrl) => {
-          // Refresh repo list before transitioning so it's ready in the header
+          if (!mounted.current) return;
+          // A failed deletion fallback can return here from an earlier server.
+          // Its downloads, retries and picker belong to that connection.
+          analyzeReconnect.current?.controller.abort();
+          analyzeReconnect.current = null;
+          setReconnect(null);
+          installedAnalysis.current = null;
+          deletedAt.current.clear();
+          appliedListOrder.current = ++listOrder.current;
+          pickerRepos.current = [];
+          setAvailableRepos([]);
           void refreshServerInfo();
-          const repos = await fetchRepos().catch(() => [] as BackendRepo[]);
-          setAvailableRepos(repos);
-          if (!(await handleServerConnect(result, { dropSkipGraph: true }))) return;
-          setProgress(null);
+          void refreshRepoList();
+          // The picker becomes usable before agent initialization finishes.
+          // Persist the server first so a switch or re-analysis uses it too.
           if (serverUrl) {
             const base = normalizeServerUrl(serverUrl);
+            if (base !== serverBaseUrl) setThrottledPicker(undefined);
             setServerBaseUrl(base);
             // Add ?server= so F5 reconnects to this server
             const url = new URL(window.location.href);
             url.searchParams.set('server', base);
-            window.history.replaceState(null, '', url.toString());
+            replaceRepoBookmark(url);
           }
+          await handleServerConnect(result, { dropSkipGraph: true });
         }}
       />
     );
   }
 
+  // Keep the job subscription alive while a picker switch hides the UI.
+  const header = (
+    <Header
+      repoSession={renderedSession}
+      onFocusNode={checkingGraph ? undefined : handleFocusNode}
+      availableRepos={availableRepos}
+      onIdentityPending={verifyGraph}
+      isDownloading={reconnect?.pending}
+      retryTarget={reconnect?.repo}
+      throttledPicker={throttledPicker}
+      getAnalysisTarget={getPendingGraph}
+      pendingRepos={async (id, publication) => {
+        const order = ++listOrder.current;
+        if (publication) publication.listError = undefined;
+        const lookup = () =>
+          fetchRepos().catch((error) => {
+            if (publication && error instanceof BackendError && error.status === 429)
+              publication.listError = error;
+            return null;
+          });
+        const listed = await lookup();
+        if (!mounted.current || !publication) return listed;
+        publication.pickerRefreshed = true;
+        // A rate-limited list must wait for manual Retry.
+        if (publication.listError) return null;
+        // Publish the identity lookup even when the sheet closed.
+        const confirmed = listed?.find((repo) => repo.id === id);
+        if (confirmed && listed) {
+          // A successful deletion cancels earlier decisions for this index,
+          // even if its fallback list has already arrived.
+          if ((deletedAt.current.get(repoPathKey(getRepoIdentity(confirmed))) ?? 0) > order) {
+            publication.ignored = true;
+          } else if ((latestRepoList.current?.order ?? 0) < order) {
+            void refreshRepoList(undefined, listed, order);
+          } else if (appliedListOrder.current < order) {
+            // A newer refresh is pending or failed. Add only this confirmed
+            // row, without replacing newer entries or undoing a deletion.
+            includePickerRepo(confirmed);
+          }
+          return listed;
+        }
+        if (pickerRepos.current.some((repo) => repo.id === id)) return pickerRepos.current;
+        const repos = (await latestRepoList.current?.request) ?? null;
+        if (!mounted.current || repos?.some((repo) => repo.id === id)) return repos;
+        // Use the post-analysis picker refresh to resolve the exact path
+        // before deciding whether the displayed graph has been replaced.
+        return refreshRepoList(undefined, lookup());
+      }}
+      onSwitchRepo={async (repo, options) => {
+        analyzeReconnect.current?.controller.abort();
+        setReconnect(null);
+        switching.current?.owner.controller.abort();
+        let resolveMetadata!: (repo?: BackendRepo) => void;
+        const owner: PickerSwitch = {
+          repo,
+          controller: new AbortController(),
+          previous: pickerRepos.current.find((entry) => sameRepoPath(getRepoIdentity(entry), repo)),
+          metadata: new Promise((resolve) => {
+            resolveMetadata = resolve;
+          }),
+        };
+        const next = switchRepo(repo, {
+          ...options,
+          signal: owner.controller.signal,
+          // The winning graph also owns embeddings. A delayed, obsolete
+          // success must not suppress them for the selected graph.
+          analysis: options?.analysis?.then(async (status) => {
+            if (owner.checking) await waitForGraphChecks(owner);
+            if (owner.replaced === undefined) return status;
+            return owner.replaced ? 'complete' : 'failed';
+          }),
+          onInstalled: () => {
+            lastInstalledPicker.current = lastPickerSession.current;
+            analyzeReconnect.current = null;
+            installedAnalysis.current = null;
+            clearRepoThrottle(repo);
+          },
+          isReplaced: async (error, repoInfo) => {
+            // Publish the response version before waiting for verification.
+            resolveMetadata(graphMetadata(owner, repoInfo));
+            if (
+              error instanceof BackendError &&
+              error.status === 429 &&
+              !owner.controller.signal.aborted
+            ) {
+              owner.throttled = error;
+              recordRepoThrottle(repo, error);
+            }
+            if (owner.checking || owner.identities?.size) await waitForGraphChecks(owner);
+            return !!owner.replaced;
+          },
+        });
+        lastPickerSession.current = getRepoSession();
+        switching.current = { done: next, owner };
+        try {
+          await next;
+        } finally {
+          if (switching.current?.done === next) switching.current = null;
+        }
+      }}
+      onReposChanged={(deleted) => {
+        const active = isCurrentRepo(deleted);
+        const download = analyzeReconnect.current;
+        if (active) retireGraph(null);
+        if (
+          active &&
+          download &&
+          !matchesRepo(download, deleted) &&
+          !download.controller.signal.aborted
+        ) {
+          // Keep both a surviving download and its manual retry on failure.
+          download.session = getRepoSession();
+        } else if (active || (download && matchesRepo(download, deleted))) {
+          download?.controller.abort();
+          analyzeReconnect.current = null;
+          setReconnect(null);
+        }
+        return refreshRepoList(deleted);
+      }}
+      isRefreshTarget={(repo, publishedSession) => {
+        const previous = analyzeReconnect.current;
+        return (
+          isCurrentRepo(repo) ||
+          !!pickerFor(repo, publishedSession) ||
+          !!(
+            previous?.pending &&
+            matchesRepo(previous, repo) &&
+            !previous.controller.signal.aborted
+          )
+        );
+      }}
+      onAnalyzeComplete={handleAnalyzeComplete}
+    />
+  );
+
+  // A failed download for another repo must not take away the only way
+  // to reload the active index. Chat-only connections have a non-null graph.
+  const retryRepo =
+    graph === null && retiredRepo && isCurrentRepo(retiredRepo.repo) ? retiredRepo : reconnect;
+
+  const throttled = retryCheck
+    ? retryCheck.publication?.listError
+    : reconnect?.repo === retryRepo?.repo
+      ? reconnect?.throttled
+      : undefined;
+  const failure = throttled?.retryAfterMs
+    ? formatBackendError(throttled, t)
+    : t('errors:loadGraphFailed') + (throttled ? ' (HTTP 429)' : '');
+
+  const pending = retryCheck ? retryCheck.retry === null : reconnect?.pending;
+  const banner = (retryCheck || retryRepo) && (
+    <div
+      role={pending ? 'status' : 'alert'}
+      className="flex items-center justify-center gap-3 bg-surface p-3 text-sm text-text-primary"
+    >
+      {pending
+        ? t(retryCheck ? 'common:progress.validating' : 'common:progress.downloadingGraph')
+        : failure}
+      <button
+        type="button"
+        className="cursor-pointer text-accent hover:underline aria-disabled:cursor-progress aria-disabled:opacity-50"
+        aria-disabled={pending}
+        // This action belongs to the open analysis sheet, even though its
+        // recovery banner must also be available when the sheet is closed.
+        onMouseDown={retryCheck ? (event) => event.stopPropagation() : undefined}
+        onClick={() => {
+          if (pending) return;
+          if (retryCheck?.retry) {
+            setVerifying((checks) =>
+              checks.map((item) => (item === retryCheck ? { ...item, retry: null } : item)),
+            );
+            retryCheck.retry(true);
+            return;
+          }
+          // Retry downloads an existing publication. It does not supersede
+          // an analysis submitted while the previous download was failing.
+          if (!retryRepo) return;
+          analyzeReconnect.current?.controller.abort();
+          analyzeReconnect.current = null;
+          void handleAnalyzeComplete(retryRepo.repo, retryRepo.receipt);
+        }}
+      >
+        {t('common:actions.retry')}
+      </button>
+      {viewMode === 'loading' &&
+        retryCheck?.owner &&
+        switching.current &&
+        !isCurrentRepo(switching.current.owner.repo) && (
+          <button
+            type="button"
+            className="cursor-pointer hover:underline"
+            onClick={() => {
+              switching.current?.owner.controller.abort();
+              switching.current = null;
+              setProgress(null);
+              setViewMode(currentRepo ? 'exploring' : 'onboarding');
+              if (graph && !checkingGraph) void initializeAgent();
+            }}
+          >
+            {t('common:actions.cancel')}
+          </button>
+        )}
+    </div>
+  );
+
   if (viewMode === 'loading' && progress) {
-    return <LoadingOverlay progress={progress} />;
+    return (
+      <div>
+        {header}
+        {retryCheck ? banner : <LoadingOverlay progress={progress} />}
+      </div>
+    );
   }
 
   // Exploring view
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-void">
-      <Header
-        onFocusNode={handleFocusNode}
-        availableRepos={availableRepos}
-        onSwitchRepo={switchRepo}
-        onReposChanged={(repos) => setAvailableRepos(repos)}
-        onAnalyzeComplete={async (repoName) => {
-          // A new repo was just indexed via the header dropdown.
-          // Refresh the repo list, connect to the new repo, and switch to it.
-          // Retry once after 1s if the repo isn't found yet (server may still
-          // be reinitializing after the worker completed).
-          const url = serverBaseUrl ?? 'http://localhost:4747';
-          for (let attempt = 0; attempt < 2; attempt++) {
-            try {
-              const repos = await fetchRepos();
-              setAvailableRepos(repos);
-              // Auto-detect by size for a freshly-analyzed repo (#2178). A stale
-              // ?skipGraph from a previously-viewed repo must NOT leak in here —
-              // that would bypass the size guard and could re-trigger the hang.
-              const result = await connectToServer(url, undefined, undefined, repoName);
-              if (!(await handleServerConnect(result, { dropSkipGraph: true }))) return;
-              setServerBaseUrl(normalizeServerUrl(url));
-              setProgress(null);
-              return;
-            } catch (err: unknown) {
-              // Server may still be reinitializing after the worker completed:
-              // that surfaces as a 404 (repo not registered yet) OR a transient
-              // 5xx/binder error while the freshly-written DB becomes readable.
-              // Either way, wait and retry once before giving up.
-              if (attempt === 0 && err instanceof BackendError) {
-                await new Promise((r) => setTimeout(r, 1500));
-                continue;
-              }
-              console.error('Failed to connect after analyze:', err);
-              fetchRepos()
-                .then((repos) => setAvailableRepos(repos))
-                .catch(() => {});
-              return;
-            }
-          }
-        }}
-      />
-
-      <main key={repoSessionKey} className="flex min-h-0 flex-1">
-        {/* Left Panel - File Tree */}
-        <FileTreePanel onFocusNode={handleFocusNode} />
-
-        {/* Graph area - takes remaining space */}
-        <div className="relative min-w-0 flex-1">
-          <GraphCanvas ref={graphCanvasRef} />
-
-          {/* Code References Panel (overlay) - does NOT resize the graph, it overlaps on top */}
-          {isCodePanelOpen && (codeReferences.length > 0 || !!selectedNode) && (
-            <div className="pointer-events-auto absolute inset-y-0 left-0 z-30">
-              <CodeReferencesPanel onFocusNode={handleFocusNode} />
-            </div>
-          )}
+      {header}
+      {banner}
+      {checkingGraph && !retryCheck && (
+        <div role="status" className="p-3 text-center text-sm text-text-secondary">
+          {t('common:progress.validating')}
         </div>
+      )}
 
-        {/* Right Panel - Code & Chat (tabbed) */}
-        {isRightPanelOpen && <RightPanel />}
-      </main>
+      {/* The notification may refer to a different index or an older job.
+          Keep the camera and panels mounted until the check settles. */}
+      {graph && (
+        <GraphVerificationContext.Provider value={checkingGraph}>
+          <main
+            key={repoSessionKey}
+            inert={checkingGraph}
+            style={checkingGraph ? { visibility: 'hidden' } : undefined}
+            className="flex min-h-0 flex-1"
+          >
+            {/* Left Panel - File Tree */}
+            <FileTreePanel onFocusNode={handleFocusNode} />
+
+            {/* Graph area - takes remaining space */}
+            <div className="relative min-w-0 flex-1">
+              <GraphCanvas ref={graphCanvasRef} />
+
+              {/* Code References Panel (overlay) - does NOT resize the graph, it overlaps on top */}
+              {isCodePanelOpen && (codeReferences.length > 0 || !!selectedNode) && (
+                <div className="pointer-events-auto absolute inset-y-0 left-0 z-30">
+                  <CodeReferencesPanel onFocusNode={handleFocusNode} />
+                </div>
+              )}
+            </div>
+
+            {/* Right Panel - Code & Chat (tabbed) */}
+            {isRightPanelOpen && <RightPanel />}
+          </main>
+        </GraphVerificationContext.Provider>
+      )}
 
       <StatusBar />
 

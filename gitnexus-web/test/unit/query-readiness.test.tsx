@@ -1,10 +1,11 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryFAB } from '../../src/components/QueryFAB';
 import { StatusBar } from '../../src/components/StatusBar';
 import { QUERY_READINESS_RETRY_DELAYS_MS } from '../../src/config/ui-constants';
 import { createKnowledgeGraph } from '../../src/core/graph/graph';
 import { AppStateProvider, useAppState } from '../../src/hooks/useAppState';
+import { GraphVerificationContext } from '../../src/hooks/useGraphRequest';
 import i18n, { i18nReady } from '../../src/i18n';
 import {
   probeBackendStatus,
@@ -79,6 +80,38 @@ beforeEach(async () => {
 });
 
 describe('query readiness', () => {
+  it.each(['during', 'after'])(
+    'keeps a query resolving %s verification of a sibling',
+    async (when) => {
+      const pending = Promise.withResolvers<{ id: string }[]>();
+      vi.mocked(runQuery).mockReturnValueOnce(pending.promise);
+      const view = (checking: boolean) => (
+        <AppStateProvider>
+          <GraphVerificationContext.Provider value={checking}>
+            <Harness />
+          </GraphVerificationContext.Provider>
+        </AppStateProvider>
+      );
+      const { rerender } = render(view(false));
+      fireEvent.click(screen.getByRole('button', { name: 'Load repo' }));
+      await screen.findByTestId('status-ready');
+      const { run } = openQuery();
+      await act(async () => {
+        fireEvent.click(run);
+      });
+      rerender(view(true));
+      expect(run).toBeDisabled();
+      const finish = () => act(async () => pending.resolve([{ id: 'Function:valid' }]));
+      if (when === 'during') await finish();
+      expect(screen.getByTestId('query-highlight-ids')).toBeEmptyDOMElement();
+      rerender(view(false));
+      if (when === 'after') await finish();
+      await waitFor(() =>
+        expect(screen.getByTestId('query-highlight-ids')).toHaveTextContent('Function:valid'),
+      );
+    },
+  );
+
   it('invalidates the old session before a replacement graph renders', async () => {
     const pending = Promise.withResolvers<{ id: string }[]>();
     vi.mocked(runQuery).mockReturnValueOnce(pending.promise);

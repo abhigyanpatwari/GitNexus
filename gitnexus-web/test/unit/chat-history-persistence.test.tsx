@@ -504,6 +504,8 @@ describe('switching repos while a reply streams (#432 review)', () => {
 
     // The Send button is back, so the user can send at once.
     expect(result.current.isChatLoading).toBe(false);
+    stream.toolCallFirst = true;
+    stream.chunkAfterAbort = true;
     let sending: Promise<void> = Promise.resolve();
     act(() => {
       sending = result.current.sendChatMessage('follow-up for b');
@@ -512,6 +514,9 @@ describe('switching repos while a reply streams (#432 review)', () => {
       expect(contentsOf(result.current.chatMessages)).toContain('follow-up for b'),
     );
     expect(stream.histories).toHaveLength(2);
+    await waitFor(() => expect(result.current.currentToolCalls).toHaveLength(1));
+    const runningTools = result.current.currentToolCalls;
+    expect(runningTools[0].status).toBe('running');
     // The follow-up is asked in repo B's conversation, not repo A's.
     expect((stream.histories[1] as { content: string }[]).map((m) => m.content)).toEqual([
       ...contentsOf(historyB),
@@ -525,8 +530,16 @@ describe('switching repos while a reply streams (#432 review)', () => {
       await nextFrame();
     });
     expect(result.current.isChatLoading).toBe(true);
+    expect(result.current.currentToolCalls).toEqual(runningTools);
+    expect(result.current.codeReferences).toEqual([]);
+    // The follow-up still owns the stream. A third send must be ignored.
+    act(() => {
+      void result.current.sendChatMessage('duplicate');
+    });
+    expect(contentsOf(result.current.chatMessages)).not.toContain('duplicate');
 
     await finishReply(sending);
+    expect(stream.histories).toHaveLength(2);
     expect(result.current.isChatLoading).toBe(false);
     expect(contentsOf(result.current.chatMessages)).toContain('follow-up for b');
   });

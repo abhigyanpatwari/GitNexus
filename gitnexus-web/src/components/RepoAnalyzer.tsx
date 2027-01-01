@@ -7,7 +7,15 @@
  *                 or drop one onto the upload control
  */
 
-import { useState, useRef, useEffect, useId, type DragEvent as ReactDragEvent } from 'react';
+import {
+  useState,
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useId,
+  type DragEvent as ReactDragEvent,
+} from 'react';
+import { localPathKey, sameRepoPath } from '../lib/repo-bookmark';
 import {
   Github,
   Gitlab,
@@ -24,9 +32,12 @@ import {
 import {
   startAnalyze,
   cancelAnalyze,
+  fetchRepoInfo,
   fetchRepos,
   streamAnalyzeProgress,
   uploadFolder,
+  type BackendError,
+  type BackendRepo,
   type JobProgress,
 } from '../services/backend-client';
 import { AnalyzeProgress } from './AnalyzeProgress';
@@ -210,22 +221,92 @@ function DoneState({ repoName }: { repoName: string }) {
 
 type InternalPhase = 'input' | 'starting' | 'analyzing' | 'done' | 'error';
 
+export type AnalysisResult = Parameters<Parameters<typeof streamAnalyzeProgress>[2]>[0];
+export type AnalysisReceipt = {
+  order: number;
+  jobId?: string;
+  repoId?: string;
+  submittedThrough?: number;
+  // The server may return one job to multiple submissions. They share the
+  // publication, but each confirmation keeps its own submission order.
+  publication: {
+    claimed?: number;
+    publishedSession?: number;
+    ignored?: boolean;
+    /** A successful identity retry cannot revive a version already superseded. */
+    stale?: BackendRepo;
+    identity?: Promise<string>;
+    /** A confirmed selection can open while the old graph stays paused. */
+    listedDestination?: Promise<string>;
+    /** Present while a confirmation sheet is open. Resolves on dismissal. */
+    confirmation?: Promise<false>;
+    pickerRefreshed?: boolean;
+    listError?: BackendError;
+  };
+};
+export type WatchAnalysis = (
+  id: string,
+  progress: (value: JobProgress) => void,
+  complete: (result: AnalysisResult, receipt?: AnalysisReceipt) => void,
+  error: (message: string) => void,
+) => AbortController;
+
 export interface RepoAnalyzerProps {
   variant: 'onboarding' | 'sheet';
+  /** Exact identities from the current server's picker, if available. */
+  knownRepos?: () => readonly BackendRepo[];
+  getCurrentRepo?: () => string | undefined;
+  getInstalledRepo?: () => BackendRepo | undefined;
+  getAnalysisTarget?: () =>
+    | {
+        previous?: BackendRepo;
+        receipt?: AnalysisReceipt;
+        metadata?: Promise<BackendRepo | undefined>;
+      }
+    | undefined;
+  onIdentityPending?: (
+    targets: BackendRepo[],
+    check: Promise<string>,
+    publication?: AnalysisReceipt['publication'],
+  ) => ((verified?: boolean) => Promise<boolean>) | undefined;
+  pendingRepos?: (
+    id: string,
+    publication?: AnalysisReceipt['publication'],
+  ) => Promise<BackendRepo[] | null>;
+  /** Check the displayed and downloading indexes when the server resolves the identity. */
+  isRefreshTarget?: (repo: string, publishedSession?: number) => boolean;
+  /** A submitted job may outlive the sheet but must stop with its owner. */
+  onSubmit?: (request: AbortController, target?: string, url?: string) => WatchAnalysis;
+  /** Only a visible submission can still confirm a new destination. */
+  onPendingChange?: (pending: boolean) => void;
   /**
    * Receives the repo identity used to reconnect. Prefers `repoPath` when an
    * older server still sends it on the SSE complete event. Current servers omit
    * it (an unauthenticated ops-listed job id must not leak a filesystem path)
    * and send an opaque `repoId`, which is resolved to the matching
-   * `GET /api/repos` entry's `path`. Falls back to the display name (`repoName`,
+   * `GET /api/repos` entry's `path` or its cached equivalent. A local request
+   * also supplies its own path. Falls back to the display name (`repoName`,
    * then the input basename, then the i18n default) when neither resolves.
    * Never rendered; the done screen shows the display name.
    */
-  onComplete: (repoIdentity: string) => void;
+  onComplete: (repoIdentity: string, sheetClosed?: boolean, receipt?: AnalysisReceipt) => void;
   onCancel?: () => void;
 }
 
-export const RepoAnalyzer = ({ variant, onComplete, onCancel }: RepoAnalyzerProps) => {
+export const RepoAnalyzer = ({
+  variant,
+  knownRepos,
+  getCurrentRepo,
+  getInstalledRepo,
+  getAnalysisTarget,
+  onIdentityPending,
+  pendingRepos,
+  isRefreshTarget,
+  onSubmit,
+  onPendingChange,
+  onComplete,
+  onCancel,
+}: RepoAnalyzerProps) => {
   const { t } = useTranslation(['common', 'errors', 'onboarding']);
   const inputId = useId();
   const [mode, setMode] = useState<InputMode>('github');
@@ -247,6 +328,12 @@ export const RepoAnalyzer = ({ variant, onComplete, onCancel }: RepoAnalyzerProp
   const [azureUrl, setAzureUrl] = useState('');
   const [localPath, setLocalPath] = useState('');
   const [phase, setPhase] = useState<InternalPhase>('input');
+  const isPending = phase === 'starting' || phase === 'analyzing' || phase === 'done';
+  useLayoutEffect(() => {
+    if (!isPending || !onPendingChange) return;
+    onPendingChange(true);
+    return () => onPendingChange(false);
+  }, [isPending, onPendingChange]);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [progress, setProgress] = useState<JobProgress>({
     phase: 'queued',
@@ -260,12 +347,15 @@ export const RepoAnalyzer = ({ variant, onComplete, onCancel }: RepoAnalyzerProp
   // Owns the in-flight analyze/upload request. The controller doubles as the
   // staleness token: each request captures its own controller in a closure and
   // bails after the await when that controller was aborted, so a resolution
-  // arriving after a mode switch / cancel / unmount can never drive state.
+  // arriving after cancellation cannot drive state. Submitted sheet jobs can
+  // outlive the form and remain owned by Header.
   const requestControllerRef = useRef<AbortController | null>(null);
+  const submitted = useRef<WatchAnalysis | undefined>(undefined);
   const completeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // The completion identity may still be resolving (`/api/repos`) when the
   // dwell timer fires; clearing the timer cannot cancel that continuation.
   const unmountedRef = useRef(false);
+  const dismissRetry = useRef<(() => void) | null>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   // dragenter/dragleave fire for every child boundary crossed; count them so
   // the highlight does not flicker while the cursor moves over the button.
@@ -276,8 +366,13 @@ export const RepoAnalyzer = ({ variant, onComplete, onCancel }: RepoAnalyzerProp
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
-      sseControllerRef.current?.abort();
-      requestControllerRef.current?.abort();
+      dismissRetry.current?.();
+      // A typed analysis continues in the background when hidden. Uploads
+      // and onboarding requests are still owned by this component.
+      if (submitted.current === undefined) {
+        sseControllerRef.current?.abort();
+        requestControllerRef.current?.abort();
+      }
       if (completeTimerRef.current) clearTimeout(completeTimerRef.current);
     };
   }, []);
@@ -374,10 +469,20 @@ export const RepoAnalyzer = ({ variant, onComplete, onCancel }: RepoAnalyzerProp
     setValidationError(null);
     setPhase('starting');
 
-    // Staleness guard only (no wire abort): the POST is short-lived and
-    // self-terminates, but its resolution must not drive state after a mode
-    // switch / cancel / unmount invalidated this request.
+    // The request controller owns both the late job ID and its progress stream.
     const controller = renewRequestController();
+    const localKey = mode === 'local' && localPathKey(localPath.trim());
+    const target = localKey
+      ? knownRepos?.().find((repo) => localPathKey(repo.path) === localKey)?.path
+      : undefined;
+    controller.signal.addEventListener(
+      'abort',
+      () => {
+        submitted.current = undefined;
+        sseControllerRef.current?.abort();
+      },
+      { once: true },
+    );
     try {
       const request =
         mode === 'github'
@@ -391,6 +496,11 @@ export const RepoAnalyzer = ({ variant, onComplete, onCancel }: RepoAnalyzerProp
             : mode === 'azure'
               ? { url: azureUrl.trim() }
               : { path: localPath.trim() };
+      submitted.current = onSubmit?.(
+        controller,
+        target,
+        'url' in request ? request.url : undefined,
+      );
       const { jobId } = await startAnalyze(request);
       // Stale resolution: return without cancelling — URL jobIds may be
       // dedup-aliased to a job another session owns (see cancelStaleUploadJob).
@@ -404,10 +514,10 @@ export const RepoAnalyzer = ({ variant, onComplete, onCancel }: RepoAnalyzerProp
             : mode === 'azure'
               ? azureUrl.trim()
               : localPath.trim();
-      trackJob(jobId, nameSource);
+      trackJob(jobId, nameSource, mode === 'local' ? nameSource : undefined);
     } catch (err) {
-      // Unmount aborts the controller, so this also covers the unmounted case.
       if (controller.signal.aborted) return;
+      controller.abort();
       setValidationError(formatBackendError(err, t));
       setPhase('error');
     }
@@ -415,15 +525,22 @@ export const RepoAnalyzer = ({ variant, onComplete, onCancel }: RepoAnalyzerProp
 
   // Drive an already-created analysis job through the SSE progress stream to
   // completion. Shared by the path/URL analyze flow and the folder-upload flow.
-  const trackJob = (jobId: string, fallbackNameSource: string | null) => {
-    // Callers reach here only with a live (non-aborted) request controller, so
-    // the component is mounted — unmount aborts the controller.
+  const trackJob = (jobId: string, fallbackNameSource: string | null, requestedPath?: string) => {
+    const request = requestControllerRef.current;
+    // Uploads join the sheet's publication tracking only after the upload
+    // succeeds. The form still owns cancellation of the request and stream.
+    const watch: WatchAnalysis =
+      submitted.current ?? (request && onSubmit?.(request)) ?? streamAnalyzeProgress;
     jobIdRef.current = jobId;
     setPhase('analyzing');
-    const controller = streamAnalyzeProgress(
+    const controller = watch(
       jobId,
       (p) => setProgress(p),
-      (data) => {
+      (data, receipt) => {
+        if (request?.signal.aborted) return;
+        sseControllerRef.current = null;
+        // A shared submission releases the request after reading its identity.
+        if (!receipt) request?.abort();
         // Display vs identity split: the done screen renders the display name
         // (never an absolute path). Current servers omit repoPath on the
         // unauthenticated SSE terminal frame and send an opaque repoId that
@@ -436,26 +553,314 @@ export const RepoAnalyzer = ({ variant, onComplete, onCancel }: RepoAnalyzerProp
             : undefined) ??
           t('onboarding:repoAnalyzer.defaultRepoName');
         const repoId = data.repoId;
-        const identity: Promise<string> = data.repoPath
-          ? Promise.resolve(data.repoPath)
-          : repoId
-            ? fetchRepos().then(
-                (repos) => repos.find((r) => r.id === repoId)?.path ?? displayName,
-                () => displayName,
-              )
-            : Promise.resolve(displayName);
+        // A cached ID identifies the replaced index immediately. Waiting for a
+        // second listing would leave its old graph usable after publication.
+        const publication = receipt?.publication;
+        const needsRefresh = (repo: string) =>
+          isRefreshTarget?.(repo, publication?.publishedSession);
+        // A shared job can have several observers. Only the visible sheet
+        // owns confirmation, even when a dismissed observer receives it first.
+        if (publication && !unmountedRef.current) {
+          publication.confirmation = new Promise((resolve) => {
+            dismissRetry.current = () => {
+              publication.confirmation = undefined;
+              resolve(false);
+            };
+          });
+        }
+        let confirmDestination: (() => void) | undefined;
+        let stalePath: string | undefined;
+        let identity = publication?.identity;
+        if (!identity) {
+          const repos = knownRepos?.();
+          const localKey = requestedPath && localPathKey(requestedPath);
+          const local = localKey
+            ? repos?.find((repo) => localPathKey(repo.path) === localKey)
+            : undefined;
+          // Windows metadata can use different casing from the selector that
+          // owns this session. Match against the active and pending selectors.
+          const reconnectPath = (path: string) => {
+            if (!path) return path;
+            const key = localPathKey(path);
+            const pending = getAnalysisTarget?.()?.previous;
+            return (
+              [getCurrentRepo?.(), pending?.repoPath ?? pending?.path].find(
+                (candidate) => candidate && localPathKey(candidate) === key,
+              ) ?? path
+            );
+          };
+          const byId = (list?: readonly BackendRepo[]) =>
+            list?.find((repo) => repo.id === repoId)?.path;
+          const download = getAnalysisTarget?.();
+          const same = download?.receipt?.repoId === repoId ? download?.previous : undefined;
+          const cached = repoId && (byId(repos) ?? same?.repoPath ?? same?.path);
+          const path = data.repoPath || cached || (!local?.id && local?.path);
+          const fallback = local?.path ?? requestedPath ?? displayName;
+          const picker =
+            !requestedPath && download?.metadata && !download.receipt ? download : undefined;
+          // An in-flight picker also needs the published version.
+          if (
+            repoId &&
+            (!path || (picker && cached && sameRepoPath(cached, picker.previous?.path)))
+          ) {
+            let confirmListed: ((path: string) => void) | undefined;
+            if (publication) {
+              publication.listedDestination = new Promise((resolve) => {
+                confirmListed = resolve;
+              });
+            }
+            // An explicit local destination remains usable on confirmation
+            // when there is no installed graph at risk.
+            const localConfirmation =
+              requestedPath && !getInstalledRepo?.()
+                ? new Promise<string>((resolve) => {
+                    confirmDestination = () => resolve(requestedPath);
+                  })
+                : undefined;
+            // Both the visible graph and a pending destination can be replaced.
+            // A local alias may change the display name as well as the path.
+            const candidates = () =>
+              [getInstalledRepo?.(), getAnalysisTarget?.()?.previous].filter(
+                (repo): repo is BackendRepo =>
+                  !!repo && (!!requestedPath || !data.repoName || repo.name === displayName),
+              );
+            // A timestamp proves only that the graph is stale. A visible
+            // confirmation must still wait for the exact job identity.
+            const refreshOnly = async (path?: string) => {
+              // Dismissing the sheet releases an already verified decision,
+              // even when the detail or download arrived before dismissal.
+              if (publication?.confirmation) await publication.confirmation;
+              if (path) stalePath = reconnectPath(path);
+              return '';
+            };
+            const identify = async (): Promise<string> => {
+              for (;;) {
+                const list = await (pendingRepos?.(repoId, publication) ??
+                  fetchRepos().catch(() => null));
+                const published = list?.find((repo) => repo.id === repoId);
+                const resolved = published?.path ?? (cached || byId(knownRepos?.()));
+                const listed = (repo: BackendRepo) =>
+                  list?.find((entry) => sameRepoPath(repo.repoPath ?? repo.path, entry.path));
+                // Compare the graph response itself. A row can predate the
+                // publication or use a different spelling of the same path.
+                if (
+                  published &&
+                  download?.metadata &&
+                  download === getAnalysisTarget?.() &&
+                  (picker ||
+                    (!publication?.confirmation && !needsRefresh(reconnectPath(published.path))))
+                ) {
+                  const loaded = await download.metadata;
+                  const installed = getInstalledRepo?.();
+                  if (loaded && loaded !== installed) {
+                    if (
+                      picker &&
+                      sameRepoPath(loaded.repoPath ?? loaded.path, published.path) &&
+                      (!cached ||
+                        Date.parse(published.indexedAt) >
+                          Date.parse(picker.previous?.indexedAt ?? '')) &&
+                      Date.parse(loaded.indexedAt) >= Date.parse(published.indexedAt)
+                    )
+                      return '';
+                    // A third publication can hold both graphs. Release them
+                    // together only if both exact versions are still listed.
+                    if (
+                      installed &&
+                      !needsRefresh(reconnectPath(published.path)) &&
+                      [installed, loaded].every(
+                        (graph) => graph.indexedAt && listed(graph)?.indexedAt === graph.indexedAt,
+                      )
+                    )
+                      return published.path;
+                  }
+                }
+                if (resolved && needsRefresh(reconnectPath(resolved))) return resolved;
+                // A cached ID cannot rule out re-registration under another ID.
+                // Confirm the exact path and a newer version on the server.
+                const incoming = getAnalysisTarget?.();
+                // A new destination may only acquire its first verifiable
+                // path and timestamp when the graph response arrives.
+                if (incoming && !incoming.previous && incoming.metadata) await incoming.metadata;
+                const installed = getInstalledRepo?.();
+                let unavailable = !!incoming && !incoming.previous;
+                let outdated: string | undefined;
+                let version: Promise<string | undefined> | undefined;
+                for (const active of new Set(candidates())) {
+                  const installedPath = active.repoPath ?? active.path;
+                  // A distinct listed selector rules out an alias. If the old
+                  // selector disappeared, verify where it now resolves.
+                  if (resolved && !requestedPath && (active !== installed || listed(active)))
+                    continue;
+                  // Agent setup can keep the picker open after installation.
+                  // Its older list entry cannot date the graph on screen.
+                  if (
+                    installed &&
+                    active !== installed &&
+                    sameRepoPath(installedPath, installed.repoPath ?? installed.path)
+                  )
+                    continue;
+                  if (!installedPath || !Number.isFinite(Date.parse(active.indexedAt))) {
+                    unavailable = true;
+                    continue;
+                  }
+                  const detail = await fetchRepoInfo(installedPath).catch(() => null);
+                  const exact = detail?.repoPath ?? detail?.path;
+                  if (!detail || !exact || !Number.isFinite(Date.parse(detail.indexedAt))) {
+                    unavailable = true;
+                    continue;
+                  }
+                  if (
+                    candidates().includes(active) &&
+                    (!resolved || sameRepoPath(exact, resolved))
+                  ) {
+                    // An exact ID also identifies an already-current index.
+                    if (
+                      !requestedPath &&
+                      detail.id === repoId &&
+                      sameRepoPath(exact, installedPath)
+                    )
+                      return installedPath;
+                    if (Date.parse(detail.indexedAt) <= Date.parse(active.indexedAt)) continue;
+                    if (!requestedPath && resolved) return installedPath;
+                    if (localKey && exact && localPathKey(exact) === localKey) return installedPath;
+                    if (sameRepoPath(exact, installedPath)) {
+                      if (!requestedPath) {
+                        // A download can already contain the newer version,
+                        // even when the picker row predates that publication.
+                        const pending = getAnalysisTarget?.();
+                        if (pending?.previous === active && pending.metadata) {
+                          version = pending.metadata.then((loaded) => {
+                            if (!loaded && !pending.receipt) return refreshOnly(installedPath);
+                            if (
+                              !loaded ||
+                              !sameRepoPath(loaded.repoPath ?? loaded.path, installedPath)
+                            )
+                              return;
+                            const difference =
+                              Date.parse(detail.indexedAt) - Date.parse(loaded.indexedAt);
+                            if (difference > 0) return refreshOnly(installedPath);
+                            if (difference === 0) return refreshOnly();
+                          });
+                          unavailable = true;
+                        } else {
+                          outdated = installedPath;
+                          if (publication && active === installed) publication.stale = active;
+                        }
+                        continue;
+                      }
+                      // A different job can have updated the active index. A
+                      // local alias must resolve to it in the other direction.
+                      const submitted = await fetchRepoInfo(requestedPath).catch(() => null);
+                      const submittedPath = submitted?.repoPath ?? submitted?.path;
+                      if (!submittedPath) unavailable = true;
+                      if (
+                        candidates().includes(active) &&
+                        sameRepoPath(installedPath, submittedPath)
+                      )
+                        return installedPath;
+                    }
+                  }
+                }
+                // An older installed graph does not identify this job. Check
+                // the selected destination first, including its exact ID.
+                if (outdated && !unavailable) {
+                  const refreshed = refreshOnly(outdated);
+                  if (!publication?.confirmation) return refreshed;
+                  version = refreshed;
+                  unavailable = true;
+                }
+                // Even an exact listing can be an alias for the installed
+                // index. Keep it paused until detail can rule that out.
+                if (
+                  !retryIdentity ||
+                  ((requestedPath || resolved) &&
+                    (!unavailable || needsRefresh(reconnectPath(resolved ?? fallback))))
+                )
+                  return resolved ?? fallback;
+                // The listing proves where to navigate, independently of
+                // whether the old graph can safely become interactive again.
+                if (resolved) confirmListed?.(resolved);
+                // A verified unchanged graph can resume. The open sheet still
+                // needs the exact destination, never an ambiguous display name.
+                if (!unavailable && !publication?.confirmation) return '';
+                const retry = retryIdentity(!unavailable);
+                const choices: Promise<string | boolean>[] = [retry];
+                if (version) choices.push(version.then<string | boolean>((path) => path ?? retry));
+                if (localConfirmation && !getInstalledRepo?.()) choices.push(localConfirmation);
+                if (!unavailable && publication?.confirmation)
+                  choices.push(publication.confirmation);
+                const decision = await Promise.race(choices);
+                if (typeof decision === 'string') return decision;
+                if (!decision) return '';
+              }
+            };
+            identity = identify().then((path) => {
+              const target = reconnectPath(path);
+              const stale = publication?.stale;
+              // A retry identified a sibling. Offer it to the open sheet and
+              // keep the stale graph paused until confirmation or dismissal.
+              if (target && stale && stale === getInstalledRepo?.() && !needsRefresh(target)) {
+                confirmListed?.(target);
+                return refreshOnly(stale.repoPath ?? stale.path);
+              }
+              return target;
+            });
+            const retryIdentity = onIdentityPending?.(candidates(), identity, publication);
+          } else {
+            identity = Promise.resolve(path ? reconnectPath(path) : displayName);
+          }
+          if (publication) publication.identity = identity;
+        }
         setCompletedRepoName(displayName);
         setGithubToken('');
         setPhase('done');
-        sseControllerRef.current = null;
+        // The active index was already replaced. Notify its owner as soon as
+        // the exact identity resolves, even if the success sheet has closed.
+        const destination = identity.then((id) => {
+          // A later acknowledgment may still bring a visible observer.
+          if (!id) {
+            if (publication && publication.identity === identity) publication.identity = undefined;
+            if (
+              stalePath &&
+              receipt &&
+              (!publication?.stale || publication.stale === getInstalledRepo?.()) &&
+              needsRefresh(stalePath)
+            )
+              // Keep the server's publication order without claiming the
+              // unresolved ID as the identity of this path.
+              onComplete(stalePath, true, {
+                ...receipt,
+                repoId: undefined,
+                publication: {
+                  pickerRefreshed: publication?.pickerRefreshed,
+                  publishedSession: publication?.publishedSession,
+                },
+              });
+            return;
+          }
+          if (!needsRefresh(id)) return id;
+          onComplete(id, unmountedRef.current, receipt);
+        });
+        // Other destinations require a still-open confirmation screen.
+        if (unmountedRef.current) return;
         completeTimerRef.current = setTimeout(() => {
           completeTimerRef.current = null;
-          void identity.then((id) => {
-            if (!unmountedRef.current) onComplete(id);
+          confirmDestination?.();
+          const selection = publication?.listedDestination
+            ? Promise.race([destination, publication.listedDestination])
+            : destination;
+          void selection.then((id) => {
+            if (id && !unmountedRef.current) {
+              if (receipt) onComplete(id, false, receipt);
+              else onComplete(id);
+            }
           });
         }, 1200);
       },
       (errMsg) => {
+        if (request?.signal.aborted) return;
+        sseControllerRef.current = null;
+        request?.abort();
         setValidationError(errMsg || t('errors:analysisFailed'));
         setPhase('error');
       },

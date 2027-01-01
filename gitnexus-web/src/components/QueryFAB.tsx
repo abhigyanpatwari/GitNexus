@@ -45,12 +45,10 @@ export const QueryFAB = () => {
     clearQueryHighlights,
     graph,
     currentRepo,
-    runQuery,
-    isDatabaseReady,
     queryReadiness,
     serverDisconnected,
   } = useAppState();
-  const beginRequest = useGraphRequest();
+  const { beginRequest, runQuery, isDatabaseReady } = useGraphRequest();
 
   const [isExpanded, setIsExpanded] = useState(false);
   const [query, setQuery] = useState('');
@@ -62,7 +60,7 @@ export const QueryFAB = () => {
   useEffect(() => {
     setIsRunning(false);
     setError(null);
-  }, [graph, currentRepo]);
+  }, [graph, currentRepo, beginRequest]);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -107,6 +105,7 @@ export const QueryFAB = () => {
     }
 
     const isCurrent = beginRequest();
+    if (!isCurrent) return;
     setIsRunning(true);
     setError(null);
 

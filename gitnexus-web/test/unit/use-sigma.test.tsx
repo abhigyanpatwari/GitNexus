@@ -1,4 +1,4 @@
-import { act, render } from '@testing-library/react';
+import { act, cleanup, render } from '@testing-library/react';
 import Graph from 'graphology';
 import { createRef, useImperativeHandle } from 'react';
 import Sigma, { DEFAULT_CAMERA_STATE } from 'sigma';
@@ -89,6 +89,21 @@ function renderGraph(
 }
 
 describe('Sigma graph rendering', () => {
+  it('stops the renderer before its container is detached on graph replacement', () => {
+    const { view } = renderGraph();
+    const renderer = view.sigmaRef.current;
+    const container = view.containerRef.current;
+    if (!renderer || !container) throw new Error('Sigma did not initialize');
+    let connectedAtKill = false;
+    vi.mocked(renderer.kill).mockImplementation(() => {
+      connectedAtKill = container.isConnected;
+    });
+    cleanup();
+    expect(renderer.kill).toHaveBeenCalledTimes(1);
+    expect(connectedAtKill).toBe(true);
+    expect(container.isConnected).toBe(false);
+  });
+
   it('preserves idle graph styles and only raises the hovered label', () => {
     const { nodeDisplay, edgeDisplay } = renderGraph();
     expect(nodeDisplay('a')).toMatchObject({

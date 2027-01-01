@@ -30,8 +30,8 @@ const isSafeId = (id: string): boolean => /^[a-zA-Z0-9_:.\-/@]+$/.test(id);
 
 export const ProcessesPanel = () => {
   const { t } = useTranslation(['graph']);
-  const { graph, currentRepo, runQuery, setHighlightedNodeIds, highlightedNodeIds } = useAppState();
-  const beginRequest = useGraphRequest();
+  const { graph, currentRepo, setHighlightedNodeIds, highlightedNodeIds } = useAppState();
+  const { beginRequest, runQuery } = useGraphRequest();
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedProcess, setSelectedProcess] = useState<ProcessData | null>(null);
   const [expandedSections, setExpandedSections] = useState<Set<string>>(
@@ -125,6 +125,7 @@ export const ProcessesPanel = () => {
   // Load ALL processes and combine into one mega-diagram
   const handleViewAllProcesses = useCallback(async () => {
     const isCurrent = beginRequest();
+    if (!isCurrent) return;
     setLoadingProcess('all');
 
     try {
@@ -184,6 +185,7 @@ export const ProcessesPanel = () => {
     async (processId: string, label: string, processType: string) => {
       if (!isSafeId(processId)) return;
       const isCurrent = beginRequest();
+      if (!isCurrent) return;
       setLoadingProcess(processId);
 
       try {
@@ -237,8 +239,10 @@ export const ProcessesPanel = () => {
     setProcessStepsCache(new Map());
     setSelectedProcess(null);
     setFocusedProcessId(null);
-    setLoadingProcess(null);
   }, [graph, currentRepo]);
+  useEffect(() => {
+    setLoadingProcess(null);
+  }, [graph, currentRepo, beginRequest]);
 
   // Toggle focus for any process - loads steps on demand
   const handleToggleFocusForProcess = useCallback(
@@ -261,6 +265,7 @@ export const ProcessesPanel = () => {
 
       // Load steps for this process
       const isCurrent = beginRequest();
+      if (!isCurrent) return;
       setLoadingProcess(processId);
       try {
         const stepsQuery = `

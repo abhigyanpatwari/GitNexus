@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProcessesPanel } from '../../src/components/ProcessesPanel';
+import { GraphVerificationContext } from '../../src/hooks/useGraphRequest';
 
 const runQuery = vi.fn();
 const setHighlightedNodeIds = vi.fn();
@@ -75,6 +76,25 @@ describe('ProcessesPanel Cypher queries', () => {
       }
       return [];
     });
+  });
+
+  it('resumes a pending process highlight after verifying a sibling', async () => {
+    const pending = Promise.withResolvers<{ id: string }[]>();
+    runQuery.mockReturnValueOnce(pending.promise);
+    const view = (checking: boolean) => (
+      <GraphVerificationContext.Provider value={checking}>
+        <ProcessesPanel />
+      </GraphVerificationContext.Provider>
+    );
+    const { rerender } = render(view(false));
+    fireEvent.click(screen.getByTestId('process-highlight-button'));
+    rerender(view(true));
+    await act(async () => pending.resolve([{ id: 'Function:valid' }]));
+    expect(setHighlightedNodeIds).not.toHaveBeenCalled();
+    rerender(view(false));
+    await waitFor(() =>
+      expect(setHighlightedNodeIds).toHaveBeenCalledWith(new Set(['Function:valid'])),
+    );
   });
 
   it('discards a pending process highlight after the panel unmounts', async () => {
