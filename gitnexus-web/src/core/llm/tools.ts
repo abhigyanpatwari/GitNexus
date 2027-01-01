@@ -24,6 +24,7 @@ import {
 } from 'gitnexus-shared';
 import type { GrepOptions, GrepResponse, SearchResponse } from '../../services/backend-client';
 import { debugLog } from '../../lib/debug';
+import { isGraphReference } from './graph-reference';
 
 /**
  * Tool names registered by createGraphRAGTools — kept in sync with each tool's `name`
@@ -366,10 +367,8 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
                 // unescaped by a trailing backslash (CodeQL
                 // js/incomplete-sanitization).
                 const str = String(val).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
-                // The agent needs IDs and paths in full for its next call. A query can
-                // give them any column name, so text without spaces counts as one too.
-                const isReference = /(^|\.)(id|filePath|\w+Id)$/.test(col) || !/\s/.test(str);
-                const limit = isReference ? 4_000 : 60;
+                const field = col.slice(col.lastIndexOf('.') + 1);
+                const limit = isGraphReference(field, String(val)) ? 4_000 : 60;
                 return str.length > limit ? str.slice(0, limit - 3) + '...' : str;
               });
               return `| ${values.join(' | ')} |`;

@@ -21,12 +21,14 @@ describe('cypher tool columns', () => {
     expect(output).toContain(`| ${id} | ${path} | ${id} |`);
   });
 
-  it.each(['n.id', 'id', 'n.filePath', 'p.entryPointId'])(
+  it.each(['n.id', 'n.filePath', 'p.entryPointId', 'path', 'caller'])(
     'shows a value with spaces in full in the column %s',
     async (column) => {
-      const value = `File:src/my documents/${path}`;
+      const value = `src/my documents/${path}`;
 
-      expect(await cypher({ [column]: value })).toContain(`| ${value} |`);
+      expect(await cypher({ [column]: value, symbol: `File:${value}` })).toContain(
+        `| ${value} | File:${value} |`,
+      );
     },
   );
 
@@ -36,10 +38,9 @@ describe('cypher tool columns', () => {
     expect(await cypher({ 'n.content': content })).toContain(`| ${content.slice(0, 57)}... |`);
   });
 
-  it('still limits a long value without spaces', async () => {
-    const output = await cypher({ 'n.content': 'x'.repeat(100_000) });
+  it('still cuts source code without spaces after 60 characters', async () => {
+    const content = 'function(a){return a/2};'.repeat(1_000);
 
-    expect(output).toContain('x... |');
-    expect(output.length).toBeLessThan(4_200);
+    expect(await cypher({ 'n.content': content })).toContain(`| ${content.slice(0, 57)}... |`);
   });
 });
