@@ -100,6 +100,104 @@ ${writerObject}
     },
   );
 
+  test('preserves the property copied from a definite method result in ' + file, async () => {
+    const source = `function initial() {}
+function active() {}
+export function run() {
+${writerObject}
+  old.install();
+  old.update();
+  const menu = { run: old.run };
+  return menu.run();
+}`;
+    const property = 'Property:' + file + ':run.run@11:17';
+    await assertCachedCalls(
+      { [file]: source },
+      [method + 'run.install@7:4#0', method + 'run.second@6:4#0', property, fn + 'active'].map(
+        (target) => caller + ' -> ' + target,
+      ),
+      ({ graph }) => {
+        assertCallAt(graph, caller, property, '13:9:13:19');
+        assertCallAt(graph, caller, fn + 'active', '13:9:13:19');
+      },
+    );
+  });
+
+  const restorable = `function initial() {}
+function active() {}
+function later() {}
+export function run(flag = false) {
+  const old = {
+    run: initial,
+    update() { this.run = initial; },
+    first() { this.run = active; },
+    second() { this.run = later; },
+    install() { this.update = this.second; },
+    restore() { this.update = this.first; }
+  };
+  if (flag) old.install();`;
+
+  test('uses a restored method on its original receiver in ' + file, async () => {
+    const source = `${restorable}
+  old.restore();
+  old.update();
+  return old.run();
+}`;
+    await assertCachedCalls(
+      { [file]: source },
+      [
+        method + 'run.install@9:4#0',
+        method + 'run.restore@10:4#0',
+        method + 'run.first@7:4#0',
+        fn + 'active',
+      ].map((target) => caller + ' -> ' + target),
+      ({ graph }) => {
+        assertCallAt(graph, caller, method + 'run.first@7:4#0', '15:2:15:14');
+        assertCallAt(graph, caller, fn + 'active', '16:9:16:18');
+      },
+    );
+  });
+
+  for (const [form, copy] of [
+    ['field assignment', 'const menu = { run: initial }; menu.run = old.run;'],
+    ['saved field', 'const held = old.run; const menu = { run: held };'],
+  ]) {
+    test('keeps the restored method through a ' + form + ' in ' + file, async () => {
+      const source = `${restorable}
+  old.restore();
+  old.update();
+  ${copy}
+  old.run = initial;
+  return [menu.run(), old.run()];
+}`;
+      await assertCachedCalls(
+        { [file]: source },
+        [
+          method + 'run.install@9:4#0',
+          method + 'run.restore@10:4#0',
+          method + 'run.first@7:4#0',
+          fn + 'active',
+          fn + 'initial',
+        ].map((target) => caller + ' -> ' + target),
+        ({ graph }) => {
+          assertCallAt(graph, caller, method + 'run.first@7:4#0', '15:2:15:14');
+          assertCallAt(graph, caller, fn + 'active', '18:10:18:20');
+          assertCallAt(graph, caller, fn + 'initial', '18:22:18:31');
+        },
+      );
+    });
+  }
+
+  test('withholds a field copied after an uncertain method change in ' + file, async () => {
+    const source = `${restorable}
+  old.update();
+  const menu = { run: initial };
+  menu.run = old.run;
+  return [menu.run(), old.run()];
+}`;
+    await assertCachedCalls({ [file]: source }, [caller + ' -> ' + method + 'run.install@9:4#0']);
+  });
+
   test('keeps a local snapshot of the method result across a reset in ' + file, async () => {
     const source = `function initial() {}
 function active() {}
@@ -463,6 +561,238 @@ export function run() {
       ({ graph }) => {
         assertCallAt(graph, caller, fn + 'replacement', '17:10:17:20');
         assertCallAt(graph, caller, fn + 'replacement', '17:22:17:31');
+      },
+    );
+  });
+
+  const buttonCopy = `function initial() {}
+function active() {}
+function later() {}
+export function run(flag = false) {
+  const button = { click: initial };
+  const alias = button;
+  button.click = active;
+  const copy = { click: initial };
+  copy.click = button.click;`;
+
+  test('separates an earlier field copy from a later alias write in ' + file, async () => {
+    const source = `${buttonCopy}
+  alias.click = later;
+  return [copy.click(), button.click(), alias.click()];
+}`;
+    await assertCachedCalls(
+      { [file]: source },
+      ['active', 'later', 'later'].map((name) => caller + ' -> ' + fn + name),
+      ({ graph }) => {
+        assertCallAt(graph, caller, fn + 'active', '11:10:11:22');
+        assertCallAt(graph, caller, fn + 'later', '11:24:11:38');
+        assertCallAt(graph, caller, fn + 'later', '11:40:11:53');
+      },
+    );
+  });
+
+  test('keeps an unrelated field copy out of live alias calls in ' + file, async () => {
+    const source = `function initial() {}
+function active() {}
+function later() {}
+export function run() {
+  const button = { click: initial };
+  const alias = button;
+  const second = button;
+  button.click = active;
+  const saved = button.click;
+  const peer = { click: later };
+  peer.click = initial;
+  const copy = { click: active };
+  copy.click = peer.click;
+  alias.click = later;
+  return [saved(), copy.click(), button.click(), second.click()];
+}`;
+    await assertCachedCalls(
+      { [file]: source },
+      ['active', 'initial', 'later', 'later'].map((name) => caller + ' -> ' + fn + name),
+      ({ graph }) => {
+        assertCallAt(graph, caller, fn + 'active', '15:10:15:17');
+        assertCallAt(graph, caller, fn + 'initial', '15:19:15:31');
+        assertCallAt(graph, caller, fn + 'later', '15:33:15:47');
+        assertCallAt(graph, caller, fn + 'later', '15:49:15:63');
+      },
+    );
+  });
+
+  test('retains indirect assignments to the same receiver in ' + file, async () => {
+    const source = `function initial() {}
+function active() {}
+function later() {}
+export function run() {
+  const original = { click: later };
+  original.click = active;
+  const copy = { click: initial };
+  copy.click = later;
+  copy.click = original.click;
+  return [copy.click(), original.click()];
+}`;
+    await assertCachedCalls(
+      { [file]: source },
+      [caller + ' -> ' + fn + 'active', caller + ' -> ' + fn + 'active'],
+      ({ graph }) => assertCallAt(graph, caller, fn + 'active', '10:10:10:22'),
+    );
+  });
+
+  const indirectWrite = `function initial() {}
+function active() {}
+function later() {}
+export function run(flag = false) {
+  const source = { click: initial };
+  source.click = active;
+  const button = { click: initial };
+  button.click = later;`;
+
+  for (const value of ['source.click', 'saved']) {
+    test(
+      'shares an alias write from ' + value + ' without changing earlier reads in ' + file,
+      async () => {
+        const source = `${indirectWrite}
+  const alias = button;
+  const peer = alias;
+  const saved = source.click;
+  const old = button.click;
+  alias.click = ${value};
+  return [old(), button.click(), alias.click(), peer.click(), source.click()];
+}`;
+        await assertCachedCalls(
+          { [file]: source },
+          ['later', 'active', 'active', 'active', 'active'].map(
+            (name) => caller + ' -> ' + fn + name,
+          ),
+          ({ graph }) => {
+            assertCallAt(graph, caller, fn + 'later', '14:10:14:15');
+            for (const span of ['14:17:14:31', '14:33:14:46', '14:48:14:60', '14:62:14:76'])
+              assertCallAt(graph, caller, fn + 'active', span);
+          },
+        );
+      },
+    );
+  }
+
+  test('keeps a computed alias write through a later self-assignment in ' + file, async () => {
+    const source = `${indirectWrite}
+  const key = 'click';
+  const alias = button;
+  const earlier = button.click;
+  alias[key] = source.click;
+  alias.click = button.click;
+  return [earlier(), button.click(), alias.click(), source.click()];
+}`;
+    await assertCachedCalls(
+      { [file]: source },
+      ['later', 'active', 'active', 'active'].map((name) => caller + ' -> ' + fn + name),
+      ({ graph }) => {
+        assertCallAt(graph, caller, fn + 'later', '14:10:14:19');
+        for (const span of ['14:21:14:35', '14:37:14:50', '14:52:14:66'])
+          assertCallAt(graph, caller, fn + 'active', span);
+      },
+    );
+  });
+
+  test('orders a direct alias write after an indirect assignment in ' + file, async () => {
+    const source = `${indirectWrite}
+  const alias = button;
+  button.click = source.click;
+  alias.click = initial;
+  return [button.click(), alias.click(), source.click()];
+}`;
+    await assertCachedCalls(
+      { [file]: source },
+      ['initial', 'initial', 'active'].map((name) => caller + ' -> ' + fn + name),
+      ({ graph }) => {
+        assertCallAt(graph, caller, fn + 'initial', '12:10:12:24');
+        assertCallAt(graph, caller, fn + 'initial', '12:26:12:39');
+        assertCallAt(graph, caller, fn + 'active', '12:41:12:55');
+      },
+    );
+  });
+
+  test('isolates a spread receiver from an indirect write in ' + file, async () => {
+    const source = `${indirectWrite}
+  const alias = { ...button };
+  alias.click = source.click;
+  return [button.click(), alias.click(), source.click()];
+}`;
+    await assertCachedCalls(
+      { [file]: source },
+      ['later', 'active', 'active'].map((name) => caller + ' -> ' + fn + name),
+      ({ graph }) => {
+        assertCallAt(graph, caller, fn + 'later', '11:10:11:24');
+        assertCallAt(graph, caller, fn + 'active', '11:26:11:39');
+        assertCallAt(graph, caller, fn + 'active', '11:41:11:55');
+      },
+    );
+  });
+
+  test(
+    'keeps both earlier values when a write through an alias is conditional in ' + file,
+    async () => {
+      const source = `function initial() {}
+function active() {}
+function later() {}
+export function run(flag = false, replace = false) {
+  const button = { click: initial };
+  const other = { click: active };
+  const alias = button;
+  button.click = other.click = flag ? active : initial;
+  if (replace) alias.click = later;
+  return [button.click(), other.click()];
+}`;
+      await assertCachedCalls(
+        { [file]: source },
+        ['initial', 'active', 'later', 'initial', 'active'].map(
+          (name) => caller + ' -> ' + fn + name,
+        ),
+        ({ graph }) => {
+          for (const name of ['initial', 'active']) {
+            assertCallAt(graph, caller, fn + name, '10:10:10:24');
+            assertCallAt(graph, caller, fn + name, '10:26:10:39');
+          }
+          assertCallAt(graph, caller, fn + 'later', '10:10:10:24');
+        },
+      );
+    },
+  );
+
+  test('shares a definite copy after a conditional alias write in ' + file, async () => {
+    const source = `${indirectWrite}
+  const alias = button;
+  const saved = button.click;
+  if (flag) alias.click = initial;
+  alias.click = source.click;
+  return [saved(), button.click(), alias.click(), source.click()];
+}`;
+    await assertCachedCalls(
+      { [file]: source },
+      ['later', 'active', 'active', 'active'].map((name) => caller + ' -> ' + fn + name),
+      ({ graph }) => {
+        assertCallAt(graph, caller, fn + 'later', '13:10:13:17');
+        for (const span of ['13:19:13:33', '13:35:13:48', '13:50:13:64'])
+          assertCallAt(graph, caller, fn + 'active', span);
+      },
+    );
+  });
+
+  test('keeps both sides of a conditional alias write after a field copy in ' + file, async () => {
+    const source = `${buttonCopy}
+  if (flag) alias.click = later;
+  return [copy.click(), button.click(), alias.click()];
+}`;
+    await assertCachedCalls(
+      { [file]: source },
+      ['active', 'active', 'later', 'active', 'later'].map((name) => caller + ' -> ' + fn + name),
+      ({ graph }) => {
+        assertCallAt(graph, caller, fn + 'active', '11:10:11:22');
+        for (const span of ['11:24:11:38', '11:40:11:53']) {
+          assertCallAt(graph, caller, fn + 'active', span);
+          assertCallAt(graph, caller, fn + 'later', span);
+        }
       },
     );
   });

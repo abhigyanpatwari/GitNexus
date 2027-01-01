@@ -9249,9 +9249,14 @@ export function localCallableAliases<Scope>(
       value: SyntaxNode | null | undefined,
       conditional = false,
     ) {
+      const previous = receiver.values.get(key);
+      // Ordered resolution stops at a conditional installation. Keep the
+      // replay when a definite write restores a known method in that slot.
+      if (!conditional && previous === null && value?.type === 'method_definition')
+        receiver.transferred = true;
       // When either method writes only the same data field, an ambiguous
       // invocation invalidates that field without losing the whole receiver.
-      const effect = conditional && commonStoreKey(receiver.values.get(key), value);
+      const effect = conditional && commonStoreKey(previous, value);
       if (effect && receiver.values.has(effect)) {
         receiver.possibleWrites ??= new Map();
         receiver.possibleWrites.set(key, effect);

@@ -41,6 +41,7 @@
 import { partitionPoint } from 'gitnexus-shared/scope-resolution/partition-point.js';
 import type {
   BindingRef,
+  CallableFlowOperand,
   MixedChainStep,
   ParsedFile,
   Range,
@@ -647,26 +648,45 @@ function effectiveLoop(
   return child && rangeContains(child, site.atRange) ? child : undefined;
 }
 
-/** The callable-flow solver uses a name cell for stored members. Let ordered
- * dispatch own its invokes only when it accounted for every input to that cell
- * in this execution body. Parameter, logical and ternary assignments still flow. */
+/** Only suppress callable flow for the receiver whose writes we resolved.
+ * A field copied onto another object can share the key and execution scope. */
 function collectHandledMemberCells(
   file: ParsedFile,
-  resolved: ReadonlySet<string> | undefined,
+  resolved: ReadonlyMap<string, string> | undefined,
   executionScope: (scope: ScopeId) => ScopeId,
-  handled: Set<string>,
+  scopes: ScopeResolutionIndexes,
+  handled: Map<string, Set<string>>,
 ): void {
   if (!resolved?.size) return;
-  const indirect = new Set<string>();
+  const indirect: CallableFlowOperand[] = [];
   for (const fact of file.callableFlowSites ?? []) {
     if (fact.kind !== 'seed' && fact.kind !== 'copy') continue;
-    // Seeds share the same name cell whether the designator was imported or local.
     const source = fact.kind === 'seed' ? fact.targetRange : fact.source.atRange;
+    const owner = resolved.get(rangeKey(source));
+    if (owner === undefined) {
+      indirect.push(fact.destination);
+      continue;
+    }
     const cell = memberCell(executionScope(fact.destination.inScope), fact.destination.name);
-    if (resolved.has(rangeKey(source))) handled.add(cell);
-    else indirect.add(cell);
+    const owners = handled.get(cell) ?? new Set<string>();
+    owners.add(owner);
+    handled.set(cell, owners);
   }
-  for (const cell of indirect) handled.delete(cell);
+  for (const destination of indirect) {
+    const cell = memberCell(executionScope(destination.inScope), destination.name);
+    const owners = handled.get(cell);
+    if (!owners) continue;
+    const owner = memberDestinationOwner(destination, scopes);
+    // If the binding is ambiguous, keep callable flow for the entire cell.
+    if (owner) owners.delete(dispatchOwnerKey(owner));
+    else handled.delete(cell);
+  }
+}
+
+function memberDestinationOwner(destination: CallableFlowOperand, scopes: ScopeResolutionIndexes) {
+  const { expressionKind, qualifiedName, name, inScope } = destination;
+  if (expressionKind !== 'bound-member' || !qualifiedName?.endsWith('.' + name)) return;
+  return findValueBindingInScope(inScope, qualifiedName.slice(0, -name.length - 1), scopes);
 }
 
 function memberCell(scope: ScopeId, name: string): string {
@@ -1144,13 +1164,13 @@ export function emitPropertyDispatchCalls(
   // Assignment registrations (`api.k = fn`) know their object, so they are
   // indexed by key AND owner declaration and only dispatch through a receiver
   // that binds that same declaration. Two objects sharing a key stay apart.
-  const handledCells = new Set<string>();
+  const handledCells = new Map<string, Set<string>>();
   const ownedRegistrations = new Map<string, Map<string, OwnerAssignments>>();
   for (const parsed of parsedFiles) {
     const loopChildren = indexLoopChildren(parsed);
     const resets = indexReceiverResets(parsed);
     const resolved =
-      recordHandledCall && parsed.callableFlowSites?.length ? new Set<string>() : undefined;
+      recordHandledCall && parsed.callableFlowSites?.length ? new Map<string, string>() : undefined;
     for (const site of parsed.referenceSites) {
       if (site.kind !== 'value-ref') continue;
       const def = site.propertyOwner?.unknownValue
@@ -1205,7 +1225,7 @@ export function emitPropertyDispatchCalls(
         group.writes.push(write);
         if (def) {
           group.defs.set(def.nodeId, def);
-          resolved?.add(rangeKey(site.nameRange ?? site.atRange));
+          resolved?.set(rangeKey(site.nameRange ?? site.atRange), id);
         }
         continue;
       }
@@ -1217,7 +1237,7 @@ export function emitPropertyDispatchCalls(
       }
       byDef.set(def.nodeId, def);
     }
-    collectHandledMemberCells(parsed, resolved, executionScope, handledCells);
+    collectHandledMemberCells(parsed, resolved, executionScope, scopes, handledCells);
   }
 
   // Keep a bounded sample of dropped names in the diagnostic (#2522).
@@ -1419,7 +1439,12 @@ export function emitPropertyDispatchCalls(
     pairs,
     calleeCapture,
   } of propertyDispatchSites()) {
-    if (receiver && handledCells.has(memberCell(executionScope(site.inScope), site.name)))
+    if (
+      receiver &&
+      handledCells
+        .get(memberCell(executionScope(site.inScope), site.name))
+        ?.has(dispatchOwnerKey(receiver))
+    )
       recordHandledCall?.(filePath, site);
     if (pairs === 0) continue;
     if (

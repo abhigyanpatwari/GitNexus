@@ -1645,6 +1645,7 @@ function resolveOperandCandidates(
 
 type ClassWriteCell = { owner: ScopeId; members: Map<string, Range[]> };
 const classWrites = new WeakMap<ScopeResolutionIndexes, Map<ScopeId, ClassWriteCell>>();
+const LITERAL_MEMBER = 'literal.';
 
 function memberKey(qualified: string, scopes: ScopeResolutionIndexes, scope: ScopeId, at?: Range) {
   const dot = qualified.indexOf('.');
@@ -1655,6 +1656,9 @@ function memberKey(qualified: string, scopes: ScopeResolutionIndexes, scope: Sco
   if (slot) return slot;
   const def = claimedClassValue(claim, name, scopes);
   if (def) return def.nodeId + qualified.slice(dot);
+  if (claim.status !== 'resolved' || claim.bindings.length !== 1) return;
+  const origin = claim.bindings[0].def.propertyOwnerOrigin;
+  if (origin) return writeKey(LITERAL_MEMBER + qualified.slice(dot + 1), origin);
 }
 
 function collectClassWrites(scopes: ScopeResolutionIndexes, scope: Scope, cell: ClassWriteCell) {
@@ -1702,6 +1706,48 @@ function sharesMemberWrites(scope: Scope) {
   return scope.kind === 'Block' || scope.kind === 'Object';
 }
 
+const literalWrites = new WeakMap<ScopeResolutionIndexes, WeakSet<Range>>();
+
+// A write range includes the destination. The value reference ends at the
+// same position for a direct store. Other writes cannot prove a new value.
+function definiteMemberWrites(scopes: ScopeResolutionIndexes) {
+  const cached = literalWrites.get(scopes);
+  if (cached) return cached;
+  const confirmed = new WeakSet<Range>();
+  for (const site of scopes.referenceSites) {
+    if (site.kind !== 'value-ref' || !site.propertyKey || !site.propertyOwner?.straightLine)
+      continue;
+    const writes = scopes.scopeTree.getScope(site.inScope)?.lookupPolicy?.callableWrites;
+    const name = site.propertyOwner.name + '.' + site.propertyKey;
+    if (!writes || !Object.hasOwn(writes, name)) continue;
+    // Resolving a computed key can append an earlier store. Search the
+    // completion order so that the matching value still identifies its write.
+    const { endLine, endCol } = site.atRange;
+    const write = assignedAt(writes[name], {
+      startLine: endLine,
+      startCol: endCol,
+      endLine,
+      endCol,
+    });
+    if (write?.endLine === endLine && write.endCol === endCol) confirmed.add(write);
+  }
+  literalWrites.set(scopes, confirmed);
+  return confirmed;
+}
+
+// Keep the original binding histories through the last uncertain assignment.
+// A later definite assignment starts a new sequence shared by all aliases.
+function orderMemberWrites(cell: ClassWriteCell, scopes: ScopeResolutionIndexes) {
+  for (const [key, updates] of cell.members) {
+    updates.sort((a, b) => a.startLine - b.startLine || a.startCol - b.startCol);
+    if (!key.startsWith(LITERAL_MEMBER)) continue;
+    const definite = definiteMemberWrites(scopes);
+    let start = updates.length;
+    while (start && definite.has(updates[start - 1])) start--;
+    if (start) updates.splice(0, start);
+  }
+}
+
 function classWriteCell(scopes: ScopeResolutionIndexes, scope: ScopeId) {
   const tree = scopes.scopeTree;
   let cache = classWrites.get(scopes);
@@ -1723,8 +1769,7 @@ function classWriteCell(scopes: ScopeResolutionIndexes, scope: ScopeId) {
         blocks.push(child);
     }
   }
-  for (const updates of cell.members.values())
-    updates.sort((a, b) => a.startLine - b.startLine || a.startCol - b.startCol);
+  orderMemberWrites(cell, scopes);
   classWrites.set(scopes, cache);
   return cell;
 }
@@ -2035,6 +2080,21 @@ export function assignedMember(
     );
 }
 
+function sharedMemberBinding(
+  filePath: string,
+  cell: ClassWriteCell,
+  slot: string,
+  at: Range,
+  destination: boolean,
+) {
+  const updates = cell.members.get(slot);
+  if (!updates) return;
+  const write = assignedAt(updates, at, destination);
+  if (!write && slot.startsWith(LITERAL_MEMBER)) return;
+  const key = `${filePath}\0${cell.owner}\0${write?.original?.slot ?? slot}`;
+  return write ? writeKey(key, write.sameValueAs ?? write) : key;
+}
+
 function qualifiedBindingKey(
   filePath: string,
   operand: CallableFlowOperand,
@@ -2066,12 +2126,8 @@ function qualifiedBindingKey(
   }
   const cell = classWriteCell(scopes, operand.inScope);
   const slot = cell?.members.size && memberKey(qualified, scopes, operand.inScope, position);
-  const updates = slot && cell.members.get(slot);
-  if (updates) {
-    const write = assignedAt(updates, operand.atRange, destination);
-    const key = `${filePath}\0${cell.owner}\0${write?.original?.slot ?? slot}`;
-    return write ? writeKey(key, write.sameValueAs ?? write) : key;
-  }
+  const shared = slot && sharedMemberBinding(filePath, cell, slot, operand.atRange, destination);
+  if (shared) return shared;
   const owner = memberWriteScope(operand.inScope, qualified, scopes, position);
   const key = `${filePath}\0${owner?.id ?? operand.inScope}\0${qualified}`;
   const writes = owner?.lookupPolicy?.callableWrites;
