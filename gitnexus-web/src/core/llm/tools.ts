@@ -366,7 +366,11 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
                 // unescaped by a trailing backslash (CodeQL
                 // js/incomplete-sanitization).
                 const str = String(val).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
-                return str.length > 60 ? str.slice(0, 57) + '...' : str;
+                // The agent needs IDs and paths in full for its next call. A query can
+                // give them any column name, so text without spaces counts as one too.
+                const isReference = /(^|\.)(id|filePath|\w+Id)$/.test(col) || !/\s/.test(str);
+                const limit = isReference ? 4_000 : 60;
+                return str.length > limit ? str.slice(0, limit - 3) + '...' : str;
               });
               return `| ${values.join(' | ')} |`;
             })
