@@ -464,6 +464,16 @@ const GROUP_CHAIN_MAX_DEPTH = 3;
 /** Cap per-member fan-out for group query/context. Complements LocalBackend's per-query BFS cap. */
 const GROUP_MEMBER_CONCURRENCY = 4;
 
+// Member warnings are intended for callers. Raw query and resolver errors are not.
+function failedQueryMember(repo: string, integrityError?: string) {
+  return { repo, processes: [], integrityError, warning: 'Repository search failed.' };
+}
+
+function memberQueryWarning(result: { warning?: unknown; partial?: boolean }) {
+  if (typeof result.warning === 'string' && result.warning.trim()) return result.warning;
+  return result.partial === true ? 'Search results may be incomplete.' : undefined;
+}
+
 function parseGroupQueryBound(
   value: unknown,
   field: 'limit' | 'max_symbols',
@@ -844,19 +854,18 @@ export class GroupService {
             })) as {
               processes?: Array<Record<string, unknown>>;
               process_symbols?: Array<Record<string, unknown>>;
+              warning?: unknown;
+              partial?: boolean;
               error?: string;
               recoverySuggestion?: string;
             };
-            if (
-              queryResult.error &&
-              queryResult.recoverySuggestion === SYMBOL_IDENTITY_RECOVERY_SUGGESTION
-            ) {
-              return {
-                repo: repoPath,
-                score: 0,
-                processes: [] as unknown[],
-                integrityError: queryResult.error,
-              };
+            if (queryResult.error !== undefined) {
+              return failedQueryMember(
+                repoPath,
+                queryResult.recoverySuggestion === SYMBOL_IDENTITY_RECOVERY_SUGGESTION
+                  ? queryResult.error
+                  : undefined,
+              );
             }
             const processes = servicePrefix
               ? filterQueryByServicePrefix(queryResult, servicePrefix).processes
@@ -868,17 +877,15 @@ export class GroupService {
             }));
             return {
               repo: repoPath,
-              score: 0,
-              processes: scored as unknown[],
+              processes: scored,
+              warning: memberQueryWarning(queryResult),
               integrityError: undefined,
             };
           } catch (error) {
-            return {
-              repo: repoPath,
-              score: 0,
-              processes: [] as unknown[],
-              integrityError: error instanceof SymbolIdentityError ? error.message : undefined,
-            };
+            return failedQueryMember(
+              repoPath,
+              error instanceof SymbolIdentityError ? error.message : undefined,
+            );
           }
         },
         { concurrency: GROUP_MEMBER_CONCURRENCY },
@@ -886,7 +893,7 @@ export class GroupService {
     ).map((result, index) => {
       if (result) return result;
       const [repoPath] = memberEntries[index]!;
-      return { repo: repoPath, score: 0, processes: [] as unknown[], integrityError: undefined };
+      return failedQueryMember(repoPath);
     });
 
     // A corrupt member is not an empty member. Preserve the same recovery
@@ -901,15 +908,20 @@ export class GroupService {
       };
     }
 
-    const allProcesses = perRepo.flatMap((r) => r.processes as Array<Record<string, unknown>>);
-    allProcesses.sort((a, b) => (b._rrf_score as number) - (a._rrf_score as number));
+    const allProcesses = perRepo.flatMap((r) => r.processes);
+    allProcesses.sort((a, b) => b._rrf_score - a._rrf_score);
     const topN = allProcesses.slice(0, limit);
 
     return {
       group: name,
       query: queryText,
       results: topN,
-      per_repo: perRepo.map((r) => ({ repo: r.repo, count: r.processes.length })),
+      per_repo: perRepo.map(({ repo, processes, warning }) => ({
+        repo,
+        count: processes.length,
+        ...(warning && { warning }),
+      })),
+      ...(perRepo.some((r) => r.warning) && { partial: true }),
     };
   }
 

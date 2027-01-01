@@ -36,9 +36,9 @@ import {
   hookTarget,
   pluginFileTarget,
   detectIndentation,
-  isEnoent,
   type EditorId,
 } from './editor-targets.js';
+import { isEnoent } from '../lib/utils.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

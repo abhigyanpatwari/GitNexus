@@ -360,7 +360,12 @@ memory outside the pool. A read through MCP, the CLI or serve's REST routes
 retry after concurrent reads finish, or raise
 `GITNEXUS_LBUG_BUFFER_POOL_SIZE` and keep it and `GITNEXUS_QUERY_MAX_RSS_MB`
 below the container memory limit.
-Vector search uses a fixed pool reservation that this setting does not change.
+Published vector readers reserve 64 MiB to 2 GiB each, based on the chunk
+count, dimensions and available memory. They share a separate budget of 25%
+of effective RAM across five reader slots, with a minimum total of 64 MiB.
+`GITNEXUS_LBUG_BUFFER_POOL_SIZE` does not change that budget. If active readers
+or databases awaiting close consume it, retry after concurrent searches finish.
+Check the search warning for partial results and the affected group members.
 An exhausted writer pool during WAL recovery is identified separately as a
 writable recovery failure.
 

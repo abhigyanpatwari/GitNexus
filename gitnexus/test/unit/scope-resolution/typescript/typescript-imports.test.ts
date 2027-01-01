@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { boundNames } from '../../../../src/core/ingestion/languages/typescript/identifiers.js';
 import { emitTsScopeCaptures } from '../../../../src/core/ingestion/languages/typescript/captures.js';
 import { splitImportStatement } from '../../../../src/core/ingestion/languages/typescript/import-decomposer.js';
 import { interpretTsImport } from '../../../../src/core/ingestion/languages/typescript/interpret.js';
@@ -41,6 +42,7 @@ function mockNode(
     startIndex,
     startPosition: { row: 0, column: startIndex },
     endPosition: { row: 0, column: startIndex + text.length },
+    namedChildren: children,
     get namedChildCount() {
       return children.length;
     },
@@ -48,6 +50,18 @@ function mockNode(
     childForFieldName: (name: string) => fields[name] ?? null,
   } as unknown as SyntaxNode;
 }
+
+it('reads deeply nested binding patterns in order, skipping property keys and defaults', () => {
+  const first = mockNode('identifier', 'first');
+  const last = mockNode('identifier', 'last');
+  const ignored = mockNode('identifier', 'ignored');
+  const value = mockNode('assignment_pattern', '', { left: first, right: ignored });
+  const pair = mockNode('pair_pattern', '', { key: ignored, value });
+  let pattern = mockNode('object_pattern', '', {}, [pair]);
+  for (let i = 0; i < 12_000; i++) pattern = mockNode('array_pattern', '', {}, [pattern]);
+  const parameters = mockNode('formal_parameters', '', {}, [pattern, last]);
+  expect(boundNames(parameters).map((node) => node.text)).toEqual(['first', 'last']);
+});
 
 describe('interpretTsImport — static imports', () => {
   it('rejects malformed and out-of-range escapes in quoted module names', () => {

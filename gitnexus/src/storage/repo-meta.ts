@@ -17,10 +17,7 @@
  * the shared read primitives moved DOWN here, where both layers can import them
  * and neither imports the other back.
  *
- * `repo-manager.ts` re-exports the public names (`RepoMeta`,
- * `AnalyzerRunnerIdentity`, `getStoragePath`, `loadMeta`, `INDEX_METADATA_FILE`,
- * `isMissingFilesystemError`) so every existing import site keeps working
- * unchanged.
+ * Import filenames and schema versions directly from `storage-constants.ts`.
  *
  * Imports `node:fs`/`node:path` and a few type-only summary shapes. Keep it that way: a
  * value import here would land in every consumer of `storage/`.
@@ -39,12 +36,9 @@ import type { ScopeExtractionFailureSummary } from '../core/ingestion/scope-reso
 import type { StoredRebuildReason } from '../core/rebuild-reasons.js';
 import { INDEX_METADATA_FILE, LEGACY_METADATA_FILE } from './storage-constants.js';
 
-export { GITNEXUS_DIR, INDEX_METADATA_FILE, LEGACY_METADATA_FILE } from './storage-constants.js';
-
 /** How much source text an index is allowed to persist. */
 export type ContentRetention = 'full' | 'symbol' | 'none';
 export type FtsProfile = 'full' | 'symbol-no-file-content' | 'name-only';
-export const CONTENT_RETENTION_SCHEMA_VERSION = 1;
 
 /** Exact staged generation whose completed embedding groups can survive a retry. */
 export interface EmbeddingRecoveryReference {

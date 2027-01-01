@@ -1,3 +1,5 @@
+import { isIndexedDocumentationPath } from '../core/ingestion/utils/documentation-path.js';
+import { isTestFilePath } from '../core/ingestion/utils/test-file-path.js';
 import { toDisplayLine } from '../mcp/local/line-display.js';
 
 export interface Pointer {
@@ -31,14 +33,19 @@ function matchScore(needle: string[], value: string) {
 }
 
 const categories = [
-  new Set(['test', 'tests', 'spec', 'specs']),
-  new Set(['docs', 'doc', 'documentation', 'readme']),
+  { matches: isTestFilePath, terms: new Set(['test', 'tests', 'testing', 'spec', 'specs']) },
+  {
+    matches: isIndexedDocumentationPath,
+    terms: new Set(['docs', 'doc', 'documentation', 'readme', 'markdown', 'md', 'mdx']),
+  },
 ];
 
 function pathScore(needle: string[], path: string) {
   const words = terms(path);
   const penalty = categories.some(
-    (group) => words.some((word) => group.has(word)) && !needle.some((word) => group.has(word)),
+    (group) =>
+      (group.matches(path) || words.some((word) => group.terms.has(word))) &&
+      !needle.some((word) => group.terms.has(word)),
   );
   return matchScore(needle, path) - (penalty ? 3 : 0);
 }

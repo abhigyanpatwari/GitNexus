@@ -382,7 +382,7 @@ program
   .command('serve')
   .description('Start local HTTP server for web UI connection')
   .option('-p, --port <port>', 'Port number', '4747')
-  .option('--host <host>', 'Bind address (default: 127.0.0.1, use 0.0.0.0 for remote access)')
+  .option('--host <host>', 'Bind address (default: localhost, use 0.0.0.0 for remote access)')
   .action(createLbugLazyAction(() => import('./serve.js'), 'serveCommand'));
 
 program
@@ -414,8 +414,9 @@ program
   .description('Show index status for the current repo or a registered index')
   .option('-r, --repo <name>', 'Registered repository alias or path (works after checkout removal)')
   .option('--json', 'Emit machine-readable index and analyzer provenance')
+  .option('--compact', 'Preview index commit, search capabilities and runner state')
   .addHelpText('after', () => t('help.identityCache.environment'))
-  .action(createLazyAction(() => import('./status.js'), 'statusCommand'));
+  .action(createLazyAction(() => import('./compact-status.js'), 'statusCliCommand'));
 
 program
   .command('doctor')
@@ -557,7 +558,14 @@ program
   .option('--branch <name>', 'Scope to a specific branch index (multi-branch repos)')
   .option('-c, --context <text>', 'Task context to improve ranking')
   .option('-g, --goal <text>', 'What you want to find')
-  .option('-l, --limit <n>', 'Max processes to return (default: 5)')
+  .option(
+    '-l, --limit <n>',
+    'Max processes, or file pointers for --compact or --expand-files (default: 5)',
+  )
+  .option(
+    '--compact',
+    'Show one pointer per file (default 5, --limit 1–20). Groups keep full JSON.',
+  )
   .option(
     '--content',
     'Include retained symbol source text (reports availability when disabled by retention)',
@@ -572,6 +580,7 @@ program
   .option('-u, --uid <uid>', 'Direct symbol UID (zero-ambiguity lookup)')
   .option('-f, --file <path>', 'File path to disambiguate common names')
   .option('-l, --limit <n>', 'Max callers/callees/processes to return')
+  .option('--compact', 'Preview context with omitted counts (default 3 per group)')
   .option(
     '--content',
     'Include retained symbol source text (reports availability when disabled by retention)',

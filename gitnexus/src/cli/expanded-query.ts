@@ -7,10 +7,12 @@ import { loadMeta } from '../storage/repo-manager.js';
 import { rankFiles, stockPointers, type Pointer } from './expanded-files.js';
 import { t } from './i18n/index.js';
 
-const byId =
-  'MATCH (n) WHERE n.id IN $ids RETURN n.filePath AS filePath, n.name AS name, n.startLine AS startLine ORDER BY n.id LIMIT 150';
-const byName =
-  'MATCH (n) WHERE n.name IN $names AND n.startLine IS NOT NULL RETURN n.filePath AS filePath, n.name AS name, n.startLine AS startLine ORDER BY n.id LIMIT 64';
+const symbolRows = `AND n.filePath <> '' AND n.startLine IS NOT NULL
+  AND (n.isDetail IS NULL OR n.isDetail = false)
+  AND NOT n.id STARTS WITH 'BasicBlock:'
+  RETURN n.id AS id, n.filePath AS filePath, n.name AS name, n.startLine AS startLine`;
+const byId = `MATCH (n) WHERE n.id IN $ids ${symbolRows} LIMIT 150`;
+const byName = `MATCH (n) WHERE n.name IN $names ${symbolRows} ORDER BY n.id LIMIT 64`;
 
 export async function supplement(repo: { lbugPath: string }, query: string) {
   const db = repo.lbugPath;
@@ -28,7 +30,13 @@ export async function supplement(repo: { lbugPath: string }, query: string) {
     const lexical = hits.results.slice(0, 50);
     const ids = lexical.flatMap((hit) => hit.nodeIds?.slice(0, 3) ?? []);
     const names = [...new Set(query.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu))].slice(0, 8);
-    const symbols: Pointer[] = ids.length ? await executeParameterized(db, byId, { ids }) : [];
+    // IN does not preserve BM25 order. Reattach the rows to their original
+    // hits; files without a declaration should only receive a lexical vote.
+    const rows: (Pointer & { id: string })[] = ids.length
+      ? await executeParameterized(db, byId, { ids })
+      : [];
+    const byNode = new Map(rows.map((row) => [row.id, row]));
+    const symbols = [...new Set(ids)].flatMap((id) => byNode.get(id) ?? []);
     const exact: Pointer[] = names.length ? await executeParameterized(db, byName, { names }) : [];
     return { lexical, symbols, exact };
   } catch {
@@ -46,12 +54,14 @@ interface Options {
   context?: string;
   goal?: string;
   content?: boolean;
+  compact?: boolean;
 }
 
 export async function expandedQuery(backend: LocalBackend, query: string, options: Options) {
   const limit = Number(options.limit ?? 5);
   if (
     options.content ||
+    options.compact ||
     options.repo?.startsWith('@') ||
     !Number.isInteger(limit) ||
     limit < 1 ||
@@ -83,6 +93,7 @@ export async function expandedQuery(backend: LocalBackend, query: string, option
     const candidates = { stock, ...(extra ?? { lexical: [], symbols: [], exact: [] }) };
     return { ...metadata, files: rankFiles(query, candidates, limit, !!extra) };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : String(error) };
+    const message = error instanceof Error ? error.message : String(error);
+    return { error: message.trim() || 'query failed' };
   }
 }

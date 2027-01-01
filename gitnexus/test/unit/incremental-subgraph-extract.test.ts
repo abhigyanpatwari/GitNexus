@@ -14,9 +14,12 @@ import { describe, it, expect } from 'vitest';
 import type { GraphNode, GraphRelationship } from 'gitnexus-shared';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import {
+  collectEmptiedFolders,
+  collectNewFolders,
   extractChangedSubgraph,
   computeEffectiveWriteSet,
 } from '../../src/core/incremental/subgraph-extract.js';
+import { processStructure } from '../../src/core/ingestion/structure-processor.js';
 import {
   SPRING_AUTO_CONFIGURATION_SYNTHETIC_DESCRIPTION,
   SPRING_AUTO_CONFIGURATION_SYNTHETIC_ID_PREFIX,
@@ -407,5 +410,40 @@ describe('computeEffectiveWriteSet (Finding 1)', () => {
     computeEffectiveWriteSet(g, input);
 
     expect([...input]).toEqual(['/repo/c.ts']);
+  });
+});
+
+describe('collectNewFolders', () => {
+  it('returns every missing folder above the files once, and none for a file at the root', () => {
+    const added = ['README.md', 'src/api/v1/a.ts', 'src/api/b.ts', 'src/c.ts'];
+    const sorted = (persisted: string[]) =>
+      [...collectNewFolders(added, new Set(persisted))].sort();
+
+    expect(sorted([])).toEqual(['src', 'src/api', 'src/api/v1']);
+    expect(sorted(['src'])).toEqual(['src/api', 'src/api/v1']);
+    // An index from an older version can lack a folder between two others.
+    expect(sorted(['src', 'src/api/v1'])).toEqual(['src/api']);
+  });
+});
+
+describe('collectEmptiedFolders', () => {
+  it('returns every folder the deleted files leave empty, and no folder still in the graph', () => {
+    const g = createKnowledgeGraph();
+    processStructure(g, ['index.ts', 'src/app.ts', 'src/api/route.ts']);
+
+    const emptied = collectEmptiedFolders(g, [
+      'README.md',
+      'src/old.ts',
+      'src/lib/deep/a.ts',
+      'src/lib/deep/b.ts',
+      'src/lib/c.ts',
+      'src-old/d.ts',
+    ]);
+
+    expect([...emptied].sort()).toEqual(['src-old', 'src/lib', 'src/lib/deep']);
+  });
+
+  it('returns nothing when no file was deleted', () => {
+    expect(collectEmptiedFolders(createKnowledgeGraph(), []).size).toBe(0);
   });
 });

@@ -20,6 +20,9 @@ import { writeSync } from 'node:fs';
 import { LocalBackend, VALID_NODE_LABELS } from '../mcp/local/local-backend.js';
 import { cliError, cliErrorKey, cliWarnKey } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
+import { formatCompactQuery } from './compact-query.js';
+import { t } from './i18n/index.js';
+import { resolveRepoOption } from './repo-option.js';
 import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 import {
   ImpactBudgetExceededError,
@@ -27,6 +30,7 @@ import {
   withImpactAgentDefaults,
 } from '../mcp/impact-agent-output.js';
 import { resolveMcpMaxTokens } from '../mcp/output-budget.js';
+import { formatCompactContext } from './compact-context.js';
 
 let _backend: LocalBackend | null = null;
 
@@ -177,6 +181,34 @@ function parseOffset(raw: string | undefined): number | undefined {
   return Number.isInteger(n) && n >= 0 ? n : undefined;
 }
 
+function compactFileLimit(raw?: string): number | undefined {
+  if (raw === undefined) return 5;
+  try {
+    return parseIntegerOption(raw, '--limit', { minimum: 1, maximum: 20 });
+  } catch (error) {
+    if (!(error instanceof IntegerOptionError)) throw error;
+    return undefined;
+  }
+}
+
+async function outputCompactQuery(
+  backend: LocalBackend,
+  params: Parameters<LocalBackend['queryCompact']>[0],
+  fileLimit: number,
+) {
+  try {
+    const { root, result } = await backend.queryCompact(params);
+    if (result.error) output(result);
+    else
+      output(result, (data) =>
+        formatCompactQuery(data, root, fileLimit, process.cwd(), params.search_query),
+      );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    output({ error: message.trim() || 'query failed' });
+  }
+}
+
 export async function queryCommand(
   queryText: string | undefined,
   options?: {
@@ -188,12 +220,24 @@ export async function queryCommand(
     goal?: string;
     limit?: string;
     content?: boolean;
+    compact?: boolean;
   },
 ): Promise<void> {
   const resolvedQuery = queryText?.trim() || options?.query?.trim();
   if (!resolvedQuery) {
     cliErrorKey('tool.usage.query');
     process.exit(1);
+  }
+
+  if (options?.compact && options.content) {
+    output({ error: t('tool.query.contentConflict') });
+    return;
+  }
+  const compact = options?.compact && !options.repo?.startsWith('@');
+  const fileLimit = compactFileLimit(compact ? options.limit : undefined);
+  if (fileLimit === undefined) {
+    output({ error: t('tool.query.limit') });
+    return;
   }
 
   const backend = await getBackend();
@@ -203,17 +247,25 @@ export async function queryCommand(
       output(await expandedQuery(backend, resolvedQuery, options));
       return;
     }
-    const result = await callToolOrError(backend, 'query', {
+    const params = {
       // #2175: canonical param is search_query; the backend still accepts legacy "query".
       search_query: resolvedQuery,
       task_context: options?.context,
       goal: options?.goal,
-      limit: parseLimit(options?.limit),
-      include_content: options?.content ?? false,
-      repo: options?.repo,
+      repo: await resolveRepoOption(options?.repo),
       branch: options?.branch,
-    });
-    output(result);
+    };
+    if (compact) {
+      await outputCompactQuery(backend, params, fileLimit);
+    } else {
+      output(
+        await callToolOrError(backend, 'query', {
+          ...params,
+          limit: parseLimit(options?.limit),
+          include_content: options?.content ?? false,
+        }),
+      );
+    }
   } finally {
     // A local embedding query may start the sidecar. Direct CLI commands are
     // one-shot, so leaving the backend connected keeps that child (and Node's
@@ -229,6 +281,7 @@ export async function queryCommand(
 export async function contextCommand(
   name: string,
   options?: {
+    compact?: boolean;
     repo?: string;
     branch?: string;
     file?: string;
@@ -237,26 +290,40 @@ export async function contextCommand(
     content?: boolean;
   },
 ): Promise<void> {
+  const uid = options?.uid?.trim() || undefined;
   // Reject a `--`-prefixed uid swallowed from a following flag (see impactCommand).
-  if (options?.uid?.startsWith('--')) {
+  if (uid?.startsWith('--')) {
     cliErrorKey('tool.usage.context');
     process.exit(1);
   }
-  if (!name?.trim() && !options?.uid) {
+  if (!name?.trim() && !uid) {
     cliErrorKey('tool.usage.context');
     process.exit(1);
   }
 
   const limit = parseLimit(options?.limit);
   const backend = await getBackend();
+  const singleRepo = !options?.repo?.startsWith('@');
   const result = await callToolOrError(backend, 'context', {
     name: name || undefined,
-    uid: options?.uid,
+    ...(singleRepo && !uid && name?.includes('.') ? { allow_qualified_method: true } : {}),
+    uid,
     file_path: options?.file,
     include_content: options?.content ?? false,
-    repo: options?.repo,
+    repo: await resolveRepoOption(options?.repo),
     branch: options?.branch,
   });
+  // Explicit source requests, group replies, errors and ambiguity keep the full contract.
+  if (
+    singleRepo &&
+    options?.compact &&
+    !options.content &&
+    result.status === 'found' &&
+    !result.error
+  ) {
+    output(result, (data) => formatCompactContext(data, limit ?? 3));
+    return;
+  }
   if (limit !== undefined) {
     // Bound every array-valued category under incoming/outgoing (calls, accesses,
     // imports, extends, uses, …) — categorize() buckets by relType, so the prior
@@ -357,7 +424,7 @@ export async function impactCommand(
       ...(line !== undefined ? { line } : {}),
       maxDepth,
       includeTests: options?.includeTests ?? false,
-      repo: options?.repo,
+      repo: await resolveRepoOption(options?.repo),
       branch: options?.branch,
       limit: parsedLimit,
       offset: parsedOffset,
@@ -415,7 +482,7 @@ export async function cypherCommand(
   const result = await callToolOrError(backend, 'cypher', {
     // #2175: canonical param is statement; the backend still accepts legacy "query".
     statement: query,
-    repo: options?.repo,
+    repo: await resolveRepoOption(options?.repo),
     branch: options?.branch,
   });
   if (limit !== undefined) {
@@ -457,7 +524,7 @@ export async function detectChangesCommand(options?: {
   const result = await callToolOrError(backend, 'detect_changes', {
     scope: selection.scope,
     base_ref: options?.baseRef,
-    repo: options?.repo,
+    repo: await resolveRepoOption(options?.repo),
     branch: options?.branch,
   });
   const coverageStatus = result.process_coverage?.status;
@@ -491,7 +558,7 @@ export async function checkCommand(options?: {
     const backend = await getBackend();
     const result = await backend.callTool('check', {
       cycles: true,
-      repo: options.repo,
+      repo: await resolveRepoOption(options.repo),
       branch: options.branch,
     });
     // A rendering guard, not an exit-code decision — `output()` owns that. An
@@ -583,7 +650,7 @@ export async function traceCommand(
       to_file: options?.toFile,
       maxDepth,
       includeTests: options?.includeTests ?? false,
-      repo: options?.repo,
+      repo: await resolveRepoOption(options?.repo),
       branch: options?.branch,
     });
     output(result);

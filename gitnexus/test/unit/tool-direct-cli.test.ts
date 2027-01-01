@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const initMock = vi.fn();
 const callToolMock = vi.fn();
 const disconnectMock = vi.fn();
+const queryCompactMock = vi.fn();
+const selectToolRepositoryMock = vi.fn();
 const writeSyncMock = vi.fn();
 
 vi.mock('../../src/mcp/local/local-backend.js', () => ({
@@ -10,6 +12,8 @@ vi.mock('../../src/mcp/local/local-backend.js', () => ({
     init = initMock;
     callTool = callToolMock;
     disconnect = disconnectMock;
+    queryCompact = queryCompactMock;
+    selectToolRepository = selectToolRepositoryMock;
   },
 }));
 
@@ -82,6 +86,8 @@ describe('direct CLI tool commands', () => {
     vi.resetModules();
     initMock.mockReset();
     callToolMock.mockReset();
+    queryCompactMock.mockReset();
+    selectToolRepositoryMock.mockReset();
     disconnectMock.mockReset();
     writeSyncMock.mockReset();
     process.exitCode = undefined;
@@ -93,6 +99,47 @@ describe('direct CLI tool commands', () => {
   // each test keeps a deliberate failure here from failing the whole run.
   afterEach(() => {
     process.exitCode = undefined;
+  });
+
+  it.each([
+    ['queryCommand', ['auth']],
+    ['contextCommand', ['auth']],
+    ['impactCommand', ['auth']],
+    ['cypherCommand', ['MATCH (n) RETURN n']],
+    ['traceCommand', ['a', 'b']],
+    ['detectChangesCommand', []],
+    ['checkCommand', []],
+  ] as const)('%s resolves --repo . before calling the backend', async (command, args) => {
+    vi.doMock('../../src/cli/repo-option.js', () => ({
+      resolveRepoOption: async (repo?: string) => (repo === '.' ? '/work/shop' : repo),
+    }));
+    try {
+      callToolMock.mockResolvedValue({ cycles: [], cycleCount: 0 });
+      const tool = (await import('../../src/cli/tool.js')) as unknown as Record<
+        string,
+        (...input: unknown[]) => Promise<void>
+      >;
+      await tool[command](...args, { repo: '.', cycles: true });
+      expect(callToolMock.mock.calls[0][1]).toMatchObject({ repo: '/work/shop' });
+      if (command === 'queryCommand') {
+        queryCompactMock.mockResolvedValueOnce({ root: '/work/shop', result: {} });
+        await tool[command](...args, { repo: '.', compact: true });
+        expect(queryCompactMock).toHaveBeenCalledWith(
+          expect.objectContaining({ repo: '/work/shop' }),
+        );
+      }
+    } finally {
+      vi.doUnmock('../../src/cli/repo-option.js');
+    }
+  });
+
+  it('fails expanded queries with a nonblank error when repository selection throws whitespace', async () => {
+    selectToolRepositoryMock.mockRejectedValue(new Error(' '));
+    const { queryCommand } = await import('../../src/cli/tool.js');
+    await queryCommand('session', { expandFiles: true });
+    expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toEqual({ error: 'query failed' });
+    expect(process.exitCode).toBe(1);
+    expect(disconnectMock).toHaveBeenCalledOnce();
   });
 
   it('dispatches circular-import checks and fails CI when cycles exist', async () => {
@@ -263,6 +310,92 @@ describe('direct CLI tool commands', () => {
     expect(process.exitCode).toBeUndefined();
   });
 
+  it.each(['0', '21', '1.5', '1e1', '3x', '-1'])(
+    'rejects compact query limit %s',
+    async (limit) => {
+      const { queryCommand } = await import('../../src/cli/tool.js');
+      await queryCommand('buffer', { compact: true, limit });
+      expect(initMock).not.toHaveBeenCalled();
+      expect(JSON.parse(writeSyncMock.mock.calls[0][1]).error).toContain('--limit');
+      expect(process.exitCode).toBe(1);
+    },
+  );
+
+  it('rejects --content with --compact before opening an index', async () => {
+    const { queryCommand } = await import('../../src/cli/tool.js');
+    await queryCommand('buffer', { compact: true, content: true });
+    expect(initMock).not.toHaveBeenCalled();
+    expect(JSON.parse(writeSyncMock.mock.calls[0][1]).error).toContain('--content');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('expands only compact queries and keeps partial failures visible at any display limit', async () => {
+    const { queryCommand } = await import('../../src/cli/tool.js');
+    const repo = process.cwd();
+    const payload = {
+      process_symbols: [{ name: 'flush', filePath: 'worker.ts', startLine: 7 }],
+      definitions: [{ name: 'next', filePath: 'other.ts' }],
+      partial: true,
+      warning: 'FTS degraded',
+    };
+    callToolMock.mockResolvedValue(payload);
+    queryCompactMock.mockResolvedValue({
+      root: repo,
+      result: {
+        ...payload,
+        compactCandidates: { filePaths: ['buffer.json'], symbols: [], exactSymbols: [] },
+      },
+    });
+    await queryCommand('buffer', { repo, branch: 'dev' });
+    expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toEqual(payload);
+    expect(queryCompactMock).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+    await queryCommand('buffer', { repo: 'example', branch: 'dev', compact: true, limit: '1' });
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+    await queryCommand('buffer', { repo: 'example', branch: 'dev', compact: true, limit: '20' });
+    expect(queryCompactMock).toHaveBeenCalledWith({
+      search_query: 'buffer',
+      repo: 'example',
+      branch: 'dev',
+    });
+    expect(queryCompactMock.mock.calls[1]).toEqual(queryCompactMock.mock.calls[0]);
+    expect(callToolMock).toHaveBeenCalledTimes(1);
+    expect(writeSyncMock.mock.calls[1][1]).toBe('Partial results\nFTS degraded\nbuffer.json\n');
+    expect(writeSyncMock.mock.calls[2][1]).toContain('worker.ts:7 flush');
+    expect(process.exitCode).toBe(1);
+    expect(disconnectMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('preserves selection failures without dispatching a compact query', async () => {
+    const { queryCommand } = await import('../../src/cli/tool.js');
+    queryCompactMock.mockRejectedValueOnce(new Error('missing branch'));
+    await queryCommand('buffer', { compact: true, branch: 'missing' });
+    expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toEqual({ error: 'missing branch' });
+    expect(callToolMock).not.toHaveBeenCalled();
+    expect(disconnectMock).toHaveBeenCalledTimes(1);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('keeps structured errors and group results intact in compact mode', async () => {
+    const { queryCommand } = await import('../../src/cli/tool.js');
+    const group = { repos: ['one', 'two'], definitions: [] };
+    callToolMock.mockResolvedValueOnce(group);
+    await queryCommand('buffer', { repo: '@team', compact: true });
+    expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toEqual(group);
+    queryCompactMock.mockResolvedValueOnce({
+      root: process.cwd(),
+      result: { error: 'failed', recoverySuggestion: 'retry' },
+    });
+    await queryCommand('buffer', { compact: true });
+    expect(JSON.parse(writeSyncMock.mock.calls[1][1])).toEqual({
+      error: 'failed',
+      recoverySuggestion: 'retry',
+    });
+    expect(process.exitCode).toBe(1);
+  });
+
   it('fails closed when query returns a backend error payload', async () => {
     callToolMock.mockResolvedValue({ error: 'Repository "missing" not found.' });
     const { queryCommand } = await import('../../src/cli/tool.js');
@@ -314,6 +447,116 @@ describe('direct CLI tool commands', () => {
 
     await impactCommand('someSymbol', { direction: 'upstream' });
 
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('previews each context group independently and preserves process positions', async () => {
+    const { contextCommand } = await import('../../src/cli/tool.js');
+    const symbol = { name: 'flush', filePath: 'frame.ts', startLine: 2, uid: 'method' };
+    const refs = ['a', 'b', 'c', 'd'].map((name) => ({ name, filePath: 'calls.ts', uid: name }));
+    const payload = {
+      status: 'found',
+      symbol,
+      incoming: { calls: refs, uses: [refs[0]] },
+      outgoing: { accesses: refs },
+      typed_properties: refs.map((ref) => ({ ...ref, declaredType: 'Frame' })),
+      processes: refs.map(({ name }) => ({
+        id: name,
+        name: 'same label',
+        step_index: 2,
+        step_count: 5,
+      })),
+      is_entry_point: true,
+      staleness: { status: 'behind', hint: 'refresh' },
+    };
+    callToolMock.mockResolvedValue(payload);
+    await contextCommand('Frame.flush', {
+      compact: true,
+      repo: 'example',
+      branch: 'dev',
+      file: 'frame.ts',
+    });
+    expect(callToolMock).toHaveBeenCalledWith(
+      'context',
+      expect.objectContaining({
+        allow_qualified_method: true,
+        repo: 'example',
+        branch: 'dev',
+        file_path: 'frame.ts',
+      }),
+    );
+    const preview = JSON.parse(writeSyncMock.mock.calls[0][1]);
+    expect(preview.symbol).toEqual(symbol);
+    expect(preview.incoming.calls.items).toEqual(refs.slice(0, 3));
+    expect(preview.outgoing.accesses.items[0].uid).toBe('a');
+    expect(preview.typed_properties.items[0].uid).toBe('a');
+    expect(preview.incoming.calls.omitted).toBe(1);
+    expect(preview.incoming.uses.omitted).toBe(0);
+    expect(preview.outgoing.accesses.omitted).toBe(1);
+    expect(preview.typed_properties.items[0].declaredType).toBe('Frame');
+    expect(preview.processes.items).toEqual(payload.processes.slice(0, 3));
+    expect(preview.is_entry_point).toBe(true);
+    expect(preview.staleness).toEqual(payload.staleness);
+    await contextCommand('Frame.flush', { compact: true, uid: 'method', limit: '1' });
+    expect(JSON.parse(writeSyncMock.mock.calls[1][1]).hint).toContain('--compact and --limit');
+    expect(callToolMock.mock.calls[1][1]).not.toHaveProperty('allow_qualified_method');
+    expect(JSON.parse(writeSyncMock.mock.calls[1][1]).processes.omitted).toBe(3);
+    await contextCommand('Frame.flush', { file: 'frame.ts', uid: '  ' });
+    expect(callToolMock.mock.calls[2][1]).toMatchObject({
+      allow_qualified_method: true,
+      uid: undefined,
+    });
+    expect(JSON.parse(writeSyncMock.mock.calls[2][1])).toEqual(payload);
+  });
+
+  it('bounds HTTP routes independently for handlers with no process', async () => {
+    const { contextCommand } = await import('../../src/cli/tool.js');
+    const routes = [{ url: '/orders', method: 'POST' }, { url: '/orders/:id' }];
+    callToolMock.mockResolvedValue({
+      status: 'found',
+      symbol: { name: 'handle' },
+      incoming: {},
+      outgoing: {},
+      processes: [],
+      routes,
+    });
+    await contextCommand('handle', { compact: true, limit: '1' });
+    expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toMatchObject({
+      routes: { items: [routes[0]], omitted: 1 },
+      processes: { items: [], omitted: 0 },
+    });
+  });
+
+  it('handles zero relationships and preserves ambiguity and failure payloads', async () => {
+    const { contextCommand } = await import('../../src/cli/tool.js');
+    const evidence = {
+      epistemic: 'lower-bound',
+      boundaries: ['Cross-language references may be missing'],
+      unresolved: 'An empty incoming list does not prove this property is unused.',
+      anchorLanguages: ['java'],
+      staleness: { status: 'current', branch: 'feature/demo', lastCommit: 'abc123' },
+    };
+    const empty = {
+      ...evidence,
+      status: 'found',
+      symbol: { name: 'A' },
+      incoming: {},
+      outgoing: {},
+      processes: [],
+    };
+    const ambiguous = { status: 'ambiguous', candidates: [{ uid: 'a' }, { uid: 'b' }] };
+    const failure = { error: 'failed', recoverySuggestion: 'retry' };
+    callToolMock
+      .mockResolvedValueOnce(empty)
+      .mockResolvedValueOnce(ambiguous)
+      .mockResolvedValueOnce(failure);
+    for (const name of ['A', 'B', 'C']) await contextCommand(name, { compact: true });
+    expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toMatchObject({
+      ...evidence,
+      processes: { items: [], omitted: 0 },
+    });
+    expect(JSON.parse(writeSyncMock.mock.calls[1][1])).toEqual(ambiguous);
+    expect(JSON.parse(writeSyncMock.mock.calls[2][1])).toEqual(failure);
     expect(process.exitCode).toBe(1);
   });
 

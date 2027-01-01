@@ -8,7 +8,7 @@
  * the dispatch and error handling logic in isolation.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
-import { generateGitNexusContent } from '../../src/cli/ai-context.js';
+import { generateGitNexusContent } from '../../src/instructions/ai-context.js';
 import type { StalenessInfo } from '../../src/core/git-staleness.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import fsPromises from 'fs/promises';
@@ -3358,6 +3358,47 @@ describe('LocalBackend impact mode (KTD1/KTD5/KTD12)', () => {
       expect(bfsSpy).not.toHaveBeenCalled();
     },
   );
+
+  it('walks upstream by default and honors an explicit downstream direction (#4769)', async () => {
+    // caller → main → helper. Returning different neighbors catches a reversed
+    // walk even if the result reports the expected direction.
+    const main = { id: 'func:main', name: 'main', type: 'Function', filePath: 'src/index.ts' };
+    const edge = { sourceId: main.id, type: 'Function', relType: 'CALLS', confidence: 1 };
+    vi.mocked(executeParameterized).mockImplementation(async (_repo, cypher, params) => {
+      if (params.symName === main.name) return [main];
+      if (!params.frontierIds?.includes(main.id)) return [];
+      if (cypher.includes('(caller)-[r:CodeRelation]->(n)')) {
+        return [{ ...edge, id: 'func:caller', name: 'caller', filePath: 'src/caller.ts' }];
+      }
+      if (cypher.includes('(n)-[r:CodeRelation]->(callee)')) {
+        return [{ ...edge, id: 'func:helper', name: 'helper', filePath: 'src/helper.ts' }];
+      }
+      return [];
+    });
+    vi.mocked(executeQuery).mockResolvedValue([]);
+
+    const omitted = await backend.callTool('impact', { target: 'main' });
+    expect(omitted.error).toBeUndefined();
+    expect(omitted).toMatchObject({
+      direction: 'upstream',
+      impactedCount: 1,
+      byDepth: { 1: [{ name: 'caller' }] },
+    });
+
+    const upstream = await backend.callTool('impact', { target: 'main', direction: 'upstream' });
+    expect(omitted).toEqual(upstream);
+
+    const downstream = await backend.callTool('impact', {
+      target: 'main',
+      direction: 'downstream',
+    });
+    expect(downstream.error).toBeUndefined();
+    expect(downstream).toMatchObject({
+      direction: 'downstream',
+      impactedCount: 1,
+      byDepth: { 1: [{ name: 'helper' }] },
+    });
+  });
 
   it.each([['callgraph'], [undefined]])(
     'line param with mode:%j → structured {error} (line is PDG-only), never a callgraph result',

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import path from 'node:path';
 import { rankFiles, stockPointers, type Candidates } from '../../src/cli/expanded-files.js';
-import { expandedQuery } from '../../src/cli/expanded-query.js';
+import { expandedQuery, supplement } from '../../src/cli/expanded-query.js';
 import type { LocalBackend } from '../../src/mcp/local/local-backend.js';
 
 const { fts, read, release, meta } = vi.hoisted(() => ({
@@ -37,8 +37,13 @@ describe('expanded file pointers', () => {
     expect(ranked[0].startLine).toBe(1);
     expect(rankFiles('open_session', { ...empty, stock }, 1, false)[0]).toEqual(other);
   });
-  it.each(['tests', 'docs'])('respects explicit %s requests', (category) => {
-    const lexical = [{ filePath: category + '/session' }, { filePath: 'src/session' }];
+  it.each([
+    ['tests', 'tests/session'],
+    ['docs', 'docs/session'],
+    ['tests', 'testing/session.ts'],
+    ['docs', 'session.md'],
+  ])('respects explicit %s requests for %s', (category, filePath) => {
+    const lexical = [{ filePath }, { filePath: 'src/session.ts' }];
     expect(rankFiles('session', { ...empty, lexical }, 1)).toEqual([lexical[1]]);
     expect(rankFiles(category + ' session', { ...empty, lexical }, 1)).toEqual([lexical[0]]);
   });
@@ -92,9 +97,9 @@ describe('expanded query scope', () => {
     expect(release).toHaveBeenCalledOnce();
   });
   it.each([
-    { ftsAvailable: false },
-    { ftsAvailable: true, missingIndexes: ['x'] },
-    { ftsAvailable: true, nonBenignErrors: ['x'] },
+    { ftsAvailable: false, results: [] },
+    { ftsAvailable: true, missingIndexes: ['x'], results: [hit] },
+    { ftsAvailable: true, nonBenignErrors: ['x'], results: [hit] },
   ])('preserves uncertainty on %o', async (response) => {
     fts.mockResolvedValue(response);
     const result = await expandedQuery(backend, 'foo', {});
@@ -114,6 +119,21 @@ describe('expanded query scope', () => {
     expect(await expandedQuery(backend, 'x', {})).toMatchObject({ partial: true, files: [other] });
     expect(fts).toHaveBeenCalledOnce();
   });
+  it('hydrates real symbol votes in search order, independent of database row order', async () => {
+    fts.mockResolvedValue({
+      ftsAvailable: true,
+      results: [
+        { filePath: hit.filePath, nodeIds: ['z'] },
+        { filePath: other.filePath, nodeIds: ['a'] },
+      ],
+    });
+    read.mockResolvedValueOnce([
+      { id: 'a', ...other },
+      { id: 'z', ...hit },
+    ]);
+    const result = await supplement({ lbugPath: db }, 'session');
+    expect(result?.symbols.map((row) => row.filePath)).toEqual([hit.filePath, other.filePath]);
+  });
   it('avoids empty IN lists and preserves backend failures', async () => {
     expect(await expandedQuery(backend, '123', {})).toMatchObject({ files: [other] });
     expect(read).not.toHaveBeenCalled();
@@ -124,6 +144,7 @@ describe('expanded query scope', () => {
   });
   it.each([
     { content: true },
+    { compact: true },
     { repo: '@group' },
     { limit: '0' },
     { limit: '21' },

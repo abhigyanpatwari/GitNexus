@@ -4,7 +4,8 @@ import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createTempDir } from '../helpers/test-db.js';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
-import { expandedQuery } from '../../src/cli/expanded-query.js';
+import { expandedQuery, supplement } from '../../src/cli/expanded-query.js';
+import { stockPointers } from '../../src/cli/expanded-files.js';
 
 it('isolates colliding names and zero-based symbol lines in a real pinned branch', async () => {
   const home = await createTempDir('expand-home-');
@@ -28,12 +29,30 @@ it('isolates colliding names and zero-based symbol lines in a real pinned branch
     git('checkout', '-b', 'feature/x');
     await rename(flat, path.join(repo.dbPath, 'feature.ts'));
     await writeFile(path.join(repo.dbPath, 'other.ts'), '\n' + source);
+    // As in compact-query, fill the stock definitions page with declarations
+    // while keeping a File-only hit available to the branch's lexical search.
+    const query = 'cold chain escalation';
+    const policy = 'cold-chain-escalation.json';
+    await writeFile(path.join(repo.dbPath, policy), JSON.stringify({ policy: query }));
+    for (let i = 0; i < 8; i++) {
+      const methods = ['reportIncident', 'buildAlert', 'recordEvent'].map(
+        (name) => `export function ${name}() { return '${i} ${query}'; }`,
+      );
+      await writeFile(path.join(repo.dbPath, `carrier${i}.ts`), methods.join('\n'));
+    }
+    await writeFile(
+      path.join(repo.dbPath, 'factory.ts'),
+      'export function make() { return { message: "ok" }; }',
+    );
+    await writeFile(path.join(repo.dbPath, 'z.json'), '{"label":"needle needle needle"}');
+    await writeFile(path.join(repo.dbPath, 'a.json'), '{"label":"needle"}');
     commit();
     await runFullAnalysis(repo.dbPath, { branch: 'feature/x' }, hooks);
     await backend.init();
     const search = (branch: string) =>
       expandedQuery(backend, 'openSession', { repo: repo.dbPath, branch });
     const pinned = await search('feature/x');
+    expect(pinned).not.toHaveProperty('partial', true);
     expect(pinned.files).toHaveLength(2);
     expect(pinned.files).toEqual(
       expect.arrayContaining([
@@ -41,9 +60,33 @@ it('isolates colliding names and zero-based symbol lines in a real pinned branch
         { filePath: 'other.ts', name: 'openSession', startLine: 2 },
       ]),
     );
-    expect((await search('main')).files).toEqual([
-      { filePath: 'flat.ts', name: 'openSession', startLine: 1 },
-    ]);
+    const main = await search('main');
+    expect(main).not.toHaveProperty('partial', true);
+    expect(main.files).toEqual([{ filePath: 'flat.ts', name: 'openSession', startLine: 1 }]);
+
+    const scope = { repo: repo.dbPath, branch: 'feature/x' };
+    const stock = await backend.callTool('query', { ...scope, search_query: query });
+    expect(stock).not.toHaveProperty('error');
+    expect(stockPointers(stock).map((p) => p.filePath)).not.toContain(policy);
+    const expanded = await expandedQuery(backend, query, { ...scope, limit: '20' });
+    expect(expanded).not.toHaveProperty('partial', true);
+    expect(expanded.files).toContainEqual({ filePath: policy });
+    const flatResult = await expandedQuery(backend, query, {
+      ...scope,
+      branch: 'main',
+      limit: '20',
+    });
+    expect(flatResult.files).not.toContainEqual(expect.objectContaining({ filePath: policy }));
+
+    const selected = await backend.selectToolRepository(scope.repo, scope.branch);
+    const detail = await supplement(selected, 'message');
+    expect(detail?.exact).toEqual([]);
+    expect(detail?.symbols).not.toContainEqual(expect.objectContaining({ name: 'message' }));
+    const json = await supplement(selected, 'needle');
+    expect(json?.lexical.map((row) => row.filePath)).toContain('z.json');
+    expect(json?.symbols).toEqual([]);
+    const files = await expandedQuery(backend, 'needle', scope);
+    expect(files.files[0].filePath).toBe(json?.lexical[0].filePath);
   } finally {
     await backend.disconnect();
     vi.unstubAllEnvs();
