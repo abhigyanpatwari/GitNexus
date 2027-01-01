@@ -414,7 +414,8 @@ describe('pending chat copies', () => {
 
   it.each([
     ['the original has aged out', conversation(2), conversation(MAX_STORED_CHAT_MESSAGES + 2)],
-    ['the first reply has changed', [msg(0)], conversation(2)],
+    ['the first reply has arrived', [msg(0)], conversation(2)],
+    ['the first reply has changed', [msg(0), { ...msg(1), content: 'partial' }], conversation(2)],
   ] as const)('keeps the first retained turn if %s', (_, originalMessages, messages) => {
     saveChatHistory(original, originalMessages);
     const session = createChatHistorySession();
