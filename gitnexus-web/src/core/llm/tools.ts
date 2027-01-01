@@ -1397,7 +1397,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       // A walk can reach a process or community itself. Enrich only the other
       // nodes and replace a matching entry by ID when we learn its symbol hits.
       const affectedProcesses = new Map<string, string>();
-      const affectedClusters = new Map<string, string>();
+      const affectedClusters = new Map<string, { label: string; hits?: number }>();
       const directClusterIds = new Set<string>();
       const symbolIds: string[] = [];
       const directSymbolIds: string[] = [];
@@ -1406,7 +1406,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           if (n.nodeType === 'Process') {
             affectedProcesses.set(n.id, `- ${n.name} (d=${d})`);
           } else if (n.nodeType === 'Community') {
-            affectedClusters.set(n.id, `- ${n.name} (${d === 1 ? 'direct' : 'indirect'})`);
+            affectedClusters.set(n.id, { label: n.name });
             if (d === 1) directClusterIds.add(n.id);
           } else {
             symbolIds.push(n.id);
@@ -1484,12 +1484,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
 
         clusterRes.forEach((row: any) => {
           const [id, label, hits] = Array.isArray(row) ? row : [row.id, row.label, row.hits];
-          const impact = directClusterIds.has(id)
-            ? 'direct'
-            : clusterClassificationFailed
-              ? 'classification-unavailable'
-              : 'indirect';
-          affectedClusters.set(id, `- ${label} (${impact}, ${hits} symbols)`);
+          affectedClusters.set(id, { label: affectedClusters.get(id)?.label ?? label, hits });
         });
       }
 
@@ -1518,9 +1513,17 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       });
 
       // ===== COMPACT TABULAR OUTPUT =====
-      const enrichmentLines = (entries: Map<string, string>, failed: boolean) => {
-        const rows = [...entries.values()];
-        if (failed) rows.push('- Unavailable (enrichment query failed)');
+      // The direct membership lookup can cover clusters missing from the top 20.
+      const clusterLines = Array.from(affectedClusters, ([id, { label, hits }]) => {
+        const impact = directClusterIds.has(id)
+          ? 'direct'
+          : clusterClassificationFailed
+            ? 'classification-unavailable'
+            : 'indirect';
+        return `- ${label} (${impact}${hits === undefined ? '' : `, ${hits} symbols`})`;
+      });
+      const enrichmentLines = (rows: string[], failed: boolean) => {
+        if (failed) return [...rows, '- Unavailable (enrichment query failed)'];
         return rows.length ? rows : ['- None found'];
       };
       const enrichmentCount = (count: number, failed: boolean) =>
@@ -1530,10 +1533,10 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         `Confidence: High ${confidenceBuckets.high} | Medium ${confidenceBuckets.medium} | Low ${confidenceBuckets.low}`,
         ``,
         `AFFECTED PROCESSES:`,
-        ...enrichmentLines(affectedProcesses, processQueryFailed),
+        ...enrichmentLines([...affectedProcesses.values()], processQueryFailed),
         ``,
         `AFFECTED CLUSTERS:`,
-        ...enrichmentLines(affectedClusters, clusterQueryFailed),
+        ...enrichmentLines(clusterLines, clusterQueryFailed),
         ``,
         `RISK: ${risk} (edit gate — warn on HIGH/CRITICAL)`,
         `Shared-axes: ${riskSharedAxes} (File vs symbol compare only; do not waive a HIGH risk warning)`,
