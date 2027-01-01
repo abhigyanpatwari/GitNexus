@@ -4,7 +4,7 @@
  * Adds key-only nodes for statically readable Spring
  * `application*.properties` / `application*.yml` / `application*.yaml` files.
  * Language-specific ScopeResolver hooks attach consumers later. Configuration
- * values are deliberately never copied into the graph because they may contain
+ * values are deliberately never copied into Property nodes because they may contain
  * credentials and key identity is sufficient for impact analysis.
  *
  * @deps    structure
@@ -520,14 +520,17 @@ export const springConfigPhase: PipelinePhase<SpringConfigOutput> = {
     const configKeys = await readConfigKeys(ctx.repoPath, scannedFiles);
     for (const entry of configKeys) {
       const nodeId = configKeyNodeId(entry);
+      // Both configuration parsers report 1-based lines. Graph positions are 0-based.
+      // The CSV writer uses isSpringConfigNode to skip source snippets for these spans.
+      const graphLine = entry.line - 1;
       ctx.graph.addNode({
         id: nodeId,
         label: 'Property',
         properties: {
           name: entry.key,
           filePath: entry.filePath,
-          startLine: entry.line,
-          endLine: entry.line,
+          startLine: graphLine,
+          endLine: graphLine,
           description: entry.profile
             ? `${SPRING_CONFIG_DESCRIPTION} (profile: ${entry.profile})`
             : SPRING_CONFIG_DESCRIPTION,
