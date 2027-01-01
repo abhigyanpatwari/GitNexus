@@ -528,20 +528,35 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
   // TOOL 5: OVERVIEW (Codebase map)
   // ============================================================================
 
+  const OVERVIEW_ROW_LIMIT = 200;
+
+  // Each row carries the total, so that the list and the count come from one query.
+  const overviewCount = (rows: any[], order: string) => {
+    const [row] = rows;
+    const total = Number(Array.isArray(row) ? row[5] : row?.total);
+    return total > rows.length
+      ? `${total} total, showing the ${rows.length} ${order}`
+      : `${rows.length} total`;
+  };
+
   const overviewTool = tool(
     async () => {
       try {
         const clustersQuery = `
+          MATCH (n:Community)
+          WITH COUNT(n) AS total
           MATCH (c:Community)
-          RETURN c.id AS id, c.label AS label, c.cohesion AS cohesion, c.symbolCount AS symbolCount, c.description AS description
+          RETURN c.id AS id, c.label AS label, c.cohesion AS cohesion, c.symbolCount AS symbolCount, c.description AS description, total
           ORDER BY c.symbolCount DESC
-          LIMIT 200
+          LIMIT ${OVERVIEW_ROW_LIMIT}
         `;
         const processesQuery = `
+          MATCH (n:Process)
+          WITH COUNT(n) AS total
           MATCH (p:Process)
-          RETURN p.id AS id, p.label AS label, p.processType AS type, p.stepCount AS stepCount, p.communities AS communities
+          RETURN p.id AS id, p.label AS label, p.processType AS type, p.stepCount AS stepCount, p.communities AS communities, total
           ORDER BY p.stepCount DESC
-          LIMIT 200
+          LIMIT ${OVERVIEW_ROW_LIMIT}
         `;
         const depsQuery = `
           MATCH (a)-[:CodeRelation {type: 'CALLS'}]->(b)
@@ -599,12 +614,12 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         });
 
         return [
-          `CLUSTERS (${clusters.length} total):`,
+          `CLUSTERS (${overviewCount(clusters, 'largest')}):`,
           `| Cluster | Symbols | Cohesion | Description |`,
           `| --- | --- | --- | --- |`,
           ...clusterLines,
           ``,
-          `PROCESSES (${processes.length} total):`,
+          `PROCESSES (${overviewCount(processes, 'longest')}):`,
           `| Process | Steps | Type | Clusters |`,
           `| --- | --- | --- | --- |`,
           ...processLines,
@@ -621,8 +636,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
     },
     {
       name: 'overview',
-      description:
-        'Codebase map showing all clusters and processes, plus cross-cluster dependencies.',
+      description: `Codebase map showing clusters and processes (at most ${OVERVIEW_ROW_LIMIT} of each, largest first), plus cross-cluster dependencies.`,
       schema: z.object({}),
     },
   );
