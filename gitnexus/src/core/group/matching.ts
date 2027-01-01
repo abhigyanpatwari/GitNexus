@@ -302,6 +302,11 @@ export function runExactMatch(
   return { matched, unmatched };
 }
 
+/** A manifest link can subsume an exact match with the same endpoints at sync. */
+export interface RegistryLink extends CrossLink {
+  alsoMatchedExactly?: true;
+}
+
 /**
  * The contracts at both ends of `links`.
  *
@@ -312,24 +317,25 @@ export function runExactMatch(
  * service wildcard fits no method-level provider: it says that the service is
  * used, not which method, and `SyncResult.unmatched` keeps those too.
  *
- * A manifest link is a statement about two repos and one id. Its symbol is
- * looked up separately and can be missing, so only repo and id count.
+ * A manifest link covers the declared id verbatim. Two declarations with
+ * the same normalized id can name different repos, one of them unreadable.
+ * Only an automatic match can cover a different id at the provider symbol.
  */
 export function findLinkedContracts(
   contracts: StoredContract[],
-  links: CrossLink[],
+  links: RegistryLink[],
 ): Set<StoredContract> {
   const manifestEnds = new Set<string>();
   // Sets, because every consumer of a shared topic has a link to every provider.
   const idsBySymbol = new Map<string, Set<string>>();
-  for (const { from, to, contractId, matchType } of links) {
+  for (const { from, to, contractId, matchType, alsoMatchedExactly } of links) {
     for (const [role, end] of [
       ['consumer', from],
       ['provider', to],
     ] as const) {
       if (matchType === 'manifest') {
-        manifestEnds.add(JSON.stringify([role, end.repo, normalizeContractId(contractId)]));
-        continue;
+        manifestEnds.add(JSON.stringify([role, end.repo, contractId]));
+        if (role === 'consumer' || alsoMatchedExactly !== true) continue;
       }
       // Deduping links can give an end the uid of a twin that had only a name,
       // so the name has to find it as well.
@@ -341,16 +347,22 @@ export function findLinkedContracts(
     }
   }
 
+  let thriftIndex: Map<string, StoredContract[]> | undefined;
   return new Set(
     contracts.filter((contract) => {
       const { role, repo, contractId } = contract;
-      const id = normalizeContractId(contractId);
-      if (manifestEnds.has(JSON.stringify([role, repo, id]))) return true;
+      if (manifestEnds.has(JSON.stringify([role, repo, contractId]))) return true;
       const ids = idsBySymbol.get(symbolKey(role, contract));
       if (!ids) return false;
       if (role === 'consumer') return ids.has(contractId);
-      const self = new Map([[id, [contract]]]);
-      return [...ids].some((linkId) => findMatchingKeys(linkId, self).length > 0);
+      const id = normalizeContractId(contractId);
+      // Thrift's bare-name fallback depends on exact keys and ambiguity
+      // across all providers. Other protocols can test just this contract,
+      // avoiding a full index scan for every HTTP wildcard.
+      const index = id.startsWith('thrift::')
+        ? (thriftIndex ??= buildProviderIndex(contracts))
+        : new Map([[id, [contract]]]);
+      return [...ids].some((linkId) => findMatchingKeys(linkId, index).includes(id));
     }),
   );
 }
