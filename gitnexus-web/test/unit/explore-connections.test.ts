@@ -50,7 +50,7 @@ describe('Graph-RAG explore connections', () => {
     expect(connections).not.toContain('more');
   });
 
-  it('adds the ID to connections that share a name', async () => {
+  it('adds the ID when only a hidden caller shares the name', async () => {
     const save = (file: string) => ({
       id: `Function:${file}:save`,
       name: 'save',
@@ -60,10 +60,10 @@ describe('Graph-RAG explore connections', () => {
     // The second one is not listed, but the first is still ambiguous.
     const incoming = [save('admin.ts'), ...edges(4, 'user'), save('shop.ts')];
 
-    const { connections } = await connectionsOf([save('jobs.ts')], incoming);
+    const { connections } = await connectionsOf([], incoming);
 
     expect(connections).toBe(
-      '-[CALLS 85%]-> save (Function:jobs.ts:save), <-[CALLS 85%]- save (Function:admin.ts:save), ' +
+      '<-[CALLS 85%]- save (Function:admin.ts:save), ' +
         [0, 1, 2, 3].map((i) => `<-[CALLS 85%]- user${i}, `).join('') +
         'and 1 more incoming',
     );
@@ -96,11 +96,11 @@ describe('Graph-RAG explore connections', () => {
     expect(connections).toBe('-[CALLS 85%]-> hub, <-[CALLS 85%]- hub');
   });
 
-  it('keeps callers with the same name apart when it counts them', async () => {
+  it('collects distinct connections by ID and name in both directions', async () => {
     const { queries } = await connectionsOf([], []);
 
     const query = queries.find((candidate) => candidate.includes('AS outgoing'));
-    expect(query).toContain('{id: dst.id, name: dst.name');
-    expect(query).toContain('{id: src.id, name: src.name');
+    expect(query).toContain('collect(DISTINCT {id: dst.id, name: dst.name');
+    expect(query).toContain('collect(DISTINCT {id: src.id, name: src.name');
   });
 });
