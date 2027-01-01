@@ -39,6 +39,9 @@ export const GRAPH_RAG_TOOL_NAMES = [
   'impact',
 ] as const;
 
+/** GREP_MAX_LIMIT of the server: it never returns more matches than this. */
+const GREP_MAX_RESULTS = 200;
+
 const validLabel = (label: string): boolean => (NODE_TABLES as readonly string[]).includes(label);
 
 const validRelType = (t: string): boolean => (REL_TYPES as readonly string[]).includes(t);
@@ -440,7 +443,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           return `Invalid regex: ${pattern}. Error: ${e instanceof Error ? e.message : String(e)}`;
         }
 
-        const limit = maxResults ?? 100;
+        // The server applies the same bounds. Without them here, a larger
+        // maxResults hides that the server cut the list.
+        const limit = Math.max(1, Math.min(GREP_MAX_RESULTS, Math.trunc(maxResults ?? 100)));
         const { results, timedOut } = await backendGrep(pattern, limit, {
           fileFilter,
           caseSensitive,
@@ -464,7 +469,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
     {
       name: 'grep',
       description:
-        'Search file contents with a regular expression (server executes it as a real regex — alternation like "sign|Sign" works). Matches are case-insensitive unless caseSensitive is set. fileFilter keeps only files whose path contains the substring. Each call caps at maxResults matches (default 100) and the server stops after a few seconds (the tool will say so if the scan was incomplete), so prefer precise patterns over catch-alls.',
+        'Search file contents with a regular expression (server executes it as a real regex — alternation like "sign|Sign" works). Matches are case-insensitive unless caseSensitive is set. fileFilter keeps only files whose path contains the substring. Each call caps at maxResults matches (default 100, at most 200) and the server stops after a few seconds (the tool will say so if the scan was incomplete), so prefer precise patterns over catch-alls.',
       schema: z.object({
         pattern: z
           .string()
@@ -483,7 +488,11 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           .optional()
           .nullable()
           .describe('Case-sensitive search (default: false)'),
-        maxResults: z.number().optional().nullable().describe('Max results (default: 100)'),
+        maxResults: z
+          .number()
+          .optional()
+          .nullable()
+          .describe('Max results (default: 100, at most 200)'),
       }),
     },
   );
@@ -528,20 +537,35 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
   // TOOL 5: OVERVIEW (Codebase map)
   // ============================================================================
 
+  const OVERVIEW_ROW_LIMIT = 200;
+
+  // Each row carries the total, so that the list and the count come from one query.
+  const overviewCount = (rows: any[], order: string) => {
+    const [row] = rows;
+    const total = Number(Array.isArray(row) ? row[5] : row?.total);
+    return total > rows.length
+      ? `${total} total, showing the ${rows.length} ${order}`
+      : `${rows.length} total`;
+  };
+
   const overviewTool = tool(
     async () => {
       try {
         const clustersQuery = `
+          MATCH (n:Community)
+          WITH COUNT(n) AS total
           MATCH (c:Community)
-          RETURN c.id AS id, c.label AS label, c.cohesion AS cohesion, c.symbolCount AS symbolCount, c.description AS description
+          RETURN c.id AS id, c.label AS label, c.cohesion AS cohesion, c.symbolCount AS symbolCount, c.description AS description, total
           ORDER BY c.symbolCount DESC
-          LIMIT 200
+          LIMIT ${OVERVIEW_ROW_LIMIT}
         `;
         const processesQuery = `
+          MATCH (n:Process)
+          WITH COUNT(n) AS total
           MATCH (p:Process)
-          RETURN p.id AS id, p.label AS label, p.processType AS type, p.stepCount AS stepCount, p.communities AS communities
+          RETURN p.id AS id, p.label AS label, p.processType AS type, p.stepCount AS stepCount, p.communities AS communities, total
           ORDER BY p.stepCount DESC
-          LIMIT 200
+          LIMIT ${OVERVIEW_ROW_LIMIT}
         `;
         const depsQuery = `
           MATCH (a)-[:CodeRelation {type: 'CALLS'}]->(b)
@@ -599,12 +623,12 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         });
 
         return [
-          `CLUSTERS (${clusters.length} total):`,
+          `CLUSTERS (${overviewCount(clusters, 'largest')}):`,
           `| Cluster | Symbols | Cohesion | Description |`,
           `| --- | --- | --- | --- |`,
           ...clusterLines,
           ``,
-          `PROCESSES (${processes.length} total):`,
+          `PROCESSES (${overviewCount(processes, 'longest')}):`,
           `| Process | Steps | Type | Clusters |`,
           `| --- | --- | --- | --- |`,
           ...processLines,
@@ -621,8 +645,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
     },
     {
       name: 'overview',
-      description:
-        'Codebase map showing all clusters and processes, plus cross-cluster dependencies.',
+      description: `Codebase map showing clusters and processes (at most ${OVERVIEW_ROW_LIMIT} of each, largest first), plus cross-cluster dependencies.`,
       schema: z.object({}),
     },
   );
@@ -630,6 +653,8 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
   // ============================================================================
   // TOOL 6: EXPLORE (Deep dive on symbol, cluster, or process)
   // ============================================================================
+
+  const MAX_OTHER_SYMBOLS = 10;
 
   const exploreTool = tool(
     async ({
@@ -644,6 +669,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       let processRow: any | null = null;
       let communityRow: any | null = null;
       let symbolRow: any | null = null;
+      let otherSymbolRows: any[] = [];
 
       const getRowValue = (row: any, idx: number, key: string) =>
         Array.isArray(row) ? row[idx] : row[key];
@@ -680,12 +706,16 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const symbolQuery = `
           MATCH (n)
           WHERE n.name = '${safeTarget}' OR n.id = '${safeTarget}' OR n.filePath = '${safeTarget}'
-          RETURN n.id AS id, n.name AS name, n.filePath AS filePath, label(n) AS nodeType
-          LIMIT 5
+          RETURN n.id AS id, n.name AS name, n.filePath AS filePath, label(n) AS nodeType,
+            CASE WHEN n.id = '${safeTarget}' THEN 0 WHEN n.id = 'File:${safeTarget}' THEN 1 ELSE 2 END AS rank
+          ORDER BY rank, id
+          LIMIT ${MAX_OTHER_SYMBOLS + 2}
         `;
         const symbolRes = await executeQuery(symbolQuery);
         if (symbolRes.length > 0) {
           symbolRow = symbolRes[0];
+          // An id or a file path names one node. Anything else can match several.
+          if (getRowValue(symbolRow, 4, 'rank') === 2) otherSymbolRows = symbolRes.slice(1);
           resolvedType = 'symbol';
         }
       }
@@ -814,25 +844,26 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           return `Unknown node type "${nodeType}" for symbol "${target}".`;
         }
 
+        // The label is quoted because Macro and Union are Cypher keywords.
         const clusterQuery = `
-          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
+          MATCH (n:\`${nodeType}\` {id: '${escapeCypherString(String(nodeId))}'})
           MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
           RETURN c.label AS label, c.description AS description
           LIMIT 1
         `;
         const processQuery = `
-          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
+          MATCH (n:\`${nodeType}\` {id: '${escapeCypherString(String(nodeId))}'})
           MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
           RETURN p.label AS label, r.step AS step, p.stepCount AS stepCount
           ORDER BY r.step
         `;
         const connectionsQuery = `
-          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
+          MATCH (n:\`${nodeType}\` {id: '${escapeCypherString(String(nodeId))}'})
           OPTIONAL MATCH (n)-[r1:CodeRelation]->(dst)
           OPTIONAL MATCH (src)-[r2:CodeRelation]->(n)
           RETURN 
-            collect(DISTINCT {name: dst.name, type: r1.type, confidence: r1.confidence}) AS outgoing,
-            collect(DISTINCT {name: src.name, type: r2.type, confidence: r2.confidence}) AS incoming
+            collect(DISTINCT {id: dst.id, name: dst.name, type: r1.type, confidence: r1.confidence}) AS outgoing,
+            collect(DISTINCT {id: src.id, name: src.name, type: r2.type, confidence: r2.confidence}) AS incoming
           LIMIT 1
         `;
 
@@ -854,25 +885,52 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           return `- ${plabel} (step ${step}/${stepCount ?? '?'})`;
         });
 
+        const MAX_CONNECTIONS = 5; // per direction
         let connections = 'None';
         if (connRes.length > 0) {
           const row = connRes[0];
           const rawOutgoing = Array.isArray(row) ? row[0] : row.outgoing || [];
           const rawIncoming = Array.isArray(row) ? row[1] : row.incoming || [];
-          const outgoing = (rawOutgoing || []).filter((c: any) => c && c.name).slice(0, 5);
-          const incoming = (rawIncoming || []).filter((c: any) => c && c.name).slice(0, 5);
+          const outgoing = (rawOutgoing || []).filter((c: any) => c && c.name);
+          const incoming = (rawIncoming || []).filter((c: any) => c && c.name);
 
-          const fmt = (c: any, dir: 'out' | 'in') => {
+          const fmt = (c: any, dir: 'out' | 'in', name: string) => {
             const conf = c.confidence ? Math.round(c.confidence * 100) : 100;
             return dir === 'out'
-              ? `-[${c.type} ${conf}%]-> ${c.name}`
-              : `<-[${c.type} ${conf}%]- ${c.name}`;
+              ? `-[${c.type} ${conf}%]-> ${name}`
+              : `<-[${c.type} ${conf}%]- ${name}`;
           };
-          const outList = outgoing.map((c: any) => fmt(c, 'out'));
-          const inList = incoming.map((c: any) => fmt(c, 'in'));
+          const named = [{ id: nodeId, name }, ...outgoing, ...incoming];
+          const list = (all: any[], dir: 'out' | 'in') => {
+            const lines = all.slice(0, MAX_CONNECTIONS).map((c) => {
+              const shared = named.some((other) => other.name === c.name && other.id !== c.id);
+              return fmt(c, dir, shared ? `${c.name} (${c.id})` : c.name);
+            });
+            const hidden = all.length - lines.length;
+            if (hidden > 0)
+              lines.push(`and ${hidden} more ${dir === 'out' ? 'outgoing' : 'incoming'}`);
+            return lines;
+          };
+          const outList = list(outgoing, 'out');
+          const inList = list(incoming, 'in');
           if (outList.length || inList.length) {
             connections = [...outList, ...inList].join(', ');
           }
+        }
+
+        const otherCount = otherSymbolRows.length;
+        const otherLines = otherSymbolRows
+          .slice(0, MAX_OTHER_SYMBOLS)
+          .map(
+            (row) =>
+              `- ${getRowValue(row, 3, 'nodeType')} ${getRowValue(row, 1, 'name')}: ${getRowValue(row, 0, 'id')}`,
+          );
+        if (otherCount > 0) {
+          const count = otherCount > MAX_OTHER_SYMBOLS ? `At least ${otherCount}` : otherCount;
+          otherLines.unshift(
+            `⚠️ ${count} other ${otherCount === 1 ? 'match' : 'matches'} for "${target}". Explore an ID to see that one:`,
+          );
+          otherLines.push(``);
         }
 
         return [
@@ -881,6 +939,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           `File: ${filePath || 'n/a'}`,
           `Cluster: ${clusterLabel}${clusterDesc ? ` — ${clusterDesc}` : ''}`,
           ``,
+          ...otherLines,
           `PROCESSES:`,
           ...(processLines.length > 0 ? processLines : ['- None found']),
           ``,

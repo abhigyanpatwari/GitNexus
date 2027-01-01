@@ -53,6 +53,16 @@ describe('group remove', () => {
     await program.parseAsync(['group', 'remove', 'team', member], { from: 'user' });
   }
 
+  it.each(['constructor', 'toString'])('removes an explicitly configured %s', async (member) => {
+    const original = await loadGroupConfig(groupDir);
+    const file = path.join(groupDir, 'group.yaml');
+    fs.writeFileSync(file, manifest.replace('repos:', `repos:\n  ${member}: library`));
+    expect(Object.hasOwn((await loadGroupConfig(groupDir)).repos, member)).toBe(true);
+    await remove(member);
+    expect(process.exitCode).toBeUndefined();
+    expect(await loadGroupConfig(groupDir)).toEqual(original);
+  });
+
   it('removes an unreferenced member and preserves links and server mappings', async () => {
     const before = await loadGroupConfig(groupDir);
     await remove('services/api-v2');
@@ -65,6 +75,8 @@ describe('group remove', () => {
   });
 
   it.each([
+    ['constructor', 'Repo path "constructor" not found'],
+    ['toString', 'Repo path "toString" not found'],
     ['web', 'links[0].from'],
     ['services/api', 'links[0].to'],
     ['services/events', 'socketio_servers entry for services/events/src/main.ts'],
