@@ -51,6 +51,12 @@ If you fork GitNexus or self-host it, we recommend enabling the following in you
 - **Secret scanning** and **Push protection** — blocks pushes that introduce known secret patterns. Defense-in-depth on top of the in-CI Gitleaks scan documented below.
 - **Code scanning** — surfaces SARIF results from CodeQL, Trivy, Scorecard, and zizmor in one place.
 
+### Client addresses and rate limits
+
+If clients connect directly to `gitnexus serve`, including on a private LAN or over loopback, set `GITNEXUS_TRUST_PROXY=false` before startup. This makes per-IP rate limits use the network peer's address. The default trusts loopback, link-local and private address ranges to supply forwarding information.
+
+Behind a reverse proxy, restrict access to the backend to the proxies you control. Configure [Express proxy trust](https://expressjs.com/en/guide/behind-proxies/) with their addresses or subnets. Use a hop count only if every route to the backend has the same number of trusted hops. The proxy must replace client-supplied forwarding headers. With proxy trust disabled, clients behind one proxy share its rate limit.
+
 ### Hosted Deploys on Render
 
 The `render.yaml` Blueprint (see the README's **Deploy to Render**) puts `gitnexus serve` on a **private service** with no public URL, and a public web service in front of it that reverse-proxies `/api/*`. What that does and does not protect:
@@ -58,7 +64,7 @@ The `render.yaml` Blueprint (see the README's **Deploy to Render**) puts `gitnex
 - **The web service is public and its URL is discoverable.** `onrender.com` hostnames appear in certificate transparency logs. Treat the URL as known rather than secret.
 - **The generated `GITNEXUS_SERVE_AUTH_TOKEN` is the only access control.** The proxy rejects any `/api/*` request without it with a `401` before forwarding. Rotate it by editing the environment variable on the `gitnexus-web` service and redeploying.
 - **The CSRF guard is inert on this path.** The proxy strips `Origin` before forwarding, so the server's write-origin guard does nothing for proxied traffic — it passes `Origin`-less requests through by design. The token is not a second layer behind the guard.
-- **Anyone holding the token can read every indexed repo's source.** These routes carry no origin guard, and the first three carry no rate limiter either: `GET /api/repos`, `GET /api/graph`, `POST /api/query`, `GET /api/file`, `GET /api/grep`. Whoever has the token can also index and delete repositories.
+- **Anyone holding the token can read every indexed repo's source.** These routes carry no origin guard: `GET /api/repos`, `GET /api/graph`, `POST /api/query`, `GET /api/file`, `GET /api/grep`. Ordinary and streamed `GET /api/graph` requests share a limit of 10 per minute. `POST /api/query` and `POST /api/search` each have an independent limit of 60 per minute. Whoever has the token can also index and delete repositories.
 - **`POST /api/mcp` rides the same path.** When `GITNEXUS_MCP_AUTH_TOKEN` is set on the backend, `serve` protects `/api/mcp` with the same constant-time Bearer check as the dedicated HTTP MCP server, before parsing the request body. The Render Blueprint does not set a backend MCP token by default. To enable it behind the proxy, set the **same** `GITNEXUS_MCP_AUTH_TOKEN` on both the `gitnexus-web` proxy and the `gitnexus-server` backend: the proxy consumes the edge `GITNEXUS_SERVE_AUTH_TOKEN`, then replaces `Authorization` with the MCP token on `/api/mcp` (and its subpaths) only — the edge credential is never forwarded, and other `/api/*` routes stay stripped. Configuring it on the backend alone makes every proxied MCP request `401`.
 - **A directly reachable `serve` still needs an explicit control.** If neither `GITNEXUS_MCP_AUTH_TOKEN` nor an authenticated edge/private-network boundary is present, `/api/mcp` is unauthenticated. Do not bind that topology to a LAN or public interface: MCP readers can access indexed source and graph context.
 - **Rate limits bound cost, not access.** They cap what a token holder can spend; they do not decide who gets in.

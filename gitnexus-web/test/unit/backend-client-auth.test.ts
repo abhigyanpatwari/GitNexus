@@ -140,7 +140,7 @@ describe('backend-client access token', () => {
       const fetchMock = vi.fn(async () => jsonOk({ result: [] }));
       vi.stubGlobal('fetch', fetchMock);
 
-      await expect(probeQueryService('repo-a')).resolves.toBe(true);
+      await expect(probeQueryService('repo-a')).resolves.toEqual({ status: 'ready' });
       const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
       expect(url).toBe(`${BASE}/api/query`);
       expect(JSON.parse(String(init.body))).toEqual({ cypher: 'RETURN 1', repo: 'repo-a' });
@@ -152,7 +152,29 @@ describe('backend-client access token', () => {
         vi.fn(async () => new Response('{"error":"Repository not found"}', { status: 404 })),
       );
 
-      await expect(probeQueryService('missing')).resolves.toBe(false);
+      await expect(probeQueryService('missing')).resolves.toEqual({ status: 'unavailable' });
+    });
+
+    it('reports a rate-limited probe as indeterminate with its Retry-After', async () => {
+      // /api/query is rate-limited per IP (#4612) and the probe shares that
+      // budget with user queries. A 429 is rejected before repo resolution,
+      // so it proves neither ready nor unavailable — callers re-probe after
+      // the limit instead of trusting it as a verified success.
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async () =>
+            new Response('{"error":"Too many requests, please try again later."}', {
+              status: 429,
+              headers: { 'Retry-After': '42' },
+            }),
+        ),
+      );
+
+      await expect(probeQueryService('repo-a')).resolves.toEqual({
+        status: 'rate-limited',
+        retryAfterMs: 42_000,
+      });
     });
 
     it('reports a transport failure as unavailable without throwing', async () => {
@@ -163,7 +185,7 @@ describe('backend-client access token', () => {
         }),
       );
 
-      await expect(probeQueryService('repo-a')).resolves.toBe(false);
+      await expect(probeQueryService('repo-a')).resolves.toEqual({ status: 'unavailable' });
     });
   });
 

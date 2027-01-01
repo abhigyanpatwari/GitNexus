@@ -22,7 +22,12 @@ import {
   scoreImpactRisk,
   unusedAxesForImpactWalk,
 } from 'gitnexus-shared';
-import type { GrepOptions, GrepResponse, SearchResponse } from '../../services/backend-client';
+import {
+  BackendError,
+  type GrepOptions,
+  type GrepResponse,
+  type SearchResponse,
+} from '../../services/backend-client';
 import { debugLog } from '../../lib/debug';
 
 /**
@@ -45,6 +50,20 @@ const GREP_MAX_RESULTS = 200;
 const validLabel = (label: string): boolean => (NODE_TABLES as readonly string[]).includes(label);
 
 const validRelType = (t: string): boolean => (REL_TYPES as readonly string[]).includes(t);
+
+function rateLimitMessage(error: unknown, route: 'Query' | 'Search'): string | undefined {
+  if (!(error instanceof BackendError) || error.code !== 'rate_limited') return undefined;
+  if (error.retryAfterMs === 0) return `${route} rate limit reached. Try again now.`;
+  const wait =
+    error.retryAfterMs === undefined ? 'later' : `in ${Math.ceil(error.retryAfterMs / 1000)}s`;
+  return `${route} rate limit reached. Try again ${wait}.`;
+}
+
+function toolRequestError(error: unknown, route: 'Query' | 'Search'): string | undefined {
+  // A heartbeat interruption can retire the request while the agent is still running.
+  if (error instanceof DOMException && error.name === 'AbortError') return error.message;
+  return rateLimitMessage(error, route);
+}
 
 const withSearchWarning = (output: string, warning?: string): string =>
   warning ? `Search warning: ${warning}\nResults may be incomplete.\n\n${output}` : output;
@@ -96,6 +115,7 @@ function formatSemanticResults(query: string, response: SearchResponse): string 
  * All queries go through the backend HTTP API.
  */
 export interface GraphRAGBackend {
+  isDisconnected?: () => boolean;
   executeQuery: (cypher: string) => Promise<Record<string, unknown>[]>;
   search: (
     query: string,
@@ -116,6 +136,8 @@ const toDisplayLine = (graphLine: number): number => graphLine + 1;
  * Tool factory - creates tools bound to backend HTTP query functions
  */
 export const createGraphRAGTools = (backend: GraphRAGBackend) => {
+  // A streaming agent can invoke any of its tools after the heartbeat drops.
+  const disconnected = 'Server disconnected. Retry after reconnecting.';
   const { executeQuery, search: backendSearch, grep: backendGrep, readFile } = backend;
 
   // ============================================================================
@@ -135,6 +157,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
       limit?: number;
       groupByProcess?: boolean;
     }) => {
+      if (backend.isDisconnected?.()) return disconnected;
       const k = limit ?? 10;
       const shouldGroup = groupByProcess ?? true;
 
@@ -142,8 +165,11 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
       let response: SearchResponse;
       try {
         response = await backendSearch(query, { limit: k, enrich: true });
-      } catch {
-        return 'Search is not available. Please load a repository first.';
+      } catch (error) {
+        return (
+          toolRequestError(error, 'Search') ??
+          'Search is not available. Please load a repository first.'
+        );
       }
 
       const { results: searchResults } = response;
@@ -318,24 +344,32 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
   // TOOL 2: CYPHER (Raw Cypher, auto-embeds {{QUERY_VECTOR}} if present)
   // ============================================================================
 
+  const runVectorQuery = async (query?: string) => {
+    if (!query) {
+      return "Error: Your Cypher contains {{QUERY_VECTOR}} but you didn't provide a 'query' to embed. Add a natural language query.";
+    }
+    // Route to backend semantic search instead of embedding locally
+    try {
+      const response = await backendSearch(query, { limit: 10, mode: 'semantic' });
+      return formatSemanticResults(query, response);
+    } catch (error) {
+      return (
+        toolRequestError(error, 'Search') ??
+        'Semantic search not available. Embeddings may not be generated. Use a non-vector Cypher query instead.'
+      );
+    }
+  };
+
   /**
    * Execute Cypher queries with optional vector embedding
    */
   const cypherTool = tool(
     async ({ query, cypher }: { query?: string; cypher: string }) => {
+      if (backend.isDisconnected?.()) return disconnected;
       try {
         // If query contains {{QUERY_VECTOR}}, use semantic search via backend instead
         if (cypher.includes('{{QUERY_VECTOR}}')) {
-          if (!query) {
-            return "Error: Your Cypher contains {{QUERY_VECTOR}} but you didn't provide a 'query' to embed. Add a natural language query.";
-          }
-          // Route to backend semantic search instead of embedding locally
-          try {
-            const response = await backendSearch(query, { limit: 10, mode: 'semantic' });
-            return formatSemanticResults(query, response);
-          } catch {
-            return 'Semantic search not available. Embeddings may not be generated. Use a non-vector Cypher query instead.';
-          }
+          return runVectorQuery(query);
         }
 
         const results = await executeQuery(cypher);
@@ -383,6 +417,8 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         const truncated = results.length > 50 ? `\n... (${results.length - 50} more)` : '';
         return `${results.length} results:\n${formatted.join('\n')}${truncated}`;
       } catch (error) {
+        const diagnostic = toolRequestError(error, 'Query');
+        if (diagnostic) return diagnostic;
         const message = error instanceof Error ? error.message : String(error);
         return `Cypher error: ${message}\n\nCheck your query syntax. Node tables: File, Folder, Function, Class, Interface, Method, CodeElement. Relation: CodeRelation with type property (CONTAINS, DEFINES, IMPORTS, CALLS). Example: MATCH (f:File)-[:CodeRelation {type: 'IMPORTS'}]->(g:File) RETURN f, g`;
       }
@@ -435,6 +471,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       caseSensitive?: boolean;
       maxResults?: number;
     }) => {
+      if (backend.isDisconnected?.()) return disconnected;
       try {
         // Validate regex locally before sending to backend
         try {
@@ -503,6 +540,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
 
   const readTool = tool(
     async ({ filePath }: { filePath: string }) => {
+      if (backend.isDisconnected?.()) return disconnected;
       try {
         const content = await readFile(filePath);
 
@@ -550,6 +588,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
 
   const overviewTool = tool(
     async () => {
+      if (backend.isDisconnected?.()) return disconnected;
       try {
         const clustersQuery = `
           MATCH (n:Community)
@@ -640,7 +679,10 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           ...(criticalLines.length > 0 ? criticalLines : ['- None found']),
         ].join('\n');
       } catch (error) {
-        return `Overview error: ${error instanceof Error ? error.message : String(error)}`;
+        return (
+          rateLimitMessage(error, 'Query') ??
+          `Overview error: ${error instanceof Error ? error.message : String(error)}`
+        );
       }
     },
     {
@@ -664,6 +706,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       target: string;
       type?: 'symbol' | 'cluster' | 'process' | null;
     }) => {
+      if (backend.isDisconnected?.()) return disconnected;
       const safeTarget = escapeCypherString(target);
       let resolvedType = type ?? null;
       let processRow: any | null = null;
@@ -988,6 +1031,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       includeTests?: boolean;
       minConfidence?: number;
     }) => {
+      if (backend.isDisconnected?.()) return disconnected;
       const depth = Math.min(maxDepth ?? MAX_IMPACT_DEPTH, MAX_IMPACT_DEPTH);
       const showTests = includeTests ?? false; // Default: exclude test files
       const minConf = minConfidence ?? 0.7; // Default: exclude fuzzy matches (<70% confidence)
@@ -1043,7 +1087,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       try {
         targetResults = await executeQuery(findTargetQuery);
       } catch (error) {
-        return `Error finding target "${target}": ${error}`;
+        return rateLimitMessage(error, 'Query') ?? `Error finding target "${target}": ${error}`;
       }
 
       if (!targetResults || targetResults.length === 0) {
