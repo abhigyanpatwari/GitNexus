@@ -346,7 +346,8 @@ function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
   // The project pass knows the interface that supplied the route. A plain
   // implementing controller can therefore use that interface's prefix.
   let emptyFoldPrefix: 'resolved' | 'unresolved' | undefined;
-  if (direct) emptyFoldPrefix = 'resolved';
+  // A pathless superclass mapping also wins over the interface prefix.
+  if (direct || (mvc && !prefix && bind(mvc) === 'spring')) emptyFoldPrefix = 'resolved';
   else if (mayBeComposed || (!mvc && inheritsPrefix)) emptyFoldPrefix = 'unresolved';
   return {
     prefix,

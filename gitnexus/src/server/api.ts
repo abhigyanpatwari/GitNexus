@@ -63,6 +63,10 @@ import { isValidQueryParams } from '../core/lbug/query-params.js';
 import { NODE_TABLES, type GraphNode, type GraphRelationship } from 'gitnexus-shared';
 import { searchFTSFromLbug } from '../core/search/bm25-index.js';
 import { hybridSearch } from '../core/search/hybrid-search.js';
+import {
+  SEMANTIC_METADATA_WARNING,
+  type SemanticSearchDiagnostics,
+} from '../core/search/search-errors.js';
 import { ftsDegradedWarning, redactPaths } from '../core/search/fts-indexes.js';
 import {
   checkoutIsDirectory,
@@ -914,6 +918,7 @@ interface SearchGraph {
 async function prepareSemanticSearch(
   mode: string,
   { lbugPath, metadataDirectory, sharedGraph }: SearchGraph,
+  diagnostics: SemanticSearchDiagnostics,
 ): Promise<{
   semanticLane?: Parameters<typeof hybridSearch>[3];
   semanticWarning?: string;
@@ -966,8 +971,14 @@ async function prepareSemanticSearch(
   const snapshot = { metadataDirectory, metadata, graphPath: lbugPath };
   const semanticLane = async (execute: typeof executeQuery, text: string, count = 10) => {
     const { semanticSearch } = await import('../core/embeddings/embedding-pipeline.js');
-    return semanticSearch(execute, text, count, undefined, snapshot, async (input) =>
-      (await import('../mcp/core/embedder.js')).embedQuery(input),
+    return semanticSearch(
+      execute,
+      text,
+      count,
+      undefined,
+      snapshot,
+      async (input) => (await import('../mcp/core/embedder.js')).embedQuery(input),
+      diagnostics,
     );
   };
   return { semanticLane };
@@ -1690,7 +1701,12 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           let ftsAvailable: boolean | undefined;
           let ftsQueryErrors: readonly string[] = [];
           let ftsMissingIndexes: readonly string[] = [];
-          const { semanticLane, ...status } = await prepareSemanticSearch(mode, graph);
+          const semanticDiagnostics: SemanticSearchDiagnostics = {};
+          const { semanticLane, ...status } = await prepareSemanticSearch(
+            mode,
+            graph,
+            semanticDiagnostics,
+          );
 
           if (mode === 'semantic') {
             searchResults = semanticLane ? await semanticLane(executeQuery, query, limit) : [];
@@ -1724,8 +1740,23 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             ftsAvailable = hybrid.ftsAvailable;
             ftsQueryErrors = hybrid.ftsQueryErrors;
             ftsMissingIndexes = hybrid.ftsMissingIndexes;
+            if (hybrid.semanticErrorCategory) {
+              logger.warn(
+                { category: hybrid.semanticErrorCategory },
+                'HTTP search semantic lane failed',
+              );
+              status.semanticWarning =
+                'Semantic search failed. Results do not include semantic matches.';
+            }
           }
 
+          if (semanticDiagnostics.metadataErrorCategory) {
+            logger.warn(
+              { category: semanticDiagnostics.metadataErrorCategory },
+              'HTTP search semantic metadata lookup failed',
+            );
+            status.semanticWarning = SEMANTIC_METADATA_WARNING;
+          }
           const diagnostics = {
             ftsAvailable,
             ftsQueryErrors,

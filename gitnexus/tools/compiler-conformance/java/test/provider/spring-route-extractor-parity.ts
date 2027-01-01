@@ -134,6 +134,42 @@ class Outer extends Grand {
     assert.deepEqual(groupPairs(tree), expected);
   });
 
+  it('distinguishes one inherited member type reached twice from two distinct declarations', () => {
+    const tree = parse(`
+import org.springframework.web.bind.annotation.*;
+interface Root { @RequestMapping("/base") class Base {} }
+interface Left extends Root {}
+interface Right extends Root {}
+class Diamond implements Left, Right {
+    @RestController static class Child extends Base {
+        @GetMapping("/item") public void item() {}
+    }
+}
+interface Other { @RequestMapping("/other") class Base {} }
+class Ambiguous implements Left, Other {
+    @RestController static class Unknown extends Base {
+        @GetMapping("/ambiguous") public void item() {}
+    }
+}`);
+    const expected = new Set(['GET /base/item', 'GET /ambiguous']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
+  it('does not use the package when a static import may supply the qualifier', () => {
+    const tree = parse(`
+package p;
+import static q.Holder.p;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/unrelated") class Base {}
+@RestController class Child extends p.Base {
+    @GetMapping("/item") public void item() {}
+}`);
+    const expected = new Set(['GET /item']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
   it('recovers a Unicode-escaped superclass without selecting an implemented type', () => {
     const tree = parse(String.raw`
 import org.springframework.web.bind.annotation.*;

@@ -128,6 +128,9 @@ const PLATFORM_LOGIC = [
   // case finds DLL files written to a temp folder and runs only on Windows.
   'test/unit/windows-openssl-probe.test.ts',
   'test/unit/doctor-openssl-check.test.ts',
+  // The FTS and VECTOR probes escape backslashes and single quotes in
+  // LOAD EXTENSION paths. On Windows, path.resolve adds backslashes.
+  'test/unit/native-check-probe.test.ts',
   // Vendored-root symlink containment uses realpathSync + path.relative; a
   // prefix-only leak follows a Windows junction / POSIX symlink out of
   // vendor/. Ubuntu-only would leave that guard unverified on the OS matrix.
@@ -477,6 +480,7 @@ const FILESYSTEM = [
   // Windows, a directory symlink elsewhere. glob does not walk `**` into a
   // link, so the scan starts from the real path.
   'test/unit/filesystem-walker-linked-root.test.ts',
+  'test/unit/analyze-missing-path.test.ts',
   'test/integration/analyze-directory-symlinks.test.ts',
   'test/integration/analyze-linked-root.test.ts',
   'test/integration/watch-filesystem.test.ts',

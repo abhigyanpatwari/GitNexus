@@ -43,14 +43,18 @@ query: shared `--http` ran the batch in 7.7 s at a flat 517 MB, versus 30.0 s an
 
 You can also query the graph directly from the terminal — `gitnexus query`, `context`, `impact`, `trace`, `cypher`, `detect-changes`, and `check` mirror the MCP tools of the same names, and `gitnexus doctor` prints runtime platform capabilities. `detect-changes` reports process coverage separately from listing truncation and exits nonzero when coverage is unknown or incomplete.
 
-`gitnexus query "buffer flush" --compact` shows the first hit per file, such as
-`src/frame.ts:19 flushBuffer`. It reads process symbols first and then definitions,
-in the same order as the default search. Lines are one-based when known. Paths are
-relative to your working directory inside the repo and absolute outside it.
-Use `--compact -l 2` for two files (default 5, range 1–20). This limits the
-display only. Omit `--compact` for the full JSON or to use `--content`.
-Group targets keep their full response. Warnings and partial results still matter
-even if the command prints no pointers.
+`gitnexus query "buffer flush" --compact` ranks distinct files and shows the
+best pointer in each, such as `src/frame.ts:19 flushBuffer`. It combines the
+usual process symbols and definitions with keyword matches, graph symbols and
+exact identifiers. A file missing from the default JSON can appear first.
+Lines are one-based when known. Paths are relative to your working directory
+inside the repo and absolute outside it. With `--branch`, pointers refer to
+the named index and may differ from files in your checkout.
+
+Use `--compact -l 2` for two files (default 5, range 1–20). This controls the
+display only. Warnings, partial results and unverified graph information remain
+visible even when there are no pointers. Omit `--compact` for full JSON or to
+use `--content`. Group targets keep their full response.
 
 `gitnexus impact <symbol> --max-tokens 1000` budgets compact JSON at four UTF-8 bytes per token. Single-repo callgraph results retain the nearest dependants first. Counts and risk remain complete; `pagination.trimmedForBudget` describes omitted symbols. Group and PDG results must fit intact. If required content cannot fit, the command returns a JSON error and exits nonzero. Extremely small budgets return JSON `null` with the same failure status. Budgeted output is compact even on a terminal; other direct tool output is compact when piped and indented on a terminal.
 
@@ -227,10 +231,12 @@ gitnexus group add <group> <groupPath> <registryName>  # Add a repo. <groupPath>
                                                        # (e.g. hr/hiring/backend); <registryName> is the
                                                        # repo's name from the registry (see `gitnexus list`)
 gitnexus group remove <group> <groupPath>              # Remove a repo by its hierarchy path
+                                                       # If removal would break links or socketio_servers, update group.yaml first.
 gitnexus group list [name]                             # List groups, or show one group's config
 gitnexus group sync <name>                             # Extract contracts and match across repos/services
 gitnexus group contracts <name>                        # Inspect extracted contracts and cross-links
 gitnexus group query <name> <q>                        # Search execution flows across all repos in a group
+                                                       # Partial searches still print results and warnings but exit 1, including with --json.
 gitnexus group status <name>                           # Check staleness of repos in a group
 gitnexus group impact <name> --target <symbol> --repo <groupPath>  # Cross-repo blast radius
 ```

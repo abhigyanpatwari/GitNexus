@@ -1,5 +1,5 @@
-<!-- version: 1.21.0 -->
-<!-- Last updated: 2026-12-26 -->
+<!-- version: 1.22.0 -->
+<!-- Last updated: 2026-12-31 -->
 
 Last reviewed: 2026-10-17
 
@@ -9,10 +9,19 @@ Last reviewed: 2026-10-17
 
 | Boundary       | Rule                                                                                                                        |
 | -------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| **Reads**      | `gitnexus/`, `gitnexus-web/`, `eval/`, plugin packages, `eslint.config.mts`, `eslint-rules/`, `.github/`, `.gitnexus/`, docs. |
+| **Reads**      | `gitnexus/`, `gitnexus-web/`, `eval/`, `tools/gitnexus-test-cleanup/`, plugin packages, `eslint.config.mts`, `eslint-rules/`, `.github/`, `.gitnexus/`, docs. |
 | **Writes**     | Only paths required for the change; keep diffs minimal. Update lockfiles when deps change.                                  |
-| **Executes**   | `npm`, `npx`, `node` under `gitnexus/` and `gitnexus-web/`; `uv run` for Python under `eval/`; documented CI/dev workflows. |
+| **Executes**   | `npm`, `npx`, `node` under `gitnexus/` and `gitnexus-web/`, `uv run` under `eval/`, `python3 -B` for `tools/gitnexus-test-cleanup/` and documented CI/dev workflows. |
 | **Off-limits** | Real `.env` / secrets, production credentials, unrelated repos, destructive git ops without confirmation.                   |
+
+## Temporary files and cleanup
+
+Inside the GitNexus dev container, use the [development-only cleanup skill](tools/gitnexus-test-cleanup/SKILL.md). Both Codex and Claude should read the instructions and run the helper from this checkout even if a personal `gitnexus-test-cleanup` skill is installed. For your own disposable test output, use `run --cleanup-on-success` unless asked to retain it. These rules apply even without the skill.
+
+1. **Isolate each reproduction, test, build, or benchmark.** Create a private `TMPDIR` outside the checkout. Redirect fixed outputs before launch. For Playwright, set `PLAYWRIGHT_HTML_OUTPUT_DIR` and pass `--output`. For a throwaway GitNexus index, set `GITNEXUS_HOME` and `GITNEXUS_STORAGE_PATH`. Use separate subdirectories.
+2. **Arrange cleanup before starting.** Record the run's owner, worktree, paths and processes. Use the skill's launcher or an exit handler that preserves the test status and handles interrupts. Wait for workers, watchers and queued steps. On success, remove only authorized disposable outputs created by this run, including ignored files.
+3. **Keep failure evidence.** On failure, interruption or possible memory exhaustion, preserve logs, traces, screenshots, inputs and retry dependencies together. Protect requested results, worktrees, active indexes, agent state, shared caches and pre-existing files even under `/tmp`.
+4. **Verify before finishing.** Report retained paths, sizes and reasons. For disk investigations, inventory first. Older leftovers need an explicit cleanup request and a reviewed plan. Recheck each path for changes and activity. Skip uncertain items. Never sweep by pattern or run a blanket `git clean`.
 
 ## Model Configuration
 
@@ -95,6 +104,7 @@ mirror. `gitnexus/test/unit/shipped-skills-sync.test.ts` guards the copies. Toke
 
 | Date       | Version | Change                                                                                                                                                                                                                                                               |
 | ---------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-12-31 | 1.22.0  | Require agents to isolate and clean up temporary files after each run. |
 | 2026-12-26 | 1.21.0  | Documented the TypeScript ESLint config, local rules and root validation commands. |
 | 2026-10-25 | 1.20.0  | Added the R ingestion gaps inventory (`docs/languages/r-ingestion-gaps.md`) next to the R provider guide as a required reference before changing R parsing or resolution. |
 | 2026-10-17 | 1.19.0  | Added the R provider guide as the required reference before changing R parsing or resolution.                                                                                                                                                                        |

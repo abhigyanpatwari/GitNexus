@@ -63,6 +63,22 @@ function groupInheritedKeys(files: Array<{ path: string; src: string }>): Set<st
 }
 
 describe('Spring interface-inheritance resolution (ingestion, #2288)', () => {
+  it('a pathless local superclass mapping overrides the interface prefix', () => {
+    const files = [
+      {
+        path: 'Controller.java',
+        src: `
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/api") interface Api { @GetMapping("/item") void item(); }
+@RequestMapping class Base {}
+@RestController class Child extends Base implements Api { public void item() {} }`,
+      },
+    ];
+    const expected = new Set(['GET /item']);
+    assert.deepEqual(ingestionInheritedKeys(files), expected);
+    assert.deepEqual(groupInheritedKeys(files), expected);
+  });
+
   it('recognizes top-level annotation declarations across wrappers for the same root', () => {
     const root = parse(`package example;
 import org.springframework.web.bind.annotation.*;
