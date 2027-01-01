@@ -226,3 +226,151 @@ describe('cleanCommand named branch empty-dir cleanup (#3331)', () => {
     },
   );
 });
+
+describe('cleanCommand after a failed delete', () => {
+  let fixture: TestDBHandle;
+  let repo: string;
+  let storagePath: string;
+  let log: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(async () => {
+    fixture = await createTempDir();
+    const home = path.join(fixture.dbPath, 'home');
+    repo = path.join(fixture.dbPath, 'repo');
+    storagePath = path.join(repo, '.gitnexus');
+    await fs.mkdir(home, { recursive: true });
+    await fs.mkdir(repo, { recursive: true });
+    initGitRepo(repo);
+    vi.stubEnv('GITNEXUS_HOME', home);
+
+    const { registerRepo, saveMeta } = await import('../../src/storage/repo-manager.js');
+    const meta = { repoPath: repo, lastCommit: 'aaa', indexedAt: '2026-09-20T00:00:00.000Z' };
+    await saveMeta(storagePath, meta);
+    await fs.writeFile(path.join(storagePath, 'lbug'), 'graph');
+    await fs.mkdir(path.join(storagePath, 'parse-cache'));
+    await fs.writeFile(path.join(storagePath, 'parse-cache', 'chunk'), 'cache');
+    await registerRepo(repo, meta);
+    vi.spyOn(process, 'cwd').mockReturnValue(repo);
+    log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    process.exitCode = undefined;
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    process.exitCode = undefined;
+    await fixture.cleanup();
+  });
+
+  /** A recursive delete hits a locked file while removing the metadata. */
+  function lock(name: string): () => Promise<void> {
+    const rm = fs.rm;
+    const locked = path.join(storagePath, name);
+    const busy = Object.assign(new Error(`EBUSY: resource busy or locked, unlink '${locked}'`), {
+      code: 'EBUSY',
+    });
+    // Capture the actual names recursive rm would queue. Some sibling
+    // unlinks can finish after its first error has reached the caller.
+    let pending: string[] = [];
+    const finish = async () => {
+      for (const file of pending.splice(0)) {
+        await rm(path.join(storagePath, file), { recursive: true, force: true });
+      }
+    };
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+      if (target !== storagePath) return rm(target, options);
+      pending = (await fs.readdir(storagePath)).filter((file) => file !== name);
+      if (name === 'parse-cache') await finish();
+      throw busy;
+    });
+    return async () => {
+      spy.mockRestore();
+      await finish();
+    };
+  }
+
+  it('aborts before deletion when the current metadata cannot be read for recovery', async () => {
+    const { removeCheckoutStorage } = await import('../../src/storage/shared-store-lifecycle.js');
+    const error = Object.assign(new Error('metadata read failed'), { code: 'EIO' });
+    const read = vi.spyOn(fs, 'readFile').mockRejectedValueOnce(error);
+    const unregister = vi.fn();
+    await expect(removeCheckoutStorage(storagePath, unregister)).rejects.toBe(error);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(unregister).not.toHaveBeenCalled();
+    expect(await fs.readFile(path.join(storagePath, 'lbug'), 'utf8')).toBe('graph');
+  });
+
+  it('rechecks the slot if it changes while reading recovery metadata', async () => {
+    const { removeCheckoutStorage } = await import('../../src/storage/shared-store-lifecycle.js');
+    const file = path.join(storagePath, 'gitnexus.json');
+    const original = await fs.readFile(file);
+    vi.spyOn(fs, 'readFile').mockImplementationOnce(async () => {
+      await fs.rename(storagePath, storagePath + '-old');
+      await fs.mkdir(storagePath);
+      await fs.writeFile(file, 'replacement');
+      return original;
+    });
+
+    await expect(removeCheckoutStorage(storagePath)).rejects.toThrow('Index storage changed');
+    expect(await fs.readFile(file, 'utf8')).toBe('replacement');
+  });
+
+  it('does not restore old metadata into a replacement slot', async () => {
+    const { removeCheckoutStorage } = await import('../../src/storage/shared-store-lifecycle.js');
+    const rm = fs.rm;
+    const busy = Object.assign(new Error('locked'), { code: 'EBUSY' });
+    vi.spyOn(fs, 'rm').mockImplementationOnce(async () => {
+      await rm(storagePath, { recursive: true });
+      await fs.mkdir(storagePath);
+      throw busy;
+    });
+
+    await expect(removeCheckoutStorage(storagePath)).rejects.toBe(busy);
+    expect(await fs.readdir(storagePath)).toEqual([]);
+  });
+
+  it.each([false, true])(
+    'keeps the original directory entries on an immediate failure (new metadata: %s)',
+    async (replacement) => {
+      const { removeCheckoutStorage } = await import('../../src/storage/shared-store-lifecycle.js');
+      const file = path.join(storagePath, 'gitnexus.json');
+      const original = await fs.readFile(file, 'utf8');
+      const entries = await fs.readdir(storagePath);
+      const busy = Object.assign(new Error('locked'), { code: 'EBUSY' });
+      vi.spyOn(fs, 'rm').mockImplementationOnce(async () => {
+        if (replacement) await fs.writeFile(file, 'replacement');
+        throw busy;
+      });
+
+      await expect(removeCheckoutStorage(storagePath)).rejects.toBe(busy);
+      expect((await fs.readdir(storagePath)).sort()).toEqual(entries.sort());
+      expect(await fs.readFile(file, 'utf8')).toBe(replacement ? 'replacement' : original);
+    },
+  );
+
+  it.each([
+    { all: false, name: 'lbug', file: 'gitnexus.json' },
+    { all: false, name: 'parse-cache', file: 'gitnexus.json' },
+    { all: true, name: 'lbug', file: 'gitnexus.json' },
+    { all: true, name: 'parse-cache', file: 'gitnexus.json' },
+    { all: false, name: 'lbug', file: 'meta.json' },
+  ])('can retry with $file (all: $all, locked: $name)', async ({ all, name, file }) => {
+    if (file === 'meta.json') await fs.unlink(path.join(storagePath, 'gitnexus.json'));
+    const metadata = path.join(storagePath, file);
+    const before = await fs.readFile(metadata);
+    const unlock = lock(name);
+    await cleanCommand({ force: true, all });
+    expect(process.exitCode).toBe(1);
+    await expect(fs.access(path.join(storagePath, name))).resolves.toBeUndefined();
+    expect(log.mock.calls.flat().join('\n')).not.toContain('Deleted');
+
+    await unlock();
+    expect(await fs.readFile(metadata)).toEqual(before);
+    process.exitCode = undefined;
+    await cleanCommand({ force: true, all });
+    expect(process.exitCode).toBeUndefined();
+    await expect(fs.access(storagePath)).rejects.toMatchObject({ code: 'ENOENT' });
+    const { readRegistry } = await import('../../src/storage/repo-manager.js');
+    expect(await readRegistry()).toEqual([]);
+  });
+});
