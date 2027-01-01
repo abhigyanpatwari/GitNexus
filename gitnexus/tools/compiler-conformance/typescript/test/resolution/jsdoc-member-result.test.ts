@@ -33,6 +33,8 @@ test('binds JSDoc imports in type space and keeps lexical values and classes ind
   const files = {
     'model.js': 'export class Item { run(){return 42} } export class Other { run(){return 9} }',
     'decoy.js': 'export class Item { run(){return 1} }',
+    'literal.js': `/** @type {' @import { Item } from "./decoy.js" '} */
+export let label;`,
     'app.js': `/**
  * @import { Item as Entry, Other } from './model.js'
  * @param {Entry} value

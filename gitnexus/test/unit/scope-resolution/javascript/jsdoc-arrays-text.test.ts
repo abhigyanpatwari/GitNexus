@@ -29,6 +29,14 @@ describe('JSDoc text helpers', () => {
     expect(extractBalancedBraces(name, 0)?.content).toBe(String.raw`\u0041`);
   });
 
+  it('skips import-like text inside a braced type and retains the following tag', () => {
+    const text = String.raw`/** @param {{label: 'it\'s } @import { Wrong } from "./other" '}} opts
+ * @import { Item as Local } from "./model"
+ */`;
+    expect([...jsDocImportBindings(text)]).toEqual(['{ Item as Local }']);
+    expect([...jsDocImportNames(text)]).toEqual(['Local']);
+  });
+
   it('keeps real import names after inline and fenced examples', () => {
     const text = [
       '/** Example `@import { Wrong } from "x"`',
@@ -40,6 +48,32 @@ describe('JSDoc text helpers', () => {
     ].join('\n');
     expect([...jsDocImportNames(text)]).toEqual(['Local', 'User']);
   });
+
+  it.each([
+    "@param options.kind {'TAG'}",
+    "@arg [kind] {'TAG'}",
+    "@param {string} [kind='TAG']",
+    "@typedef {Object} Options @property {'TAG'} kind",
+    "@type {'TAG'",
+    "@type ['TAG']",
+    "@satisfies Box<'TAG'>",
+    "@type (value: 'TAG') => string",
+    "@extends {Base<'TAG'>}",
+    "@implements ns.Base<'TAG'>",
+  ])('keeps quoted imports out of %s', (tag) => {
+    const type = tag.replace('TAG', ' @import { Wrong } from "./other" ');
+    const text = '/** ' + type + ' @import { Right } from "./model" */';
+    expect([...jsDocImportNames(text)]).toEqual(['Right']);
+  });
+
+  it.each(['@public', "@example {'", "@type {string} '", '@type {broken'])(
+    'keeps a separate import after %s',
+    (prefix) => {
+      const text = '/** ' + prefix + ' @import { Right } from "./model" */';
+      expect([...jsDocImportNames(text)]).toEqual(['Right']);
+    },
+  );
+
   it.each<[string, boolean]>([
     ['```` ````', false],
     ['```` ```', true],

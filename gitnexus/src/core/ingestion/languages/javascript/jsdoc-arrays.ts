@@ -97,7 +97,6 @@ function* lexicalArrayNames(text: string, root: SyntaxNode) {
 // A tag may touch the opening comment or a line's leading star.
 // Punctuation and letters adjacent to an @ are part of the prose.
 const TAG_START = String.raw`(?:^/\*\*|^[ \t]*\*|^|\s)@`;
-const IMPORT_TAG = new RegExp(String.raw`${TAG_START}import\s`, 'gmu');
 const JSDOC_ALIAS = new RegExp(String.raw`${TAG_START}(typedef|callback)\s+`, 'gmu');
 const ALIAS_NAME = new RegExp(String.raw`\s*(${IDENTIFIER})(?=\s|\*/|$)`, 'uy');
 
@@ -114,9 +113,9 @@ function importDelimiter(text: string) {
 
 function* importTags(text: string, readTarget = false) {
   let consumed = 0;
-  for (const tag of text.matchAll(IMPORT_TAG)) {
-    if (tag.index < consumed) continue;
-    const start = tag.index + tag[0].length;
+  for (const { kind, at } of docImportTags(text)) {
+    if (kind !== 'import' || at < consumed) continue;
+    const start = at + '@import '.length;
     const rest = text.slice(start);
     const from = importDelimiter(rest);
     if (!from) continue;
@@ -129,7 +128,7 @@ function* importTags(text: string, readTarget = false) {
     yield {
       bindings: rest.slice(0, from.index).trim(),
       target,
-      at: tag.index + tag[0].indexOf('@'),
+      at,
       through: consumed,
     };
   }
@@ -266,7 +265,7 @@ export function jsDocTagText(text: string): string {
 type DocImport = { kind: 'import'; match: CaptureMatch; importTag?: true };
 type DocName = { name: string; target?: DocImport | DocType };
 
-const DOC_TAG = new RegExp(String.raw`${TAG_START}([a-z]+)(?=[\s{])\s*`, 'gmu');
+const DOC_TAG = new RegExp(String.raw`${TAG_START}([a-z]+)(?=[\s{])`, 'gmu');
 const TYPE_TAG =
   /^(?:type(?:def)?|returns?|param|arg(?:ument)?|this|satisfies|template|throws|exception)$/u;
 const BARE_TYPE_TAG = /^(?:type|this|satisfies)$/u;
@@ -314,23 +313,79 @@ function* nestedImports(value: string, offset: number, braced: boolean) {
   }
 }
 
-// Skip whole braced types, including quoted strings that look like new tags.
+const PARAM_NAME = new RegExp(String.raw`${IDENTIFIER}(?:\.${IDENTIFIER})*`, 'uy');
+
+function skipDocWhitespace(text: string, start: number) {
+  while (start < text.length && /\s/u.test(text[start])) start++;
+  return start;
+}
+
+function docTagNameEnd(tags: string, start: number) {
+  const name = docTypeGroup(tags, start, '[', ']');
+  if (name && /^[$_\p{ID_Start}]/u.test(name.content)) return name.end;
+}
+
+// Heritage tags consume a qualified name with optional type arguments.
+// Bare types can also begin with a tuple or a parameter list.
+function docTagContents(tags: string, start: number, heritage: boolean) {
+  if (heritage && tags[start] === '{') {
+    start = skipDocWhitespace(tags, start + 1);
+    const quoted = skipQuotedLiteral(tags, start);
+    if (quoted && quoted > start) return quoted;
+  }
+  if (!heritage && tags[start] === '[') return docTypeGroup(tags, start, '[', ']')?.end;
+  if (!heritage && tags[start] === '(') return docTypeGroup(tags, start, '(', ')')?.end;
+  PARAM_NAME.lastIndex = start;
+  if (PARAM_NAME.test(tags)) return docTypeGroup(tags, PARAM_NAME.lastIndex, '<', '>')?.end;
+}
+
+// Parameters can put the name before the type. A bracketed name can itself
+// contain a quoted default, on either side of the type.
+function docTagType(tags: string, start: number, kind: string) {
+  const param = /^(?:param|arg(?:ument)?|prop(?:erty)?)$/u.test(kind);
+  const optional = param || kind === 'template';
+  const first = optional ? docTagNameEnd(tags, start) : undefined;
+  if (param) {
+    PARAM_NAME.lastIndex = start;
+    start = first ?? start + (PARAM_NAME.exec(tags)?.[0].length ?? 0);
+  }
+  const { group, end } = docTagBoundary(tags, start, '{', '}');
+  const last = optional && group && !first ? docTagNameEnd(tags, end) : undefined;
+  const bare = BARE_TYPE_TAG.test(kind) && !group ? docTagContents(tags, start, false) : undefined;
+  return { group, start, through: last ?? bare ?? Math.max(end, first ?? 0) };
+}
+
+// Both import forms must skip quoted tags inside a braced type. Braces in
+// prose (for example after @example) do not hide a following import tag.
 // Only an object typedef owns a following sequence of property declarations.
-function* importTypeStarts(tags: string) {
+function* docImportTags(tags: string) {
   let through = 0;
   let object = false;
   for (const tag of tags.matchAll(DOC_TAG)) {
-    if (tag.index < through) continue;
+    const at = tag.index + tag[0].indexOf('@');
+    if (at < through) continue;
     const kind = tag[1];
-    const start = tag.index + tag[0].length;
-    // The compiler visits the balanced type even when the description
-    // starts with another brace. No binding is created by a visit.
-    const group = docTypeGroup(tags, start, '{', '}');
-    through = group?.end ?? 0;
+    const after = tag.index + tag[0].length;
     const property = kind === 'prop' || kind === 'property';
+    const typed = property ? object : TYPE_TAG.test(kind);
+    const imported = kind === 'import' && tags[after] !== '{';
+    const start = skipDocWhitespace(tags, after);
+    const type = typed || imported ? docTagType(tags, start, kind) : undefined;
+    const group = type?.group;
     if (!property)
       object = kind === 'typedef' && (!group || /^[Oo]bject(?:\[\])?$/u.test(group.content));
-    if (property ? !object : !TYPE_TAG.test(kind)) continue;
+    if (type) {
+      through = type.through;
+      yield { kind, at, start: type.start, group: type.group };
+    } else if (/^(?:augments|extends|implements)$/u.test(kind)) {
+      through = docTagContents(tags, start, true) ?? start;
+    }
+  }
+}
+
+function* importTypeStarts(tags: string) {
+  for (const { kind, start, group } of docImportTags(tags)) {
+    if (kind === 'import') continue;
     if (group) yield* nestedImports(group.content, tags.indexOf(group.content, start + 1), true);
     else if (BARE_TYPE_TAG.test(kind)) {
       const tail = tags
@@ -832,25 +887,31 @@ export function extractBalancedBraces(
 }
 
 function docTypeGroup(text: string, start: number, open: string, close: string) {
-  let openIdx = start;
-  while (openIdx < text.length && /\s/u.test(text[openIdx])) openIdx++;
-  if (text[openIdx] !== open) return null;
+  return docTagBoundary(text, start, open, close).group;
+}
+
+// A missing closer invalidates the type. Still skip the quoted text already
+// read and resume at the next unquoted tag.
+function docTagBoundary(text: string, start: number, open: string, close: string) {
+  const openIdx = skipDocWhitespace(text, start);
+  if (text[openIdx] !== open) return { group: null, end: openIdx };
   let depth = 1;
   let i = openIdx + 1;
   while (i < text.length) {
     const ch = text[i];
     // Outside literals a new tag ends a broken type and only Unicode
     // escapes are legal. An escaped quote must not open another string.
-    if (ch === '\\' && text[i + 1] !== 'u') return null;
+    if (ch === '\\' && text[i + 1] !== 'u') break;
     const after = skipQuotedLiteral(text, i);
-    if (after === null || ch === '@') return null;
+    if (after === null || ch === '@') break;
     if (ch === open) depth++;
     else if (ch === close) depth--;
     if (depth === 0) break;
     i = Math.max(i + 1, after);
   }
-  if (depth) return null;
-  return { content: text.slice(openIdx + 1, i).trim(), end: i + 1 };
+  if (depth) return { group: null, end: i };
+  const end = i + 1;
+  return { group: { content: text.slice(openIdx + 1, i).trim(), end }, end };
 }
 
 const TYPE_NAMES = new RegExp(IDENTIFIER, 'gu');
