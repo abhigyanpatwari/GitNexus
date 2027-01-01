@@ -181,6 +181,11 @@ export function parseAutoSyncConfig(content: string, configPath: string): AutoSy
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('expected a YAML object');
   }
+  // Names come from a second parse that keeps every scalar as text: JSON_SCHEMA
+  // reads an unquoted branch 1.10 as the number 1.1.
+  const { projects: writtenProjects } = yaml.load(content, {
+    schema: yaml.FAILSAFE_SCHEMA,
+  }) as { projects?: Record<string, unknown>[] };
 
   const errors: string[] = [];
   const interval = Number(raw.sync_interval_minutes);
@@ -298,8 +303,10 @@ export function parseAutoSyncConfig(content: string, configPath: string): AutoSy
       if (project.branch !== undefined && project.branches !== undefined) {
         errors.push(`projects[${index}] must not set both branch and branches`);
       }
+      const written = (key: string): unknown =>
+        project[key] === null ? null : writtenProjects?.[index]?.[key];
       const branches = parseBranchCandidates(
-        project.branches !== undefined ? project.branches : project.branch,
+        written(project.branches !== undefined ? 'branches' : 'branch'),
       );
       if (branches.length === 0) errors.push(`projects[${index}].branches is required`);
       for (let branchIndex = 0; branchIndex < branches.length; branchIndex += 1) {
@@ -310,9 +317,10 @@ export function parseAutoSyncConfig(content: string, configPath: string): AutoSy
         }
       }
 
+      const writtenGroupName = written('group_name');
       const groupName =
-        typeof project.group_name === 'string' && project.group_name.trim()
-          ? project.group_name.trim()
+        typeof writtenGroupName === 'string' && writtenGroupName.trim()
+          ? writtenGroupName.trim()
           : undefined;
       if (groupName && !GROUP_NAME_PATTERN.test(groupName)) {
         errors.push(`projects[${index}].group_name is invalid`);

@@ -27,6 +27,16 @@ import {
 import { absoluteAutoSyncRemoteUrl } from '../../src/core/auto-sync/config.js';
 import { acquireFileLock } from '../../src/storage/file-lock.js';
 
+const configWithProjectLines = (...lines: string[]) =>
+  [
+    'sync_interval_minutes: 10',
+    'projects:',
+    `  - local_path: ${JSON.stringify(path.resolve('/tmp/repos'))}`,
+    ...lines.map((line) => `    ${line}`),
+    '    remote_urls:',
+    '      - https://github.com/owner/repo.git',
+  ].join('\n');
+
 describe('auto-sync', () => {
   let tempDir: string;
   let gitnexusHome: string;
@@ -160,6 +170,49 @@ describe('auto-sync', () => {
     expect(loaded.config.projects[0].groupName).toBeUndefined();
     expect(loaded.config.projects[0].pdg).toBeUndefined();
     expect(loaded.config.projects[0].overwriteLocalChanges).toBe(false);
+  });
+
+  it.each([
+    ['branch: 1.10', ['1.10']],
+    ['branches: [1.10, 0x10, main, 1.1]', ['1.10', '0x10', 'main', '1.1']],
+    ['branches:\n      - 1e3\n      - "2.0"', ['1e3', '2.0']],
+    ['branch: 1.10, main', ['1.10', 'main']],
+  ])('keeps branch names as they are written: %s', (branchLine, branches) => {
+    const config = parseAutoSyncConfig(configWithProjectLines(branchLine), '/tmp/watch_config.yml');
+
+    expect(config.projects[0].branches).toEqual(branches);
+  });
+
+  it.each([
+    ['2024', '2024'],
+    ['007', '007'],
+    ['1e3', '1e3'],
+    ['true', 'true'],
+    ['"2024"', '2024'],
+    ['', undefined],
+    ['null', undefined],
+  ])('keeps group_name as it is written: %s', (written, groupName) => {
+    const config = parseAutoSyncConfig(
+      configWithProjectLines('branch: main', `group_name: ${written}`),
+      '/tmp/watch_config.yml',
+    );
+
+    expect(config.projects[0].groupName).toBe(groupName);
+  });
+
+  it('checks a numeric group_name like any other name', () => {
+    expect(() =>
+      parseAutoSyncConfig(
+        configWithProjectLines('branch: main', 'group_name: 1.10'),
+        '/tmp/watch_config.yml',
+      ),
+    ).toThrow('projects[0].group_name is invalid');
+  });
+
+  it.each(['branch:', 'branch: null', 'branches: []'])('still requires a branch: %s', (line) => {
+    expect(() =>
+      parseAutoSyncConfig(configWithProjectLines(line), '/tmp/watch_config.yml'),
+    ).toThrow('projects[0].branches is required');
   });
 
   it('rejects boolean max_concurrency instead of coercing it to 1', () => {
