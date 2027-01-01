@@ -33,6 +33,7 @@ const LBUG_DB_TESTS = [
   'test/integration/dangling-owner-edges.test.ts',
   'test/integration/class-expression-owners.test.ts',
   'test/integration/rename-provider-*.test.ts',
+  'test/integration/rename-interface-by-name.test.ts',
   'test/integration/pdg-explicit-owner.test.ts',
   'test/integration/skip-fts.test.ts',
   'test/integration/compact-query.test.ts',
