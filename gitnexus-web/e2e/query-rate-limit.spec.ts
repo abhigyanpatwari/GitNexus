@@ -185,6 +185,10 @@ test('repeated analysis throttling preserves the caret and a heartbeat drop keep
   await page.keyboard.press('End');
   complete.resolve();
   const retry = page.getByRole('button', { name: 'Retry', exact: true });
+  const timer = page.getByRole('timer');
+  // Retry is also aria-disabled during the request. Wait for the response
+  // and its deadline before advancing the browser clock.
+  await expect(timer).toContainText('45s');
   await expect(retry).toBeDisabled();
   await page.clock.fastForward(45_000);
   await expect(retry).toBeEnabled();
@@ -192,13 +196,18 @@ test('repeated analysis throttling preserves the caret and a heartbeat drop keep
   await expect(input).toBeFocused();
   await page.keyboard.press('ArrowLeft');
   await expect(input).toHaveJSProperty('selectionStart', 8);
+  await expect(timer).toHaveCount(0);
   secondLimit.resolve();
+  await expect(timer).toContainText('45s');
   await expect(retry).toBeDisabled();
   await expect(input).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(input).toHaveValue('RETURN 4\n2');
 
-  await page.clock.fastForward(45_000);
+  await page.clock.fastForward(44_999);
+  await expect(timer).toContainText('1s');
+  await expect(retry).toBeDisabled();
+  await page.clock.fastForward(1);
   await expect(retry).toBeEnabled();
   await retry.focus();
   await expect(retry).toBeFocused();

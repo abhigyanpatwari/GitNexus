@@ -51,6 +51,12 @@ If you fork GitNexus or self-host it, we recommend enabling the following in you
 - **Secret scanning** and **Push protection** — blocks pushes that introduce known secret patterns. Defense-in-depth on top of the in-CI Gitleaks scan documented below.
 - **Code scanning** — surfaces SARIF results from CodeQL, Trivy, Scorecard, and zizmor in one place.
 
+### Client addresses and rate limits
+
+If clients connect directly to `gitnexus serve`, including on a private LAN or over loopback, set `GITNEXUS_TRUST_PROXY=false` before startup. This makes per-IP rate limits use the network peer's address. The default trusts loopback, link-local and private address ranges to supply forwarding information.
+
+Behind a reverse proxy, restrict access to the backend to the proxies you control. Configure [Express proxy trust](https://expressjs.com/en/guide/behind-proxies/) with their addresses or subnets. Use a hop count only if every route to the backend has the same number of trusted hops. The proxy must replace client-supplied forwarding headers. With proxy trust disabled, clients behind one proxy share its rate limit.
+
 ### Hosted Deploys on Render
 
 The `render.yaml` Blueprint (see the README's **Deploy to Render**) puts `gitnexus serve` on a **private service** with no public URL, and a public web service in front of it that reverse-proxies `/api/*`. What that does and does not protect:

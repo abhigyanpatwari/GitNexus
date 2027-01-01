@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { backendCooldownKey, getGraphRetryAt } from '../services/backend-client';
 
 function watchRetryFocus(restored: HTMLElement | null, signal: AbortSignal) {
@@ -39,14 +39,19 @@ function watchRetryFocus(restored: HTMLElement | null, signal: AbortSignal) {
 // An early heartbeat interruption or a slow response body must not restart
 // Retry-After. Count down to the time we observed at the response headers.
 export function useRetryDeadline(deadline = 0) {
-  const [, tick] = useState(0);
-  const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-  useEffect(() => {
-    if (!seconds) return;
-    const delay = deadline - Date.now() - (seconds - 1) * 1000;
-    const timer = setTimeout(() => tick((n) => n + 1), Math.max(0, delay));
+  const [seconds, setSeconds] = useState(0);
+  useLayoutEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = () => {
+      const remaining = Math.max(0, deadline - Date.now());
+      const next = Math.ceil(remaining / 1000);
+      setSeconds(next);
+      // Wake on the next whole-second boundary, including a partial first second.
+      if (next > 0) timer = setTimeout(tick, remaining - (next - 1) * 1000);
+    };
+    tick();
     return () => clearTimeout(timer);
-  }, [deadline, seconds]);
+  }, [deadline]);
   return seconds;
 }
 

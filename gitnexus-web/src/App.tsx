@@ -65,7 +65,7 @@ async function loadAnalyzedGraph(
   repo: string,
   signal: AbortSignal,
   isCurrent: () => boolean,
-  refreshAnalysisRepos: () => Promise<void> | undefined,
+  refreshAnalysisRepos: () => Promise<BackendRepo[] | undefined> | undefined,
   onRetryAt: (deadline: number) => void,
 ) {
   for (let attempt = 0; attempt < 2 && isCurrent(); attempt++) {
@@ -913,19 +913,37 @@ const AppContent = () => {
       const order = ++listOrder.current;
       return fetchRepos(signal, onRetryAt).then(
         (repos) => {
-          if (isCurrent() && order === listOrder.current)
-            void refreshRepoList(undefined, repos, order);
+          if (!isCurrent() || order !== listOrder.current) return;
+          void refreshRepoList(undefined, repos, order);
+          return repos;
         },
         (error) => {
           if (error instanceof BackendError && error.status === 429) throw error;
+          return undefined;
         },
       );
+    };
+    // A legacy completion can carry only a display name. A final lookup
+    // can replace Retry only if the picker has one unambiguous destination.
+    const verifyRegistration = async () => {
+      let listed: BackendRepo[] | undefined;
+      try {
+        listed = await refreshAnalysisRepos();
+      } catch (error) {
+        if (isCurrent()) showRetry(error instanceof BackendError ? error : undefined);
+        return;
+      }
+      if (!isCurrent()) return;
+      const matches = listed?.filter((entry) =>
+        receipt.repoId ? entry.id === receipt.repoId : entry.name === repo,
+      );
+      if (matches?.length === 1) setReconnect(null);
+      else showRetry();
     };
     const handleDownloadFailure = (err: unknown, refreshing: boolean, picker?: PickerSwitch) => {
       console.error('Failed to connect after analyze:', err);
       const throttled = err instanceof BackendError && err.status === 429 ? err : undefined;
       if (throttled && !picker?.throttled) recordRepoThrottle(repo, throttled);
-      // A name not yet in the registry can still appear in the picker.
       // After an explicit retry, only the user should trigger another read.
       if (
         !retry &&
@@ -934,9 +952,7 @@ const AppContent = () => {
         err instanceof BackendError &&
         err.status === 404
       ) {
-        setReconnect(null);
-        void refreshAnalysisRepos()?.catch(() => {});
-        return;
+        return verifyRegistration();
       }
       showRetry(throttled);
     };
@@ -984,7 +1000,7 @@ const AppContent = () => {
       if (request.checking || request.identities?.size) await waitForGraphChecks(request);
     } catch (err) {
       if (!isCurrent()) return;
-      handleDownloadFailure(err, refreshing, picker);
+      await handleDownloadFailure(err, refreshing, picker);
       return;
     } finally {
       request.pending = false;

@@ -1098,7 +1098,7 @@ it('keeps a newer Header list when a pending analysis retry is throttled again',
   expect(props().availableRepos).toEqual([app, added]);
 });
 
-it('keeps the initial failure refresh when no manual Retry is offered', async () => {
+it('clears registration recovery when the final refresh lists the completed repo', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const view = vi.spyOn(header, 'Header');
   const { finish } = await connectForAnalysis();
@@ -1118,7 +1118,69 @@ it('keeps the initial failure refresh when no manual Retry is offered', async ()
   expect(runQuery).not.toHaveBeenCalled();
 });
 
-it('remembers a 429 from the final background refresh after registration fails', async () => {
+it.each(['empty', 'unrelated', 'unavailable', 'ambiguous'])(
+  'keeps Retry after the final registration refresh is %s',
+  async (outcome) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { finish } = await connectForAnalysis();
+    const listed = { name: 'indexed', path: '/work/indexed', indexedAt: '' };
+    const list = vi.mocked(fetchRepos).mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+    if (outcome === 'unavailable') list.mockRejectedValueOnce(new Error('offline'));
+    if (outcome === 'empty') list.mockResolvedValueOnce([]);
+    if (outcome === 'unrelated')
+      list.mockResolvedValueOnce([{ ...listed, name: 'other', path: '/work/other' }]);
+    if (outcome === 'ambiguous')
+      list.mockResolvedValueOnce([listed, { ...listed, path: '/other/indexed' }]);
+    const missing = new BackendError('missing', 404, 'not_found');
+    vi.mocked(connectToServer)
+      .mockRejectedValueOnce(missing)
+      .mockRejectedValueOnce(missing)
+      .mockResolvedValueOnce({
+        nodes: [],
+        relationships: [],
+        repoInfo: listed,
+        graphSkipped: false,
+      });
+    await act(async () => fireEvent.click(finish));
+    await act(async () => vi.advanceTimersByTimeAsync(1_500));
+    expect(screen.getByRole('alert')).toHaveTextContent('indexed');
+    const retry = screen.getByRole('button', { name: 'Retry' });
+    expect(retry).toBeEnabled();
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    expect(connectToServer).toHaveBeenCalledTimes(2);
+    await act(async () => fireEvent.click(retry));
+    expect(connectToServer).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(connectToServer).mock.lastCall?.[3]).toBe('indexed');
+    expect(new URL(location.href).searchParams.get('repo')).toBe(listed.path);
+    expect(screen.queryByRole('alert')).toBeNull();
+  },
+);
+
+it('ignores a late registration refresh after a newer analysis takes ownership', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const { finish } = await connectForAnalysis();
+  const next = { name: 'candidate', path: '/work/candidate', indexedAt: '' };
+  const final = Promise.withResolvers<(typeof next)[]>();
+  vi.mocked(fetchRepos)
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([])
+    .mockReturnValueOnce(final.promise)
+    .mockResolvedValueOnce([next]);
+  const missing = new BackendError('missing', 404, 'not_found');
+  vi.mocked(connectToServer)
+    .mockRejectedValueOnce(missing)
+    .mockRejectedValueOnce(missing)
+    .mockResolvedValueOnce({ nodes: [], relationships: [], repoInfo: next, graphSkipped: false });
+  await act(async () => fireEvent.click(finish));
+  await act(async () => vi.advanceTimersByTimeAsync(1_500));
+  await act(async () => fireEvent.click(screen.getByText('Finish candidate')));
+  await act(async () => final.resolve([]));
+  expect(new URL(location.href).searchParams.get('repo')).toBe(next.path);
+  expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('remembers a 429 from the final registration refresh and respects it for a new selection', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const actual = await vi.importActual<typeof import('../../src/services/backend-client')>(
     '../../src/services/backend-client',
@@ -1146,7 +1208,9 @@ it('remembers a 429 from the final background refresh after registration fails',
     await act(async () => fireEvent.click(finish));
     await advance(1_500);
     expect(lists).toEqual([0, 1_500, 1_500]);
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeDisabled();
+    expect(screen.getByRole('alert')).toHaveTextContent('indexed');
+    expect(screen.getByRole('timer')).toHaveTextContent('45s');
     await advance(1_000);
     await act(async () => fireEvent.click(screen.getByText('Finish candidate')));
     expect(lists).toEqual([0, 1_500, 1_500]);
