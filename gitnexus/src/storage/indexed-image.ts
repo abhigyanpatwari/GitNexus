@@ -52,10 +52,13 @@ async function indexHoldsBlob(
     );
     if (sha256(stdout) === indexedHash) return true;
     // latin1 keeps every other byte as it is, whatever the file's encoding.
-    const lf = stdout.toString('latin1').replaceAll('\r\n', '\n');
-    return [lf, lf.replaceAll('\n', '\r\n')].some(
-      (text) => sha256(Buffer.from(text, 'latin1')) === indexedHash,
-    );
+    const text = stdout.toString('latin1');
+    // In CRCRLF the first CR is content. Folding the pair to LF would
+    // turn that literal CR into part of a new line ending.
+    const lf = text.replaceAll(/(?<!\r)\r\n/g, '\n');
+    if (lf !== text && sha256(Buffer.from(lf, 'latin1')) === indexedHash) return true;
+    const crlf = text.replaceAll(/(?<!\r)\n/g, '\r\n');
+    return crlf !== text && sha256(Buffer.from(crlf, 'latin1')) === indexedHash;
   } catch {
     return false;
   }
