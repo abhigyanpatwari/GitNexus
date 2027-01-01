@@ -253,6 +253,39 @@ def test_cli_arm_report_compares_arms_and_counts_shell_calls(tmp_path):
     assert "baseline_cli vs baseline: cost_usd: -15.4% (1/1 pairs)" in markdown
 
 
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ('echo "example; gitnexus query foo"', {}),
+        ("echo 'abc && gitnexus help' | gitnexus impact foo", {"impact": 1}),
+        ("echo ok # ; gitnexus impact foo", {}),
+        ("  gitnexus query foo", {"query": 1}),
+        ("echo ok # gitnexus help\n  gitnexus query foo", {"query": 1}),
+        ("echo '# ; gitnexus query' && gitnexus help", {"help": 1}),
+        ("echo foo#bar; gitnexus help", {"help": 1}),
+        (r"echo test\; gitnexus help", {}),
+        ("echo ';' gitnexus help", {}),
+        ("gitnexus impact foo && gitnexus help", {"impact": 1, "help": 1}),
+        ("echo $(gitnexus query foo) `gitnexus help`", {"query": 1, "help": 1}),
+        ('echo "$(gitnexus query foo)"', {"query": 1}),
+        ('echo "`gitnexus help`"', {"help": 1}),
+        ("echo '$(gitnexus query foo)'", {}),
+        (r'echo "\$(gitnexus query foo)"', {}),
+        ('echo "$(echo "example; gitnexus help")" && gitnexus query foo', {"query": 1}),
+        ("! gitnexus impact missingDirection", {"impact": 1}),
+    ],
+)
+def test_cli_transcript_counts_commands_not_examples(tmp_path, command, expected):
+    from workflow_bench.cli_arm_report import cli_commands
+
+    call = {"type": "tool_use", "name": "Bash", "input": {"command": command}}
+    event = {"type": "assistant", "message": {"content": [call]}}
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(json.dumps(event) + "\n")
+    row = {"transcript_artifacts": [{"path": transcript.name}]}
+    assert cli_commands(row, tmp_path) == expected
+
+
 def _two_task_paired() -> list[dict]:
     return [_report_row(arm, 0, cost, task=task)
             for arm in ("baseline_nomcp", "baseline") for task, cost in (("cheap", 1.0), ("dear", 9.0))]
