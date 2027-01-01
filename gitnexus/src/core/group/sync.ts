@@ -350,7 +350,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
   // removed from the group, whereas this one is usually a version skew or a
   // lock and the logged error says which. Collapsing them (as this did) reports
   // a LadybugDB storage-version mismatch as "repo not found".
-  const unreadableRepos: string[] = [];
+  const unreadable = new Set<string>();
   const repoSnapshots: Record<string, RepoSnapshot> = {};
   let autoContracts: StoredContract[] = [];
   const manifestCrossLinks: CrossLink[] = [];
@@ -513,7 +513,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
             { err, repo: regName, groupPath, lbugPath },
             "⚠️ Could not read this repo's index; its contracts are omitted from this sync.",
           );
-          unreadableRepos.push(groupPath);
+          unreadable.add(groupPath);
           failedRepos.push({
             repo: groupPath,
             reason: err instanceof Error ? err.message : String(err),
@@ -576,7 +576,6 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
       // because the two need different answers from the operator — and because
       // what happens to their contracts differs: a dangling endpoint still
       // yields a synthetic-UID contract, an unreadable one yields nothing.
-      const unreadable = new Set(unreadableRepos);
       for (const link of allLinks) {
         const endpoints = [link.from, link.to];
         // "not in config.repos" has to stay literally true. An unreadable repo
@@ -694,7 +693,9 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
   const crossLinks = dedupeCrossLinks([...manifestCrossLinks, ...matched, ...wildcard.matched]).map(
     applyDegradedFlag,
   );
-  const allContracts: StoredContract[] = autoContracts.map(withoutDeclaredProvider);
+  const unreadableRepos = [...unreadable];
+  const storeContract = (c: StoredContract) => withoutDeclaredProvider(c, unreadable);
+  const allContracts = autoContracts.map(storeContract);
 
   const registry: ContractRegistry = {
     version: 1,
@@ -940,7 +941,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
     contracts: allContracts,
     crossLinks,
     suppressedMatchStages,
-    unmatched: wildcard.remaining.map(withoutDeclaredProvider),
+    unmatched: wildcard.remaining.map(storeContract),
     missingRepos,
     unreadableRepos,
     failedRepos,
