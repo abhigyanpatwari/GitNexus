@@ -18,7 +18,6 @@ Template structure (matches mini-swe-agent's expectations):
 
 import logging
 import re
-import shlex
 import time
 from enum import Enum
 from pathlib import Path
@@ -87,39 +86,59 @@ def _search_option(tool: str, token: str) -> tuple[str, str | None]:
     return ("pattern" if match[0] == "e" else "value"), value
 
 
-def _shell_escapes(match: re.Match[str]) -> str:
-    """Inside double quotes the shell also unescapes dollars and backticks."""
-    fragment = match[0]
-    if not fragment.startswith('"'):
-        return fragment
-    # Consume escape pairs together so a doubled backslash stays literal.
-    return re.sub(r"\\(.)", lambda pair: pair[1] if pair[1] in "$`" else pair[0], fragment)
+# Read one shell argument at a time. Quoted fragments can adjoin plain text (-e"foo").
+_FRAGMENT = re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*+"|[^\s'"\\;&|()<>`]+''')
+_EXPANSION = re.compile(r"\$[\w{(@*#?$!\[\-]|`")
+
+
+def _literal_fragment(raw: str) -> str:
+    if raw.startswith("'"):
+        return raw[1:-1]
+    if raw.startswith("\\"):
+        return raw[1:]
+    if _EXPANSION.search(re.sub(r"\\.", "", raw)):
+        raise ValueError("Search depends on shell expansion")
+    if raw.startswith('"'):
+        return re.sub(r'\\(["\\$`])', r"\1", raw[1:-1])
+    return raw
 
 
 def _search_words(arguments: str):
-    """Let shlex stop at unquoted operators before it removes the quotes."""
-    line = arguments.partition("\n")[0]
-    # Match escaped characters and single quotes first to leave their contents alone.
-    line = re.sub(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*+"''', _shell_escapes, line)
-    words = shlex.shlex(line, posix=True)
-    words.whitespace_split = True
-    # On a single line, a commenter consumes the rest of the command.
-    words.commenters = ";&|()<>`"
-    while True:
-        start = words.instream.tell()
-        word = words.get_token()
-        if word is None or line[start:words.instream.tell()].lstrip().startswith("#"):
+    """Stop at unquoted operators and comments. Never evaluate shell input."""
+    pos = 0
+    while pos < len(arguments):
+        if arguments[pos] in " \t\r":
+            pos += 1
+            continue
+        if arguments[pos] in "#;&|()<>`\n":
             return
-        yield word
+        parts = []
+        while match := _FRAGMENT.match(arguments, pos):
+            parts.append(_literal_fragment(match[0]))
+            pos = match.end()
+        if arguments.startswith("(", pos):
+            raise ValueError("Command substitution")
+        if not parts or arguments[pos:pos + 1] in ("'", '"', "\\", "`"):
+            raise ValueError("Incomplete or dynamic argument")
+        yield "".join(parts)
+
+
+def _unwrap_shell(command: str) -> str:
+    """A shell's first argument after -c is the script. Later ones supply $0, $1, etc."""
+    shell = re.match(r"\s*(?:/\S*/)?(?:ba)?sh\s+-[a-z]*c\s+", command)
+    if not shell:
+        return command
+    script = next(_search_words(command[shell.end():]), "")
+    # Keep searching the outer command when the script is not itself a search.
+    return script if re.search(r"(?:grep|rg|ag)[ \t]", script) else command
 
 
 def _search_operand(tool: str, arguments: str) -> str | None:
     """Read the first search term, stopping at comments and shell operators."""
-    if tool.endswith("grep"):
-        tool = "grep"
+    tool = "grep" if tool.endswith("grep") else tool
     words = _search_words(arguments)
     for token in words:
-        if not token.startswith("-"):
+        if token == "-" or not token.startswith("-"):
             return token
         kind, value = _search_option(tool, token)
         if kind == "stop":
@@ -208,7 +227,7 @@ class GitNexusAgent(DefaultAgent):
 
         start = time.time()
         try:
-            # The lexer removed shell quoting. Preserve the operand as literal data.
+            # The parser removed shell quoting. Preserve the operand as literal data.
             literal = re.sub(r'([`"$\\])', r'\\\1', pattern)
             augment_result = self.env.execute({
                 "command": f'gitnexus-augment "{literal}" 2>&1 || true',
@@ -234,21 +253,17 @@ class GitNexusAgent(DefaultAgent):
     @staticmethod
     def _extract_search_pattern(command: str) -> str | None:
         """Extract the search pattern from a grep-family, rg, or ag command."""
-        # Unwrap a standalone shell invocation before parsing its inner quotes.
-        if re.match(r"\s*(?:/\S*/)?(?:ba)?sh\s+-[a-z]*c\s+", command):
-            try:
-                args = shlex.split(command)
-            except ValueError:
-                return None
-            if len(args) == 3:
-                command = args[2]
+        try:
+            command = _unwrap_shell(command)
+        except ValueError:
+            return None
         # Match a tool name, not the end of another word such as "tag" or "--arg".
         grep = r"(?:bz|xz|z)?[ef]?grep"
         search = rf"(?<![\w.-])({grep}|rg|ag)[ \t]+"
         for match in re.finditer(search, command):
             try:
                 result = _search_operand(match.group(1), command[match.end():])
-            except ValueError:  # Incomplete shell quoting.
+            except ValueError:  # Incomplete quoting or a dynamic search term.
                 continue
             if result and not result.startswith(("/", ".", "-")):
                 return result
