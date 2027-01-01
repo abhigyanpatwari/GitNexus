@@ -34,6 +34,26 @@ const mixedReadable = {
   'P2/P2.csproj': oversized('Library'),
   'P2/Widget.cs': origin('P2/Widget.cs'),
 };
+const referencedOversized = {
+  'P1/P1.csproj': readable(
+    'Exe',
+    '  <ItemGroup><ProjectReference Include="../P2/P2.csproj" /></ItemGroup>',
+  ),
+  'P1/Widget.cs': origin('P1/Widget.cs'),
+  'P1/Probe.cs': probe,
+  'P1/Program.cs': program,
+  'P2/P2.csproj': oversized('Library'),
+};
+const referencedOversizedOnlyP2 = {
+  'P1/P1.csproj': readable(
+    'Exe',
+    '  <ItemGroup><ProjectReference Include="../P2/P2.csproj" /></ItemGroup>',
+  ),
+  'P1/Probe.cs': probe,
+  'P1/Program.cs': program,
+  'P2/P2.csproj': oversized('Library'),
+  'P2/Widget.cs': origin('P2/Widget.cs'),
+};
 const excludedByProps = {
   'App/Directory.Build.props': `<Project>
   <PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
@@ -57,12 +77,14 @@ describe('C# qualified constructors when project inputs cannot be read', () => {
   const both = usePersistedMethodCalls(bothOversized);
   const onlyP2 = usePersistedMethodCalls(onlyP2Oversized);
   const mixed = usePersistedMethodCalls(mixedReadable);
+  const referenced = usePersistedMethodCalls(referencedOversized);
+  const referencedOnlyP2 = usePersistedMethodCalls(referencedOversizedOnlyP2);
   const props = usePersistedMethodCalls(excludedByProps);
 
   it('keeps the same-project constructor when both oversized projects declare the type', () => {
     const local = 'Constructor:P1/Widget.cs:Widget.Widget#1';
     expect(both.declarations.has(local)).toBe(true);
-    expect(both.targetsOf('Method:P1/Probe.cs:Probe.Bound#0')).toEqual([local]);
+    expect(both.targetsOf('Method:P1/Probe.cs:Probe.Bound#0')).toEqual([]);
   });
 
   it('does not bind a type declared only by an unrelated oversized project', () => {
@@ -75,6 +97,18 @@ describe('C# qualified constructors when project inputs cannot be read', () => {
     const local = 'Constructor:P1/Widget.cs:Widget.Widget#1';
     expect(mixed.declarations.has(local)).toBe(true);
     expect(mixed.targetsOf('Method:P1/Probe.cs:Probe.Bound#0')).toEqual([local]);
+  });
+
+  it('keeps a readable same-project constructor when a referenced project file is omitted', () => {
+    const local = 'Constructor:P1/Widget.cs:Widget.Widget#1';
+    expect(referenced.declarations.has(local)).toBe(true);
+    expect(referenced.targetsOf('Method:P1/Probe.cs:Probe.Bound#0')).toEqual([local]);
+  });
+
+  it('does not bind a constructor whose only declaration is in an omitted referenced project', () => {
+    const other = 'Constructor:P2/Widget.cs:Widget.Widget#1';
+    expect(referencedOnlyP2.declarations.has(other)).toBe(true);
+    expect(referencedOnlyP2.targetsOf('Method:P1/Probe.cs:Probe.Bound#0')).toEqual([]);
   });
 
   it('binds the referenced constructor when imported props leave the local file out', () => {

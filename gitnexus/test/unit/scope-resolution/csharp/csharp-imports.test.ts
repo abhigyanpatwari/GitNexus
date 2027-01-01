@@ -884,6 +884,23 @@ describe('loadCsharpResolutionConfig — one-pass namespace scan (#1881)', () =>
           },
         ),
       ).toBe('App/Models/Widget.cs');
+      expect(config.namespaces?.rootNamespaces?.has('Acme.App')).toBe(true);
+      expect(
+        resolveCsharpImportTarget(
+          {
+            kind: 'namespace',
+            localName: '_',
+            importedName: '_',
+            targetRaw: 'Acme.App',
+          },
+          {
+            fromFile: 'App/Use.cs',
+            allFilePaths: new Set(Object.keys(files).filter((name) => name.endsWith('.cs'))),
+            csharpConfigs: config.csharpConfigs,
+            namespaces: config.namespaces,
+          },
+        ),
+      ).not.toBeNull();
     } finally {
       await fsp.rm(root, { recursive: true, force: true });
     }

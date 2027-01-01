@@ -118,10 +118,10 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
       (name) => readCsprojConfig(path.join(dir, name), name, repoRoot, dir),
       { concurrency: CSHARP_SCAN_READ_CONCURRENCY },
     );
-    results.forEach((config, index) => {
-      if (config) {
-        configs.push(config);
-        rootNamespaces.add(config.rootNamespace);
+    results.forEach((result, index) => {
+      if (result.rootNamespace) rootNamespaces.add(result.rootNamespace);
+      if (result.config) {
+        configs.push(result.config);
         return;
       }
       omittedProjects.push(repoPath(repoRoot, path.join(dir, listing.projects[index]!)));
@@ -138,7 +138,7 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
         evidence && evidence !== 'partial-namespace' ? evidence : 'unknown',
       );
     });
-    const missingConfig = results.some((value) => !value);
+    const missingConfig = results.some((value) => !value.config);
     unknownSources ||= listing.unknownSources || missingConfig;
     namespaceScanIncomplete ||= listing.incomplete || reads.includes(undefined);
     projectScanTruncated ||= listing.incomplete || missingConfig || reads.includes(undefined);
@@ -302,10 +302,8 @@ async function findCsprojRootNamespace(
         stream.destroy();
         return { rootNamespace: rootNamespace.trim(), capHit: false };
       }
-      if (bytesRead >= CSPROJ_ROOT_SCAN_MAX_BYTES) {
-        stream.destroy();
-        return { rootNamespace: null, capHit: true };
-      }
+      // Constructor lookup still refuses manifests over the 4 MB cap. RootNamespace
+      // stays a streaming scan so a late tag on a large project still anchors usings.
     }
   } catch {
     // Unreadable .csproj: don't guess a filename root either — omit the config.
@@ -319,22 +317,24 @@ async function readCsprojConfig(
   fileName: string,
   repoRoot: string,
   dir: string,
-): Promise<CSharpProjectConfig | null> {
+): Promise<{ config: CSharpProjectConfig | null; rootNamespace?: string }> {
   const { rootNamespace: found, capHit } = await findCsprojRootNamespace(csprojPath);
   // A late `<RootNamespace>` we couldn't reach (capHit) or an unreadable file
   // must NOT synthesize a filename root — a wrong authoritative root would make
   // imports under the real root resolve to nothing and suppress the fallback
   // (Codex F4). Omit the config so the no-csproj fallback stays available. Only
   // fall back to the filename on a genuine read-to-EOF absence of the tag.
-  if (capHit) return null;
+  if (capHit) return { config: null };
+  const oversized = (await fs.stat(csprojPath).catch(() => undefined))?.size ?? 0;
   const rootNamespace = found ?? fileName.replace(/\.csproj$/, '');
+  if (oversized > CSPROJ_ROOT_SCAN_MAX_BYTES) return { config: null, rootNamespace };
   const projectDir = path.relative(repoRoot, dir).replaceAll('\\', '/');
   if (isDev) {
     logger.info(
       `📦 Loaded C# project: ${fileName} (namespace: ${rootNamespace}, dir: ${projectDir})`,
     );
   }
-  return { rootNamespace, projectDir };
+  return { config: { rootNamespace, projectDir }, rootNamespace };
 }
 
 /**

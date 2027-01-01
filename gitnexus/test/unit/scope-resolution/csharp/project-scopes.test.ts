@@ -546,7 +546,7 @@ describe('C# constructor compilation scope', () => {
   it('keeps default membership when a nearer empty props file hides a farther Compile props file', async () => {
     await fs.writeFile(
       path.join(root, 'Directory.Build.props'),
-      '<Project><PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup><ItemGroup><Compile Include="RootOnly.cs"/></ItemGroup></Project>',
+      '<Project><PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup><ItemGroup><Compile Include="../RootOnly.cs"/></ItemGroup></Project>',
     );
     await fs.mkdir(path.join(root, 'P'), { recursive: true });
     await fs.writeFile(path.join(root, 'P', 'Directory.Build.props'), '<Project/>');

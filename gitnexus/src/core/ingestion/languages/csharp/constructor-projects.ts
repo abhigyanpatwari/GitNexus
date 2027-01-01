@@ -37,6 +37,8 @@ export interface CsharpConstructorProjects {
    * another project's type.
    */
   inputsUnreadableOnly?(owner: string): boolean;
+  /** True when this project's own manifest could not be read. */
+  projectUnreadable?(owner: string): boolean;
   /** SDK imports, or undefined when MSBuild or unscanned sources may supply others. */
   globalUsings(owner: string): BuildUsings;
 }
@@ -496,7 +498,8 @@ export function isCsharpResolutionConfigFile(
   );
 }
 // `ProjectReference` also matches DisableTransitiveProjectReferences and item-definition metadata.
-const importedCompileInputs = /Compile|EnableDefault|ProjectReference|<Import\b/;
+const importedCompileInputs =
+  /Compile|EnableDefault|ProjectReference|DisableTransitiveProjectReferences|<Import\b/;
 
 interface DirectoryBuildFile {
   readonly mayCompile: boolean;
@@ -556,7 +559,13 @@ function expandDirectoryBuildPath(
 }
 
 function directoryBuildModel(parsed: XmlItem): boolean {
-  if (parsed.Import || parsed.ImportGroup || parsed.ItemDefinitionGroup || parsed.ProjectReference)
+  if (
+    parsed.Import ||
+    parsed.ImportGroup ||
+    parsed.ItemDefinitionGroup ||
+    parsed.ProjectReference ||
+    parsed.Target
+  )
     return false;
   if (items(parsed.ItemGroup).some((group) => group.ProjectReference || '@Condition' in group))
     return false;
@@ -613,6 +622,26 @@ function directoryBuildDefaults(
     ...items(project.PropertyGroup),
     ...items(targets?.PropertyGroup),
   ]);
+}
+
+function directoryBuildTransitive(
+  project: XmlItem,
+  props: XmlItem | undefined,
+  targets: XmlItem | undefined,
+): boolean {
+  const sdk = isMicrosoftSdk(project);
+  const disabled = agreed(
+    propertyValues(
+      [
+        ...items(props?.PropertyGroup),
+        ...items(project.PropertyGroup),
+        ...items(targets?.PropertyGroup),
+      ],
+      'DisableTransitiveProjectReferences',
+    ),
+    (value) => value.trim() === 'true',
+  );
+  return sdk && disabled === false;
 }
 
 /** Missing files allow the upward search to continue. An unreadable file can hide any inputs. */
@@ -735,6 +764,11 @@ async function markImportedCompileInputs(
       manifest.files.clear();
       manifest.removed.length = 0;
       manifest.defaults = directoryBuildDefaults(manifest.parsed, props?.parsed, targets?.parsed);
+      manifest.transitive = directoryBuildTransitive(
+        manifest.parsed,
+        props?.parsed,
+        targets?.parsed,
+      );
       const propsApplied =
         !propsFile ||
         !props?.mayCompile ||
@@ -748,6 +782,7 @@ async function markImportedCompileInputs(
     } else if (compileImports.length > 0 || ancestorUnmodelledMayCompile(ancestors, found)) {
       markImportedInputs(manifest);
     }
+    if (ancestorUnmodelledMayCompile(ancestors, found)) markImportedInputs(manifest);
     const imports = directoryImports(ancestors, found, outside);
     manifest.usings = manifest.usings && imports && [...manifest.usings, ...imports];
   }
@@ -870,6 +905,7 @@ function compilingProjects(
     else if (included) found.push(project);
   }
   if (unknownReadable) return undefined;
+  if (found.length > 0 && provisional.length > 0) return undefined;
   if (found.length > 0) return sortProjects(found);
   return sortProjects(provisional);
 }
@@ -1004,6 +1040,9 @@ export async function loadCsharpConstructorProjects(
     },
     inputsUnreadableOnly(owner) {
       return unknownInputKind(manifests, owner) === 'unreadable';
+    },
+    projectUnreadable(owner) {
+      return manifests.get(owner)?.unreadable === true;
     },
     owners(filePath) {
       const file = repoPath(root, filePath);

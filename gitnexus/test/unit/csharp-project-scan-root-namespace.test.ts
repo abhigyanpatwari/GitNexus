@@ -122,7 +122,7 @@ describe('scanCSharpProject with an omitted project file', () => {
     expect(result.declaredNamespaces.has('Seen')).toBe(true);
   });
 
-  it.skipIf(process.platform === 'win32')(
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     'reports an unreadable project file without marking the namespace scan truncated',
     async () => {
       const { dir, result: ignored } = await scan({
