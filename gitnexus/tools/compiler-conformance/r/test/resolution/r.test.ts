@@ -728,12 +728,14 @@ describe('R caller attribution', () => {
   });
 
   // ─── Invariance (named types; literal counts measured before the change) ───────────
+  // Property, DEFINES and HAS_PROPERTY include the two slots the fixture lists by position
+  // (`setClass("Sq", representation(side = ...))`), which were not read before.
   describe('graph structure is unchanged by attribution', () => {
     for (const [label, count] of [
       ['Function', 58],
       ['Method', 9],
       ['Class', 4],
-      ['Property', 1],
+      ['Property', 3],
       ['File', 6],
     ] as const) {
       it(`has ${count} ${label} nodes`, () => {
@@ -742,10 +744,10 @@ describe('R caller attribution', () => {
     }
 
     for (const [type, count] of [
-      ['DEFINES', 72],
+      ['DEFINES', 74],
       ['CONTAINS', 6],
       ['HAS_METHOD', 9],
-      ['HAS_PROPERTY', 1],
+      ['HAS_PROPERTY', 3],
       ['IMPORTS', 0],
       ['EXTENDS', 0],
     ] as const) {
@@ -761,7 +763,7 @@ describe('R caller attribution', () => {
  * pipe-specific production support; the stages resolve as ordinary calls.
  * The fixture is synthetic (`r-native-pipes/`, three packages); one function per
  * scenario so each assertion is an exact `source -> targets` set.
- * magrittr `%>%` is deliberately NOT covered (no support claimed either way).
+ * magrittr pipes are characterised separately in `R magrittr pipes` at the end of this file.
  * The `pkg::fn` stages are bound by their qualifier, not guessed by name (the cases marked
  * "qualifier flip" differ from a name-only guess).
  */
@@ -1557,5 +1559,93 @@ describe('R golden CALLS edge set (r-packages)', () => {
         'scripts/run_analysis.R:run_analysis.R -> pkgB/R/clean_data.R:CleanData | import-resolved | 0.85',
       ].sort(),
     );
+  });
+});
+
+/**
+ * R magrittr pipes (`%>%`, `%<>%`, `%T>%`, `%$%`). The stage `f()` in `x %>% f()` parses as an
+ * ordinary call and is linked like any other call. A bare stage `x %>% f` (no parentheses) is an
+ * identifier, so a pipe-specific query pattern mints a call site for it; a non-pipe infix such as
+ * `x %in% f` does not call its right-hand side. The operator itself is a free call of the
+ * function of that name (see the infix operator tests) and is not asserted here.
+ * One function per pipe shape so each assertion is an exact `target:reason:confidence` set.
+ * `f` and `g` are defined in another file with no `source()`, so they resolve through the
+ * 0.5 global-name fallback; `local_f` is defined in the calling file (0.85 local-call).
+ */
+describe('R magrittr pipes', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'r-magrittr-pipes'), () => {});
+  }, 60000);
+
+  /** Sorted `target:reason:confidence` of every CALLS edge from the function `sourceName` in use.R. */
+  const edgesFrom = (sourceName: string): string[] =>
+    getRelationships(result, 'CALLS')
+      .filter((e) => e.source === sourceName && e.sourceFilePath.endsWith('R/use.R'))
+      .map((e) => `${e.target}:${e.rel.reason}:${e.rel.confidence}`)
+      .sort();
+
+  const FALLBACK = (n: string) => `${n}:global-name-fallback:0.5`;
+
+  it('links the stage of `x %>% f()`', () => {
+    expect(edgesFrom('paren_user')).toEqual([FALLBACK('f')]);
+  });
+
+  it('links a bare stage `x %>% f` (an identifier) like the parenthesised form', () => {
+    expect(edgesFrom('bare_user')).toEqual([FALLBACK('f')]);
+    expect(edgesFrom('bare_user')).toEqual(edgesFrom('paren_user'));
+  });
+
+  it('links every bare stage of a chain, and a bare stage after a parenthesised one', () => {
+    expect(edgesFrom('bare_chain_user')).toEqual([FALLBACK('f'), FALLBACK('g')]);
+    expect(edgesFrom('bare_mixed_user')).toEqual([FALLBACK('f'), FALLBACK('g')]);
+  });
+
+  it('links a bare stage after `%<>%` and `%T>%`', () => {
+    expect(edgesFrom('bare_assign_user')).toEqual([FALLBACK('f')]);
+    expect(edgesFrom('bare_tee_user')).toEqual([FALLBACK('f')]);
+  });
+
+  it('gives a bare name after `%$%` no edge: R reads it and does not call it', () => {
+    expect(edgesFrom('bare_expose_user')).toEqual([]);
+  });
+
+  it('makes no duplicate edge for the parenthesised form', () => {
+    const edges = getRelationships(result, 'CALLS').filter(
+      (e) => e.source === 'paren_user' && e.sourceFilePath.endsWith('R/use.R'),
+    );
+    expect(edges).toHaveLength(1);
+  });
+
+  it('gives a non-pipe infix operator no edge to its right-hand side', () => {
+    expect(edgesFrom('in_user')).toEqual([]);
+  });
+
+  it('leaves a stage that is not a plain identifier (`pkg$f`) unlinked', () => {
+    expect(edgesFrom('member_stage_user')).toEqual([]);
+  });
+
+  it('links both stages of a two-step chain `x %>% g() %>% f()`', () => {
+    expect(edgesFrom('chain_user')).toEqual([FALLBACK('f'), FALLBACK('g')]);
+  });
+
+  it('links the stage of `%<>%`, `%T>%` and `%$%`', () => {
+    expect(edgesFrom('assign_user')).toEqual([FALLBACK('f')]);
+    expect(edgesFrom('tee_user')).toEqual([FALLBACK('f')]);
+    expect(edgesFrom('expose_user')).toEqual([FALLBACK('f')]);
+  });
+
+  it('gives the `|>` control the same edge as `%>%`', () => {
+    expect(edgesFrom('native_user')).toEqual(edgesFrom('paren_user'));
+  });
+
+  it('links a same-file stage, bare or not, at the 0.85 local-call tier', () => {
+    expect(edgesFrom('local_user')).toEqual(['local_f:local-call:0.85']);
+    expect(edgesFrom('local_bare_user')).toEqual(['local_f:local-call:0.85']);
+  });
+
+  it('adds no edge for a base-R call (control)', () => {
+    expect(edgesFrom('base_user')).toEqual([]);
   });
 });

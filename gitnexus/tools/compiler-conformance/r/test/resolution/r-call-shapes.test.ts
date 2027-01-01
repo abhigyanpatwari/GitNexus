@@ -49,21 +49,34 @@ describe('R: positive controls of the call-shape fixture', () => {
     expect(edge[0].rel.reason).toBe('import-resolved');
   });
 
+  it('links an infix operator to its backticked definition, as a free call', () => {
+    expect(callsFrom('via_infix').map((e) => `${e.targetFilePath}:${e.target}`)).toEqual([
+      'R/helpers.R:`%+%`',
+    ]);
+    // Across files, by the unique-name guess, as for a plain call.
+    expect(callsFrom('via_infix').map((e) => `${e.rel.reason}:${e.rel.confidence}`)).toEqual([
+      'global-name-fallback:0.5',
+    ]);
+  });
+
   it('links a call to a function that dispatches (UseMethod), but only to that function', () => {
     expect(callsFrom('use_area').map((e) => e.target)).toEqual(['area']);
   });
 
-  it('has exactly these CALLS edges, so every shape below stayed unlinked', () => {
+  it('has exactly these CALLS edges, so every other shape stayed unlinked', () => {
     const calls = getRelationships(result, 'CALLS')
       .map((e) => `${e.source} -> ${e.target}`)
       .sort();
     expect(calls).toEqual([
       'attached_user -> helper',
       'direct_call -> helper',
+      'greet -> greet',
       'inherited -> describe_it',
+      'ping -> secret',
       'shout -> greet',
       'up -> climb_up',
       'use_area -> area',
+      'via_infix -> `%+%`',
     ]);
   });
 });
@@ -79,11 +92,6 @@ describe('R: a function used other than as a callee creates no CALLS edge', () =
     ['via_qualified_value', 'lapply(xs, shapes::helper)'],
   ])('%s: %s', (caller, _expression) => {
     expect(callsFrom(caller)).toEqual([]);
-  });
-
-  it('does not link an infix operator to its definition', () => {
-    expect(callsFrom('via_infix')).toEqual([]);
-    expect(getRelationships(result, 'CALLS').filter((e) => e.target === '`%+%`')).toEqual([]);
   });
 
   it('does not read S4 slot access p@name as a call of the function name()', () => {
@@ -117,10 +125,15 @@ describe('R6: dispatch and heritage', () => {
     expect(Math.abs(edge.rel.confidence - 0.85)).toBeLessThan(0.000005);
   });
 
-  it('creates no edge for super$method() or private$method()', () => {
+  it('binds super$method() to the parent method and private$method() to the own private one', () => {
     // Child$greet overrides Parent$greet and calls super$greet(); Child$ping calls private$secret().
-    expect(callsFrom('greet').filter((e) => e.sourceFilePath === 'R/child.R')).toEqual([]);
-    expect(callsFrom('ping')).toEqual([]);
+    const greet = callsFrom('greet').filter((e) => e.sourceFilePath === 'R/child.R');
+    expect(greet.map((e) => e.rel.targetId)).toEqual(['Method:R/parent.R:Parent.greet#0']);
+    expect(greet[0].rel.reason).toBe('import-resolved');
+    expect(Math.abs(greet[0].rel.confidence - 0.85)).toBeLessThan(0.000005);
+    expect(callsFrom('ping').map((e) => e.rel.targetId)).toEqual([
+      'Method:R/child.R:Child.secret#0',
+    ]);
   });
 
   it('binds an inherited self$method() to the parent method, not to a top-level function of that name', () => {

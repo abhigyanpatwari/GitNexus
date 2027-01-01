@@ -1,0 +1,9 @@
+{
+  "language": "r",
+  "description": "Refuse a rename when the name is also read after %$% (df %$% value): that reads a column of df, not the function, so it must not be rewritten as a call.",
+  "categories": ["value-reference", "negative", "unchanged-on-error"],
+  "target": { "name": "value", "kind": "Function", "file": "use.R", "startLine": 0 },
+  "newName": "amount",
+  "expect": { "status": "error", "code": "incomplete_semantics", "planningStatus": "blocked" },
+  "edges": []
+}

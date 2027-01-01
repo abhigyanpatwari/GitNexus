@@ -7,13 +7,21 @@ import { MAX_CHAIN_DEPTH } from '../../utils/call-analysis.js';
 import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
-import { collectRFrameNames, rReplacementCallTest, rSetterName } from './assignment.js';
+import {
+  assignmentTarget,
+  collectRFrameNames,
+  rReplacementCallTest,
+  rSetterName,
+} from './assignment.js';
 import { rConstructorAnchorTest } from './receiver-agreement.js';
 import {
   createSelfOwnerClassifier,
   fileBindsSelf,
   rDefinitionPositionKey,
   recordRR6PrivateMembers,
+  R6_BOUND_RECEIVERS,
+  rFunctionAssignsName,
+  rFunctionMentionsName,
   rR6Method,
 } from './r6-self.js';
 
@@ -92,7 +100,11 @@ export function emitRScopeCaptures(
     // Dropping the type leaves the receiver untyped, and an untyped receiver gets no edge: the
     // call is unresolved, never bound to another class's method.
     if (constructorAnchor !== undefined && !isAgreedConstructor(constructorAnchor)) continue;
-    if (freeCallNode !== undefined && isReplacementCall(freeCallNode)) {
+    // `x %op% y <- v` calls `%op%<-`, not `%op%`: no site, as a setter is not minted for it either.
+    if (freeCallNode?.type === 'binary_operator' && isAssignmentTarget(freeCallNode)) continue;
+    if (freeCallNode?.type === 'binary_operator') {
+      recordAsInfixCall(grouped, freeCallNode);
+    } else if (freeCallNode !== undefined && isReplacementCall(freeCallNode)) {
       recordAsSetterCall(grouped, freeCallNode);
     }
     // A member call whose receiver is itself a `$` access or a call (`a$b$m()`): mint the
@@ -121,16 +133,25 @@ export function emitRScopeCaptures(
       // A function that binds `self` itself (`self <- other()`, a formal or loop variable called
       // `self`) owns it, R6 method or not: the method's typed `self` is no longer the receiver
       // there, so `self$m()` is unresolved unless that binding is typed (`self <- Foo$new()`).
+      // `super` and `private` are the same: a function that binds either owns it untyped.
+      const owned: string[] = [];
       if (names.includes('self') || (!bindsSelf && functionOwnsSelf(functionNode))) {
+        owned.push('self');
+      }
+      for (const name of R6_BOUND_RECEIVERS) {
+        if (name !== 'self' && (names.includes(name) || rFunctionAssignsName(functionNode, name)))
+          owned.push(name);
+      }
+      if (owned.length > 0) {
         grouped['@receiver-owner.self'] = syntheticCapture(
           '@receiver-owner.self',
           functionNode,
-          'self',
+          owned.join(','),
         );
       }
     }
     out.push(grouped);
-    // An R6 method types `self` as its class. The binding is anchored on the method's name, so it
+    // An R6 method types `self`, `super` and `private` as its class. The binding is anchored on the method's name, so it
     // lands in the method's own scope (an anchor that spans the whole scope would hoist it to the
     // class scope, which every method of the class shares).
     if (methodNode !== undefined && !typedMethods.has(methodNode.id)) {
@@ -138,15 +159,27 @@ export function emitRScopeCaptures(
       const method = rR6Method(methodNode);
       const methodName = methodNode.childForFieldName('name');
       if (method !== null && methodName !== null) {
-        out.push({
-          '@type-binding.self': syntheticCapture('@type-binding.self', methodName, 'self'),
-          '@type-binding.name': syntheticCapture('@type-binding.name', methodName, 'self'),
-          '@type-binding.type': syntheticCapture(
-            '@type-binding.type',
-            methodName,
-            method.className,
-          ),
-        });
+        // `super` and `private` are the same instance read through another lens (the parents'
+        // members, the class's own private members): `rResolveSelfMember` tells them apart by the
+        // receiver's name.
+        // Only a method that mentions `super` or `private` gets that binding; `self` is always bound.
+        const methodFunction = methodNode.childForFieldName('value');
+        for (const receiver of R6_BOUND_RECEIVERS) {
+          if (
+            receiver !== 'self' &&
+            (methodFunction === null || !rFunctionMentionsName(methodFunction, receiver))
+          )
+            continue;
+          out.push({
+            '@type-binding.self': syntheticCapture('@type-binding.self', methodName, receiver),
+            '@type-binding.name': syntheticCapture('@type-binding.name', methodName, receiver),
+            '@type-binding.type': syntheticCapture(
+              '@type-binding.type',
+              methodName,
+              method.className,
+            ),
+          });
+        }
         // The method's definition is anchored on this same `argument` node.
         if (method.section === 'private') privateMembers.add(rDefinitionPositionKey(methodNode));
       }
@@ -192,6 +225,34 @@ export function rReceiverChain(receiverNode: SyntaxNode): string | undefined {
     node = lhs;
   }
   return undefined;
+}
+
+/** Whether `node` is the target of an assignment: the left of `<-`, `=`, `<<-`, the right of `->`, `->>`. */
+function isAssignmentTarget(node: SyntaxNode): boolean {
+  const parent = node.parent;
+  return parent !== null && assignmentTarget(parent)?.id === node.id;
+}
+
+/**
+ * Names the call that an infix expression `a %op% b` makes: the operator token spelled as the
+ * definition spells it, in backticks (`` `%op%` ``). R can only define such a function through a
+ * backticked or quoted name, and the graph keeps the definition's name as written (see
+ * `bare-name.ts`), so the site matches the backticked binding. Only the name keeps the operator's
+ * range: the `@reference.call.free` anchor is the whole expression, so it starts at the left-hand
+ * side (`foo(x) %||% 1` anchors at `foo`, and `foo(x)` is also a call site of its own). An
+ * expression that is itself the target of an assignment (`a %op% b <- v`) never reaches here: R
+ * calls `` `%op%<-` `` there, so the caller mints no site for it.
+ *
+ * An operator token is `%...%` and cannot begin with a backtick, so no `rBareName` is needed.
+ */
+function recordAsInfixCall(grouped: Record<string, Capture>, expression: SyntaxNode): void {
+  const operator = expression.childForFieldName('operator');
+  if (operator === null) return;
+  grouped['@reference.name'] = syntheticCapture(
+    '@reference.name',
+    operator,
+    '`' + operator.text + '`',
+  );
 }
 
 /**
@@ -255,12 +316,15 @@ export function rFunctionLexicalNames(fn: SyntaxNode, blockScopes?: ReadonlySet<
 /**
  * `LanguageProvider.scopeOwnsReceivers` for R: the module scope, each function frame that is
  * not an R6 method (and not nested in a function), and any function that binds `self` itself
- * (`self <- other()`, a formal called `self`) bind `self` with no type of their own, which makes
+ * (`self <- other()`, a formal called `self`) bind `self` with no type of their own (a function
+ * that binds `super` or `private` owns that name the same way), which makes
  * a `self$m()` call there a definitive negative unless that binding is typed. The tag is written by
  * `emitRScopeCaptures`, where the tree is at hand.
  */
 const R_SELF_OWNER: ReadonlySet<string> = Object.freeze(new Set(['self']));
 
 export function rScopeOwnsReceivers(match: CaptureMatch): ReadonlySet<string> | undefined {
-  return match['@receiver-owner.self'] !== undefined ? R_SELF_OWNER : undefined;
+  const tag = match['@receiver-owner.self'];
+  if (tag === undefined) return undefined;
+  return tag.text === 'self' ? R_SELF_OWNER : new Set(tag.text.split(','));
 }

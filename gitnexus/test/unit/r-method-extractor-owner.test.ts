@@ -83,8 +83,10 @@ describe('R method extractor: setMethod owner is the signature argument', () => 
     expect(methodOwner(source)).toBe(owner);
   });
 
-  it('declines an abbreviated signature and keeps positional owners ahead of other abbreviations', () => {
-    expect(methodOwner('setMethod("show", sig = "Foo", "Wrong")')).toBeNull();
+  it('reads an abbreviated signature and keeps positional owners ahead of other abbreviations', () => {
+    expect(methodOwner('setMethod("show", sig = "Foo", "Wrong")')).toBe('Foo');
+    expect(methodOwner('setMethod("show", signature = "Foo", "Wrong")')).toBe('Foo');
+    expect(methodOwner('setMethod("show", s = "Foo", "Wrong")')).toBeNull();
     expect(methodOwner('setMethod("show", "Foo", def = function(object) 1)')).toBe('Foo');
   });
 
@@ -136,6 +138,19 @@ describe('R method extractor: section formals spelled in backticks or quotes', (
   ])('finds setRefClass methods under a %s methods formal', (_label, formal) => {
     expect(
       methodNames(`setRefClass("Acc", ${formal} = list(go = function() 1))`, 'setRefClass'),
+    ).toEqual(['go']);
+  });
+
+  it.each([
+    ['plain', 'methods'],
+    ['backticked', '`methods`'],
+    ['double-quoted', '"methods"'],
+  ])('finds methods::setRefClass methods under a %s methods formal', (_label, formal) => {
+    expect(
+      methodNames(
+        `methods::setRefClass("Acc", ${formal} = list(go = function() 1))`,
+        'methods::setRefClass',
+      ),
     ).toEqual(['go']);
   });
 

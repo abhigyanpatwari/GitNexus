@@ -14,7 +14,13 @@ import type { SyntaxNode } from '../utils/ast-helpers.js';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { isRLeftAssignment } from '../languages/r/assignment.js';
 import { isR6ClassCall } from '../languages/r/r6-self.js';
-import { getRMatchedArgument, rArgumentName } from '../languages/r/naming-argument.js';
+import {
+  SET_METHOD_FORMALS,
+  getRMatchedArgument,
+  rArgumentName,
+  rBaseCalleeName,
+  rPositionalMemberFormal,
+} from '../languages/r/naming-argument.js';
 import { getRClassNameArgument } from '../field-extractors/r.js';
 import type {
   MethodExtractor,
@@ -24,16 +30,6 @@ import type {
   MethodVisibility,
   ParameterInfo,
 } from '../method-types.js';
-
-/** `setMethod`'s formals, in order (methods package). */
-const SET_METHOD_FORMALS: readonly string[] = [
-  'f',
-  'signature',
-  'definition',
-  'where',
-  'valueClass',
-  'sealed',
-];
 
 export const rMethodExtractor: MethodExtractor = {
   language: SupportedLanguages.R,
@@ -105,7 +101,7 @@ function extractR6Methods(
     if (!arg || arg.type !== 'argument') continue;
 
     const sectionNode = arg.childForFieldName('name');
-    const section = sectionNode ? rArgumentName(sectionNode) : undefined;
+    const section = sectionNode ? rArgumentName(sectionNode) : rPositionalMemberFormal(arg);
     if (section !== 'public' && section !== 'private' && section !== 'active') continue;
 
     const visibility: MethodVisibility = section === 'private' ? 'private' : 'public';
@@ -215,15 +211,11 @@ function isR6Class(node: SyntaxNode): boolean {
 }
 
 function isRefClass(node: SyntaxNode): boolean {
-  if (node.type !== 'call') return false;
-  const fn = node.childForFieldName('function');
-  return fn?.type === 'identifier' && fn.text === 'setRefClass';
+  return rBaseCalleeName(node) === 'setRefClass';
 }
 
 function isS4SetMethod(node: SyntaxNode): boolean {
-  if (node.type !== 'call') return false;
-  const fn = node.childForFieldName('function');
-  return fn?.type === 'identifier' && fn.text === 'setMethod';
+  return rBaseCalleeName(node) === 'setMethod';
 }
 
 function extractQuotedString(node: SyntaxNode | null): string | null {

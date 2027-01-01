@@ -8,6 +8,7 @@ import type {
 } from '../../rename-provider.js';
 import { rStringValue } from './export-pattern.js';
 import { rBareName } from './bare-name.js';
+import { rPositionalMemberFormal } from './naming-argument.js';
 import { assignmentTarget, isCallee, rBoundName, rLexicalAssignedNames } from './assignment.js';
 import { rOwningPackageDir, rRDirPrefix } from './namespace-imports.js';
 import {
@@ -504,6 +505,12 @@ function rClassShapes(files: ReadonlyMap<string, RenameSource>): Map<string, RCl
         if (a.name === 'contains') shape.contains.push(...strings(a.value));
         if (['methods', 'fields', 'slots', 'representation'].includes(a.name ?? ''))
           for (const member of memberNames(a.value)) shape.members.add(member);
+      }
+      // `setRefClass("A", list(x = "numeric"))` lists its fields by position.
+      for (const argument of call.childForFieldName('arguments')?.namedChildren ?? []) {
+        const value = argument.childForFieldName('value');
+        if (value !== null && rPositionalMemberFormal(argument) !== null)
+          for (const member of memberNames(value)) shape.members.add(member);
       }
       shapes.set(className, shape);
     }

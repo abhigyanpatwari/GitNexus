@@ -13,3 +13,4 @@ C6Child <- R6::R6Class("C6Child",
 c6_secret <- function() 2
 c8_greet <- function() 2
 c8_use <- function(obj) obj$c8_greet()
+c7_greet <- function() 2

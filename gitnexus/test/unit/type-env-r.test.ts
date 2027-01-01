@@ -153,9 +153,19 @@ model <- new("DataModel", name = "test")
       ['Class= after another argument', 'model <- new(name = "test", Class = "DataModel")'],
       ['Class= first', 'model <- new(Class = "DataModel", name = "test")'],
       ['a leading named argument', 'model <- new(name = "test", "DataModel")'],
+      ['an abbreviated Class=', 'model <- new(Cla = "DataModel", name = "test")'],
+      ['a methods:: callee', 'model <- methods::new("DataModel", name = "test")'],
     ])('returns the S4 constructor binding for new() with %s', (_form, code) => {
       const { constructorBindings } = buildTypeEnv(parse(code), SupportedLanguages.R);
       expect(constructorBindings.find((b) => b.varName === 'model')?.calleeName).toBe('DataModel');
+    });
+
+    it('does not read new() of another package as the methods constructor', () => {
+      const { constructorBindings } = buildTypeEnv(
+        parse('model <- mypkg::new("DataModel")'),
+        SupportedLanguages.R,
+      );
+      expect(constructorBindings.find((b) => b.varName === 'model')).toBeUndefined();
     });
 
     it('does not take a later string as the class of new() when Class= is another value', () => {

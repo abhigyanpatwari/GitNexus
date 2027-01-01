@@ -30,12 +30,12 @@ import { parseFilesWithWorkers } from '../../../support/worker.js';
 import type { ParseWorkerResult } from '../../../../../dist/core/ingestion/workers/parse-worker.js';
 
 // fixture -> number of R Method/Property nodes carrying an ownerNameHint (== the post-parse ownerId
-// count before the attach moved behind the provider hook, because every hint in these fixtures resolves). 38 in total.
+// count before the attach moved behind the provider hook, because every hint in these fixtures resolves). 40 in total.
 const EXPECTED_HINTS: Record<string, number> = {
   'r-packages': 23,
   'r-root-package': 0,
   'r-namespace-imports': 2,
-  'r-call-attribution': 10,
+  'r-call-attribution': 12,
   'r-native-pipes': 3,
   'r-dotted-s3-collision': 0,
 };
