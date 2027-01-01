@@ -667,12 +667,14 @@ export function formatContextResult(result: any): string {
   // The backend can have cut a list already, so its length is only a minimum.
   const total = (count: number, section: string) =>
     result.truncated_sections?.includes(section) ? `at least ${count}` : count;
-  const pushRefs = (groups: Record<string, any[]>, arrow: string) => {
+  const pushRefs = (groups: Record<string, any[]>, arrow: string, section: string) => {
     for (const [relType, refs] of Object.entries(groups)) {
       for (const ref of refs.slice(0, 10)) {
         lines.push(`  ${arrow} [${relType}] ${ref.kind} ${ref.name} → ${ref.filePath}`);
       }
-      if (refs.length > 10) lines.push(`  ... and ${refs.length - 10} more [${relType}]`);
+      if (refs.length > 10) {
+        lines.push(`  ... and ${total(refs.length - 10, section)} more [${relType}]`);
+      }
     }
   };
 
@@ -684,7 +686,7 @@ export function formatContextResult(result: any): string {
   ) as number;
   if (incomingCount > 0) {
     lines.push(`Called/imported by (${total(incomingCount, 'incoming')}):`);
-    pushRefs(incoming, '←');
+    pushRefs(incoming, '←', 'incoming');
     lines.push('');
   }
 
@@ -696,7 +698,7 @@ export function formatContextResult(result: any): string {
   ) as number;
   if (outgoingCount > 0) {
     lines.push(`Calls/imports (${total(outgoingCount, 'outgoing')}):`);
-    pushRefs(outgoing, '→');
+    pushRefs(outgoing, '→', 'outgoing');
     lines.push('');
   }
 

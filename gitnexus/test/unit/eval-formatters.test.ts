@@ -248,7 +248,7 @@ describe('formatContextResult', () => {
       truncated_sections: ['incoming'],
     });
     expect(result).toContain('Called/imported by (at least 32):');
-    expect(result).toContain('  ... and 20 more [calls]\n');
+    expect(result).toContain('  ... and at least 20 more [calls]\n');
     expect(result).not.toContain('more [imports]');
     expect(result).toContain('Calls/imports (12):');
     expect(result).toContain('  ... and 2 more [calls]');
