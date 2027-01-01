@@ -1521,13 +1521,13 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
 
       // ===== COMPACT TABULAR OUTPUT =====
       // The direct membership lookup can cover clusters missing from the top 20.
+      const fallbackImpact = clusterClassificationFailed
+        ? 'classification-unavailable'
+        : 'indirect';
       const clusterLines = Array.from(affectedClusters, ([id, { label, hits }]) => {
-        const impact = directClusterIds.has(id)
-          ? 'direct'
-          : clusterClassificationFailed
-            ? 'classification-unavailable'
-            : 'indirect';
-        return `- ${label} (${impact}${hits === undefined ? '' : `, ${hits} symbols`})`;
+        const impact = directClusterIds.has(id) ? 'direct' : fallbackImpact;
+        const hitSummary = hits === undefined ? '' : `, ${hits} symbols`;
+        return `- ${label} (${impact}${hitSummary})`;
       });
       const enrichmentLines = (rows: string[], failed: boolean) => {
         if (failed) return [...rows, '- Unavailable (enrichment query failed)'];
