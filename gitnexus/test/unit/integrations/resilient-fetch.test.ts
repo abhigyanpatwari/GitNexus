@@ -260,35 +260,39 @@ describe('resilientFetch', () => {
     expect(breaker.getConsecutiveFailures()).toBe(0);
   });
 
-  it('keeps the original 429 when the caller deadline expires before the retry cap', async () => {
-    const { breaker } = makeBreaker();
-    const signal = new AbortController().signal;
-    const limited = jsonResp(429, { 'Retry-After': '1' });
-    const sleep = vi.fn(async () => {});
-    let now = 750;
-    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => {
-      now = 1000;
-      return limited;
-    });
-    await expect(
-      resilientFetch(
-        URL_STR,
-        { signal },
-        {
-          fetchImpl,
-          now: () => now,
-          breaker,
-          rateLimitBreakerNeutral: true,
-          requestDeadlineMs: 2000,
-          retry: { sleep, maxAttempts: 2 },
-        },
-      ),
-    ).resolves.toBe(limited);
-    expect(limited.bodyUsed).toBe(false);
-    expect(fetchImpl).toHaveBeenCalledOnce();
-    expect(sleep).not.toHaveBeenCalled();
-    expect(breaker.getConsecutiveFailures()).toBe(0);
-  });
+  it.each([2000, 2002])(
+    'keeps the original 429 when the retry cannot finish by %i ms',
+    async (requestDeadlineMs) => {
+      const { breaker } = makeBreaker();
+      const signal = new AbortController().signal;
+      const limited = new Response('try later', { status: 429, headers: { 'Retry-After': '1' } });
+      const sleep = vi.fn(async () => {});
+      let now = 750;
+      const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => {
+        now = 1000;
+        return limited;
+      });
+      await expect(
+        resilientFetch(
+          URL_STR,
+          { signal },
+          {
+            fetchImpl,
+            now: () => now,
+            breaker,
+            rateLimitBreakerNeutral: true,
+            requestDeadlineMs,
+            retry: { sleep, maxAttempts: 2 },
+          },
+        ),
+      ).resolves.toBe(limited);
+      expect(limited.bodyUsed).toBe(false);
+      await expect(limited.text()).resolves.toBe('try later');
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      expect(sleep).not.toHaveBeenCalled();
+      expect(breaker.getConsecutiveFailures()).toBe(0);
+    },
+  );
 
   it('honors the full server delay on a cancellable route retry', async () => {
     const { breaker } = makeBreaker();
@@ -649,6 +653,29 @@ describe('resilientFetch', () => {
       t += opts.cooldownMs + 1; // cooldown elapsed
       return { breaker, advance: (ms) => (t += ms) };
     }
+
+    it('releases a half-open origin probe without waiting on a throttled route', async () => {
+      const { breaker } = preOpenedBreaker({ cooldownMs: 10 });
+      const limited = new Response('graph busy', { status: 429, headers: { 'Retry-After': '20' } });
+      const fetchImpl = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(limited)
+        .mockResolvedValueOnce(jsonResp(204));
+      const sleep = vi.fn(async () => {});
+      const response = await resilientFetch(
+        URL_STR,
+        { signal: new AbortController().signal },
+        { breaker, fetchImpl, rateLimitBreakerNeutral: true, retry: { sleep } },
+      );
+      expect(response).toBe(limited);
+      expect(sleep).not.toHaveBeenCalled();
+      expect(breaker.getState()).toBe('half-open');
+      expect(breaker.isProbeInFlight()).toBe(false);
+      expect(breaker.getConsecutiveFailures()).toBe(1);
+      const next = await resilientFetch(URL_STR + '/health', undefined, { breaker, fetchImpl });
+      expect(next.status).toBe(204);
+      expect(breaker.getState()).toBe('closed');
+    });
 
     it('happy: 3 concurrent calls — exactly 1 hits fetch, others throw CircuitOpenError', async () => {
       const { breaker } = preOpenedBreaker({ cooldownMs: 10 });

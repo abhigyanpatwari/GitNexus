@@ -59,6 +59,9 @@ export interface ResilientFetchOptions {
 
 /** Cap on any single Retry-After wait — protects CLI from a buggy registry. */
 export const RETRY_AFTER_CAP_MS = 30_000;
+// Leave a scheduling and round-trip allowance for the next attempt.
+// If it cannot fit, keep the 429 and let the caller honor the full wait.
+const RETRY_REQUEST_RESERVE_MS = 250;
 
 const DEFAULT_RETRY = {
   maxAttempts: 3,
@@ -147,6 +150,7 @@ export function classifyOutcome(
   now: () => number,
   retryAfterCapMs = RETRY_AFTER_CAP_MS,
   rateLimitBreakerNeutral = false,
+  routeProbe = false,
 ): Outcome {
   if (result.kind === 'error') {
     if (isTerminalNetworkError(result.err)) {
@@ -164,7 +168,9 @@ export function classifyOutcome(
     const retryAfterHeader =
       typeof resp.headers?.get === 'function' ? resp.headers.get('Retry-After') : null;
     const parsed = parseRetryAfter(retryAfterHeader, now);
-    if (rateLimitBreakerNeutral && parsed !== null && parsed > retryAfterCapMs) {
+    // Settle a half-open probe neutrally before any backoff. Another endpoint
+    // can establish origin health while the caller honors this route's wait.
+    if (routeProbe || (rateLimitBreakerNeutral && parsed !== null && parsed > retryAfterCapMs)) {
       return { kind: 'terminal-client', resp };
     }
     return {
@@ -318,10 +324,16 @@ export async function resilientFetch(
   const retryAfterBudget = () =>
     retryAfterDeadline === undefined
       ? Math.min(retryConfig.retryAfterCapMs, retryConfig.capDelayMs)
-      : Math.min(retryConfig.retryAfterCapMs, retryAfterDeadline - now() - 1);
+      : Math.min(
+          retryConfig.retryAfterCapMs,
+          retryAfterDeadline - now() - RETRY_REQUEST_RESERVE_MS,
+        );
 
   // Fail fast on an open breaker, before invoking fetch.
   breaker.check();
+  // Sample this request's permit before fetch yields. A later state change
+  // could otherwise make us mistake another request for our own probe.
+  const routeProbe = opts.rateLimitBreakerNeutral && breaker.isProbeInFlight();
 
   for (let attempt = 0; attempt < retryConfig.maxAttempts; attempt++) {
     if (signal?.aborted) {
@@ -346,7 +358,13 @@ export async function resilientFetch(
       result = { kind: 'error', err };
     }
 
-    const outcome = classifyOutcome(result, now, retryAfterBudget(), opts.rateLimitBreakerNeutral);
+    const outcome = classifyOutcome(
+      result,
+      now,
+      retryAfterBudget(),
+      opts.rateLimitBreakerNeutral,
+      routeProbe,
+    );
 
     const complete = settleAttempt(
       outcome,

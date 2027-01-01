@@ -284,9 +284,16 @@ describe('agent search diagnostics', () => {
     async (route, input) => {
       vi.useFakeTimers();
       try {
-        const body = Promise.withResolvers<{ error: string }>();
-        const limited = throttled(45);
-        vi.spyOn(limited, 'json').mockReturnValue(body.promise);
+        const cancelled = Promise.withResolvers<void>();
+        const cancel = vi.fn(() => cancelled.promise);
+        let controller!: ReadableStreamDefaultController<Uint8Array>;
+        const body = new ReadableStream<Uint8Array>({
+          start(stream) {
+            controller = stream;
+          },
+          cancel,
+        });
+        const limited = new Response(body, { status: 429, headers: { 'Retry-After': '45' } });
         const requests: string[] = [];
         vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
           if (url.endsWith('/api/health')) return Response.json({ status: 'ok' });
@@ -321,7 +328,15 @@ describe('agent search diagnostics', () => {
           retryAfterMs: 40_000,
         });
         await advance(5_000);
-        body.resolve({ error: 'limited' });
+        if (route === 'readiness') {
+          // A server can send headers then stall forever, even during cancellation.
+          expect(cancel).toHaveBeenCalledOnce();
+          expect(await Promise.race([pending!, Promise.resolve('blocked')])).toBe(false);
+          cancelled.resolve();
+        } else {
+          controller.enqueue(new TextEncoder().encode(JSON.stringify({ error: 'limited' })));
+          controller.close();
+        }
         await act(async () => {
           if (route === 'readiness') expect(await pending).toBe(false);
           else
