@@ -123,8 +123,9 @@ For a comparison, freeze a repository snapshot and reference edits before
 collecting responses. For each trial, save the same query's complete stdout
 from `query` (stock JSON) and `query --compact` as strings, including trailing
 newlines. Capture English output from the repository root with POSIX paths,
-without colour. Both replies must have the same warning and staleness
-information. These notices count toward bytes but not file ranks.
+without colour. The compact reply must match the stock result's indexed
+branch, warning, unverified graph integrity note and staleness notice,
+in that order when present. These notices count toward bytes but not file ranks.
 Supply the snapshot's relative file paths in `files` to
 disambiguate spaces and line numbers. Unknown or ambiguous pointers fail
 the replay. Use a unique trial ID even for repeated queries. Leave a missing

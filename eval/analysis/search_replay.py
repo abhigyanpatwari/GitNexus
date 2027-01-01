@@ -39,12 +39,26 @@ def _display_path(path: str) -> str:
 
 def _pointer_lines(stdout: str, stock: dict) -> list[str]:
     lines = stdout.splitlines()
-    if not lines or lines[0] == "Partial results":
-        raise ValueError("expected a complete compact reply")
     # Only the paired response can distinguish diagnostics from file names.
+    # Match formatCompactQuery: only the branch value is terminal-escaped,
+    # not the localized label preceding it.
+    headers = []
+    branch = stock.get("indexedBranch")
+    if branch:
+        if not isinstance(branch, str):
+            raise ValueError("invalid stock branch")
+        headers.append(f"Indexed branch: {_display_path(branch)}")
+    if len(lines) <= len(headers) or lines[len(headers)] == "Partial results":
+        raise ValueError("expected a complete compact reply")
     notices = []
     if stock.get("warning"):
         notices.append(stock["warning"])
+    integrity = stock.get("graph_integrity")
+    if integrity is not None:
+        if not isinstance(integrity, dict):
+            raise ValueError("invalid stock graph integrity")
+        if integrity.get("status") == "unverified" and integrity.get("note"):
+            notices.append(integrity["note"])
     stale = stock.get("staleness")
     if stale is not None:
         if not isinstance(stale, dict) or not isinstance(stale.get("status"), str):
@@ -53,9 +67,10 @@ def _pointer_lines(stdout: str, stock: dict) -> list[str]:
             notices.append(stale.get("hint") or stale["status"])
     if not all(isinstance(note, str) for note in notices):
         raise ValueError("invalid stock notice")
-    if lines[: len(notices)] != [_display_path(note) for note in notices] or len(lines) <= len(notices):
+    headers.extend(_display_path(note) for note in notices)
+    if lines[: len(headers)] != headers or len(lines) <= len(headers):
         raise ValueError("mismatched or incomplete compact reply")
-    return lines[len(notices) :]
+    return lines[len(headers) :]
 
 
 def _compact_paths(lines: list[str], files: dict[str, list[str]]) -> list[str]:
