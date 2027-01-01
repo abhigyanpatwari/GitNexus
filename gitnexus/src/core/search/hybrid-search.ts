@@ -34,6 +34,9 @@ export interface HybridSearchResult {
   startLine?: number;
   endLine?: number;
 
+  /** Best keyword matches in the file, highest score first. */
+  nodeIds?: string[];
+
   // Original scores for debugging
   bm25Score?: number;
   semanticScore?: number;
@@ -71,6 +74,7 @@ export const mergeWithRRF = (
       rank: 0, // Will be set after sorting
       sources: ['bm25'],
       bm25Score: r.score,
+      ...(r.nodeIds && { nodeIds: r.nodeIds }),
     });
   }
 

@@ -162,6 +162,7 @@ vi.mock('../../src/server/analyze-job.js', () => ({
 }));
 
 import { createServer } from '../../src/server/api.js';
+import { executePrepared } from '../../src/core/lbug/lbug-adapter.js';
 import { FTS_DISABLED_MESSAGE } from '../../src/core/search/fts-policy.js';
 import { extensionManager, resetExtensionState } from '../../src/core/lbug/extension-loader.js';
 
@@ -1081,6 +1082,78 @@ describe('/api/search search-lane degradation', () => {
     const { body } = await invoke('/api/search', {}, { mode: 'hybrid' });
     expect(body.results).toHaveLength(1);
     expect(body).not.toHaveProperty('warning');
+  });
+});
+
+describe('/api/search enrichment of keyword hits', () => {
+  const answer = async (query: string) => {
+    if (query.includes('collect(')) {
+      return [{ outgoing: [], incoming: [{ name: 'main', type: 'CALLS', confidence: 1 }] }];
+    }
+    if (query.includes('Community')) return [{ label: 'Auth' }];
+    if (query.includes('Process')) return [{ id: 'proc_1', label: 'Login', step: 2, stepCount: 3 }];
+    return [{ name: 'login', startLine: 4, endLine: 9 }];
+  };
+  const search = async (nodeIds: string[] | undefined, body: object = {}) => {
+    mocks.loadMeta.mockResolvedValue({});
+    mocks.search.mockResolvedValue({
+      results: [{ filePath: 'auth.rs', score: 2, rank: 1, nodeIds }],
+      ftsAvailable: true,
+    });
+    vi.mocked(executePrepared).mockClear().mockImplementation(answer);
+    const response = await invoke('/api/search', {}, { mode: 'hybrid', enrich: true, ...body });
+    return response.body.results.find((hit: any) => hit.filePath === 'auth.rs');
+  };
+  const queries = () => vi.mocked(executePrepared).mock.calls.map(([query]) => query);
+
+  afterEach(() => {
+    vi.mocked(executePrepared).mockImplementation(async () => [{ value: 1 }]);
+  });
+
+  it.each([false, true])(
+    'describes the best match of the file (embedder ready: %s)',
+    async (embedderReady) => {
+      mocks.isEmbedderReady.mockReturnValue(embedderReady);
+
+      const hit = await search(['Function:auth.rs:login', 'File:auth.rs']);
+
+      expect(hit).toMatchObject({
+        nodeId: 'Function:auth.rs:login',
+        label: 'Function',
+        name: 'login',
+        startLine: 4,
+        endLine: 9,
+        sources: ['bm25'],
+        cluster: 'Auth',
+        connections: { outgoing: [], incoming: [{ name: 'main' }] },
+        processes: [{ id: 'proc_1', label: 'Login', step: 2, stepCount: 3 }],
+      });
+    },
+  );
+
+  it('quotes a label that is a Cypher keyword', async () => {
+    await search(['Macro:auth.rs:login']);
+
+    expect(queries()).toHaveLength(4);
+    for (const query of queries()) expect(query).toContain('(n:`Macro` {id: $nid})');
+  });
+
+  it('reads no line numbers for a file, which has none', async () => {
+    const hit = await search(['File:auth.rs', 'Function:auth.rs:login']);
+
+    expect(hit).toMatchObject({ nodeId: 'File:auth.rs', label: 'File', cluster: 'Auth' });
+    expect(queries().some((query) => query.includes('startLine'))).toBe(false);
+  });
+
+  it.each([
+    ['there is no match id', undefined, {}],
+    ['enrichment is off', ['Function:auth.rs:login'], { enrich: false }],
+  ])('adds nothing when %s', async (_name, nodeIds, body) => {
+    const hit = await search(nodeIds, body);
+
+    expect(hit).not.toHaveProperty('nodeId');
+    expect(hit).not.toHaveProperty('cluster');
+    expect(queries()).toEqual([]);
   });
 });
 

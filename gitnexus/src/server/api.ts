@@ -2073,22 +2073,25 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
 
           const enriched = await Promise.all(
             searchResults.slice(0, limit).map(async (r: any) => {
-              const nodeId: string = r.nodeId || r.id || '';
+              // A keyword hit is a file with the ids of its best matches.
+              const nodeId: string = r.nodeId || r.id || r.nodeIds?.[0] || '';
               const nodeLabel = nodeId.split(':')[0];
               const enrichment: { connections?: any; cluster?: string; processes?: any[] } = {};
 
               if (!nodeId || !validLabel(nodeLabel)) return { ...r, ...enrichment };
+              const table = quoteNodeTable(nodeLabel);
+              const isKeywordHit = !r.nodeId && !r.id;
 
               // Run connections, cluster, and process queries in parallel
               // Label is validated against NODE_TABLES (compile-time safe identifiers);
               // nodeId uses $nid parameter binding to prevent injection
-              const [connRes, clusterRes, procRes] = await Promise.all([
+              const [connRes, clusterRes, procRes, symbolRes] = await Promise.all([
                 // determinism: probe — aggregate singleton. Both projections are
                 // `collect(...)` with no grouping key, which yields exactly one
                 // row, and `n` is PK-anchored on `$nid`; the LIMIT never chooses.
                 executePrepared(
                   `
-              MATCH (n:${nodeLabel} {id: $nid})
+              MATCH (n:${table} {id: $nid})
               OPTIONAL MATCH (n)-[r1:CodeRelation]->(dst)
               OPTIONAL MATCH (src)-[r2:CodeRelation]->(n)
               RETURN
@@ -2100,7 +2103,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                 ).catch(() => []),
                 executePrepared(
                   `
-              MATCH (n:${nodeLabel} {id: $nid})
+              MATCH (n:${table} {id: $nid})
               MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
               RETURN c.label AS label, c.description AS description
               ORDER BY c.id
@@ -2110,13 +2113,19 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                 ).catch(() => []),
                 executePrepared(
                   `
-              MATCH (n:${nodeLabel} {id: $nid})
+              MATCH (n:${table} {id: $nid})
               MATCH (n)-[rel:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
               RETURN p.id AS id, p.label AS label, rel.step AS step, p.stepCount AS stepCount
               ORDER BY rel.step
             `,
                   { nid: nodeId },
                 ).catch(() => []),
+                isKeywordHit && nodeLabel !== 'File'
+                  ? executePrepared(
+                      `MATCH (n:${table} {id: $nid}) RETURN n.name AS name, n.startLine AS startLine, n.endLine AS endLine`,
+                      { nid: nodeId },
+                    ).catch(() => [])
+                  : [],
               ]);
 
               if (connRes.length > 0) {
@@ -2146,7 +2155,8 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                   .filter((p: any) => p.id && p.label);
               }
 
-              return { ...r, ...enrichment };
+              const symbol = isKeywordHit ? { nodeId, label: nodeLabel, ...symbolRes[0] } : {};
+              return { ...r, ...symbol, ...enrichment };
             }),
           );
 
