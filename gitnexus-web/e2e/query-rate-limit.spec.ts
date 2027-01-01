@@ -13,6 +13,7 @@ test.beforeAll(async ({ baseURL }) => {
     method: 'HEAD',
     signal: AbortSignal.timeout(5_000),
   }).catch(() => undefined);
+  // A local backend can run without Vite. These tests need the query UI to be reachable.
   test.skip(!frontend?.ok, 'A running GitNexus web frontend is required');
   const response = await fetch(backend + '/api/repos', {
     signal: AbortSignal.timeout(5_000),
