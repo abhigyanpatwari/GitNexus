@@ -18,8 +18,10 @@ Template structure (matches mini-swe-agent's expectations):
 
 import logging
 import re
+import shlex
 import time
 from enum import Enum
+from itertools import takewhile
 from pathlib import Path
 
 from constants import AUGMENT_TIMEOUT_SECONDS
@@ -30,6 +32,45 @@ from tool_registry import BINARIES_BY_KEY, TOOL_METRIC_KEYS
 logger = logging.getLogger("gitnexus_agent")
 
 PROMPTS_DIR = Path(__file__).parent.parent / "prompts"
+
+
+def _search_option(token: str, short_values: str) -> tuple[str, str | None]:
+    """Split an attached value, leaving None when the next word supplies it."""
+    if token.startswith("--"):
+        option, equals, value = token.partition("=")
+        return option, value if equals else None
+    # The first option taking a value ends a short-option cluster (-nC3, -ne pattern).
+    match = re.search(f"[ef{short_values}]", token)
+    if not match:
+        return "", None
+    return f"-{match[0]}", token[match.end():] or None
+
+
+def _search_operand(tool: str, arguments: str) -> str | None:
+    """Read one search operand without treating a filter or context count as a pattern."""
+    short_values = "ABCm"
+    long_values = {"--after-context", "--before-context", "--context", "--max-count"}
+    if tool == "rg":
+        short_values += "gtT"
+        long_values.update({"--glob", "--iglob", "--type", "--type-not"})
+
+    tokens = shlex.shlex(arguments, posix=True, punctuation_chars=";&|()<>`\n")
+    tokens.whitespace_split = True
+    tokens.whitespace = " \t\r"
+    words = takewhile(lambda word: word and word[0] not in tokens.punctuation_chars, tokens)
+    for token in words:
+        if not token.startswith("-"):
+            return token
+        option, value = _search_option(token, short_values)
+        if not option:
+            continue
+        if option in ("--", "-e", "--regexp"):
+            return value if value is not None else next(words, None)
+        if option == "-f" or (option.startswith("--") and option not in long_values):
+            return None
+        if value is None:
+            next(words, None)
+    return None
 
 
 class GitNexusMode(str, Enum):
@@ -109,8 +150,10 @@ class GitNexusAgent(DefaultAgent):
 
         start = time.time()
         try:
+            # The lexer removed shell quoting. Preserve the operand as literal data.
+            literal = re.sub(r'([`"$\\])', r'\\\1', pattern)
             augment_result = self.env.execute({
-                "command": f'gitnexus-augment "{pattern}" 2>&1 || true',
+                "command": f'gitnexus-augment "{literal}" 2>&1 || true',
                 "timeout": self.config.augment_timeout,
             })
             elapsed = time.time() - start
@@ -135,20 +178,13 @@ class GitNexusAgent(DefaultAgent):
         """Extract the search pattern from a grep-family, rg, or ag command."""
         # Match a tool name, not the end of another word such as "tag" or "--arg".
         grep = r"(?:bz|xz|z)?[ef]?grep"
-        search = rf"(?<![\w.-])(?:{grep}|rg|ag)\s+(?:-[a-zA-Z]*\s+)*"
-        patterns = [
-            search + r'["\']([^"\']+)["\']',
-            search + r"(\S+)",
-        ]
-
-        for pat in patterns:
-            match = re.search(pat, command)
-            if match:
-                result = match.group(1)
-                if result.startswith("/") or result.startswith("."):
-                    continue
-                if result.startswith("-"):
-                    continue
+        search = rf"(?<![\w.-])({grep}|rg|ag)[ \t]+"
+        for match in re.finditer(search, command):
+            try:
+                result = _search_operand(match.group(1), command[match.end():])
+            except ValueError:  # Incomplete shell quoting.
+                continue
+            if result and not result.startswith(("/", ".", "-")):
                 return result
 
         return None
