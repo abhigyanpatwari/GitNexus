@@ -5,7 +5,12 @@ import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { runPipelineFromRepo } from '../../../../dist/core/ingestion/pipeline.js';
 import { SPRING_CONFIG_DESCRIPTION } from '../../../../dist/core/ingestion/frameworks/spring/config-bindings.js';
 import { createTempDir } from '../../../../test/helpers/test-db.ts';
-import { springFixture, withIndexedBackend, springProject } from '../spring-support.mjs';
+import {
+  springFixture,
+  withIndexedBackend,
+  springProject,
+  withPersistedGraph,
+} from '../spring-support.mjs';
 export async function verifyConfig() {
   const FIXTURE = springFixture('spring-config-app');
   const SHADOW_FIXTURE = springFixture('spring-config-shadow-app');
@@ -47,10 +52,39 @@ export async function verifyConfig() {
         'profile: dev',
       ),
     );
-    assert.equal(
-      nodeNamed('service.retry.max-attempts', 'application-dev.yml')?.properties.startLine,
-      3,
-    );
+    // Graph spans are zero-based. The merged YAML key keeps its anchor's declaration line.
+    const configKeys = [
+      [propertiesKey, 0],
+      [nodeNamed('service.endpoint', 'application.properties'), 1],
+      [nodeNamed('defaults.retry.max-attempts', 'application-dev.yml'), 2],
+      [nodeNamed('service.retry.max-attempts', 'application-dev.yml'), 2],
+      [nodeNamed('service.endpoint', 'application-dev.yml'), 5],
+    ];
+    for (const [key, line] of configKeys) {
+      assert.equal(key?.label, 'Property');
+      assert.partialDeepStrictEqual(key.properties, { startLine: line, endLine: line });
+      assert.equal(key.properties.content, undefined);
+    }
+    // Persisting the spans must leave each Property's source content empty.
+    await withPersistedGraph('spring-config-keys', FIXTURE, result.graph, async (execute) => {
+      const rows = await execute(
+        "MATCH (p:`Property`) WHERE p.id STARTS WITH 'Property:spring-config:' " +
+          'RETURN p.id AS id, p.startLine AS startLine, p.endLine AS endLine, ' +
+          'p.content IS NULL AS keyOnly',
+      );
+      assert.equal(rows.length, configKeys.length);
+      for (const [key, line] of configKeys) {
+        assert.deepStrictEqual(
+          rows.find((row) => row.id === key.id),
+          {
+            id: key.id,
+            startLine: line,
+            endLine: line,
+            keyOnly: true,
+          },
+        );
+      }
+    });
     assert.equal(
       nodes.some((node) => JSON.stringify(node.properties).includes('service.example.test')),
       false,
