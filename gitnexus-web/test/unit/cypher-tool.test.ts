@@ -11,24 +11,30 @@ const cypher = async (rows: Record<string, unknown>[]): Promise<string> => {
   return tool.invoke({ cypher: 'MATCH (f:File) RETURN f' });
 };
 
-const longPath = `src/${'nested/'.repeat(20)}service.ts`;
-const file = { id: `File:${longPath}`, filePath: longPath, content: 'x'.repeat(100_000) };
+const longPath = `src/${'nested/'.repeat(40)}service.ts`;
+const file = {
+  id: `File:${longPath}`,
+  filePath: longPath,
+  ownerId: `Class:${longPath}:Service`,
+  content: 'x'.repeat(100_000),
+};
 
 describe('cypher tool result size', () => {
-  it('shortens the source code of a returned node and keeps its ID and path', async () => {
+  it('shortens the source code of a returned node and keeps its IDs and path', async () => {
     const output = await cypher([{ f: file }]);
 
     expect(output).toContain(`"id":"${file.id}"`);
     expect(output).toContain(`"filePath":"${longPath}"`);
+    expect(output).toContain(`"ownerId":"${file.ownerId}"`);
     expect(output).toContain(`"content":"${'x'.repeat(197)}..."`);
-    expect(output.length).toBeLessThan(1_000);
+    expect(output.length).toBeLessThan(1_500);
   });
 
   it('shortens the text of nodes in a list', async () => {
     const output = await cypher([{ files: [file, file], texts: [file.content] }]);
 
     expect(output.split(`"id":"${file.id}"`)).toHaveLength(3);
-    expect(output.length).toBeLessThan(2_000);
+    expect(output.length).toBeLessThan(3_000);
   });
 
   it('leaves values that are not long as they are', async () => {

@@ -109,9 +109,14 @@ const isGraphLine = (line: unknown): line is number =>
 /** Graph rows count lines from 0. Chat output and its [[file:line]] references count from 1. */
 const toDisplayLine = (graphLine: number): number => graphLine + 1;
 
-/** A node holds its whole source code, so long strings inside an object are shortened. */
-const shortenLongStrings = (_key: string, value: unknown): unknown =>
-  typeof value === 'string' && value.length > 200 ? `${value.slice(0, 197)}...` : value;
+/**
+ * A node holds its whole source code, so long strings inside an object are shortened.
+ * IDs and file paths stay whole, because the agent needs them for its next call.
+ */
+const shortenLongStrings = (key: string, value: unknown): unknown =>
+  typeof value === 'string' && value.length > 200 && !/^(id|filePath|\w+Id)$/.test(key)
+    ? `${value.slice(0, 197)}...`
+    : value;
 
 /**
  * Tool factory - creates tools bound to backend HTTP query functions
