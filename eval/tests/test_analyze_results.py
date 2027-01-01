@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 from rich.console import Console
+from typer import unstyle
 from typer.testing import CliRunner
 
 from analysis import analyze_results
@@ -64,6 +65,37 @@ def test_partial_trajectory_uses_summary_only_for_missing_measurements():
     assert metrics["total_cost"] == 0
     assert metrics["total_api_calls"] == 3
     assert metrics["total_gn_tool_calls"] == 2
+
+
+@pytest.mark.parametrize(
+    ("options", "heading"),
+    [([], "Evaluation Results"), (["--format", "table"], "Evaluation Results"), (["--format", "markdown"], "| Run |")],
+)
+def test_summary_human_readable_formats(tmp_path, options, heading):
+    run = tmp_path / "demo_baseline"
+    run.mkdir()
+    (run / "preds.json").write_text(json.dumps({"one": {}}))
+
+    result = CliRunner().invoke(analyze_results.app, ["summary", str(tmp_path), *options])
+
+    assert result.exit_code == 0, result.output
+    assert heading in result.stdout
+
+
+def test_invalid_summary_format_fails_before_loading_or_evaluating(tmp_path, monkeypatch):
+    load = Mock(return_value={"demo_baseline": {"preds": {"one": {}}}})
+    evaluate = Mock(return_value={})
+    monkeypatch.setattr(analyze_results, "load_run_results", load)
+    monkeypatch.setattr(analyze_results, "run_swebench_evaluation", evaluate)
+
+    result = CliRunner().invoke(analyze_results.app, ["summary", str(tmp_path), "--format", "jsno", "--swebench-eval"])
+
+    assert result.exit_code == 2
+    output = unstyle(result.output)
+    for expected in ("--format", "jsno", "table", "markdown", "json", "csv"):
+        assert expected in output
+    load.assert_not_called()
+    evaluate.assert_not_called()
 
 
 @pytest.mark.parametrize("output_format", ["json", "csv"])
