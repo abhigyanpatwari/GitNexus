@@ -9,6 +9,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { hasGitDir } from '../storage/git.js';
+import { STORAGE_PATH_ENV, STORAGE_ROOT_ENV } from '../storage/storage-slot.js';
 import { t } from './i18n/index.js';
 
 export interface AnalyzeAllRepo {
@@ -155,6 +156,13 @@ export const analyzeAllCommand = async (
   }
   if (deps.forwardedArgs.some((arg) => arg === '--name' || arg.startsWith('--name='))) {
     deps.err('  --all cannot be combined with --name.');
+    process.exitCode = 1;
+    return;
+  }
+  if (process.env[STORAGE_PATH_ENV] !== undefined) {
+    deps.err(
+      `  --all cannot be used with ${STORAGE_PATH_ENV}, which points every repository at one index directory. Unset it or use ${STORAGE_ROOT_ENV} to give each repository its own slot.`,
+    );
     process.exitCode = 1;
     return;
   }

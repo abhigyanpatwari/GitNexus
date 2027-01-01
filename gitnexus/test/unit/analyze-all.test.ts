@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +9,13 @@ import {
   forwardedAnalyzeArgs,
   type AnalyzeAllDeps,
 } from '../../src/cli/analyze-all.js';
+import {
+  STORAGE_PATH_ENV,
+  STORAGE_ROOT_ENV,
+  defaultStoragePath,
+  resolveStoragePath,
+  storagePathFromRoot,
+} from '../../src/storage/storage-resolver.js';
 
 const ORIGINAL_EXIT_CODE = process.exitCode;
 
@@ -220,6 +227,94 @@ describe('gitnexus analyze --all', () => {
       expect(err.join('\n')).toContain('--all cannot be combined with --name');
       expect(runs).toEqual([]);
       expect(process.exitCode).toBe(1);
+    }
+  });
+
+  it('rejects GITNEXUS_STORAGE_PATH before starting a bulk run', async () => {
+    const saved = process.env[STORAGE_PATH_ENV];
+    process.env[STORAGE_PATH_ENV] = path.join(os.tmpdir(), 'gitnexus-shared-index');
+    try {
+      let listed = false;
+      const {
+        deps: d,
+        runs,
+        err,
+      } = deps({
+        listRepos: async () => {
+          listed = true;
+          return [
+            { name: 'one', path: '/work/one' },
+            { name: 'two', path: '/work/two' },
+          ];
+        },
+      });
+
+      await analyzeAllCommand(undefined, { all: true }, d);
+
+      expect(err.join('\n')).toContain(STORAGE_PATH_ENV);
+      expect(err.join('\n')).toContain(STORAGE_ROOT_ENV);
+      expect(listed).toBe(false);
+      expect(runs).toEqual([]);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      if (saved === undefined) delete process.env[STORAGE_PATH_ENV];
+      else process.env[STORAGE_PATH_ENV] = saved;
+    }
+  });
+
+  it('resolves isolated storage paths for two repositories in one bulk run', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-analyze-all-storage-'));
+    const savedHome = process.env.GITNEXUS_HOME;
+    const savedPath = process.env[STORAGE_PATH_ENV];
+    const savedRoot = process.env[STORAGE_ROOT_ENV];
+    try {
+      const repoOne = path.join(dir, 'one');
+      const repoTwo = path.join(dir, 'two');
+      const home = path.join(dir, 'home');
+      mkdirSync(repoOne);
+      mkdirSync(repoTwo);
+      mkdirSync(home);
+      process.env.GITNEXUS_HOME = home;
+      delete process.env[STORAGE_PATH_ENV];
+
+      const bulkRun = async (): Promise<string[]> => {
+        const resolved: string[] = [];
+        const { deps: d } = deps({
+          listRepos: async () => [
+            { name: 'one', path: repoOne },
+            { name: 'two', path: repoTwo },
+          ],
+          runAnalyze: async (repoPath) => {
+            // Each child inherits this environment and resolves its own index.
+            resolved.push(resolveStoragePath(repoPath));
+            return 0;
+          },
+        });
+        await analyzeAllCommand(undefined, { all: true }, d);
+        return resolved;
+      };
+
+      delete process.env[STORAGE_ROOT_ENV];
+      const repoLocal = await bulkRun();
+      expect(repoLocal).toEqual([defaultStoragePath(repoOne), defaultStoragePath(repoTwo)]);
+      expect(new Set(repoLocal).size).toBe(2);
+
+      const root = path.join(dir, 'index-root');
+      process.env[STORAGE_ROOT_ENV] = root;
+      const rootSlots = await bulkRun();
+      expect(rootSlots).toEqual([
+        storagePathFromRoot(root, repoOne),
+        storagePathFromRoot(root, repoTwo),
+      ]);
+      expect(new Set(rootSlots).size).toBe(2);
+    } finally {
+      if (savedHome === undefined) delete process.env.GITNEXUS_HOME;
+      else process.env.GITNEXUS_HOME = savedHome;
+      if (savedPath === undefined) delete process.env[STORAGE_PATH_ENV];
+      else process.env[STORAGE_PATH_ENV] = savedPath;
+      if (savedRoot === undefined) delete process.env[STORAGE_ROOT_ENV];
+      else process.env[STORAGE_ROOT_ENV] = savedRoot;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

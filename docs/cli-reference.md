@@ -154,7 +154,7 @@ gitnexus analyze --wal-checkpoint-threshold 67108864  # LadybugDB WAL auto-check
                                  # (default 67108864 = 64 MiB; -1 keeps Ladybug stock ~16 MiB)
 ```
 
-`gitnexus analyze --all` reads the registry entries `gitnexus list` shows, skips paths that no longer exist, and runs `gitnexus analyze <path>` for each remaining repository with the other flags you pass (`--force`, `--embeddings`, `--index-only`, …). It prints one line per repository and a final `N succeeded, M skipped, K failed` summary; the command exits non-zero when any repository fails. `--all` cannot be combined with a path argument or `--watch`.
+`gitnexus analyze --all` reads the registry entries `gitnexus list` shows, skips paths that no longer exist, and runs `gitnexus analyze <path>` for each remaining repository with the other flags you pass (`--force`, `--embeddings`, `--index-only`, …). It prints one line per repository and a final `N succeeded, M skipped, K failed` summary; the command exits non-zero when any repository fails. `--all` cannot be combined with a path argument, `--watch`, or `--name`, and rejects `GITNEXUS_STORAGE_PATH` (which would point every repository at one index directory); unset it or use `GITNEXUS_STORAGE_ROOT` so each repository gets its own slot.
 
 Pass `--max-file-size` as a positive whole number of KiB: use `1024`, not `1MB`. An invalid flag value stops analysis; `0` does not disable the limit. Above 32768 KiB, one-shot analysis clamps the threshold but `--watch` rejects the flag value. When using `GITNEXUS_MAX_FILE_SIZE` instead, an invalid value such as `1MB` produces a warning and falls back to 512 KiB.
 
