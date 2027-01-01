@@ -644,6 +644,23 @@ function* statementActions(child: SyntaxNode) {
   }
 }
 
+/** A loop body may run even when the iteration count is unknown. Exclude
+ * statically empty inputs, but still consider the loop's else clause. */
+function loopSuites(loop: SyntaxNode) {
+  const condition = loop.childForFieldName('condition');
+  const iterable = loop.childForFieldName('right');
+  const literal = condition && unwrapped(condition).type;
+  const source = iterable && unwrapped(iterable);
+  const empty =
+    source && ['list', 'tuple', 'dictionary'].includes(source.type) && !partsOf(source).length;
+  const skipped = literal === 'false' || literal === 'none' || empty;
+  return loop.namedChildren.filter((part) =>
+    part.type === 'else_clause' ? literal !== 'true' : part.type === 'block' && !skipped,
+  );
+}
+
+const suiteExits = new Set(['raise_statement', 'break_statement', 'continue_statement']);
+
 /** A guarded write can replace the identity decorator. Visit both branches,
  * stopping at exits within each suite and skipping nested definitions. */
 function* setterActions(body: SyntaxNode, statements: SyntaxNode[]) {
@@ -659,10 +676,12 @@ function* setterActions(body: SyntaxNode, statements: SyntaxNode[]) {
   const pending = [statements];
   for (const suite of pending) {
     for (const child of suite) {
-      if (child.type === 'raise_statement') break;
+      if (suiteExits.has(child.type)) break;
       yield* statementActions(child);
       if (child.type === 'return_statement') break;
-      if (
+      if (child.type === 'for_statement' || child.type === 'while_statement') {
+        pending.push(loopSuites(child));
+      } else if (
         [
           'if_statement',
           'elif_clause',

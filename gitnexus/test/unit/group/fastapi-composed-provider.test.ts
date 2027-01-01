@@ -62,6 +62,23 @@ const CONSTANTS = [
 ].join('\n');
 
 describe('group FastAPI composed-constant providers (#2391)', () => {
+  it('preserves backslashes in unrecognized escapes for app and router paths', async () => {
+    const { providers } = await run({
+      'routes.py': String.raw`BASE = "/api\_"
+@app.get('/api\_status')
+def status(): pass
+@router.post("/api\_pay")
+def pay(): pass
+@app.put(BASE + "update")
+def update(): pass
+`,
+    });
+    expect(providers).toHaveLength(3);
+    expect(providers).toContainEqual({ method: 'GET', path: String.raw`/api\_status` });
+    expect(providers).toContainEqual({ method: 'POST', path: String.raw`/api\_pay` });
+    expect(providers).toContainEqual({ method: 'PUT', path: String.raw`/api\_update` });
+  });
+
   it('shares ingestion rules for grouped, adjacent, escaped and static formatted paths', async () => {
     const { providers } = await run({
       'routes.py': String.raw`BASE = ("/api")

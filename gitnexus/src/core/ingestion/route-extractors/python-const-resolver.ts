@@ -21,7 +21,7 @@
  * floor) when ambiguous.
  */
 
-import { extractStringContent, type SyntaxNode } from '../utils/ast-helpers.js';
+import type { SyntaxNode } from '../utils/ast-helpers.js';
 import type Parser from 'tree-sitter';
 import {
   dirOf,
@@ -120,16 +120,15 @@ export function resolveOperands(
  * Parse a Python right-hand side into an operand list, or `null` when it is not a
  * foldable string expression. Handles a bare string literal, a bare identifier
  * (`X = Y`), and left-associative `+` chains of the two (`A + "/b" + C`).
- * Everything else — numbers, calls, attribute access (`settings.X`), f-strings,
+ * Everything else — numbers, calls, attribute access (`settings.X`), interpolations,
  * conditional expressions and non-additive operators — stays unresolved.
- * A provider can decode additional literal forms such as adjacent strings.
+ * The provider supplies grouping and literal rules for both inline paths and constants.
  */
 export function parseConstOperands(
   node: SyntaxNode | null | undefined,
-  depth = 0,
-  readLiteral: (node: SyntaxNode) => string | null | undefined = (node) =>
-    node.type === 'string' ? extractStringContent(node) : null,
-  unwrap?: (node: SyntaxNode) => SyntaxNode,
+  depth: number,
+  readLiteral: (node: SyntaxNode) => string | null | undefined,
+  unwrap: (node: SyntaxNode) => SyntaxNode,
 ): Operand[] | null {
   if (!node) return null;
   // Defense-in-depth: bound the recursion so an adversarial deep `+`-chain floors
@@ -138,7 +137,7 @@ export function parseConstOperands(
   // JS stack limit today, so this is a belt-and-suspenders guard, not a reachable
   // crash. Mirrors the fold engine's MAX_RESOLVE_DEPTH.
   if (depth > 64) return null;
-  if (unwrap) node = unwrap(node);
+  node = unwrap(node);
   if (node.type === 'identifier') {
     return [{ kind: 'ref', name: node.text }];
   }
@@ -177,7 +176,7 @@ export function parseConstOperands(
  */
 export function extractPythonModuleConstants(
   tree: Parser.Tree,
-  parse: (node: SyntaxNode | null) => Operand[] | null = parseConstOperands,
+  parse: (node: SyntaxNode | null) => Operand[] | null,
 ): ModuleConstants {
   const literals = new Map<string, string>();
   const exprs = new Map<string, readonly Operand[]>();

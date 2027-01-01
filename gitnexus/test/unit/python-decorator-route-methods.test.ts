@@ -2,6 +2,7 @@ import Parser from 'tree-sitter';
 import Python from 'tree-sitter-python';
 import { describe, expect, it } from 'vitest';
 import { PYTHON_QUERIES } from '../../src/core/ingestion/tree-sitter-queries.js';
+import { pythonStringLiteral } from '../../src/core/ingestion/languages/python/string-literal.js';
 import {
   normalizedPythonRoutes,
   pythonDecoratorRoutePath,
@@ -1333,6 +1334,40 @@ if True:
       'def attach(target):\n    try: return; target.route = app.route\n    finally: pass\nattach(docs)',
       [],
     ],
+    [
+      'def attach(target):\n    for _ in (1,): target.route = app.route\nattach(docs)',
+      ['GET', 'POST'],
+    ],
+    [
+      'def attach(target):\n    for _ in items: target.route = app.route\nattach(docs)',
+      ['GET', 'POST'],
+    ],
+    [
+      'def attach(target):\n    while True: target.route = app.route; break\nattach(docs)',
+      ['GET', 'POST'],
+    ],
+    ['def attach(target):\n    while flag: target.bind(app); break\nattach(docs)', ['GET', 'POST']],
+    ['def attach(target):\n    for _ in items: target.route = app.route\nattach(other)', []],
+    [
+      'def attach(target):\n    for _ in items: continue; target.route = app.route\nattach(docs)',
+      [],
+    ],
+    ['def attach(target):\n    while flag: break; target.route = app.route\nattach(docs)', []],
+    ['def attach(target):\n    while False: target.route = app.route\nattach(docs)', []],
+    ['def attach(target):\n    for _ in (): target.route = app.route\nattach(docs)', []],
+    ['def attach(target):\n    for target in (other,): target.route = app.route\nattach(docs)', []],
+    [
+      'def attach(target):\n    for _ in (): pass\n    else: target.route = app.route\nattach(docs)',
+      ['GET', 'POST'],
+    ],
+    [
+      'def attach(target):\n    while True: break\n    else: target.route = app.route\nattach(docs)',
+      [],
+    ],
+    [
+      'docs.bind(app)\ndef clear(target):\n    for _ in items: del target.route\nclear(docs)',
+      ['GET', 'POST'],
+    ],
     ['def enable(app, target): target.route = app.route\nenable(app, docs)', ['GET', 'POST']],
     ['def enable(target): target.route = app.route\nenable(target=docs)', ['GET', 'POST']],
     [
@@ -1848,6 +1883,13 @@ def update(): pass
 describe('Python route paths from the production decorator query', () => {
   const query = new Parser.Query(Python, PYTHON_QUERIES);
 
+  it('keeps unrecognized escapes conservative outside route paths', () => {
+    const tree = parser.parse(String.raw`NAME = "/api\_status"`);
+    const [literal] = tree.rootNode.descendantsOfType('string');
+    expect(tree.rootNode.hasError).toBe(false);
+    expect(pythonStringLiteral(literal)).toBeUndefined();
+  });
+
   const pathsOf = (decorator: string) => {
     const tree = parser.parse(`${decorator}\ndef handler(): pass\n`);
     return query.matches(tree.rootNode).flatMap(({ captures }) => {
@@ -1900,6 +1942,9 @@ describe('Python route paths from the production decorator query', () => {
     [String.raw`@app.route(**{"rule": "/\160ay"})`, '/pay'],
     [String.raw`@app.route(rule=r"/\x70ay")`, String.raw`/\x70ay`],
     [String.raw`@app.post("/\x70ay")`, '/pay'],
+    [String.raw`@app.get('/api\_status')`, String.raw`/api\_status`],
+    [String.raw`@router.get("/\q\8\x70ay")`, String.raw`/\q\8pay`],
+    [String.raw`@app.route(rule=f"/x\_{{id}}")`, String.raw`/x\_{id}`],
     ['@router.get("")', ''],
     ['@router.get(f"/items")', '/items'],
     ['@app.route(rule=F"/archive/{{id}}")', '/archive/{id}'],
@@ -1912,6 +1957,11 @@ describe('Python route paths from the production decorator query', () => {
 
   it.each([
     '@app.route(rule=f"/{user}", methods=["GET"])',
+    String.raw`@app.get("/bad\x7")`,
+    String.raw`@app.get("/bad\u123")`,
+    String.raw`@app.get("/bad\U00110000")`,
+    String.raw`@app.get("/name\N{LATIN CAPITAL LETTER A}")`,
+    String.raw`@router.get(f"/api\_{user}")`,
     '@app.route(f"/{user}", methods=["GET"])',
     '@router.get(f"/{{{user}}}")',
     '@router.get(fr"/{user!r}")',
