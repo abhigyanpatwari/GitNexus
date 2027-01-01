@@ -22,6 +22,7 @@ function deps(overrides: Partial<AnalyzeAllDeps> = {}) {
   const base: AnalyzeAllDeps = {
     listRepos: async () => [],
     pathExists: () => true,
+    needsSkipGit: () => false,
     runAnalyze: async (path, args) => {
       runs.push({ path, args });
       return 0;
@@ -81,6 +82,47 @@ describe('gitnexus analyze --all', () => {
     expect(out.at(-1)).toContain('2 succeeded, 1 skipped, 0 failed');
     expect(err).toEqual([]);
     expect(process.exitCode).toBeUndefined();
+  });
+
+  it('passes --skip-git to registered folders without a .git root', async () => {
+    const { deps: d, runs } = deps({
+      listRepos: async () => [
+        { name: 'git-repo', path: '/work/git-repo' },
+        { name: 'plain-folder', path: '/work/plain-folder' },
+      ],
+      needsSkipGit: (repoPath) => repoPath === '/work/plain-folder',
+    });
+
+    await analyzeAllCommand(undefined, { all: true }, d);
+
+    expect(runs).toEqual([
+      { path: '/work/git-repo', args: ['--force'] },
+      { path: '/work/plain-folder', args: ['--force', '--skip-git'] },
+    ]);
+  });
+
+  it('does not duplicate --skip-git when it was forwarded globally', async () => {
+    const { deps: d, runs } = deps({
+      listRepos: async () => [{ name: 'plain-folder', path: '/work/plain-folder' }],
+      needsSkipGit: () => true,
+      forwardedArgs: ['--force', '--skip-git'],
+    });
+
+    await analyzeAllCommand(undefined, { all: true }, d);
+
+    expect(runs).toEqual([{ path: '/work/plain-folder', args: ['--force', '--skip-git'] }]);
+  });
+
+  it('honors the parsed --skip-git option for every repository', async () => {
+    const { deps: d, runs } = deps({
+      listRepos: async () => [{ name: 'git-repo', path: '/work/git-repo' }],
+      needsSkipGit: () => false,
+      forwardedArgs: [],
+    });
+
+    await analyzeAllCommand(undefined, { all: true, skipGit: true }, d);
+
+    expect(runs).toEqual([{ path: '/work/git-repo', args: ['--skip-git'] }]);
   });
 
   it('continues after a failing repository and exits non-zero', async () => {

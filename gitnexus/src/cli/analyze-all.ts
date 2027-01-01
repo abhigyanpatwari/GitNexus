@@ -8,6 +8,7 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { hasGitDir } from '../storage/git.js';
 import { t } from './i18n/index.js';
 
 export interface AnalyzeAllRepo {
@@ -18,6 +19,8 @@ export interface AnalyzeAllRepo {
 export interface AnalyzeAllDeps {
   listRepos: () => Promise<AnalyzeAllRepo[]>;
   pathExists: (repoPath: string) => boolean;
+  /** Whether a repository needs `--skip-git` because its root has no `.git`. */
+  needsSkipGit: (repoPath: string) => boolean;
   /** Run `gitnexus analyze <repoPath> <forwardedArgs>` and resolve its exit code. */
   runAnalyze: (repoPath: string, forwardedArgs: readonly string[]) => Promise<number>;
   /** Extra CLI arguments forwarded to every child `analyze` (without the path). */
@@ -94,6 +97,7 @@ function defaultDeps(forwardedArgs: readonly string[]): AnalyzeAllDeps {
       return entries.map((entry) => ({ name: entry.name, path: entry.path }));
     },
     pathExists: (repoPath) => existsSync(repoPath),
+    needsSkipGit: (repoPath) => !hasGitDir(repoPath),
     runAnalyze: spawnAnalyze,
     forwardedArgs,
     out: (line) => console.log(line),
@@ -103,10 +107,13 @@ function defaultDeps(forwardedArgs: readonly string[]): AnalyzeAllDeps {
 
 export const analyzeAllCommand = async (
   inputPath?: string,
-  options: { all?: boolean; watch?: boolean } = {},
+  options: { all?: boolean; watch?: boolean; skipGit?: boolean } = {},
   overrides: Partial<AnalyzeAllDeps> = {},
 ): Promise<void> => {
   const deps = { ...defaultDeps(forwardedAnalyzeArgs(process.argv, inputPath)), ...overrides };
+  if (options.skipGit && !deps.forwardedArgs.includes('--skip-git')) {
+    deps.forwardedArgs = [...deps.forwardedArgs, '--skip-git'];
+  }
 
   if (inputPath !== undefined) {
     deps.err(
@@ -146,7 +153,11 @@ export const analyzeAllCommand = async (
       continue;
     }
     deps.out(`\n  [${index + 1}/${repos.length}] ${repo.name} (${repo.path})`);
-    const code = await deps.runAnalyze(repo.path, deps.forwardedArgs);
+    const childArgs =
+      deps.needsSkipGit(repo.path) && !deps.forwardedArgs.includes('--skip-git')
+        ? [...deps.forwardedArgs, '--skip-git']
+        : deps.forwardedArgs;
+    const code = await deps.runAnalyze(repo.path, childArgs);
     if (code === 0) succeeded += 1;
     else {
       failed += 1;
