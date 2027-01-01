@@ -108,7 +108,7 @@ import {
   listUntrackedPaths,
 } from '../../storage/git.js';
 import { realpathSync } from 'fs';
-import { parseGrepQuery, GREP_TIME_BUDGET_MS } from '../../server/grep-params.js';
+import { parseGrepQuery, GREP_MAX_LIMIT, GREP_TIME_BUDGET_MS } from '../../server/grep-params.js';
 import { runGrepScanInWorker } from '../../server/grep-scan.js';
 import {
   listRegisteredRepos,
@@ -11884,18 +11884,25 @@ export class LocalBackend {
       filePaths: containedPaths,
       pattern: parsed.regex.source,
       flags: parsed.regex.flags,
-      limit: parsed.limit,
+      // One hit more than asked for tells a cut list from a complete one.
+      limit: parsed.limit + 1,
       deadlineMs: Date.now() + GREP_TIME_BUDGET_MS,
     });
+    const truncated = results.length > parsed.limit;
     return {
-      results,
+      results: results.slice(0, parsed.limit),
+      ...(truncated ? { truncated: true as const } : {}),
       ...(timedOut ? { timedOut: true as const } : {}),
       ...(timedOut
         ? {
             suggestion:
               'Wall-clock budget expired — re-issue narrower (fileFilter or a tighter pattern).',
           }
-        : {}),
+        : truncated
+          ? {
+              suggestion: `More lines match — re-issue with a higher limit (max ${GREP_MAX_LIMIT}) or narrower (fileFilter or a tighter pattern).`,
+            }
+          : {}),
     };
   }
 
