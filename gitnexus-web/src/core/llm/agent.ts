@@ -105,7 +105,7 @@ Before EVERY tool call, briefly state what you are doing and why. Keep narration
 - **\`grep\`** — Regex search across files. Best for exact strings, TODOs, error codes.
 - **\`read\`** — Read file content. Always use after search/grep to see full source.
 - **\`explore\`** — Deep dive on a symbol, cluster, or process.
-- **\`overview\`** — Codebase map showing all clusters and processes.
+- **\`overview\`** — Codebase map showing the largest clusters and longest processes.
 - **\`impact\`** — Impact analysis. Shows affected processes, clusters, and risk level.
 
 **Tool strategy:**
