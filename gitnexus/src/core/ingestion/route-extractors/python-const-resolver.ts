@@ -121,13 +121,15 @@ export function resolveOperands(
  * foldable string expression. Handles a bare string literal, a bare identifier
  * (`X = Y`), and left-associative `+` chains of the two (`A + "/b" + C`).
  * Everything else — numbers, calls, attribute access (`settings.X`), f-strings,
- * conditional expressions (`x if c else y`), `concatenated_string` adjacency, and
- * non-`+` operators — returns `null`, which makes the constant unresolvable
- * (→ skip floor), never a wrong value.
+ * conditional expressions and non-additive operators — stays unresolved.
+ * A provider can decode additional literal forms such as adjacent strings.
  */
 export function parseConstOperands(
   node: SyntaxNode | null | undefined,
   depth = 0,
+  readLiteral: (node: SyntaxNode) => string | null | undefined = (node) =>
+    node.type === 'string' ? extractStringContent(node) : null,
+  unwrap?: (node: SyntaxNode) => SyntaxNode,
 ): Operand[] | null {
   if (!node) return null;
   // Defense-in-depth: bound the recursion so an adversarial deep `+`-chain floors
@@ -136,22 +138,25 @@ export function parseConstOperands(
   // JS stack limit today, so this is a belt-and-suspenders guard, not a reachable
   // crash. Mirrors the fold engine's MAX_RESOLVE_DEPTH.
   if (depth > 64) return null;
-  if (node.type === 'string') {
-    const value = extractStringContent(node);
-    return value === null ? null : [{ kind: 'literal', value }];
-  }
+  if (unwrap) node = unwrap(node);
   if (node.type === 'identifier') {
     return [{ kind: 'ref', name: node.text }];
   }
   if (node.type === 'binary_operator') {
     const isPlus = (node.children ?? []).some((c) => c.type === '+');
     if (!isPlus) return null;
-    const left = parseConstOperands(node.childForFieldName('left'), depth + 1);
-    const right = parseConstOperands(node.childForFieldName('right'), depth + 1);
+    const left = parseConstOperands(node.childForFieldName('left'), depth + 1, readLiteral, unwrap);
+    const right = parseConstOperands(
+      node.childForFieldName('right'),
+      depth + 1,
+      readLiteral,
+      unwrap,
+    );
     if (left === null || right === null) return null;
     return [...left, ...right];
   }
-  return null;
+  const value = readLiteral(node);
+  return value == null ? null : [{ kind: 'literal', value }];
 }
 
 /**
@@ -170,7 +175,10 @@ export function parseConstOperands(
  * one. Without this, an aliased-then-rebound constant resolved to a confidently
  * wrong path (#2393).
  */
-export function extractPythonModuleConstants(tree: Parser.Tree): ModuleConstants {
+export function extractPythonModuleConstants(
+  tree: Parser.Tree,
+  parse: (node: SyntaxNode | null) => Operand[] | null = parseConstOperands,
+): ModuleConstants {
   const literals = new Map<string, string>();
   const exprs = new Map<string, readonly Operand[]>();
   const imports = new Map<string, { module: string; originalName: string }>();
@@ -283,7 +291,7 @@ export function extractPythonModuleConstants(tree: Parser.Tree): ModuleConstants
     if (inner.type === 'assignment') {
       const left = inner.childForFieldName('left');
       if (left?.type !== 'identifier') continue; // only bare-name module constants
-      setName(left.text, snapshot(parseConstOperands(inner.childForFieldName('right'))));
+      setName(left.text, snapshot(parse(inner.childForFieldName('right'))));
     } else if (inner.type === 'augmented_assignment') {
       const left = inner.childForFieldName('left');
       if (left?.type !== 'identifier') continue;
@@ -293,7 +301,7 @@ export function extractPythonModuleConstants(tree: Parser.Tree): ModuleConstants
       // literal/expr and an imported base via the `$imp$N` alias). Both sides are
       // snapshotted so a later rebind cannot retroactively change this binding.
       const prior = freeze(name);
-      const rhs = snapshot(parseConstOperands(inner.childForFieldName('right')));
+      const rhs = snapshot(parse(inner.childForFieldName('right')));
       setName(name, isPlusEq && prior && rhs ? [...prior, ...rhs] : null);
     }
   }

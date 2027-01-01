@@ -1053,6 +1053,16 @@ interface LanguageProviderConfig {
    */
   readonly decoratorRouteMethods?: (decoratorNode: SyntaxNode) => readonly string[] | undefined;
 
+  /** Interpret the captured path or recover one from the decorator's arguments.
+   * Return a decoded literal, a constant expression for later resolution, or
+   * undefined to skip this route. Without this hook the generic captures apply. */
+  readonly decoratorRoutePath?: (
+    decoratorNode: SyntaxNode,
+    captured: SyntaxNode | undefined,
+  ) =>
+    | Pick<ExtractedDecoratorRoute, 'routePath' | 'routePathExpr' | 'routePathOperands'>
+    | undefined;
+
   /**
    * Resolve a route's `handlerName` to a symbol node id, for routes this
    * language extracted. When defined, the routes phase asks this hook instead of

@@ -1611,11 +1611,10 @@ export function extractORMQueries(
 
 import { extractFastAPIRouterBindings } from '../route-extractors/fastapi-router-bindings.js';
 import {
-  parseConstOperands,
+  unfoldableDeclarationsOf,
   type ModuleConstants,
   type Operand,
-} from '../route-extractors/python-const-resolver.js';
-import { unfoldableDeclarationsOf } from '../route-extractors/constant-resolver.js';
+} from '../route-extractors/constant-resolver.js';
 
 /**
  * Report a non-fatal worker issue to the pool over IPC so a caught error is not
@@ -2106,42 +2105,25 @@ const processFileGroupFiles = (
           const httpMethod = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'].includes(method)
             ? method
             : 'GET';
+          const path = provider.decoratorRoutePath
+            ? provider.decoratorRoutePath(decoratorNode, decoratorArgStr ?? decoratorArgExpr)
+            : decoratorArgStr
+              ? { routePath: decoratorArg ?? '' } // Empty literal under a router prefix.
+              : undefined;
+          if (!path) continue;
           const httpMethods = provider.decoratorRouteMethods?.(decoratorNode) ?? [httpMethod];
           const handlerName = provider.decoratorRouteHandlerName?.(decoratorNode);
-          const base = {
-            filePath: file.path,
-            decoratorName,
-            lineNumber: mapRow(decoratorNode.startPosition.row),
-            ...(decoratorReceiver ? { decoratorReceiver } : {}),
-            ...(handlerName ? { handlerName } : {}),
-          };
-          if (decoratorArgStr) {
-            // String-literal path (the fast path, unchanged). Empty-string
-            // literal `""` has no `string_content` → `decoratorArg` undefined →
-            // routePath '' (a valid path under an APIRouter prefix).
-            for (const httpMethod of httpMethods) {
-              result.decoratorRoutes.push({ ...base, httpMethod, routePath: decoratorArg ?? '' });
-            }
-          } else if (decoratorArgExpr) {
-            // #2391 non-literal path (imported/composed constant). Emit the raw
-            // expression + its operands for cross-file resolution in parse-impl;
-            // `routePath` stays empty until resolved (or the route is dropped).
-            const operands: Operand[] | null =
-              decoratorArgExpr.type === 'identifier'
-                ? [{ kind: 'ref', name: decoratorArgExpr.text }]
-                : parseConstOperands(decoratorArgExpr);
-            for (const httpMethod of httpMethods) {
-              result.decoratorRoutes.push({
-                ...base,
-                httpMethod,
-                routePath: '',
-                routePathExpr: decoratorArgExpr.text,
-                ...(operands ? { routePathOperands: operands } : {}),
-              });
-            }
+          for (const httpMethod of httpMethods) {
+            result.decoratorRoutes.push({
+              filePath: file.path,
+              httpMethod,
+              decoratorName,
+              lineNumber: mapRow(decoratorNode.startPosition.row),
+              ...(decoratorReceiver ? { decoratorReceiver } : {}),
+              ...(handlerName ? { handlerName } : {}),
+              ...path,
+            });
           }
-          // Otherwise the first arg is absent or an unsupported shape
-          // (attribute access, call, …) → skip; never a phantom `POST /`.
         }
         // MCP/RPC tool detection: @mcp.tool(), @app.tool(), @server.tool()
         if (decoratorName === 'tool') {
