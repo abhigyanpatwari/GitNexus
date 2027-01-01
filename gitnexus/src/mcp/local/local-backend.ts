@@ -12386,7 +12386,8 @@ export class LocalBackend {
 
   /**
    * Query process detail (steps) directly from graph.
-   * Used by getProcessDetailResource.
+   * Used by getProcessDetailResource. Several processes can share a name: the first
+   * one is returned, and `sameName` lists the others, which can be read by their ID.
    */
   async queryProcessDetail(name: string, repoName?: string): Promise<any> {
     const repo = await this.resolveRepo(repoName);
@@ -12396,16 +12397,15 @@ export class LocalBackend {
       repo.lbugPath,
       `
       MATCH (p:Process)
-      WHERE p.label = $processName OR p.heuristicLabel = $processName
-      RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount
+      WHERE p.id = $processName OR p.label = $processName OR p.heuristicLabel = $processName
+      RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount, p.entryPointId AS entryPointId
       ORDER BY id
-      LIMIT 1
     `,
       { processName: name },
     );
     if (processes.length === 0) return { error: `Process '${name}' not found` };
 
-    const proc = processes[0];
+    const [proc, ...others] = processes;
     const procId = proc.id || proc[0];
     const steps = await executeParameterized(
       repo.lbugPath,
@@ -12430,6 +12430,11 @@ export class LocalBackend {
         name: s.name || s[0],
         type: s.type || s[1],
         filePath: s.filePath || s[2],
+      })),
+      sameName: others.map((p: any) => ({
+        id: p.id || p[0],
+        stepCount: p.stepCount || p[4],
+        entryPointId: p.entryPointId || p[5],
       })),
     };
   }

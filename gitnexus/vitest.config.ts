@@ -32,6 +32,7 @@ const LBUG_DB_TESTS = [
   'test/integration/analyze-linked-root.test.ts',
   'test/integration/dangling-owner-edges.test.ts',
   'test/integration/class-expression-owners.test.ts',
+  'test/integration/mcp-process-same-name.test.ts',
   'test/integration/rename-provider-*.test.ts',
   'test/integration/pdg-explicit-owner.test.ts',
   'test/integration/skip-fts.test.ts',

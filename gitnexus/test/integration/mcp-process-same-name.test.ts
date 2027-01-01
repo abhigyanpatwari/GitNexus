@@ -1,0 +1,70 @@
+/** Process names are built from two function names, so several processes can share one. */
+import { expect, it, vi } from 'vitest';
+import { LocalBackend } from '../../src/mcp/local/local-backend.js';
+import { readResource } from '../../src/mcp/resources.js';
+import { listRegisteredRepos } from '../../src/storage/repo-manager.js';
+import { withTestLbugDB } from '../helpers/test-indexed-db.js';
+
+vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/storage/repo-manager.js')>()),
+  listRegisteredRepos: vi.fn().mockResolvedValue([]),
+  cleanupOldKuzuFiles: vi.fn().mockResolvedValue({ found: false, needsReindex: false }),
+  findSiblingClones: vi.fn().mockResolvedValue([]),
+}));
+
+const flow = (id: string, name: string, file: string): string[] => [
+  `CREATE (:Function {id: 'Function:${file}:run', name: 'run', filePath: '${file}', startLine: 1, endLine: 2, isExported: true, content: '', description: ''})`,
+  `CREATE (:Process {id: '${id}', label: '${name}', heuristicLabel: '${name}', processType: 'intra_community', stepCount: 1, entryPointId: 'Function:${file}:run'})`,
+  `MATCH (f:Function {id: 'Function:${file}:run'}), (p:Process {id: '${id}'}) CREATE (f)-[:CodeRelation {type: 'STEP_IN_PROCESS', confidence: 1.0, reason: '', step: 1}]->(p)`,
+];
+
+withTestLbugDB(
+  'mcp-process-same-name',
+  (handle) => {
+    const read = async (name: string): Promise<string> => {
+      vi.mocked(listRegisteredRepos).mockResolvedValue([
+        {
+          name: 'test-repo',
+          path: '/test/repo',
+          storagePath: handle.tmpHandle.dbPath,
+          indexedAt: new Date().toISOString(),
+          lastCommit: 'abc123',
+        },
+      ]);
+      const backend = new LocalBackend();
+      await backend.init();
+      return readResource(`gitnexus://repo/test-repo/process/${encodeURIComponent(name)}`, backend);
+    };
+
+    it('names the other processes with the same name', async () => {
+      const detail = await read('Run → Save');
+
+      expect(detail).toContain('  1: run (a.ts)');
+      expect(detail).toContain('# 1 more process has this name.');
+      expect(detail).toContain('#   proc_b (steps: 1, starts at Function:b.ts:run)');
+    });
+
+    it('reads one of them by its ID', async () => {
+      const detail = await read('proc_b');
+
+      expect(detail).toContain('name: "Run → Save"');
+      expect(detail).toContain('  1: run (b.ts)');
+      expect(detail).not.toContain('a.ts');
+    });
+
+    it('adds no note to a unique name', async () => {
+      const detail = await read('Run → Load');
+
+      expect(detail).toContain('  1: run (c.ts)');
+      expect(detail).not.toContain('this name');
+    });
+  },
+  {
+    seed: [
+      ...flow('proc_a', 'Run → Save', 'a.ts'),
+      ...flow('proc_b', 'Run → Save', 'b.ts'),
+      ...flow('proc_c', 'Run → Load', 'c.ts'),
+    ],
+    poolAdapter: true,
+  },
+);
