@@ -109,6 +109,24 @@ async function removeJsoncKey(
   return 'removed';
 }
 
+function commentsWithoutSeparator(gap: string): { comments: string; lineBreak: string } {
+  const scanner = createScanner(gap);
+  let comma = 0;
+  // The line break that ends the last comment, if that is a line comment.
+  let lineBreak = '';
+  while (scanner.getPosition() < gap.length) {
+    scanner.scan();
+    const start = scanner.getTokenOffset();
+    if (gap[start] === ',') comma = start;
+    if (gap[start] === '/') {
+      const after = gap.slice(start + scanner.getTokenLength());
+      lineBreak = gap[start + 1] === '/' ? (/^\r?\n|^\r/.exec(after)?.[0] ?? '') : '';
+    }
+  }
+  const comments = (gap.slice(0, comma) + gap.slice(comma + 1)).trimEnd();
+  return { comments, lineBreak };
+}
+
 /**
  * Remove one array element. jsonc-parser 3.3.1 cuts one character too few when
  * the last of several elements touches the closing bracket, as in a minified
@@ -132,20 +150,7 @@ function removeArrayElement(
     const last = elements[index];
     const gapStart = previous.offset + previous.length;
     const gap = raw.slice(gapStart, last.offset);
-    const scanner = createScanner(gap);
-    let comma = 0;
-    // The line break that ends the last comment, if that is a line comment.
-    let lineBreak = '';
-    while (scanner.getPosition() < gap.length) {
-      scanner.scan();
-      const start = scanner.getTokenOffset();
-      if (gap[start] === ',') comma = start;
-      if (gap[start] === '/') {
-        const after = gap.slice(start + scanner.getTokenLength());
-        lineBreak = gap[start + 1] === '/' ? (/^\r?\n|^\r/.exec(after)?.[0] ?? '') : '';
-      }
-    }
-    const comments = (gap.slice(0, comma) + gap.slice(comma + 1)).trimEnd();
+    const { comments, lineBreak } = commentsWithoutSeparator(gap);
     const rest = raw.slice(last.offset + last.length);
     // A line comment must not swallow the closing bracket.
     const separator = /^[ \t]*[\r\n]/.test(rest) ? '' : lineBreak;
