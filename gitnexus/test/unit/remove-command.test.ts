@@ -1,13 +1,14 @@
 /**
  * Unit tests: removeCommand deletion order (PR #2363 review fix, F14)
  *
- * The documented contract (remove.ts header): fs.rm FIRST, then unregister.
+ * The documented contract (remove.ts header): delete FIRST, then unregister.
  * A partial failure leaves the registry entry in place so the user can
  * retry (and `listRegisteredRepos({ validate: true })` self-heals a
  * rm-succeeded/unregister-failed orphan) — the registry must never be
  * unregistered while index files may still remain on disk.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fsSync from 'node:fs';
 import path from 'node:path';
 
 const mockRm = vi.fn();
@@ -18,8 +19,9 @@ const mockUnregisterRepo = vi.fn();
 
 vi.mock('fs/promises', () => ({
   default: {
-    rm: mockRm,
-    readFile: async () => Promise.reject(new Error('ENOENT')),
+    readFile: async () => {
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    },
   },
 }));
 
@@ -46,14 +48,17 @@ describe('removeCommand', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.restoreAllMocks();
     process.exitCode = undefined;
 
     mockReadRegistry.mockResolvedValue([entry]);
     mockResolveRegistryEntry.mockReturnValue(entry);
     mockRequireDeletableStoragePath.mockResolvedValue(entry.storagePath);
-    mockRm.mockResolvedValue(undefined);
+    vi.spyOn(fsSync, 'rmSync').mockImplementation(mockRm);
     mockUnregisterRepo.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it('removes the whole .gitnexus/ directory recursively, then unregisters', async () => {
@@ -68,12 +73,12 @@ describe('removeCommand', () => {
     expect(mockRm.mock.invocationCallOrder[0]).toBeLessThan(
       mockUnregisterRepo.mock.invocationCallOrder[0],
     );
-    // No pre-unlink of individual metadata files — fs.rm removes both
+    // No pre-unlink of individual metadata files — rmSync removes both
     // gitnexus.json and the legacy meta.json mirror with the directory.
     expect(mockRm).toHaveBeenCalledTimes(1);
   });
 
-  it('does NOT unregister when fs.rm fails (entry stays for retry)', async () => {
+  it('does NOT unregister when deletion fails (entry stays for retry)', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const exitSpy = vi
@@ -81,7 +86,9 @@ describe('removeCommand', () => {
       .mockImplementation((() => undefined) as unknown as typeof process.exit);
     const err = new Error('EBUSY: resource busy') as NodeJS.ErrnoException;
     err.code = 'EBUSY';
-    mockRm.mockRejectedValue(err);
+    mockRm.mockImplementationOnce(() => {
+      throw err;
+    });
 
     const { removeCommand } = await import('../../src/cli/remove.js');
     await removeCommand('repo', { force: true });
