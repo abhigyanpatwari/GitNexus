@@ -557,18 +557,19 @@ export const removeLegacyLocalIndex = async (
  * so put the metadata back: `clean` and `remove` can then retry.
  */
 const removeIndexDirectory = async (storagePath: string): Promise<void> => {
-  const metadata = await Promise.all(
-    [INDEX_METADATA_FILE, LEGACY_METADATA_FILE].map(async (name) => {
-      const file = path.join(storagePath, name);
-      return { file, content: await fs.readFile(file).catch(() => null) };
-    }),
-  );
+  const read = async (name: string) => {
+    const file = path.join(storagePath, name);
+    return { file, content: await fs.readFile(file).catch(() => null) };
+  };
+  // The legacy file identifies an index only when there is no current one.
+  let metadata = await read(INDEX_METADATA_FILE);
+  if (!metadata.content) metadata = await read(LEGACY_METADATA_FILE);
   try {
     await fs.rm(storagePath, { recursive: true, force: true });
   } catch (err) {
-    for (const { file, content } of metadata) {
+    if (metadata.content) {
       // `wx` keeps a file that is still there. The delete error is the one to report.
-      if (content) await fs.writeFile(file, content, { flag: 'wx' }).catch(() => {});
+      await fs.writeFile(metadata.file, metadata.content, { flag: 'wx' }).catch(() => {});
     }
     throw err;
   }
