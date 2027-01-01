@@ -102,6 +102,10 @@ export interface GraphRAGBackend {
   readFile: (filePath: string) => Promise<string>;
 }
 
+/** Synthetic graph nodes can use -1 for an unknown source line. */
+const isGraphLine = (line: unknown): line is number =>
+  typeof line === 'number' && Number.isSafeInteger(line) && line >= 0;
+
 /** Graph rows count lines from 0. Chat output and its [[file:line]] references count from 1. */
 const toDisplayLine = (graphLine: number): number => graphLine + 1;
 
@@ -169,10 +173,12 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         const name = r.name || r.filePath?.split('/').pop() || 'Unknown';
         const label = r.label || 'File';
         const filePath = r.filePath || '';
-        const location =
-          typeof r.startLine === 'number'
-            ? ` (lines ${toDisplayLine(r.startLine)}-${toDisplayLine(r.endLine ?? r.startLine)})`
-            : '';
+        let location = '';
+        if (isGraphLine(r.startLine)) {
+          const endLine =
+            isGraphLine(r.endLine) && r.endLine >= r.startLine ? r.endLine : r.startLine;
+          location = ` (lines ${toDisplayLine(r.startLine)}-${toDisplayLine(endLine)})`;
+        }
         const sources = r.sources?.join('+') || 'hybrid';
         const score = r.score ? ` [score: ${r.score.toFixed(2)}]` : '';
 
@@ -1536,8 +1542,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       // Format helper: Type|Name|File:Line|EdgeType|Confidence
       const formatNode = (n: NodeInfo): string => {
         const fileName = n.filePath?.split('/').pop() || '';
-        const loc =
-          typeof n.startLine === 'number' ? `${fileName}:${toDisplayLine(n.startLine)}` : fileName;
+        const loc = isGraphLine(n.startLine)
+          ? `${fileName}:${toDisplayLine(n.startLine)}`
+          : fileName;
         const confPct = Math.round((n.confidence ?? 1) * 100);
         const fuzzyMarker = confPct < 80 ? '[fuzzy]' : '';
         return `  ${n.nodeType}|${n.name}|${loc}|${n.edgeType}|${confPct}%${fuzzyMarker}`;
@@ -1545,7 +1552,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
 
       // Helper to get code snippet for a node (call site context)
       const getCallSiteSnippet = async (n: NodeInfo): Promise<string | null> => {
-        if (!n.filePath || typeof n.startLine !== 'number') return null;
+        if (!n.filePath || !isGraphLine(n.startLine)) return null;
 
         try {
           const content = await readFile(n.filePath);
