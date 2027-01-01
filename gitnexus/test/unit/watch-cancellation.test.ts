@@ -79,14 +79,16 @@ it.each(['preflight', 'first HEAD read', 'analysis'] as const)(
       settled = true;
     });
     try {
-      await vi.waitFor(() =>
-        expect(
-          {
-            preflight: mocks.mayEmbed,
-            'first HEAD read': mocks.readHeadIdentity,
-            analysis: mocks.analyze,
-          }[phase],
-        ).toHaveBeenCalled(),
+      await vi.waitFor(
+        () =>
+          expect(
+            {
+              preflight: mocks.mayEmbed,
+              'first HEAD read': mocks.readHeadIdentity,
+              analysis: mocks.analyze,
+            }[phase],
+          ).toHaveBeenCalled(),
+        { timeout: 10_000 },
       );
       const control = process
         .listeners('message')

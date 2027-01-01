@@ -446,8 +446,9 @@ export const readHeadIdentity = async (
   // Windows would run a `git.exe` from the repository before the one on PATH.
   const gitBin = gitExecutableAbsolute();
   if (!gitBin) return null;
+  const execFileAsync = promisify(execFile);
   const git = (...args: string[]) =>
-    promisify(execFile)(gitBin, args, { cwd: repoPath, windowsHide: true, timeout: 5_000, signal });
+    execFileAsync(gitBin, args, { cwd: repoPath, windowsHide: true, timeout: 5_000, signal });
   try {
     return (await git('rev-parse', 'HEAD', '--abbrev-ref', 'HEAD')).stdout;
   } catch {
