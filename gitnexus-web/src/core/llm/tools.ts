@@ -530,26 +530,31 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
 
   const OVERVIEW_ROW_LIMIT = 200;
 
-  // The lists are limited, so a full one says nothing about how many nodes exist.
-  const overviewCount = async (label: 'Community' | 'Process', listed: number, order: string) => {
-    if (listed < OVERVIEW_ROW_LIMIT) return `${listed} total`;
-    const [row] = await executeQuery(`MATCH (n:${label}) RETURN COUNT(n) AS total`);
-    const total = Number(Array.isArray(row) ? row[0] : row?.total);
-    return total > listed ? `${total} total, showing the ${listed} ${order}` : `${listed} total`;
+  // Each row carries the total, so that the list and the count come from one query.
+  const overviewCount = (rows: any[], order: string) => {
+    const [row] = rows;
+    const total = Number(Array.isArray(row) ? row[5] : row?.total);
+    return total > rows.length
+      ? `${total} total, showing the ${rows.length} ${order}`
+      : `${rows.length} total`;
   };
 
   const overviewTool = tool(
     async () => {
       try {
         const clustersQuery = `
+          MATCH (n:Community)
+          WITH COUNT(n) AS total
           MATCH (c:Community)
-          RETURN c.id AS id, c.label AS label, c.cohesion AS cohesion, c.symbolCount AS symbolCount, c.description AS description
+          RETURN c.id AS id, c.label AS label, c.cohesion AS cohesion, c.symbolCount AS symbolCount, c.description AS description, total
           ORDER BY c.symbolCount DESC
           LIMIT ${OVERVIEW_ROW_LIMIT}
         `;
         const processesQuery = `
+          MATCH (n:Process)
+          WITH COUNT(n) AS total
           MATCH (p:Process)
-          RETURN p.id AS id, p.label AS label, p.processType AS type, p.stepCount AS stepCount, p.communities AS communities
+          RETURN p.id AS id, p.label AS label, p.processType AS type, p.stepCount AS stepCount, p.communities AS communities, total
           ORDER BY p.stepCount DESC
           LIMIT ${OVERVIEW_ROW_LIMIT}
         `;
@@ -574,10 +579,6 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           executeQuery(processesQuery),
           executeQuery(depsQuery),
           executeQuery(criticalQuery),
-        ]);
-        const [clusterCount, processCount] = await Promise.all([
-          overviewCount('Community', clusters.length, 'largest'),
-          overviewCount('Process', processes.length, 'longest'),
         ]);
 
         const clusterLines = clusters.map((row: any) => {
@@ -613,12 +614,12 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         });
 
         return [
-          `CLUSTERS (${clusterCount}):`,
+          `CLUSTERS (${overviewCount(clusters, 'largest')}):`,
           `| Cluster | Symbols | Cohesion | Description |`,
           `| --- | --- | --- | --- |`,
           ...clusterLines,
           ``,
-          `PROCESSES (${processCount}):`,
+          `PROCESSES (${overviewCount(processes, 'longest')}):`,
           `| Process | Steps | Type | Clusters |`,
           `| --- | --- | --- | --- |`,
           ...processLines,
