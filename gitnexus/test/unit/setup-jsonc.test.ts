@@ -452,6 +452,34 @@ describe('setupCursor — JSONC preservation', () => {
     expect(config.mcpServers.gitnexus).toBeDefined();
   });
 
+  it('accepts a file with a byte order mark and keeps it', async () => {
+    await fs.writeFile(
+      mcpPath(),
+      '\ufeff{ "mcpServers": { "other": { "command": "keep" } } }',
+      'utf-8',
+    );
+
+    const { setupCommand } = await import('../../src/cli/setup.js');
+    await setupCommand();
+
+    const raw = await fs.readFile(mcpPath(), 'utf-8');
+    expect(raw.startsWith('\ufeff{')).toBe(true);
+    const config = JSON.parse(raw.slice(1));
+    expect(config.mcpServers.other).toEqual({ command: 'keep' });
+    expect(config.mcpServers.gitnexus).toBeDefined();
+  });
+
+  it('keeps the byte order mark of a file without content', async () => {
+    await fs.writeFile(mcpPath(), '\ufeff\n', 'utf-8');
+
+    const { setupCommand } = await import('../../src/cli/setup.js');
+    await setupCommand();
+
+    const raw = await fs.readFile(mcpPath(), 'utf-8');
+    expect(raw.startsWith('\ufeff{')).toBe(true);
+    expect(JSON.parse(raw.slice(1)).mcpServers.gitnexus).toBeDefined();
+  });
+
   it('does not wipe corrupt file', async () => {
     const corrupt = '{ "mcpServers": broken';
     await fs.writeFile(mcpPath(), corrupt, 'utf-8');
@@ -646,6 +674,37 @@ describe('installClaudeCodeHooks — JSONC preservation', () => {
     expect(config.hooks.PreToolUse[0].matcher).toBe('Write');
     expect(config.hooks.PreToolUse[1].hooks[0].command).toContain('gitnexus-hook');
     expect(config.hooks.PostToolUse).toBeDefined();
+  });
+
+  it('accepts a file with a byte order mark and keeps it', async () => {
+    const command = 'node "gitnexus-hook.cjs"';
+    const settings = {
+      hooks: {
+        PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command, timeout: 10 }] }],
+      },
+    };
+    await fs.writeFile(settingsPath(), `\ufeff${JSON.stringify(settings)}`, 'utf-8');
+
+    const { setupCommand } = await import('../../src/cli/setup.js');
+    await setupCommand();
+
+    const raw = await fs.readFile(settingsPath(), 'utf-8');
+    expect(raw.startsWith('\ufeff{')).toBe(true);
+    const { hooks } = JSON.parse(raw.slice(1));
+    expect(hooks.PreToolUse).toHaveLength(1);
+    expect(hooks.PreToolUse[0].hooks[0]).toEqual({ type: 'command', command, timeout: 150 });
+    expect(hooks.PostToolUse).toHaveLength(1);
+  });
+
+  it('keeps the byte order mark of a file without content', async () => {
+    await fs.writeFile(settingsPath(), '\ufeff\n', 'utf-8');
+
+    const { setupCommand } = await import('../../src/cli/setup.js');
+    await setupCommand();
+
+    const raw = await fs.readFile(settingsPath(), 'utf-8');
+    expect(raw.startsWith('\ufeff{')).toBe(true);
+    expect(JSON.parse(raw.slice(1)).hooks.PreToolUse).toHaveLength(1);
   });
 
   it('does not add duplicate gitnexus-hook entries', async () => {
