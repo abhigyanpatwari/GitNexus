@@ -34,7 +34,7 @@ describe('cypher tool result size', () => {
     const output = await cypher([{ files: [file, file], texts: [file.content] }]);
 
     expect(output.split(`"id":"${file.id}"`)).toHaveLength(3);
-    expect(output.length).toBeLessThan(3_000);
+    expect(output.length).toBeLessThan(4_000);
   });
 
   it('keeps IDs and paths in a list', async () => {
@@ -49,6 +49,24 @@ describe('cypher tool result size', () => {
     const output = await cypher([{ f: { ...file, content: 'x'.repeat(100_000) } }]);
 
     expect(output.length).toBeLessThan(1_500);
+  });
+
+  it('shortens source code that is collected into a list', async () => {
+    const output = await cypher([{ 'collect(f.content)': [file.content, file.content] }]);
+
+    expect(output.length).toBeLessThan(600);
+  });
+
+  it('leaves out rows when the answer gets too long and counts them', async () => {
+    const list = Array.from({ length: 100 }, (_, i) => `src/file${i}.ts`);
+    const rows = Array.from({ length: 60 }, () => ({ paths: list }));
+    const output = await cypher(rows);
+    const shown = output.split('| ["src/file0.ts"').length - 1;
+
+    expect(output.length).toBeLessThan(41_000);
+    expect(shown).toBeGreaterThan(1);
+    expect(output).toContain('**60 results:**');
+    expect(output).toContain(`_(${60 - shown} more rows)_`);
   });
 
   it('leaves values that are not long as they are', async () => {

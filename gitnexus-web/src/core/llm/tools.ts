@@ -24,7 +24,7 @@ import {
 } from 'gitnexus-shared';
 import type { GrepOptions, GrepResponse, SearchResponse } from '../../services/backend-client';
 import { debugLog } from '../../lib/debug';
-import { isGraphReference } from './graph-reference';
+import { fitRows, shortenValue } from './cypher-result';
 
 /**
  * Tool names registered by createGraphRAGTools — kept in sync with each tool's `name`
@@ -109,15 +109,6 @@ const isGraphLine = (line: unknown): line is number =>
 
 /** Graph rows count lines from 0. Chat output and its [[file:line]] references count from 1. */
 const toDisplayLine = (graphLine: number): number => graphLine + 1;
-
-/**
- * A node holds its whole source code, so long strings inside an object are shortened.
- */
-const shortenLongStrings = (key: string, value: unknown): unknown => {
-  if (typeof value !== 'string') return value;
-  const limit = isGraphReference(key, value) ? 4_000 : 200;
-  return value.length > limit ? `${value.slice(0, limit - 3)}...` : value;
-};
 
 /**
  * Tool factory - creates tools bound to backend HTTP query functions
@@ -361,13 +352,20 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
           const header = `| ${columnNames.join(' | ')} |`;
           const separator = `|${columnNames.map(() => '---').join('|')}|`;
 
-          const rows = results
-            .slice(0, 50)
-            .map((row) => {
+          const rows = fitRows(
+            results.slice(0, 50).map((row) => {
               const values = columnNames.map((col) => {
                 const val = row[col];
                 if (val === null || val === undefined) return '';
-                if (typeof val === 'object') return JSON.stringify(val, shortenLongStrings);
+                // A node holds its whole source code. Items of a list have only an index
+                // as their key, so the column says what they are.
+                if (typeof val === 'object') {
+                  return JSON.stringify(val, (key, item) =>
+                    typeof item === 'string'
+                      ? shortenValue(/^\d+$/.test(key) ? col : key, item, 200)
+                      : item,
+                  );
+                }
                 // Truncate long values and escape pipe characters. Escape
                 // backslashes FIRST so the subsequent pipe escape isn't
                 // unescaped by a trailing backslash (CodeQL
@@ -376,11 +374,12 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
                 return str.length > 60 ? str.slice(0, 57) + '...' : str;
               });
               return `| ${values.join(' | ')} |`;
-            })
-            .join('\n');
+            }),
+          );
 
-          const truncated = results.length > 50 ? `\n\n_(${results.length - 50} more rows)_` : '';
-          return `**${results.length} results:**\n\n${header}\n${separator}\n${rows}${truncated}`;
+          const hidden = results.length - rows.length;
+          const truncated = hidden > 0 ? `\n\n_(${hidden} more rows)_` : '';
+          return `**${results.length} results:**\n\n${header}\n${separator}\n${rows.join('\n')}${truncated}`;
         }
 
         // Fallback for non-object results
