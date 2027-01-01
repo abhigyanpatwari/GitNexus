@@ -328,7 +328,7 @@ export const zhCN = {
   'help.option.index.force': '即使缺少索引元数据也注册（统计为空）',
   'help.option.index.allowNonGit': '允许注册非 Git 仓库文件夹',
   'help.option.port': '端口号',
-  'help.option.serve.host': '绑定地址（默认：127.0.0.1；远程访问可用 0.0.0.0）',
+  'help.option.serve.host': '绑定地址（默认：localhost；远程访问可用 0.0.0.0）',
   'help.option.mcp.http': '使用 HTTP 代替 stdio 提供 MCP 服务（适合远程客户端）',
   'help.option.mcp.host':
     'HTTP 绑定地址（仅与 --http 搭配使用）。默认：127.0.0.1（回环）。使用 0.0.0.0 向所有接口开放。',
@@ -368,7 +368,7 @@ export const zhCN = {
   'help.option.repo.targetOmitOne': '目标仓库（仅有一个已索引仓库时可省略）',
   'help.option.query.context': '用于提升排序质量的任务上下文',
   'help.option.query.goal': '你想查找的目标',
-  'help.option.query.limit': '最多返回的流程数（默认：5）',
+  'help.option.query.limit': '最多返回的流程数，使用 --compact 时为文件数（1–20 个文件，默认 5）',
   'help.option.content': '包含完整符号源码',
   'help.option.repo.target': '目标仓库',
   'help.option.branch': '将查询限定到指定分支的索引（多分支仓库）',

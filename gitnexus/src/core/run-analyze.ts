@@ -254,6 +254,8 @@ import { DEFAULT_PDG_MAX_FUNCTION_LINES } from './ingestion/cfg/collect.js';
 import { parseTruthyEnv, parsePositiveIntEnv } from './ingestion/utils/env.js';
 import { computeFileHashes, diffFileHashes } from '../storage/file-hash.js';
 import {
+  collectEmptiedFolders,
+  collectNewFolders,
   extractChangedSubgraph,
   computeEffectiveWriteSet,
 } from './incremental/subgraph-extract.js';
@@ -4937,11 +4939,23 @@ async function runFullAnalysisInner(
           );
         }
       }
+      if (hashDiff.added.length > 0) {
+        const folderRows = await executeQuery('MATCH (f:Folder) RETURN f.filePath AS filePath');
+        const persistedFolders = new Set(folderRows.map(({ filePath }) => String(filePath)));
+        for (const folder of collectNewFolders(hashDiff.added, persistedFolders))
+          effectiveWriteSet.add(folder);
+      }
       // Deduped: deleted entries may already appear via importer-BFS
       // expansion (the importer BFS can return a now-deleted path), which
       // would otherwise hand deleteNodesForFiles the same path twice in one
       // batch (Bugbot LOW finding on PR #1479).
-      const filesToDelete = [...new Set([...effectiveWriteSet, ...hashDiff.deleted])];
+      const filesToDelete = [
+        ...new Set([
+          ...effectiveWriteSet,
+          ...hashDiff.deleted,
+          ...collectEmptiedFolders(pipelineResult.graph, hashDiff.deleted),
+        ]),
+      ];
       surgicalWriteSet = effectiveWriteSet;
       await saveIncrementalDirtyState('effective-write-set', {
         importerExpansion,
