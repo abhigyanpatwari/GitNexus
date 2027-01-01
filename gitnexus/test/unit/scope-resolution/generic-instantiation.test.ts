@@ -310,6 +310,11 @@ describe('extractTemplateArguments', () => {
     expect(typeApplicationArguments(spelling)).toEqual(["'a", char]);
   });
 
+  it('keeps a multicharacter literal whole next to an operator', () => {
+    expect(typeApplicationArguments("Box<'a,'+'1', int>")).toEqual(["'a,'+'1'", 'int']);
+    expect(typeApplicationArguments("Foo<'a, '1' /* x */, T>")).toEqual(["'a", "'1'", 'T']);
+  });
+
   it('keeps word boundaries when compacting nested arguments for graph identity', () => {
     expect(
       extractTemplateArguments('Map< Pair < A, B >, Outer<Key\n Code>, Outer<KeyCode> >'),

@@ -309,7 +309,7 @@ struct Widget { void run(); void run() const; };
 struct Gadget { void run(); };
 template<class T> struct Holder { void run(); };
 namespace api {
-template<class T> T build();
+template<class T> Holder<T> build();
 template<class T> auto fixed() { return Gadget{}; }
 template<class T> auto value() { return T{}; }
 template<class T> auto converted() { return T(); }
@@ -319,7 +319,8 @@ template<class T> auto variable() { auto p = std::make_unique<T>(); return p; }
 template<class T> auto typed() { const T* p = new T(); return p; }
 template<class T> auto holder() { return Holder<T>{}; }
 template<class T> auto helper() { return build<T>(); }
-template<class T> auto lambda() { auto make = [] { return Gadget{}; }; T x; return x; }
+template<class T> auto lambda() { auto make = [] { Gadget x; return x; }; T x; return x; }
+template<class T> auto block() { { Gadget x; } T x; return x; }
 template<class T> decltype(auto) shared() { static T one; return one; }
 template<int N, class T> auto second() { return new T; }
 template<class T> auto number() { return 1; }
@@ -334,6 +335,7 @@ void typed() { auto p = api::typed<Widget>(); p->run(); }
 void holder() { auto p = api::holder<Widget>(); p.run(); }
 void helper() { auto p = api::helper<Widget>(); p.run(); }
 void lambda() { auto p = api::lambda<Widget>(); p.run(); }
+void block() { auto p = api::block<Widget>(); p.run(); }
 void shared() { api::shared<Widget>().run(); }
 void second() { api::second<1, Widget>()->run(); }
 void number() { api::number<Widget>(); }`,
@@ -344,10 +346,11 @@ void number() { api::number<Widget>(); }`,
     const runs = memberCalls(result())
       .filter(([, target]) => target.includes('.run#0'))
       .map(([caller, target]) => [caller, target.split('~c:', 1)[0]]);
+    // helper returns whatever build does, so its type stays open.
     expect(runs).toEqual([
+      ['block', widget],
       ['converted', widget],
       ['fixed', 'Method:main.cpp:Gadget.run#0'],
-      ['helper', widget],
       ['holder', 'Method:main.cpp:Holder.run#0'],
       ['lambda', widget],
       ['made', widget],
@@ -371,7 +374,9 @@ template<class T> using Raw = T*;
 struct Gadget { void run(); };
 template<class T> struct Proxy { Gadget* operator->(); };
 template<class T> struct Plain { T value; };
+namespace app { template<class T> struct shared_ptr { Gadget* operator->(); }; }
 namespace api {
+app::shared_ptr<Widget> own();
 template<class T> Proxy<T> proxy();
 template<class T> Plain<T> value();
 template<class T> std::unique_ptr<T> unique();
@@ -394,6 +399,7 @@ void member() { auto p = Factory::make<Widget>(); p->run(); }
 void wrapper() { auto p = api::unique<Widget>(); p.reset(); }
 void address() { auto p = api::address<Widget>(); p->reset(); }
 void proxy() { auto p = api::proxy<Widget>(); p->run(); }
+void own() { auto p = api::own(); p->run(); }
 void noArrow() { auto p = api::value<Widget>(); p->run(); }`,
   });
 

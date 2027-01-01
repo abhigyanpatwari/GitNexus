@@ -1780,7 +1780,7 @@ function qualifiedClassCandidatesInNamespace(
 
 type NamespaceFileVisibility = (
   scopes: ScopeResolutionIndexes,
-  fromFile: string,
+  from: Scope,
   declaringFile: string,
 ) => boolean;
 
@@ -1809,7 +1809,7 @@ function classesWithNamespacePrefix(
       if (!def.graphNamespacePrefix) return true;
       const visible = transparentNamespaceVisibility.get(def);
       if (!visible) return isClassFileImportGrounded(startScope, def, scopes, tail);
-      const from = scopes.scopeTree.getScope(startScope)?.filePath;
+      const from = scopes.scopeTree.getScope(startScope);
       return from !== undefined && visible(scopes, from, def.filePath);
     },
   );
@@ -2559,7 +2559,7 @@ export function tagNamespacePrefixes(
     readonly namespaceName?: (scope: ParsedFile['scopes'][number]) => string | undefined;
     /** Omit transparent segments for lookup while preserving the full graph path. */
     readonly lookupPrefix?: (graphPrefix: string) => string;
-    /** Which files can see declarations reached through an omitted segment. */
+    /** Whether a scope can see a file's declarations reached through an omitted segment. */
     readonly transparentNamespaceVisible?: NamespaceFileVisibility;
   } = {},
 ): void {

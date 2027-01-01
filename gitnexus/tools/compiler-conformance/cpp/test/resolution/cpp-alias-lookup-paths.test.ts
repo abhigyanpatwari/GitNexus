@@ -5824,6 +5824,22 @@ void other(Hold<Box<'y'>::In>& h) { h.plain(); }`,
   });
 });
 
+describe('C++ user-defined literal in a specialization argument', () => {
+  const result = useFixture('cpp-literal-operator-specialization', {
+    'main.cpp': `constexpr char operator""_tag(const char*, unsigned long) { return 'a'; }
+template<unsigned long N> struct Box { void plain(); };
+template<> struct Box<sizeof("abc"_tag)> { void one(); };
+namespace n {
+constexpr long operator""_tag(const char*, unsigned long) { return 1; }
+void nearer(Box<sizeof("abc"_tag)>& b) { b.plain(); }
+}`,
+  });
+
+  it('does not match two operators by their spelling', () => {
+    expect(callTargets(result())).toEqual([['nearer', 'Method:main.cpp:Box.plain#0']]);
+  });
+});
+
 describe('C++ raw strings in specialization arguments', () => {
   const result = useFixture('cpp-raw-string-specializations', {
     'main.cpp': `template<int N> struct Holder {};

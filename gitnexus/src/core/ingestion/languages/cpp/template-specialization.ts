@@ -112,11 +112,11 @@ const SQUEEZED_FUNDAMENTAL_NAMES: ReadonlySet<string> = new Set([
 // with whitespace removed can require recovery of a squeezed cv prefix.
 type TemplateSpelling = ReadonlySet<string> | 'source';
 
-// Nothing but an encoding prefix lies outside a single literal.
+// Only an encoding prefix may lie outside a single literal. A suffix calls
+// an operator whose result depends on the scope.
 function isStringLiteral(text: string) {
-  if (!/^(?:u8|[LUu])?R?"/.test(text)) return false;
-  for (const i of syntaxOffsets(text)) if (!/\w/.test(text[i])) return false;
-  return true;
+  const prefix = /^(?:u8|[LUu])?R?(?=")/.exec(text)?.[0];
+  return prefix !== undefined && Array.from(syntaxOffsets(text)).length === prefix.length;
 }
 
 /**

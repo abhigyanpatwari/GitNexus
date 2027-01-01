@@ -3338,6 +3338,22 @@ export function cppReturnTypeAlias(ref: TypeRef, scopes?: ScopeResolutionIndexes
   return { scope, spelling: args ? `${name}<${args.join(', ')}>` : name };
 }
 
+/** Whether a qualifier in the type names the standard namespace. */
+function standardNamespace(ref: TypeRef, index: AliasIndex) {
+  return (ns: string) => {
+    const from = index.scopes.scopeTree.getScope(ref.declaredAtScope);
+    if (!from) return false;
+    const path = lookupQualifier(ns, from, {
+      file: from.filePath,
+      point: ref.lookupPosition ?? ref.bindingRange ?? from.range,
+      index: indexForTranslationUnit(index, from.filePath),
+    });
+    // Library headers may be absent. A nearer declaration or an ambiguous
+    // lookup must still prevent fallback to the global standard namespace.
+    return path === 'std' || (path === undefined && (ns === 'std' || ns === '::std'));
+  };
+}
+
 /** A standard wrapper such as std::unique_ptr<T>, or a class outside the index,
  * can follow an arrow as a value. It points to its first argument. An indexed
  * class can return anything from operator->, which is not captured. */
@@ -3349,7 +3365,8 @@ function returnedPointee(ref: TypeRef, index: AliasIndex, site?: ReferenceSite) 
   const file = index.scopes.scopeTree.getScope(site.inScope)?.filePath;
   if (!file || !cppReceiverUsesArrow(file, site)) return;
   const standard = cppStandardFactory(spelling);
-  if (!standard && receiverAlias(ref, index, site, true)) return;
+  const isStandard = !!standard && standardNamespace(ref, index)(standard.namespace);
+  if (!isStandard && receiverAlias(ref, index, site, true)) return;
   const isConst = standard?.optional && cppArrowObjectIsConst(file, site);
   return {
     ...(ref.typeArgs?.[0] ?? ref),
@@ -3368,18 +3385,7 @@ function factoryPointee(
   if (ref.source !== 'constructor-inferred')
     return indexed ? undefined : returnedPointee(ref, index, site);
   const spelling = ref.declaredSpelling ?? ref.rawName;
-  const type = cppStandardFactoryElement(spelling, (ns) => {
-    const from = index.scopes.scopeTree.getScope(ref.declaredAtScope);
-    if (!from) return false;
-    const path = lookupQualifier(ns, from, {
-      file: from.filePath,
-      point: ref.lookupPosition ?? ref.bindingRange ?? from.range,
-      index: indexForTranslationUnit(index, from.filePath),
-    });
-    // Library headers may be absent. A nearer declaration or an ambiguous
-    // lookup must still prevent fallback to the global standard namespace.
-    return path === 'std' || (path === undefined && (ns === 'std' || ns === '::std'));
-  });
+  const type = cppStandardFactoryElement(spelling, standardNamespace(ref, index));
   if (!type) return;
   // [optional.observe] optional::operator->() const returns const T*. The
   // arrow of a const smart pointer still returns T*.

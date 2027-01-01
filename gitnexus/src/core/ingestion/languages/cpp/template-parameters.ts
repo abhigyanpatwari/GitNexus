@@ -234,22 +234,32 @@ function declaredName(declarator: SyntaxNode) {
   return { name: node?.text, pointers };
 }
 
-/** The type or the initializer that a local declaration gives the name. */
-function localValue(body: SyntaxNode, name: string): SyntaxNode | string | undefined {
-  for (const declaration of body.descendantsOfType('declaration')) {
-    const declarator = declaration
-      .childrenForFieldName('declarator')
-      .find((candidate) => declaredName(candidate).name === name);
-    if (!declarator) continue;
-    const type = declaration.childForFieldName('type');
-    if (type?.type === 'placeholder_type_specifier')
-      return declarator.childForFieldName('value') ?? undefined;
-    const { pointers } = declaredName(declarator);
-    const { cv } = cppMethodQualifiers(declaration);
-    return (pointers && cv !== 'none' ? cv + ' ' : '') + (type?.text ?? '') + pointers;
+/** The nearest declarator of the name that is in scope where it is used. */
+function visibleLocal(use: SyntaxNode): SyntaxNode | undefined {
+  for (let scope = use.parent; scope; scope = scope.parent) {
+    if (scope.type === 'function_definition') return;
+    const locals = scope.namedChildren
+      .filter((node) => node.type === 'declaration' && node.startIndex < use.startIndex)
+      .flatMap((node) => node.childrenForFieldName('declarator'))
+      .filter((node) => node.endIndex <= use.startIndex && declaredName(node).name === use.text);
+    if (locals.length) return locals.at(-1);
   }
 }
 
+/** The type or the initializer that a local declaration gives the name. */
+function localValue(use: SyntaxNode): SyntaxNode | string | undefined {
+  const declarator = visibleLocal(use);
+  const declaration = declarator?.parent;
+  if (!declaration) return;
+  const type = declaration.childForFieldName('type');
+  if (type?.type === 'placeholder_type_specifier')
+    return declarator.childForFieldName('value') ?? undefined;
+  const { pointers } = declaredName(declarator);
+  const { cv } = cppMethodQualifiers(declaration);
+  return (pointers && cv !== 'none' ? cv + ' ' : '') + (type?.text ?? '') + pointers;
+}
+
+/** The type of an expression that names it. Any other call can return anything. */
 function constructedType(value: SyntaxNode, names: readonly string[]): string | undefined {
   const type = value.childForFieldName('type')?.text;
   if (value.type === 'compound_literal_expression') return type;
@@ -257,8 +267,7 @@ function constructedType(value: SyntaxNode, names: readonly string[]): string | 
   const callee = value.childForFieldName('function')?.text ?? '';
   const [, made, args] = MAKE_FUNCTION.exec(callee) ?? [];
   if (made) return `std::${made === 'optional' ? made : made + '_ptr'}${args}`;
-  // The type of build<T>() is unknown. Most factories return what they are given.
-  return names.find((name) => name === callee || mentionsBaseParameter(value.text, name));
+  return names.find((name) => name === callee);
 }
 
 /** Read the return type of an auto function template from its first own return. */
@@ -272,12 +281,9 @@ export function cppDeducedReturn(fn: SyntaxNode, names: readonly string[]): stri
     return scope?.id === fn.id;
   });
   let value: SyntaxNode | string | null | undefined = own?.namedChild(0);
-  const seen = new Set<string>();
-  while (value && typeof value !== 'string' && value.type === 'identifier') {
-    if (seen.has(value.text)) return;
-    seen.add(value.text);
-    value = localValue(body, value.text);
-  }
+  // Every step moves to an earlier declaration, so this ends.
+  while (value && typeof value !== 'string' && value.type === 'identifier')
+    value = localValue(value);
   return typeof value === 'string' ? value : value && constructedType(value, names);
 }
 

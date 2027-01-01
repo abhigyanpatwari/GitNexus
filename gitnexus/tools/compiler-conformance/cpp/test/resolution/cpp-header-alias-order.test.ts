@@ -34,6 +34,31 @@ describe('C++ qualified anonymous namespace classes in headers', () => {
   });
 });
 
+describe('C++ anonymous namespace class included after its name is used', () => {
+  const result = useFixture('cpp-late-anonymous-class', {
+    'first.h': 'namespace N { struct X { void run(); }; }',
+    'late.h': 'namespace N { namespace { struct X { void other(); }; } }',
+    'main.cpp': `#include "first.h"
+void early(N::X x) { x.run(); }
+struct D : N::X {};
+void inherited(D d) { d.run(); }
+#include "late.h"`,
+    'late.cpp': 'void undeclared(N::X x) { x.other(); }\n#include "late.h"',
+  });
+
+  it('considers only the classes included before the lookup', () => {
+    const run = 'Method:first.h:N.X.run#0';
+    expect(
+      getRelationships(result(), 'CALLS')
+        .map(({ source, rel }) => [source, rel.targetId])
+        .sort(),
+    ).toEqual([
+      ['early', run],
+      ['inherited', run],
+    ]);
+  });
+});
+
 describe('C++ header alias activation and factory ownership', () => {
   let root: string;
   let result: Awaited<ReturnType<typeof runPipelineFromRepo>>;

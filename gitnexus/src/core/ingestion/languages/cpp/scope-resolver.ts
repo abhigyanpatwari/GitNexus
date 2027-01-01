@@ -19,7 +19,7 @@ import { cppArityCompatibility } from './arity.js';
 import { CPP_NARROWING_HOOKS } from './overload-hooks.js';
 import { cppMergeBindings } from './merge-bindings.js';
 import { resolveCppImportTarget } from './import-target.js';
-import { cppIncludeClosure } from './include-closure.js';
+import { cppHeaderVisibleBefore } from './include-closure.js';
 import { cIncludeLookupFromConfig } from '../c/import-target.js';
 import {
   CPP_HEADER_EXTENSIONS,
@@ -298,8 +298,8 @@ export const cppScopeResolver: ScopeResolver = {
     // simpleKey fallback. Does NOT change qualifiedName (resolution unaffected).
     tagNamespacePrefixes(parsed, {
       namespaceName: (scope) => cppNamespaceName(scope, 'graph'),
-      transparentNamespaceVisible: (scopes, from, file) =>
-        cppIncludeClosure(scopes)(from).has(file),
+      transparentNamespaceVisible: (scopes, { filePath, range }, file) =>
+        filePath === file || cppHeaderVisibleBefore(scopes, filePath, range.endLine, file),
       lookupPrefix: (prefix) =>
         prefix.includes('@anon')
           ? prefix

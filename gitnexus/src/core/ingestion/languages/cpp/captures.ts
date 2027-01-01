@@ -1920,15 +1920,15 @@ function findEnclosingTemplateDeclaration(fnNode: SyntaxNode): SyntaxNode | null
 // A declaration can contain several functions. Follow the captured name
 // to its own declarator before falling back to the declaration's first one.
 function selectedFunctionDeclarator(node: SyntaxNode, name?: SyntaxNode) {
-  if (node.type !== 'declaration') return;
+  if (node.type !== 'declaration' && node.type !== 'field_declaration') return;
   const fn = name?.parent;
   return fn?.type === 'function_declarator' ? fn : undefined;
 }
 
 // The graph anchors the first prototype to its declaration and each later
-// one to its own declarator.
+// one to its own declarator. Member prototypes all stay on their declaration.
 function laterDeclaratorPosition(declaration: SyntaxNode, fn: SyntaxNode | undefined) {
-  if (!fn) return;
+  if (!fn || declaration.type !== 'declaration') return;
   let outer = fn;
   while (outer.parent && outer.parent.id !== declaration.id) outer = outer.parent;
   if (outer.id === declaration.childForFieldName('declarator')?.id) return;

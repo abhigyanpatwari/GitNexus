@@ -44,6 +44,23 @@ void b1() { b::f(1); }`,
   });
 });
 
+describe('C++ methods that share a declaration', () => {
+  const result = useFixture('cpp-member-multi-declarators', {
+    'main.cpp': `struct S { int *first(int), second(int, int), &third(double, double, double); };
+void one(S s) { s.first(1); }
+void two(S s) { s.second(1, 2); }
+void three(S s) { s.third(1, 2, 3); }`,
+  });
+
+  it('reads the parameters of the called declarator', () => {
+    expect(calls(result()).map(([source, target]) => [source, target.split('#')[0]])).toEqual([
+      ['one', 'Method:main.cpp:S.first'],
+      ['three', 'Method:main.cpp:S.third'],
+      ['two', 'Method:main.cpp:S.second'],
+    ]);
+  });
+});
+
 describe('C++ transparent namespaces', () => {
   const result = useFixture('cpp-transparent-namespace-identity', {
     'main.cpp': `namespace N {

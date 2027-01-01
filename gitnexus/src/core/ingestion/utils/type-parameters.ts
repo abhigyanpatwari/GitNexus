@@ -252,12 +252,18 @@ function quotedEnd(text: string, start: number, lastCommentEnd: number): number 
   if (end < text.length && !isLifetimePair(text, start, end, lastCommentEnd)) return end + 1;
 }
 
+/** End of the text before `i`, without the whitespace in between. */
+function tokenBefore(text: string, i: number): number {
+  while (i > 0 && /\s/u.test(text[i - 1])) i--;
+  return i;
+}
+
 function angleOperatorEnd(text: string, i: number): number | undefined {
   const ch = text[i];
   // Both <= and <=> are single operators. Their angles do not delimit a list.
   if (ch === '<' && text[i + 1] === '=') return text[i + 2] === '>' ? i + 3 : i + 2;
-  // In &S::operator=> the final angle closes a list after the operator name.
-  if (ch === '=' && text[i + 1] === '>' && text.endsWith('operator', i)) return;
+  // In &S::operator => the final angle closes a list after the operator name.
+  if (ch === '=' && text[i + 1] === '>' && text.endsWith('operator', tokenBefore(text, i))) return;
   if ((ch === '=' || ch === '-') && text[i + 1] === '>') return i + 2;
 }
 
@@ -337,8 +343,7 @@ function initialLifetimeEnd(
   lastCommentEnd: number,
 ): number | undefined {
   if (text[start] !== "'") return;
-  let before = start - 1;
-  while (before >= 0 && /\s/u.test(text[before])) before--;
+  const before = tokenBefore(text, start) - 1;
   if (before >= lastCommentEnd && !'<,:&+'.includes(text[before])) return;
   return lifetimeNameEnd(text, start);
 }
@@ -371,9 +376,10 @@ function isLifetimePair(text: string, start: number, end: number, lastCommentEnd
   }
   if (!separator) return false;
   // The next quote can also start a character literal, as in Foo<'a, '1'>.
-  return (
-    lifetimeNameEnd(text, end) !== undefined || /^'(?:[^'\\]|\\.)'/u.test(text.slice(end, end + 4))
-  );
+  // That literal is a whole argument, unlike the '+' in 'a,'+'1'.
+  const literalArgument = /'(?:[^'\\]|\\.)'\s*(?:[,>]|\/[*/]|$)/uy;
+  literalArgument.lastIndex = end;
+  return lifetimeNameEnd(text, end) !== undefined || literalArgument.test(text);
 }
 
 function isIdentifierChar(ch: string): boolean {
