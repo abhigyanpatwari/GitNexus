@@ -6847,7 +6847,10 @@ export class LocalBackend {
     };
 
     // Method/Function/Constructor enrichment: fetch method-specific properties
-    const symKind = isClassLike ? resolvedLabel || 'Class' : sym.type || sym[2];
+    // `resolvedLabel` is '' for a single candidate. `enrichCandidateLabels` has
+    // already put its real label into `sym.type`, so an interface stays an
+    // Interface here: rename compares this kind with the label of the node.
+    const symKind = isClassLike ? resolvedLabel || sym.type || 'Class' : sym.type || sym[2];
     const isMethodLike =
       symKind === 'Method' || symKind === 'Function' || symKind === 'Constructor';
 
@@ -6857,13 +6860,13 @@ export class LocalBackend {
     // at result assembly. (It cannot start earlier — `symKind` is only computed
     // on this line, after the incoming/outgoing round-trips.)
     //
-    // #1858 review F3 — pass an interface-preserving type, NOT `symKind`.
-    // `symKind` collapses a single-resolved Interface to 'Class' (resolvedLabel
-    // is '' on the single-candidate path), which would skip computeEpistemicBoundary's
-    // `symType === 'Interface'` self-boundary branch and under-report a leaf
-    // interface as 'exact'. `enrichCandidateLabels` runs BEFORE the single-candidate
-    // early return and patches `sym.type` from '' to 'Interface' (LadybugDB returns
-    // '' for labels()[0] on Interface/Class), so `sym.type` is the reliable signal
+    // #1858 review F3 — pass an interface-preserving type. A single-resolved
+    // Interface taken for a 'Class' (resolvedLabel is '' on the single-candidate
+    // path) would skip computeEpistemicBoundary's `symType === 'Interface'`
+    // self-boundary branch and under-report a leaf interface as 'exact'.
+    // `enrichCandidateLabels` runs BEFORE the single-candidate early return and
+    // patches `sym.type` from '' to 'Interface' (LadybugDB returns '' for
+    // labels()[0] on Interface/Class), so `sym.type` is the reliable signal
     // here — mirroring impact()'s `resolvedLabel || symbol.type` derivation. Do not
     // "fix" enrichment ordering; F3 depends on enrichment-before-early-return.
     const epistemicSymType = (resolvedLabel || sym.type || symKind || '') as string;
