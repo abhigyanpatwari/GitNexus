@@ -109,6 +109,10 @@ const isGraphLine = (line: unknown): line is number =>
 /** Graph rows count lines from 0. Chat output and its [[file:line]] references count from 1. */
 const toDisplayLine = (graphLine: number): number => graphLine + 1;
 
+/** A node holds its whole source code, so long strings inside an object are shortened. */
+const shortenLongStrings = (_key: string, value: unknown): unknown =>
+  typeof value === 'string' && value.length > 200 ? `${value.slice(0, 197)}...` : value;
+
 /**
  * Tool factory - creates tools bound to backend HTTP query functions
  */
@@ -357,7 +361,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
               const values = columnNames.map((col) => {
                 const val = row[col];
                 if (val === null || val === undefined) return '';
-                if (typeof val === 'object') return JSON.stringify(val);
+                if (typeof val === 'object') return JSON.stringify(val, shortenLongStrings);
                 // Truncate long values and escape pipe characters. Escape
                 // backslashes FIRST so the subsequent pipe escape isn't
                 // unescaped by a trailing backslash (CodeQL
