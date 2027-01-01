@@ -13,7 +13,7 @@ import {
   SYMBOL_IDENTITY_RECOVERY_SUGGESTION,
 } from '../../../src/core/lbug/query-result-integrity.js';
 import { ManifestExtractor } from '../../../src/core/group/extractors/manifest-extractor.js';
-import { runExactMatch } from '../../../src/core/group/matching.js';
+import { runExactMatch, withoutDeclaredProvider } from '../../../src/core/group/matching.js';
 import { writeContractRegistry } from '../../../src/core/group/storage.js';
 import {
   formatIndexStatusCell,
@@ -365,13 +365,18 @@ describe('GroupService', () => {
           exclude_links_param_only_paths: false,
         });
         expect(matched).toHaveLength(1);
-        await writeContractRegistry(groupDir, makeRegistry(contracts, [...crossLinks, ...matched]));
+        const unreadable = new Set(['app/down']);
+        const stored = contracts.map((contract) => withoutDeclaredProvider(contract, unreadable));
+        await writeContractRegistry(groupDir, makeRegistry(stored, [...crossLinks, ...matched]));
 
         const svc = new GroupService(makePort());
         const result = (await svc.groupContracts({ name: 'test-group', unmatchedOnly: true })) as {
           contracts: StoredContract[];
         };
-        expect(result.contracts).toEqual([otherMethod, withoutProvider]);
+        expect(result.contracts).toEqual([
+          otherMethod,
+          { ...withoutProvider, meta: { source: 'manifest', providerUnreadable: true } },
+        ]);
       } finally {
         vi.unstubAllEnvs();
         cleanup();
