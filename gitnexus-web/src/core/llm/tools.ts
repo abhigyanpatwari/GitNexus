@@ -111,12 +111,14 @@ const toDisplayLine = (graphLine: number): number => graphLine + 1;
 
 /**
  * A node holds its whole source code, so long strings inside an object are shortened.
- * IDs and file paths stay whole, because the agent needs them for its next call.
+ * IDs and file paths stay whole, because the agent needs them for its next call. In a list
+ * they have no field name, so text without spaces counts as one of them up to 4,000 characters.
  */
-const shortenLongStrings = (key: string, value: unknown): unknown =>
-  typeof value === 'string' && value.length > 200 && !/^(id|filePath|\w+Id)$/.test(key)
-    ? `${value.slice(0, 197)}...`
-    : value;
+const shortenLongStrings = (key: string, value: unknown): unknown => {
+  if (typeof value !== 'string' || /^(id|filePath|\w+Id)$/.test(key)) return value;
+  const limit = /\s/.test(value) ? 200 : 4_000;
+  return value.length > limit ? `${value.slice(0, limit - 3)}...` : value;
+};
 
 /**
  * Tool factory - creates tools bound to backend HTTP query functions

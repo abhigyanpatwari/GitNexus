@@ -16,7 +16,7 @@ const file = {
   id: `File:${longPath}`,
   filePath: longPath,
   ownerId: `Class:${longPath}:Service`,
-  content: 'x'.repeat(100_000),
+  content: 'const x = 1; '.repeat(10_000),
 };
 
 describe('cypher tool result size', () => {
@@ -26,7 +26,7 @@ describe('cypher tool result size', () => {
     expect(output).toContain(`"id":"${file.id}"`);
     expect(output).toContain(`"filePath":"${longPath}"`);
     expect(output).toContain(`"ownerId":"${file.ownerId}"`);
-    expect(output).toContain(`"content":"${'x'.repeat(197)}..."`);
+    expect(output).toContain(`"content":"${file.content.slice(0, 197)}..."`);
     expect(output.length).toBeLessThan(1_500);
   });
 
@@ -35,6 +35,20 @@ describe('cypher tool result size', () => {
 
     expect(output.split(`"id":"${file.id}"`)).toHaveLength(3);
     expect(output.length).toBeLessThan(3_000);
+  });
+
+  it('keeps IDs and paths in a list', async () => {
+    const row = { ids: [file.id], paths: [longPath, longPath] };
+
+    expect(await cypher([row])).toContain(
+      `| ${JSON.stringify(row.ids)} | ${JSON.stringify(row.paths)} |`,
+    );
+  });
+
+  it('also limits source code without spaces', async () => {
+    const output = await cypher([{ f: { ...file, content: 'x'.repeat(100_000) } }]);
+
+    expect(output.length).toBeLessThan(6_000);
   });
 
   it('leaves values that are not long as they are', async () => {
