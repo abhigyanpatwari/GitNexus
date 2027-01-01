@@ -1243,6 +1243,8 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       const failedDepths: number[] = [];
       const cappedDepths: number[] = [];
       let omittedNameOnlyCalls = 0;
+      // Counts hidden and repeated rows too: their own callers are not checked either.
+      let deepestLevel = 0;
 
       // Combine results by depth
       interface NodeInfo {
@@ -1267,6 +1269,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           return;
         }
         let rows = result.value;
+        if (rows.length > 0) deepestLevel = d;
         const limit = depthRowLimits[idx];
         if (rows.length > limit) {
           cappedDepths.push(d);
@@ -1321,7 +1324,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         traversalNotes.push(
           `Row limit exceeded at ${cappedDepths.map((d) => 'd=' + d).join(', ')}. Counts are lower bounds.`,
         );
-      if ((maxDepth ?? 0) > MAX_IMPACT_DEPTH && byDepth.has(MAX_IMPACT_DEPTH))
+      if ((maxDepth ?? 0) > MAX_IMPACT_DEPTH && deepestLevel === MAX_IMPACT_DEPTH)
         traversalNotes.push(
           `Only ${MAX_IMPACT_DEPTH} levels are checked, not the requested ${maxDepth}. Counts are lower bounds.`,
         );

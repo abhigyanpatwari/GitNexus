@@ -245,6 +245,27 @@ describe('Graph-RAG impact risk contract', () => {
     },
   );
 
+  it.each([
+    { hidden: 'a test file', row: { id: 'helper', name: 'helper', filePath: 'helper.test.ts' } },
+    { hidden: 'a repeated node', row: { id: 'direct', name: 'direct', filePath: 'direct.ts' } },
+  ])('reports an unchecked level when the last one only holds $hidden', async ({ row }) => {
+    const executeQuery = vi.fn(async (query: string) => {
+      if (query.includes("WHERE n.name = 'target'"))
+        return [{ id: 'target-id', nodeType: 'Function', filePath: 'target.ts' }];
+      if (query.includes('1 AS depth'))
+        return [{ id: 'direct', name: 'direct', filePath: 'direct.ts' }];
+      return query.includes('3 AS depth') ? [row] : [];
+    });
+    const invoke = (maxDepth: number) =>
+      impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target: 'target',
+        direction: 'upstream',
+        maxDepth,
+      });
+    expect(await invoke(4)).toContain('Only 3 levels are checked');
+    expect(await invoke(3)).toContain('GRAPH ANALYSIS COMPLETE');
+  });
+
   it('does not invent direct/indirect cluster classification after its query fails', async () => {
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes("WHERE n.name = 'target'")) {
