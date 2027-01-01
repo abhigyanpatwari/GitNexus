@@ -149,6 +149,52 @@
     ]
   },
   {
+    "name": "test_extract_kafka_listener_topic_list_skips_spring_expressions",
+    "project": "kafka-listener-placeholder-in-topic-list",
+    "expected": [
+      {
+        "contractId": "topic::order.placed",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "kafkaListener"
+        },
+        "symbolName": "kafkaListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "kafka",
+          "topicName": "order.placed",
+          "extractionStrategy": "tree_sitter"
+        }
+      }
+    ]
+  },
+  {
+    "name": "test_extract_rabbit_listener_queue_list_skips_spring_expressions",
+    "project": "rabbit-listener-placeholder-in-queue-list",
+    "expected": [
+      {
+        "contractId": "topic::order.placed",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "rabbitListener"
+        },
+        "symbolName": "rabbitListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "rabbitmq",
+          "topicName": "order.placed",
+          "extractionStrategy": "tree_sitter"
+        }
+      }
+    ]
+  },
+  {
     "name": "test_extract_kafka_listener_does_not_read_other_string_lists_as_topics",
     "project": "kafka-listener-properties-are-not-topics",
     "expected": [
