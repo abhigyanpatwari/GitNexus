@@ -8,6 +8,7 @@ import {
   type LanguagePatterns,
 } from '../tree-sitter-scanner.js';
 import { normalizeExtractedRoutePath } from '../../../ingestion/route-extractors/route-path.js';
+import { getProviderForFile } from '../../../ingestion/languages/index.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
 import {
   extractFastAPIRouterBindings,
@@ -21,11 +22,8 @@ import {
   resolveFastAPIRouterPrefixes,
 } from '../../../ingestion/route-extractors/fastapi-router-prefixes.js';
 import {
-  extractPythonModuleConstants,
-  parseConstOperands,
   resolveOperands,
   type ModuleConstants,
-  type Operand,
 } from '../../../ingestion/route-extractors/python-const-resolver.js';
 import type { HttpDetection, HttpLanguagePlugin, RepoContext } from './types.js';
 
@@ -1196,7 +1194,8 @@ async function buildPythonRepoContext(
     // the resolvable set matches the ingestion aggregate (R4 parity) — a narrower
     // set would return null where ingestion resolves.
     if (hasComposedRoute) {
-      const mc = extractPythonModuleConstants(tree);
+      const mc = getProviderForFile(rel)?.extractModuleConstants?.(tree);
+      if (!mc) return;
       if (mc.literals.size > 0 || mc.exprs.size > 0 || mc.imports.size > 0) {
         constantsByFile.set(rel, mc);
       }
@@ -1254,23 +1253,29 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
     // is an imported (possibly aliased) symbol resolves to its real definition.
     const importMap = buildPythonImportMap(tree);
 
-    // #2391: fold a non-literal decorator argument (bare constant or
-    // `+`-concatenation) to its literal path against the repo constant map, or
-    // `null` → skip (the same floor the ingestion side applies, so provider
-    // contracts and graph Route nodes agree on both resolved and dropped routes).
+    // Use the same captured path and module constant grammar as ingestion.
     const resolveExprArg = (argNode: Parser.SyntaxNode): string | null => {
+      if (!fileRel) {
+        // Standalone scans without a filename can only unquote simple strings.
+        if (
+          argNode.type !== 'string' ||
+          argNode.namedChildren.some((n) => n.type === 'interpolation')
+        )
+          return null;
+        return unquoteLiteral(argNode.text);
+      }
+      const decorator = argNode.closest('decorator');
+      if (!decorator) return null;
+      const path = getProviderForFile(fileRel)?.decoratorRoutePath?.(decorator, argNode);
+      if (!path) return null;
+      if (!path.routePathOperands) return path.routePath;
       const cbf = ctx?.constantsByFile;
-      if (!cbf || !fileRel) return null;
       // Build an operand list and fold via `resolveOperands` — the SAME entry the
       // ingestion side uses (parse-impl folds `routePathOperands`). Using the
       // by-name `resolveConstant` here would enter `foldName` one depth shallower,
       // so at the MAX_RESOLVE_DEPTH boundary the group would resolve a chain
       // ingestion drops, breaking R4 parity (#2393).
-      const operands: Operand[] | null =
-        argNode.type === 'identifier'
-          ? [{ kind: 'ref', name: argNode.text }]
-          : parseConstOperands(argNode);
-      return operands ? resolveOperands(fileRel, operands, cbf) : null;
+      return cbf ? resolveOperands(fileRel, path.routePathOperands, cbf) : null;
     };
     const emitAppProvider = (httpMethod: string, pathVal: string, line: number): void => {
       out.push({
@@ -1296,7 +1301,7 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
       if (!methodNode || !pathNode) continue;
       const httpMethod = FASTAPI_VERBS[methodNode.text];
       if (!httpMethod) continue;
-      const path = unquoteLiteral(pathNode.text);
+      const path = resolveExprArg(pathNode);
       if (path === null) continue;
       emitAppProvider(httpMethod, path, pathNode.startPosition.row + 1);
     }
@@ -1378,7 +1383,7 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
       if (!methodNode || !pathNode) continue;
       const httpMethod = FASTAPI_VERBS[methodNode.text];
       if (!httpMethod) continue;
-      const rawPath = unquoteLiteral(pathNode.text);
+      const rawPath = resolveExprArg(pathNode);
       if (rawPath === null) continue;
       emitRouterProvider(httpMethod, rawPath, pathNode.startPosition.row + 1);
     }
