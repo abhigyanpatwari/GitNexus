@@ -63,10 +63,37 @@ describe('Graph-RAG explore connections', () => {
     const { connections } = await connectionsOf([save('jobs.ts')], incoming);
 
     expect(connections).toBe(
-      '-[CALLS 85%]-> save, <-[CALLS 85%]- save (Function:admin.ts:save), ' +
+      '-[CALLS 85%]-> save (Function:jobs.ts:save), <-[CALLS 85%]- save (Function:admin.ts:save), ' +
         [0, 1, 2, 3].map((i) => `<-[CALLS 85%]- user${i}, `).join('') +
         'and 1 more incoming',
     );
+  });
+
+  it.each([
+    ['a caller and a callee', 'save', 'save'],
+    ['a caller and the explored symbol', 'run', 'hub'],
+  ])('adds the ID when %s share a name', async (_label, callee, caller) => {
+    const at = (file: string, name: string) => ({
+      id: `Function:${file}:${name}`,
+      name,
+      type: 'CALLS',
+      confidence: 0.85,
+    });
+
+    const { connections } = await connectionsOf([at('a.ts', callee)], [at('b.ts', caller)]);
+
+    const shownCallee = callee === 'save' ? 'save (Function:a.ts:save)' : 'run';
+    expect(connections).toBe(
+      `-[CALLS 85%]-> ${shownCallee}, <-[CALLS 85%]- ${caller} (Function:b.ts:${caller})`,
+    );
+  });
+
+  it('shows a recursive call without an ID', async () => {
+    const self = { id: 'Function:hub.ts:hub', name: 'hub', type: 'CALLS', confidence: 0.85 };
+
+    const { connections } = await connectionsOf([self], [self]);
+
+    expect(connections).toBe('-[CALLS 85%]-> hub, <-[CALLS 85%]- hub');
   });
 
   it('keeps callers with the same name apart when it counts them', async () => {

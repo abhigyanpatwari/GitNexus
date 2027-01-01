@@ -869,9 +869,10 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               ? `-[${c.type} ${conf}%]-> ${name}`
               : `<-[${c.type} ${conf}%]- ${name}`;
           };
+          const named = [{ id: nodeId, name }, ...outgoing, ...incoming];
           const list = (all: any[], dir: 'out' | 'in') => {
             const lines = all.slice(0, MAX_CONNECTIONS).map((c) => {
-              const shared = all.some((other) => other.name === c.name && other.id !== c.id);
+              const shared = named.some((other) => other.name === c.name && other.id !== c.id);
               return fmt(c, dir, shared ? `${c.name} (${c.id})` : c.name);
             });
             const hidden = all.length - lines.length;
