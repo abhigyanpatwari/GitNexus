@@ -47,28 +47,59 @@ describe('loadSettings', () => {
     expect(settings.openai).toBeDefined();
   });
 
-  it('migrates unsupported legacy MiniMax models to the current default', () => {
-    sessionStorage.setItem(
+  it.each(['MiniMax-M4', 'MiniMax-M3', 'MiniMax-M2.7', 'MiniMax-M2.5', 'custom-model'])(
+    'preserves the explicitly saved MiniMax model %s',
+    (savedModel) => {
+      sessionStorage.setItem(
+        'gitnexus-llm-settings',
+        JSON.stringify({
+          activeProvider: 'minimax',
+          minimax: {
+            apiKey: 'minimax-test-key',
+            model: savedModel,
+            temperature: 0.1,
+          },
+        }),
+      );
+
+      const settings = loadSettings();
+      expect(settings.minimax).toMatchObject({
+        model: savedModel,
+        apiKey: 'minimax-test-key',
+        temperature: 0.1,
+      });
+
+      const model = createChatModel(getActiveProviderConfig()!) as any;
+      expect(model.model).toBe(savedModel);
+    },
+  );
+
+  it.each([undefined, '', '   '])('defaults missing MiniMax model %j to Flash', (model) => {
+    sessionStorage.setItem('gitnexus-llm-settings', JSON.stringify({ minimax: { model } }));
+    expect(loadSettings().minimax?.model).toBe('MiniMax-M3.1-Flash');
+  });
+
+  it.each([
+    { storage: () => sessionStorage, model: 42 },
+    { storage: () => localStorage, model: { id: 'MiniMax-M4' } },
+  ])('preserves other settings when the stored MiniMax model is $model', ({ storage, model }) => {
+    storage().setItem(
       'gitnexus-llm-settings',
       JSON.stringify({
-        activeProvider: 'minimax',
-        minimax: {
-          apiKey: 'minimax-test-key',
-          model: 'MiniMax-M2.5',
-          temperature: 0.1,
-        },
+        activeProvider: 'ollama',
+        ollama: { model: 'local-model' },
+        minimax: { model, apiKey: 'test-key', thinkingMode: 'disabled' },
       }),
     );
 
     const settings = loadSettings();
+    expect(settings.activeProvider).toBe('ollama');
+    expect(settings.ollama.model).toBe('local-model');
     expect(settings.minimax).toMatchObject({
       model: MINIMAX_MODEL_IDS[0],
+      apiKey: 'test-key',
       thinkingMode: 'adaptive',
     });
-
-    const model = createChatModel(getActiveProviderConfig()!) as any;
-    expect(model.model).toBe(MINIMAX_MODEL_IDS[0]);
-    expect(model.thinking).toEqual({ type: 'adaptive' });
   });
 
   it('returns defaults on corrupted JSON', () => {
@@ -255,16 +286,23 @@ describe('getAvailableModels', () => {
   });
 
   it('describes MiniMax model input and thinking capabilities', () => {
-    expect(getMiniMaxModelCapabilities(MINIMAX_MODEL_IDS[0])).toEqual({
+    expect(MINIMAX_MODEL_IDS).toEqual(['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3']);
+    expect(getMiniMaxModelCapabilities('MiniMax-M4')).toEqual({
+      contextWindow: 1_000_000,
+      inputModalities: ['text', 'image', 'video'],
+      thinkingModes: ['adaptive'],
+    });
+    expect(getMiniMaxModelCapabilities('MiniMax-M3.1-Flash')).toEqual({
+      contextWindow: 1_000_000,
+      inputModalities: ['text', 'image', 'video'],
+      thinkingModes: ['adaptive'],
+    });
+    expect(getMiniMaxModelCapabilities('MiniMax-M3')).toEqual({
       contextWindow: 1_000_000,
       inputModalities: ['text', 'image', 'video'],
       thinkingModes: ['adaptive', 'disabled'],
     });
-    expect(getMiniMaxModelCapabilities(MINIMAX_MODEL_IDS[1])).toEqual({
-      contextWindow: 204_800,
-      inputModalities: ['text'],
-      thinkingModes: ['always_on'],
-    });
+    expect(getMiniMaxModelCapabilities('MiniMax-M2.7')?.thinkingModes).toEqual(['always_on']);
   });
 
   it('returns empty array for unknown provider', () => {
