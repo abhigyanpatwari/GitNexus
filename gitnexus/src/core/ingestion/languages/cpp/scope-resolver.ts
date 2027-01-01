@@ -72,7 +72,7 @@ import {
   cppArgumentCategory,
   cppNamespaceAliasCall,
   cppReturnTypeAlias,
-  cppTemplateReturnName,
+  cppTemplateReturnIdentity,
   cppExplicitSignatures,
   cppSameFactoryArgument,
   cppQualifiedClassMembers,
@@ -103,7 +103,7 @@ import {
   incompatibleCppKey,
   registerCppIndexSpecializations,
 } from './index-operand.js';
-import { stripCppSpecifiers } from './interpret.js';
+import { stripCppSpecifiers, stripCppTypeDecoration } from './interpret.js';
 import { shadowsCppIndexContainer } from './index-declarations.js';
 import { perFileSet } from '../../utils/per-file-set.js';
 import {
@@ -381,7 +381,7 @@ export const cppScopeResolver: ScopeResolver = {
     populateCppTypeAliasScopes(parsedFiles, indexes);
     populateCppQualifiedProducers(parsedFiles, indexes);
     populateCppCtadBindings(parsedFiles, indexes);
-    populateCppIncludedOverloads(indexes, cppTemplateReturnName);
+    populateCppIncludedOverloads(indexes, cppTemplateReturnIdentity);
   },
 
   // Simple `isSuperReceiver` returns false for C++. Real super
@@ -434,13 +434,15 @@ export const cppScopeResolver: ScopeResolver = {
     return mro.includes(lhsDef.nodeId);
   },
 
+  // A callable's declared result keeps its `*` or `&`, as in `Box<int>* make()`.
+  stripTypePreservingDecoration: stripCppTypeDecoration,
+
   // Subscript route only — C++ collection views are method calls.
   //
   // Two container spellings reach a subscript. A POINTER is one of them: `p[i]`
   // on a `User*` is pointer arithmetic yielding a `User`, so the trailing `*` is
-  // peeled here rather than by `stripTypePreservingDecoration` (C++ declares
-  // none) — and peeling it at a bare class lookup instead would be wrong, since
-  // that is the route by which `p->m()` must keep seeing `User`'s own members.
+  // peeled here. `stripTypePreservingDecoration` instead serves `p->m()`, which
+  // must keep seeing `User`'s own members without consuming a subscript.
   // The other is a template container (`std::vector<User>`), left to the shared
   // extractor.
   //

@@ -355,6 +355,14 @@ export function normalizeCppTypeName(
   return options?.preserveGlobal ? t : t.replace(/^::/, '').trim();
 }
 
+/** Pointers, references and cv-qualifiers leave a type's members unchanged.
+ * An array does not have the members of its element. */
+export function stripCppTypeDecoration(type: string): string | undefined {
+  if (type.trimEnd().endsWith(']')) return;
+  const name = normalizeCppTypeName(type, { preserveGlobal: true });
+  return name === type ? undefined : name;
+}
+
 function cleanTemplateSpelling(text: string): string | undefined {
   // Template-bearing spelling (`const S<const int*>&`, `Arr<int[4]>[2]`,
   // `const Outer<const int*>::Inner*`): strip specifiers and array bounds ONLY

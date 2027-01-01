@@ -12,10 +12,11 @@ import { extractCppTemplateConstraints } from './constraint-extractor.js';
 import { cppDeclarationOf, findCppFunctionDeclarator } from './detached-member-owner.js';
 import {
   CppNamespaceTypes,
-  cppReturnIdentity,
+  cppFileReturnIdentity,
   cppTemplateParameters,
   type CppTemplateReturn,
 } from './return-type-identity.js';
+import { comparableReturnTypes } from './return-type-terms.js';
 import { cppDependentReturnType, cppTemplateParameterName } from './template-parameters.js';
 
 type Qualifier = (node: SyntaxNode, name: string) => string;
@@ -147,13 +148,18 @@ function templateOverloadSignature(
 function returnSuffixes(templates: readonly TemplateOverload[], types: CppNamespaceTypes) {
   const suffixes = new Map<number, string>();
   const spelled = sharedSignatures(templates, (template) => template);
-  const results = templates
-    .filter(({ key }) => spelled.has(key))
-    .map((template) => {
-      const { type, open } = cppReturnIdentity(template, types);
-      const names = [...open].sort((a, b) => a.localeCompare(b));
-      return { ...template, key: JSON.stringify([template.key, names]), type };
-    });
+  const groups = new Map<string, TemplateOverload[]>();
+  for (const template of templates) {
+    if (!spelled.has(template.key)) continue;
+    const group = groups.get(template.key);
+    if (group) group.push(template);
+    else groups.set(template.key, [template]);
+  }
+  const results = [...groups.values()].flatMap((group) =>
+    comparableReturnTypes(group.map((template) => cppFileReturnIdentity(template, types))).map(
+      ({ type, open }, i) => ({ ...group[i], key: JSON.stringify([group[i].key, open]), type }),
+    ),
+  );
   const returns = sharedSignatures(results, ({ key, type }) => ({ key, value: type }));
   const concrete = sharedSignatures(results, ({ dependent, key, type }) =>
     dependent ? undefined : { key, value: type },

@@ -10,7 +10,6 @@ import type {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupBindingsAt, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
-import { MAX_CPP_TEMPLATE_ARG_LENGTH, normalizeCppTemplateArgType } from './arity-metadata.js';
 import type { CppConstraintPayload } from './constraint-extractor.js';
 import {
   cppCallableNamespace,
@@ -21,8 +20,8 @@ import {
 import { enclosingNamespaces } from './inline-namespaces.js';
 import { cppHeaderVisibleBefore } from './include-closure.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
-import { cppDependentReturnType, cppTemplateTokens } from './template-parameters.js';
-import type { cppTemplateReturnName } from './type-aliases.js';
+import { comparableReturnTypes } from './return-type-terms.js';
+import type { cppTemplateReturnIdentity } from './type-aliases.js';
 
 function includedOverloads(
   name: string,
@@ -72,9 +71,9 @@ function includedOverloads(
 /** A literal include exposes every overload declared in the header's module scope. */
 export function populateCppIncludedOverloads(
   indexes: ScopeResolutionIndexes,
-  returnName?: typeof cppTemplateReturnName,
+  returnIdentity?: typeof cppTemplateReturnIdentity,
 ): void {
-  if (returnName) callableDefinitionScopes.set(indexes.scopeTree, { returnName });
+  if (returnIdentity) callableDefinitionScopes.set(indexes.scopeTree, { returnIdentity });
   const augmentations = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
   for (const [scopeId, names] of indexes.bindings) {
     for (const [name, bindings] of names) {
@@ -233,7 +232,7 @@ function addClaimedConstructors(
 }
 
 interface CallableFacts {
-  readonly returnName?: typeof cppTemplateReturnName;
+  readonly returnIdentity?: typeof cppTemplateReturnIdentity;
   definitions?: {
     readonly files: ReadonlySet<string>;
     readonly anchors: ReadonlySet<string>;
@@ -307,34 +306,9 @@ function valueTemplateSlots(def: SymbolDefinition, tokens: readonly string[]) {
   if (start === tokens.length) return kinds;
 }
 
-// A concrete return can distinguish function templates too. Resolve a named
-// alias at its declaration, retaining cv and declarators from the type-id.
-// Dependent names are rebound by position before considering any aliases.
-function templateReturnTypeKey(
-  def: SymbolDefinition,
-  slots: ReadonlyMap<string, number>,
-  scopes: ScopeResolutionIndexes,
-) {
-  if (!def.returnType || (!def.templateConstraints && !slots.size)) return;
-  const type = normalizeCppTemplateArgType(def.returnType);
-  const lookup = callableDefinitionScopes.get(scopes.scopeTree)?.returnName;
-  if (!cppDependentReturnType(type, slots.keys())) {
-    if (type.length > MAX_CPP_TEMPLATE_ARG_LENGTH || CPP_FUNDAMENTAL_POINTEE.test(type))
-      return type;
-    return lookup?.(def.returnType, def, scopes) ?? type;
-  }
-  return Array.from(cppTemplateTokens(type), ([token, bindable]) =>
-    bindable ? (slots.get(token) ?? lookup?.(token, def, scopes) ?? token) : token,
-  );
-}
-
 /** Parameter names can differ between a template prototype and its body.
  * Only rebind direct type slots. Keep richer substitution evidence intact. */
-function callableParameters(
-  def: SymbolDefinition,
-  types: readonly string[],
-  scopes: ScopeResolutionIndexes,
-) {
+function callableParameters(def: SymbolDefinition, types: readonly string[]) {
   const template = def.templateConstraints as CppConstraintPayload | undefined;
   const parameters = template?.parameterListTokens
     ? valueTemplateSlots(def, template.parameterListTokens)
@@ -349,16 +323,8 @@ function callableParameters(
     def.typeParameters?.some((p) =>
       Object.keys(p).some((key) => key !== 'name' && key !== 'defaultType'),
     )
-  ) {
-    const slots = new Map(def.typeParameters?.map((param, i) => [param.name, i]));
-    return [
-      types,
-      def.parameterTypeClasses,
-      def.typeParameters,
-      template,
-      templateReturnTypeKey(def, slots, scopes),
-    ];
-  }
+  )
+    return [types, def.parameterTypeClasses, def.typeParameters, template];
   // The constraint payload lists only type parameters. A validated value
   // parameter list also has positions for N in Array<T, N>.
   const names =
@@ -378,13 +344,12 @@ function callableParameters(
     template.constraintOrder,
     template.leadingClauseTokens?.map(canonical),
     template.trailingClause?.tokens.map(canonical),
-    templateReturnTypeKey(def, slots, scopes),
   ];
 }
 
 /** Top-level parameter cv is already absent. Pointee cv, namespace,
  * internal linkage and associated constraints still distinguish candidates. */
-export function callableRedeclarationSignature(
+function callableSignature(
   def: SymbolDefinition,
   scopes: ScopeResolutionIndexes,
 ): string | undefined {
@@ -405,8 +370,44 @@ export function callableRedeclarationSignature(
     local ? def.filePath : null,
     unnamed ?? def.namespacePrefix ?? '',
     def.qualifiedName,
-    callableParameters(def, types, scopes),
+    callableParameters(def, types),
   ]);
+}
+
+// Templates can have the same parameters and differ in their return type. One
+// function can also spell its type in several ways, or use a name that only its
+// header knows. Separate the group only if two of the types certainly differ.
+function separateReturnTypes(group: readonly SymbolDefinition[], scopes: ScopeResolutionIndexes) {
+  const returnIdentity = callableDefinitionScopes.get(scopes.scopeTree)?.returnIdentity;
+  if (group.length < 2 || !returnIdentity) return [group];
+  const types = group.map((def) => returnIdentity(def, scopes) ?? { text: { type: '', open: '' } });
+  const comparable = new Map<string, string>();
+  const byType = new Map<string, SymbolDefinition[]>();
+  let distinct = false;
+  for (const [i, { type, open }] of comparableReturnTypes(types).entries()) {
+    distinct ||= (comparable.get(open) ?? type) !== type;
+    comparable.set(open, type);
+    const key = JSON.stringify([type, open]);
+    const same = byType.get(key);
+    if (same) same.push(group[i]);
+    else byType.set(key, [group[i]]);
+  }
+  return distinct ? [...byType.values()] : [group];
+}
+
+/** Group the declarations of each callable, in their original order. */
+export function groupCppRedeclarations(
+  defs: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+): (readonly SymbolDefinition[])[] {
+  const groups = new Map<string | SymbolDefinition, SymbolDefinition[]>();
+  for (const def of defs) {
+    const key = callableSignature(def, scopes) ?? def;
+    const group = groups.get(key);
+    if (group) group.push(def);
+    else groups.set(key, [def]);
+  }
+  return [...groups.values()].flatMap((group) => separateReturnTypes(group, scopes));
 }
 
 /** Accumulate defaults from visible declarations without mutating shared definitions. */
@@ -519,15 +520,9 @@ export function collapseCppRedeclarations(
   visible?: (def: SymbolDefinition) => boolean,
 ): SymbolDefinition[] {
   if (defs.length < 2) return visible ? defs.filter(visible) : [...defs];
-  const groups = new Map<string | SymbolDefinition, SymbolDefinition[]>();
-  for (const def of defs) {
-    const key = callableRedeclarationSignature(def, scopes) ?? def;
-    const group = groups.get(key);
-    if (group) group.push(def);
-    else groups.set(key, [def]);
-  }
-  if (groups.size === defs.length) return visible ? defs.filter(visible) : [...defs];
-  return [...groups.values()].flatMap((group) => {
+  const groups = groupCppRedeclarations(defs, scopes);
+  if (groups.length === defs.length) return visible ? defs.filter(visible) : [...defs];
+  return groups.flatMap((group) => {
     if (visible && !group.some(visible)) return [];
     // A visible prototype can link to a unique implementation in another file.
     const merged = mergeRedeclarations(group, scopes, caller);

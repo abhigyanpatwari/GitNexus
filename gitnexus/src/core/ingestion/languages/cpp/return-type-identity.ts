@@ -1,21 +1,10 @@
 import type { SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import {
-  argumentTerms,
-  templateArgumentKeys,
-  type ArgumentShapes,
-  type ResolveArgument,
-} from './base-template-arguments.js';
 import { cppTypedefName } from './captures.js';
 import { cppMethodQualifiers } from './implicit-object.js';
-import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import { parameterKind } from './member-lookup.js';
-import {
-  cppParameterSlots,
-  cppTemplateTokens,
-  type CppTemplateFacts,
-} from './template-parameters.js';
-import { canonicalCppTypeTerm } from './template-specialization.js';
+import { cppReturnTypeIdentity } from './return-type-terms.js';
+import { cppParameterSlots, type CppTemplateFacts } from './template-parameters.js';
 
 /** A type or alias that the file declares in a namespace. */
 interface DeclaredType {
@@ -26,9 +15,6 @@ interface DeclaredType {
 }
 
 const TYPE_TAG = /^(?:class|struct|union|enum)_specifier$/;
-const TYPE_KEYWORD =
-  /^(?:const|volatile|typename|template|class|struct|union|enum|sizeof|alignof|noexcept|decltype|true|false|nullptr)$/;
-
 /** The types a file declares at namespace scope, by qualified name. An include
  * graph is not available yet, so a name from a header stays unknown here. */
 export class CppNamespaceTypes {
@@ -131,79 +117,23 @@ export interface CppTemplateReturn {
   readonly at: number;
 }
 
-/** Each name that lookup starts from, with any qualified rest. */
-function* writtenNames(tokens: readonly (readonly [string, boolean])[]) {
-  for (const [i, [first, bindable]] of tokens.entries()) {
-    if (!bindable || !/^[_\p{XID_Start}]/u.test(first) || TYPE_KEYWORD.test(first)) continue;
-    let end = i + 1;
-    while (tokens[end]?.[0] === '::') end += 2;
-    const path = tokens.slice(i, end).map(([token]) => token);
-    yield { first, name: path.join(''), applied: tokens[end]?.[0] === '<' };
-  }
-}
-
-// An expression such as !is_integral_v<T> has no structure to compare. Its
-// tokens still distinguish two conditions, except where a name can be an alias.
-function expressionIdentity(result: CppTemplateReturn, types: CppNamespaceTypes) {
-  const params = new Set(cppParameterSlots(result.params, true)?.map(({ name }) => name));
-  const tokens = Array.from(cppTemplateTokens(result.value));
-  const names = Array.from(writtenNames(tokens)).filter(({ applied }, i) => i === 0 || !applied);
-  const open = new Set<string>();
-  for (const { first, name } of names) {
-    if (params.has(first) || CPP_FUNDAMENTAL_POINTEE.test(first)) continue;
-    if (types.find(name, result)?.def.type !== 'Class') open.add(name);
-  }
-  return { type: tokens.map(([token]) => token).join(' '), open };
-}
-
-/** Look up each name where it is written, and collect the ones the file leaves
- * open. Inside a dependent type such as enable_if_t<is_integral_v<T>>, a
- * different template is a different condition rather than a possible alias. */
-function returnTypeNames(
-  result: CppTemplateReturn,
-  types: CppNamespaceTypes,
-  open: Set<string>,
-): ResolveArgument {
-  let head = true;
-  return (name, origin, role) => {
-    if (typeof role === 'object') return;
-    const alias = origin && 'nodeId' in origin ? types.get(origin.nodeId) : undefined;
-    const condition = role === 'template' && result.dependent && !alias && !head;
-    head = false;
-    const type = types.find(name, alias ?? result);
-    if (type) return type.def.type === 'Typedef' ? type.def : type.def.nodeId;
-    if (!condition) open.add(name);
-    return '?' + name;
-  };
-}
-
-/** Identify a template's return type as far as this file declares it. Types are
- * only comparable if they leave the same names open: R from a header can be an
- * alias of any other type. */
-export function cppReturnIdentity(result: CppTemplateReturn, types: CppNamespaceTypes) {
-  const { value, dependent, params } = result;
-  const open = new Set<string>();
-  const shapes: ArgumentShapes = new Map();
+/** Identify a template's return type as far as this file declares it. */
+export function cppFileReturnIdentity(result: CppTemplateReturn, types: CppNamespaceTypes) {
+  const { value, params } = result;
   const owner: SymbolDefinition = {
     nodeId: '',
     filePath: '',
     type: 'Function',
     typeParameters: cppParameterSlots(params, true)?.map(({ name = '' }) => ({ name })),
   };
-  const actual = params.map((param, i) => ({
-    id: '$' + i,
-    cv: 'none' as const,
-    ...(parameterKind(param) !== 'type' && { isValue: true as const }),
-  }));
-  const argumentsOf = templateArgumentKeys(
-    types,
-    returnTypeNames(result, types, open),
-    ({ nodeId }) => types.get(nodeId)?.facts,
-    shapes,
-  );
-  const args = argumentsOf(undefined, '<' + value + '>', owner, actual);
-  const term = args && argumentTerms(args, shapes)?.[0];
-  if (term) return { type: canonicalCppTypeTerm(term), open };
-  // A concrete type we cannot read could be equal to any other type.
-  return dependent ? expressionIdentity(result, types) : { type: value, open: new Set([value]) };
+  return cppReturnTypeIdentity(value, owner, (i) => parameterKind(params[i]) !== 'type', {
+    definitions: types,
+    resolve: (name, origin, role) => {
+      if (typeof role === 'object') return;
+      const alias = origin && 'nodeId' in origin ? types.get(origin.nodeId) : undefined;
+      const type = types.find(name, alias ?? result);
+      return type?.def.type === 'Typedef' ? type.def : type?.def.nodeId;
+    },
+    facts: ({ nodeId }) => types.get(nodeId)?.facts,
+  });
 }

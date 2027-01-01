@@ -26,6 +26,7 @@ import {
   syntaxOffsets,
   withoutTypeComments,
 } from '../../utils/type-parameters.js';
+import { MAX_CPP_TEMPLATE_ARG_LENGTH, normalizeCppTemplateArgType } from './arity-metadata.js';
 import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
 import {
   combineCppCv,
@@ -84,6 +85,7 @@ import {
   parseCppTypeTerm,
   type CppTypeTerm,
 } from './template-specialization.js';
+import { cppReturnTypeIdentity, type CppReturnIdentity } from './return-type-terms.js';
 import { substituteBindingsInRawType } from './ctad.js';
 import {
   classParameterSlots,
@@ -1470,22 +1472,33 @@ function lookupType(
   return typeof def === 'string' ? undefined : def;
 }
 
-/** Compare a concrete template return in its own declaration scope. */
-export function cppTemplateReturnName(
-  name: string,
+// A prototype can see only a forward declaration of the class it returns.
+// Both declarations of a class have the same name in the same namespace.
+function classPath(id: DefId, index: AliasIndex) {
+  const scope = classScope(id, index.scopes);
+  const name = index.scopes.defs.get(id)?.qualifiedName;
+  return scope && name ? classSpecializationKey(scope, aliasLeafName(name), index) : id;
+}
+
+/** Identify the return type of a function template where it is declared. */
+export function cppTemplateReturnIdentity(
   def: SymbolDefinition,
   scopes: ScopeResolutionIndexes,
-): string | undefined {
+): CppReturnIdentity | undefined {
   const index = byPass.get(scopes);
   const inScope = index?.declaredIn.get(def.nodeId);
-  if (!index || !inScope) return;
-  const { argumentsOf, shapes } = templateBindings(index, { inScope });
-  const args = argumentsOf(undefined, '<' + name + '>', def);
-  if (args?.length !== 1) return;
-  // Compound IDs are local to this lookup. Expand them with declaration
-  // identities so Box<int> and Box<double> stay distinct across lookups.
-  const terms = argumentTerms(args, shapes, (id) => id);
-  if (terms) return canonicalCppTypeTerm(terms[0]);
+  if (!index || !inScope || !def.returnType) return;
+  const value = normalizeCppTemplateArgType(def.returnType);
+  if (value.length > MAX_CPP_TEMPLATE_ARG_LENGTH) return { text: { type: value, open: value } };
+  const typeParameters = classParameterSlots(def).map(({ name = '' }) => ({ name }));
+  const kinds = cppTemplateFacts(def)?.parameterKinds;
+  const isValue = (i: number) => (kinds?.[i] ?? 'type') !== 'type';
+  return cppReturnTypeIdentity(value, { ...def, typeParameters }, isValue, {
+    definitions: scopes,
+    resolve: (name, origin, role) => templateArgumentName(name, origin, { inScope }, index, role),
+    facts: cppTemplateFacts,
+    nameOf: (id) => classPath(id, index),
+  });
 }
 
 function normalizeSeparators(spelling: string): string {
@@ -3222,7 +3235,7 @@ function receiverAlias(
     return;
   const absolute = GLOBAL_TYPE.test(receiver.declaredSpelling ?? '');
   const supplied = suppliedArgument(receiver);
-  return resolveAlias(
+  const found = resolveAlias(
     absolute && !raw.startsWith('::') ? '::' + raw : raw,
     receiver.declaredAtScope,
     receiver.lookupPosition ?? receiver.bindingRange,
@@ -3237,6 +3250,10 @@ function receiverAlias(
     undefined,
     includeClass,
   );
+  // An unqualified call does not deduce T in its result Box<T>. Ordinary
+  // lookup can still find the primary template, which usually has the member.
+  const undeduced = open >= 0 && !supplied && receiver.source === 'return-annotation';
+  return found === null && undeduced ? undefined : found;
 }
 
 function aliasFieldBase(site: ReferenceSite, index: AliasIndex) {

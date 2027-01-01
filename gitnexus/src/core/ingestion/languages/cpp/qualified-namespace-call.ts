@@ -31,9 +31,9 @@ import { conflictingTemplateArguments, type CppSameType } from './constraint-fil
 import { preferCppConstraint } from './constraint-order.js';
 import { narrowExplicitOverloads, rejectsArguments } from './explicit-overloads.js';
 import {
-  callableRedeclarationSignature,
   comparePositions,
   collapseCppRedeclarations,
+  groupCppRedeclarations,
   findCallableBindingsAndAdlBlocker,
 } from './callable-bindings.js';
 import { cppArityCompatibility } from './arity.js';
@@ -90,11 +90,8 @@ function visibleReturnDeclaration(
 ): SymbolDefinition {
   const visible = declarations.find((d) => d.nodeId === selected.nodeId);
   if (visible) return visible;
-  const signature = callableRedeclarationSignature(selected, scopes);
-  if (!signature) return selected;
-  return (
-    declarations.find((d) => callableRedeclarationSignature(d, scopes) === signature) ?? selected
-  );
+  const [group] = groupCppRedeclarations([selected, ...declarations], scopes);
+  return group[1] ?? selected;
 }
 
 type QualifiedTarget = SymbolDefinition | 'ambiguous' | undefined;
@@ -168,25 +165,24 @@ function inheritedTemplateDefaults(
   scopes: ScopeResolutionIndexes,
 ) {
   if (visible.length < 2) return visible;
-  const groups = new Map<string, Map<number, CppDefaultSource>>();
-  for (const previous of visible) {
-    if (!previous.typeParameters?.some((p, i) => i >= supplied && p.defaultType)) continue;
-    const signature = callableRedeclarationSignature(previous, scopes);
-    if (!signature) continue;
-    const defaults = groups.get(signature) ?? new Map<number, CppDefaultSource>();
-    const scope = qualifiedProducers.get(scopes)?.index.ownerScopeByDefId.get(previous.nodeId);
-    for (const [i, param] of previous.typeParameters.entries()) {
-      if (i >= supplied && param.defaultType) defaults.set(i, { previous, scope });
+  const suppliesDefault = (def: SymbolDefinition) =>
+    def.typeParameters?.some((p, i) => i >= supplied && p.defaultType);
+  if (!visible.some(suppliesDefault)) return visible;
+  const defaultsOf = new Map<SymbolDefinition, Map<number, CppDefaultSource>>();
+  for (const group of groupCppRedeclarations(visible, scopes)) {
+    const defaults = new Map<number, CppDefaultSource>();
+    for (const previous of group) {
+      const scope = qualifiedProducers.get(scopes)?.index.ownerScopeByDefId.get(previous.nodeId);
+      for (const [i, param] of previous.typeParameters?.entries() ?? []) {
+        if (i >= supplied && param.defaultType) defaults.set(i, { previous, scope });
+      }
+      defaultsOf.set(previous, defaults);
     }
-    groups.set(signature, defaults);
   }
-  if (!groups.size) return visible;
   return visible.map((def) => {
     const params = def.typeParameters;
-    if (!params?.some((p, i) => i >= supplied && !p.defaultType)) return def;
-    const signature = callableRedeclarationSignature(def, scopes);
-    const defaults = signature && groups.get(signature);
-    if (!defaults) return def;
+    const defaults = defaultsOf.get(def);
+    if (!defaults?.size || !params?.some((p, i) => i >= supplied && !p.defaultType)) return def;
     const inheritedDefaults = new Map<number, CppDefaultSource>();
     const typeParameters = params.map((param, i) => {
       const source = defaults.get(i);
@@ -778,18 +774,17 @@ function declarationAnchor(
   scopes: ScopeResolutionIndexes,
 ) {
   if (!selected || selected === 'ambiguous' || members.length < 2) return selected;
-  const signature = callableRedeclarationSignature(selected, scopes);
-  if (!signature) return selected;
+  const others = members.filter((member) => member !== selected);
+  const [group] = groupCppRedeclarations([selected, ...others], scopes);
   const constraints = JSON.stringify(selected.templateConstraints);
   let first = selected;
-  for (const member of members) {
+  for (const member of group) {
     if (
       member.filePath === selected.filePath &&
       member.declarationRange &&
       first.declarationRange &&
       comparePositions(member.declarationRange, first.declarationRange) < 0 &&
-      JSON.stringify(member.templateConstraints) === constraints &&
-      callableRedeclarationSignature(member, scopes) === signature
+      JSON.stringify(member.templateConstraints) === constraints
     )
       first = member;
   }

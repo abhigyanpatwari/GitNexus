@@ -384,3 +384,176 @@ void badConstant() { Exact<> e; e.run(); }`,
     ]);
   });
 });
+
+describe('C++ template redeclarations that spell one return type differently', () => {
+  const result = useFixture('cpp-template-return-spellings', {
+    'main.cpp': `namespace lib {
+template<class T> struct Box { void run() {} };
+struct Tag {};
+}
+template<class T> struct Bag { void run() {} };
+template<class A, class B> struct Pair {};
+template<class T, int N> struct Array {};
+template<bool B, class T> struct Choose { using type = T; };
+template<class T> struct Small { static const bool value = true; };
+using lib::Box;
+template<class T> using A1 = Box<T>;
+template<class T> using A2 = A1<T>;
+template<class T> using Ref = const Box<T>&;
+template<class A, class B> using Swap = Pair<B, A>;
+template<class T, int N> using Fixed = Array<T, N>;
+struct Later;
+namespace n {
+template<class T> A1<T> alias();
+template<class T> lib::Box<T> qualified();
+template<class T> A2<T>* pointer();
+template<class T> Ref<T> reference();
+template<class T> Box<A1<T>> nested();
+template<class X, class Y> Swap<X, Y> swapped();
+template<class T, int N> Fixed<T, N> sized();
+template<class T> Later later();
+template<class T> A1<T> deduced(T);
+template<class T> typename Choose<Small<T>::value, lib::Box<T>>::type chosen(T);
+template<class A, class B> Swap<A, B> badOrder();
+template<class T> A1<T> badClass();
+}
+struct Later { void run() {} };
+namespace n {
+template<class T> Box<T> alias() { return {}; }
+template<class T> Box<T> qualified() { return {}; }
+template<class T> A1<T>* pointer() { return nullptr; }
+template<class T> const Box<T>& reference() { static Box<T> b; return b; }
+template<class T> Box<Box<T>> nested() { return {}; }
+template<class A, class B> Pair<B, A> swapped() { return {}; }
+template<class T, int M> Array<T, M> sized() { return {}; }
+template<class T> Later later() { return {}; }
+template<class U> Box<U> deduced(U) { return {}; }
+template<class T> typename Choose<Small<T>::value, Box<T>>::type chosen(T) { return {}; }
+template<class A, class B> Pair<A, B> badOrder() { return {}; }
+template<class T> Bag<T> badClass() { return {}; }
+}
+void alias() { n::alias<int>().run(); }
+void qualified() { n::qualified<int>().run(); }
+void pointer() { n::pointer<int>()->run(); }
+void reference() { n::reference<int>(); }
+void nested() { n::nested<int>().run(); }
+void swapped() { n::swapped<int, long>(); }
+void sized() { n::sized<int, 3>(); }
+void later() { n::later<int>().run(); }
+void deduced() { n::deduced(1).run(); }
+void chosen() { n::chosen(1); }
+void badOrder() { n::badOrder<int, long>(); }
+void badClass() { n::badClass<int>(); }`,
+  });
+
+  it('keeps every call and leaves templates with different types ambiguous', () => {
+    const run = 'Method:main.cpp:lib.Box.run#0';
+    expect(calls(result()).map(([source, target]) => [source, target.split('~')[0]])).toEqual([
+      ['alias', 'Function:main.cpp:alias#0'],
+      ['alias', run],
+      ['chosen', 'Function:main.cpp:chosen#1'],
+      ['deduced', 'Function:main.cpp:deduced#1'],
+      ['deduced', run],
+      ['later', 'Function:main.cpp:later#0'],
+      ['later', 'Method:main.cpp:Later.run#0'],
+      ['nested', 'Function:main.cpp:nested#0'],
+      ['nested', run],
+      ['pointer', 'Function:main.cpp:pointer#0'],
+      ['pointer', run],
+      ['qualified', 'Function:main.cpp:qualified#0'],
+      ['qualified', run],
+      ['reference', 'Function:main.cpp:reference#0'],
+      ['sized', 'Function:main.cpp:sized#0'],
+      ['swapped', 'Function:main.cpp:swapped#0'],
+    ]);
+  });
+});
+
+describe('C++ template prototypes that see only a forward declaration', () => {
+  const result = useFixture('cpp-template-return-forwards', {
+    'forward.hpp': `#pragma once
+struct Alloc {};
+template<class T, class A = Alloc> struct Box;
+struct Plain;`,
+    'box.hpp': `#pragma once
+#include "forward.hpp"
+template<class T, class A> struct Box { void run() {} };
+struct Plain { void run() {} };`,
+    'make.hpp': `#pragma once
+#include "forward.hpp"
+#include <vendor/list.hpp>
+namespace n {
+template<class T> Box<T> boxed();
+template<class T> Plain plain();
+template<class T> vendor::List<T> external();
+}`,
+    'main.cpp': `#include "make.hpp"
+#include "box.hpp"
+using namespace vendor;
+namespace n {
+template<class T> Box<T> boxed() { return {}; }
+template<class T> Plain plain() { return {}; }
+template<class T> List<T> external() { return {}; }
+}
+void boxed() { n::boxed<int>(); }
+void plain() { n::plain<int>().run(); }
+void external() { n::external<int>(); }`,
+  });
+
+  it('pairs each prototype with its body', () => {
+    expect(calls(result()).map(([source, target]) => [source, target.split('~')[0]])).toEqual([
+      ['boxed', 'Function:main.cpp:boxed#0'],
+      ['external', 'Function:main.cpp:external#0'],
+      ['plain', 'Function:main.cpp:plain#0'],
+      ['plain', 'Method:box.hpp:Plain.run#0'],
+    ]);
+  });
+});
+
+describe('C++ members of a template result without explicit arguments', () => {
+  const result = useFixture('cpp-unqualified-template-results', {
+    'main.cpp': `template<class T> struct Box { void run() {} };
+template<> struct Box<long> { void other() {} };
+template<class T> struct Slot { void run() {} };
+template<> struct Slot<int> { void run() {} };
+template<class T> Box<T> make(T) { return {}; }
+template<class T> Box<T>* pointer(T) { return nullptr; }
+template<class T> Box<T>& reference(T) { static Box<T> b; return b; }
+template<class T> Box<Box<T>> nested(T) { return {}; }
+namespace lib { template<class T> struct Crate { void run() {} }; }
+template<class T> lib::Crate<T>* qualified(T) { return nullptr; }
+template<class T> auto trailing(T) -> Box<T>& { static Box<T> b; return b; }
+Box<int>* fixed() { return nullptr; }
+Slot<int>* exact() { return nullptr; }
+Slot<char>& primary() { static Slot<char> s; return s; }
+struct Maker { Box<int>* get() { return nullptr; } void member() { get()->run(); } };
+void byValue() { make(1).run(); }
+void byPointer() { pointer(1)->run(); }
+void byReference() { reference(1).run(); }
+void byTrailing() { trailing(1).run(); }
+void inNamespace() { qualified(1)->run(); }
+void inNested() { nested(1).run(); }
+void stored() { auto b = pointer(1); b->run(); }
+void fixedPointer() { fixed()->run(); }
+void selected() { exact()->run(); }
+void general() { primary().run(); }`,
+  });
+
+  it('keeps the class named by a value, pointer or reference', () => {
+    const box = 'Method:main.cpp:Box.run#0~c:16619u1';
+    expect(calls(result()).filter(([, target]) => target.startsWith('Method:'))).toEqual([
+      ['byPointer', box],
+      ['byReference', box],
+      ['byTrailing', box],
+      ['byValue', box],
+      ['fixedPointer', box],
+      ['general', 'Method:main.cpp:Slot.run#0~c:16619u1'],
+      ['inNamespace', 'Method:main.cpp:lib.Crate.run#0~c:16619u1'],
+      ['inNested', box],
+      ['member', box],
+      ['member', 'Method:main.cpp:Maker.get#0'],
+      ['selected', 'Method:main.cpp:Slot<int>.run#0'],
+      ['stored', box],
+    ]);
+  });
+});
