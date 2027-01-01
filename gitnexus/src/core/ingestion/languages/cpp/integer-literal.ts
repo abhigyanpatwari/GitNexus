@@ -45,7 +45,7 @@ export function integerLiteralValue(digits: string): bigint | undefined {
 // for auto still differs, so keep the prefix there. Escapes past 127 depend on
 // the signedness of char.
 export function characterId(text: string, deduced: boolean): string | undefined {
-  const match = /^(u8|[LUu])?'(?:\\x([\da-fA-F]+)|\\([0-7]{1,3})|(\w))'$/.exec(text);
+  const match = /^(u8|[LUu])?'(?:\\x([\da-fA-F]+)|\\([0-7]{1,3})|([^'\\\r\n]))'$/u.exec(text);
   if (!match) return;
   const [, prefix = '', hex, octal, plain] = match;
   const value = plain?.codePointAt(0) ?? Number.parseInt(hex ?? octal, hex ? 16 : 8);

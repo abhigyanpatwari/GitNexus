@@ -535,7 +535,9 @@ export const cppProvider = defineLanguage({
   shouldSkipDefinitionCapture(captures, label) {
     const prototype = captures['definition.function'];
     if (prototype?.type === 'declaration') {
-      // Every later declarator has a capture with its own parameter list.
+      // Initialised variables (including lambdas) have no per-prototype match.
+      if (captures.name?.parent?.type === 'init_declarator') return false;
+      // Every later function declarator has its own parameter list.
       const first = prototype.childForFieldName('declarator');
       return !!first && !!captures.name && captures.name.startIndex >= first.endIndex;
     }

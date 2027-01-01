@@ -60,7 +60,13 @@ function constructorAccepts(conversion: CppConversion, arg: ParameterTypeClass):
   if (!source || conversion.deducedPackSource) return true;
   const own = conversion.targetTypeClass?.base;
   // [over.best.ics] A copy or move constructor is no user-defined conversion.
-  if (own && (own === source.base || sameCppConversionClass(own, source.base))) return false;
+  if (
+    own &&
+    source.pointerDepth === 0 &&
+    (source.indirection === 'lvalue-ref' || source.indirection === 'rvalue-ref') &&
+    (own === source.base || sameCppConversionClass(own, source.base))
+  )
+    return false;
   return Number.isFinite(cppStandardConversionRank(arg.base, source.base, arg, source));
 }
 
@@ -373,7 +379,8 @@ function registerPendingCppUserDefinedConversion(
   conversion: CppConversion,
 ): void {
   if (argType === '' || paramType === '') return;
-  if (argType === paramType) return;
+  // The name alone erases S* in S(S*). Keep that candidate for shape checking.
+  if (argType === paramType && !conversion.constructorParameter?.pointerDepth) return;
   pendingUserDefinedConversions.push({ argType, paramType, ownerClassName, ...conversion });
 }
 

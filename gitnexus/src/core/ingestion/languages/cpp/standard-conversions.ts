@@ -2,6 +2,7 @@ import type { ParameterTypeClass } from 'gitnexus-shared';
 import {
   cppBaseConversionRank,
   cppMayDeriveFrom,
+  cppNestedConversionType,
   sameCppConversionClass,
 } from './member-lookup.js';
 import { cvConversionCost, isCppPointerTypeClass, typeSpelling } from './arity-metadata.js';
@@ -335,8 +336,8 @@ export function cppStandardConversionRank(
   const arrayRank = arrayReferenceBindingRank(arg, param);
   if (arrayRank !== undefined) return arrayRank;
   arg = decayFunctionLvalue(arg, param);
-  const from = arg?.typeIdentity ?? typeSpelling(argType);
-  const target = param?.typeIdentity ?? typeSpelling(paramType);
+  const from = cppNestedConversionType(arg?.typeIdentity ?? typeSpelling(argType), arg);
+  const target = cppNestedConversionType(param?.typeIdentity ?? typeSpelling(paramType), param);
   const to = sameCppConversionClass(from, target) ? from : target;
   if (isCppPointerTypeClass(arg) || isCppPointerTypeClass(param)) {
     return pointerConversionRank(argType, from, to, arg, param);

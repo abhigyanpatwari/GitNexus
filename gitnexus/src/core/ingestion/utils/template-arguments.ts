@@ -1,5 +1,10 @@
 import type { TypeRef } from 'gitnexus-shared';
-import { parameterDelimiters, syntaxOffsets, withoutTypeComments } from './type-parameters.js';
+import {
+  parameterDelimiters,
+  syntaxOffsets,
+  ungroupedOffsets,
+  withoutTypeComments,
+} from './type-parameters.js';
 
 // Spaces around punctuation are cosmetic, but joining two words can merge
 // different specializations into the same graph node. Leave literals intact.
@@ -73,6 +78,17 @@ export function typeApplicationArguments(spelling: string): string[] | undefined
 
 const OPENING_BRACKET = /[<[]/;
 
+const closingDelimiter = new Map([
+  ['<', '>'],
+  ['[', ']'],
+  ['(', ')'],
+  ['{', '}'],
+]);
+
+function groupedComparison(ch: string, closer: string | undefined) {
+  return (ch === '<' || ch === '>') && (closer === ')' || closer === '}');
+}
+
 /**
  * The contents of the ONE balanced bracket list that opens at `start` and closes
  * on the LAST character of `text` — `Repo<User>` from index 4 yields `User`.
@@ -86,8 +102,7 @@ const OPENING_BRACKET = /[<[]/;
  * this fiddly would be free to disagree about `User[][]`.
  */
 function balancedTailList(text: string, start: number): string | undefined {
-  const opener = text[start];
-  if (opener !== '<' && opener !== '[') return undefined;
+  if (!OPENING_BRACKET.test(text[start])) return undefined;
   // A STACK of expected closers rather than one counter for one family: a
   // counter scanning `Foo<Bar]>` never sees the `]`, reaches the final `>` at
   // depth zero and reports `Bar]` as a balanced argument list. Every closer must
@@ -96,15 +111,17 @@ function balancedTailList(text: string, start: number): string | undefined {
   const expected: string[] = [];
   for (const i of syntaxOffsets(text, start)) {
     const ch = text[i];
-    if (ch === '<' || ch === '[') {
-      expected.push(ch === '<' ? '>' : ']');
+    // Comparisons inside grouped expressions cannot close the surrounding list.
+    if (groupedComparison(ch, expected.at(-1))) continue;
+    const closer = closingDelimiter.get(ch);
+    if (closer) {
+      expected.push(closer);
       continue;
     }
-    if (ch !== '>' && ch !== ']') continue;
+    if (!'>])}'.includes(ch)) continue;
     if (expected.pop() !== ch) return undefined;
-    if (expected.length === 0) {
-      return i === text.length - 1 && i > start + 1 ? text.slice(start + 1, i) : undefined;
-    }
+    if (expected.length !== 0) continue;
+    return i === text.length - 1 && i > start + 1 ? text.slice(start + 1, i) : undefined;
   }
   return undefined;
 }
@@ -120,10 +137,10 @@ function splitTopLevelArguments(inner: string): string[] {
     const token = withoutTypeComments(inner.slice(tokenStart, end)).trim();
     if (token.length > 0) args.push(token);
   };
-  for (const i of syntaxOffsets(inner)) {
+  for (const i of ungroupedOffsets(inner)) {
     const ch = inner[i];
-    if (ch === '<' || ch === '[' || ch === '(' || ch === '{') depth++;
-    else if (ch === '>' || ch === ']' || ch === ')' || ch === '}') depth--;
+    if (ch === '<') depth++;
+    else if (ch === '>') depth--;
     else if (ch === ',' && depth === 0) {
       push(i);
       tokenStart = i + 1;

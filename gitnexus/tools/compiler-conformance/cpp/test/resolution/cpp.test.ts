@@ -3630,7 +3630,7 @@ describe('C++ inline namespace — distinct signatures resolved via call-site ty
   });
 });
 
-describe('C++ inline namespace — ambiguous normalized signatures', () => {
+describe('C++ inline namespace — distinct integral types with the same normalized spelling', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
@@ -3640,13 +3640,15 @@ describe('C++ inline namespace — ambiguous normalized signatures', () => {
     );
   }, 60000);
 
-  it('outer::foo(42) emits zero CALLS edges when v1 declares foo(int) and v2 declares foo(long) — both normalize to int', () => {
+  it('selects v1::foo(int) over v2::foo(long) for an int literal', () => {
     const calls = getRelationships(result, 'CALLS');
     const fooCalls = calls.filter((c) => c.source === 'run' && c.target === 'foo');
-    // int and long both normalize to 'int' via normalizeCppParamType, making
-    // the two candidates indistinguishable after normalization. The resolver
-    // must suppress rather than pick arbitrarily (isOverloadAmbiguousAfterNormalization).
-    expect(fooCalls.length).toBe(0);
+    // The normalized spellings coincide, but the argument and parameter classes
+    // distinguish an exact match from the integral conversion to long.
+    expect(fooCalls).toHaveLength(1);
+    const target = result.graph.getNode(fooCalls[0].rel.targetId);
+    expect(target?.properties.filePath).toBe('lib.h');
+    expect(target?.properties.startLine).toBe(4);
   });
 });
 

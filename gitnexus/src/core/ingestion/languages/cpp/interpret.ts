@@ -50,7 +50,7 @@ export const CPP_STANDARD_INDEX_CONTAINER =
 
 // Keep the entire qualifier, including any leading ::, for namespace lookup.
 const STANDARD_FACTORY =
-  /^([^<]+)::\s*(?:make_optional|(?:make_shared|make_unique|allocate_shared)(?:_for_overwrite)?)\s*</;
+  /^([^<]+)::\s*(?:optional|shared_ptr|unique_ptr|make_optional|(?:make_shared|make_unique|allocate_shared)(?:_for_overwrite)?)\s*</;
 
 // Use the same spelling for detection, namespace lookup and argument parsing.
 // Comments may contain angle brackets of their own.
@@ -342,11 +342,9 @@ export function normalizeCppTypeName(
 ): string {
   if (!text.includes('<')) {
     let t = stripCppSpecifiers(text);
-    // Strip pointer stars
-    while (t.endsWith('*')) t = t.slice(0, -1).trim();
+    // References can bind pointers, e.g. T*& and T* const&&.
+    while (t.endsWith('*') || t.endsWith('&')) t = t.slice(0, -1).trim();
     while (t.startsWith('*')) t = t.slice(1).trim();
-    // Strip reference markers
-    while (t.endsWith('&')) t = t.slice(0, -1).trim();
     // Strip array brackets
     t = stripArrayBounds(t).trim();
     // Strip struct/union/enum/class prefixes

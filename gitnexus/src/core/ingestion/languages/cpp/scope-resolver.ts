@@ -56,6 +56,7 @@ import {
   clearCppQualifiedProducers,
   cppIndexedFactory,
   cppQualifiedResultAt,
+  cppReceiverCallSite,
   cppUnqualifiedFactoryResult,
   populateCppQualifiedProducers,
   explicitMemberArguments,
@@ -69,6 +70,7 @@ import {
   cppAliasSpecializationMatcher,
   cppNamespaceAliasCall,
   cppReturnTypeAlias,
+  cppTemplateReturnName,
   cppSameFactoryArgument,
   cppQualifiedMemberOwner,
   cppUniqueUsingBase,
@@ -151,7 +153,12 @@ const qualifiedLookup = {
 
 function isDeclaredGlobally(def: SymbolDefinition) {
   const { namespacePrefix, graphNamespacePrefix }: DefinitionNamespaces = def;
-  return !def.qualifiedName?.includes('.') && !namespacePrefix && !graphNamespacePrefix;
+  return (
+    !def.typeParameters?.length &&
+    !def.qualifiedName?.includes('.') &&
+    !namespacePrefix &&
+    !graphNamespacePrefix
+  );
 }
 
 // The injected name of a specialization is still Outer. Only its nested
@@ -365,7 +372,7 @@ export const cppScopeResolver: ScopeResolver = {
     populateCppTypeAliasScopes(parsedFiles, indexes);
     populateCppQualifiedProducers(parsedFiles, indexes);
     populateCppCtadBindings(parsedFiles, indexes);
-    populateCppIncludedOverloads(indexes);
+    populateCppIncludedOverloads(indexes, cppTemplateReturnName);
   },
 
   // Simple `isSuperReceiver` returns false for C++. Real super
@@ -475,6 +482,7 @@ export const cppScopeResolver: ScopeResolver = {
     if (alias === null) return null;
     return alias ?? cppQualifiedTypeLookupSpelling(ref, scopes);
   },
+  receiverCallSite: cppReceiverCallSite,
   resolveReceiverChainOwner: (site, scopes) => {
     const indexed = cppIndexedFactory(site, scopes, qualifiedLookup);
     if (!indexed) return cppAliasFieldOwner(site, scopes);
@@ -496,6 +504,7 @@ export const cppScopeResolver: ScopeResolver = {
     if (result && cppAliasReceiverOwner(result, scopes, site) === null)
       return { kind: 'inapplicable', candidateIds: [] };
     const args = explicitMemberArguments(site, name);
+    if (args === null) return { kind: 'unknown', candidateIds: [] };
     if (args) site = args.site;
     const explicit = site.rawQualifiedName && site.callForm === 'member' && site.name === name;
     const access = explicit ? cppAccessCaller(site.inScope, scopes) : undefined;

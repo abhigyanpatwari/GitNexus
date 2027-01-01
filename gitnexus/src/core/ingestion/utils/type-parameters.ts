@@ -252,6 +252,8 @@ function angleOperatorEnd(text: string, i: number): number | undefined {
   const ch = text[i];
   // Both <= and <=> are single operators. Their angles do not delimit a list.
   if (ch === '<' && text[i + 1] === '=') return text[i + 2] === '>' ? i + 3 : i + 2;
+  // In &S::operator=> the final angle closes a list after the operator name.
+  if (ch === '=' && text[i + 1] === '>' && text.endsWith('operator', i)) return;
   if ((ch === '=' || ch === '-') && text[i + 1] === '>') return i + 2;
 }
 
@@ -359,7 +361,11 @@ function isLifetimePair(text: string, start: number, end: number, lastCommentEnd
       separator = '<,:&+='.includes(text[i]);
     }
   }
-  return separator && lifetimeNameEnd(text, end) !== undefined;
+  if (!separator) return false;
+  // The next quote can also start a character literal, as in Foo<'a, '1'>.
+  return (
+    lifetimeNameEnd(text, end) !== undefined || /^'(?:[^'\\]|\\.)'/u.test(text.slice(end, end + 4))
+  );
 }
 
 function isIdentifierChar(ch: string): boolean {

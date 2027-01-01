@@ -363,6 +363,7 @@ describe('splitCppQualifiedCallee', () => {
   // same-named nested namespace from another outer namespace.
   it.each<[string, { receiver: string; member: string } | undefined]>([
     ['rp::make', { receiver: 'rp', member: 'make' }],
+    ['Box<&S::operator=>::make', { receiver: 'Box<&S::operator=>', member: 'make' }],
     ['a::b::make', { receiver: 'a::b', member: 'make' }],
     ['ns::Box<a::B>::make', { receiver: 'ns::Box<a::B>', member: 'make' }],
     [

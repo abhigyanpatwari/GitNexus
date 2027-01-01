@@ -14,6 +14,7 @@ import { createMethodExtractor } from '../../../../src/core/ingestion/method-ext
 import { cppMethodConfig } from '../../../../src/core/ingestion/method-extractors/configs/c-cpp.js';
 import {
   canonicalArrayExtent,
+  characterId,
   integerId,
   splitIntegerArgument,
   splitIntegerLiteral,
@@ -77,6 +78,10 @@ describe('C++ template parameter tokens', () => {
       '[] [[nodiscard]] ()',
       '[] () [[deprecated("test")]]',
       '1 > []()',
+      '0 not_eq []()',
+      'mask and_eq []()',
+      'mask or_eq []()',
+      'mask xor_eq []()',
       '2 >> []()',
       'n > [value = 2]()',
     ]) {
@@ -230,6 +235,17 @@ describe('C++ integer literal suffixes', () => {
       expect(canonicalArrayExtent(bound)).toBe('120');
     },
   );
+
+  it.each([
+    ["'!'", '33'],
+    ["' '", '32'],
+    ["','", '44'],
+  ])('normalizes %s as a character', (text, value) => {
+    expect(characterId(text, false)).toBe(value);
+    expect(characterId(text, true)).toBe(
+      characterId(String.raw`'\x${Number(value).toString(16)}'`, true),
+    );
+  });
 
   it('applies unary minus after selecting the size literal type', () => {
     // [lex.icon] Non-decimal z can fall back to size_t. The deduced

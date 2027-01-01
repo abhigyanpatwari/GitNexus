@@ -1754,6 +1754,10 @@ function qualifiedClassKeys(
   return keys;
 }
 
+function structuralNamespace(def: DefinitionNamespaces) {
+  return def.graphNamespacePrefix ?? def.namespacePrefix;
+}
+
 function qualifiedClassCandidatesInNamespace(
   startScope: ScopeId,
   rawQualifiedName: string,
@@ -1771,10 +1775,11 @@ function qualifiedClassCandidatesInNamespace(
     if (defs.length > 0) return defs;
   }
 
-  return classesWithNamespacePrefix(normParts, scopes, isRootAnchored);
+  return classesWithNamespacePrefix(startScope, normParts, scopes, isRootAnchored);
 }
 
 function classesWithNamespacePrefix(
+  startScope: ScopeId,
   normParts: readonly string[],
   scopes: ScopeResolutionIndexes,
   isRootAnchored: boolean,
@@ -1785,9 +1790,10 @@ function classesWithNamespacePrefix(
   // A leading :: requires the whole namespace. Only a relative qualifier can
   // omit outer segments, including when choosing a template specialization.
   return classDefsByQualifiedName(tail, scopes).filter(
-    (def) =>
-      def.namespacePrefix === qualifier ||
-      (!isRootAnchored && def.namespacePrefix?.endsWith(`.${qualifier}`)),
+    (def: SymbolDefinition & DefinitionNamespaces) =>
+      (def.namespacePrefix === qualifier ||
+        (!isRootAnchored && def.namespacePrefix?.endsWith(`.${qualifier}`))) &&
+      (!def.graphNamespacePrefix || isClassFileImportGrounded(startScope, def, scopes, tail)),
   );
 }
 
@@ -1958,9 +1964,9 @@ export function resolveQualifiedInheritanceBase(
 
     // #1993: break ties only when a single candidate shares the deriving
     // class's namespace. A genuine tie must stop the search at this key.
-    const childPrefix = enclosingClassDef?.namespacePrefix;
+    const childPrefix = enclosingClassDef && structuralNamespace(enclosingClassDef);
     if (!childPrefix) return undefined;
-    const local = candidates.filter((candidate) => candidate.namespacePrefix === childPrefix);
+    const local = candidates.filter((candidate) => structuralNamespace(candidate) === childPrefix);
     return local.length === 1 ? local[0] : undefined;
   }
 
@@ -1970,7 +1976,7 @@ export function resolveQualifiedInheritanceBase(
   // same-tail collision by matching the explicit qualifier (`B`) against each
   // candidate's `namespacePrefix` sidecar. Commit only on a unique match — a
   // still-ambiguous qualifier refuses (never guesses a wrong EXTENDS/CALLS edge).
-  const matches = classesWithNamespacePrefix(normParts, scopes, isRootAnchored);
+  const matches = classesWithNamespacePrefix(startScope, normParts, scopes, isRootAnchored);
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -2500,18 +2506,11 @@ export function populateClassOwnedMembers(parsed: ParsedFile): void {
 }
 
 /**
- * Tag every def declared inside one or more `Namespace` scopes with its
- * enclosing-namespace path (`NS`, `Outer.Inner`) on a sidecar `namespacePrefix`
- * field — WITHOUT touching `qualifiedName`.
- *
- * Some scope-extractors qualify a nested type by its enclosing CLASS chain
- * (`A.Inner`) but drop the enclosing NAMESPACE, while the structure phase keys
- * the graph node by the full path (`NS.A.Inner`). `resolveDefGraphId` reads this
- * tag to retry the node lookup with the namespace-prefixed key before the
- * simple-name fallback, so same-tail nested bases don't collapse across sibling
- * namespace members (#1982). `qualifiedName` is deliberately left unchanged, so
- * the `qualifiedName`-keyed resolution index and existing namespace resolution
- * (brace-init, UDC ranking, two-phase lookup) are untouched.
+ * Keep the visible namespace path on `namespacePrefix`, leaving it absent
+ * for global lookup. When the provider omits transparent segments, store
+ * the complete structural path separately on `graphNamespacePrefix`.
+ * `resolveDefGraphId` uses that path to distinguish nested owners with
+ * the same visible name. Neither field changes `qualifiedName` (#1982).
  *
  * Language-agnostic: it acts only on `Namespace`-kind scopes (a namespace-free
  * language is a no-op) and is opt-in per provider (call after `populateOwners`).

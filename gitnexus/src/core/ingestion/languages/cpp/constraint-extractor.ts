@@ -70,6 +70,9 @@ export interface CppConstraintPayload {
   readonly templateParams: readonly string[];
   /** A type-only parameter list loses the type and position of non-type slots. */
   readonly parameterListTokens?: readonly string[];
+  /** A leading requires-clause can distinguish overloads even when its
+   * predicate is outside the evaluator's supported subset. */
+  readonly leadingClauseTokens?: readonly string[];
   /**
    * Mapping from each uniquely-deducible template parameter name to the
    * call-site argument index where its deduced type lives. Parameters with
@@ -247,6 +250,7 @@ export function extractCppTemplateConstraints(
     paramArgIndex,
     ...(Object.keys(paramUnwraps).length && { paramUnwraps }),
     ...(parameterListTokens && { parameterListTokens }),
+    ...(requiresClause && { leadingClauseTokens: trailingClauseTokens(requiresClause) }),
   };
   const expr: ConstraintExpr =
     exprs.length > 1 ? { kind: 'and', children: exprs } : (exprs[0] ?? { kind: 'unknown' });

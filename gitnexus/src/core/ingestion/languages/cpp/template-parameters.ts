@@ -1,3 +1,4 @@
+import type { SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import type { CppParameterKind } from './integer-literal.js';
@@ -17,6 +18,27 @@ export function mentionsBaseParameter(argument: string, name: string) {
     if (bindable && token === name) return true;
   }
   return false;
+}
+
+// Unknown or incomplete parameter metadata cannot rule out deduction.
+export function cppHasDeductionSource(
+  def: SymbolDefinition,
+  name: string | undefined,
+  arity: number,
+) {
+  if (arity === 0 || !name) return false;
+  const params = def.parameterTypeClasses;
+  if (!params || params.length < arity) return true;
+  return params
+    .slice(0, arity)
+    .some(
+      (p) =>
+        p.indirection === 'unknown' ||
+        p.pointeeKind ||
+        p.base === name ||
+        p.templateArguments?.some((arg) => mentionsBaseParameter(arg, name)) ||
+        (p.typeIdentity && mentionsBaseParameter(p.typeIdentity, name)),
+    );
 }
 
 /** Templates that differ only in a concrete return type make every call
@@ -123,7 +145,7 @@ function lambdaCanStart(prefix: string, text: string, code: ReadonlySet<number>,
   return (
     !before ||
     /[(<{=,:?;!~+*/%&|^-]$/.test(before) ||
-    /(?:^|[^\p{XID_Continue}])(?:return|co_return|co_yield|throw|co_await|sizeof|not|compl|bitand|and|or|xor)$/u.test(
+    /(?:^|[^\p{XID_Continue}])(?:return|co_return|co_yield|throw|co_await|sizeof|not|not_eq|compl|bitand|bitor|and|and_eq|or|or_eq|xor|xor_eq)$/u.test(
       before,
     )
   );

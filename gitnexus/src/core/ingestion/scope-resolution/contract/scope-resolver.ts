@@ -2091,36 +2091,6 @@ export interface ScopeResolver {
   ) => SymbolDefinition | 'ambiguous' | undefined;
 
   /**
-   * Split a qualified CALLEE as written (`rp::make`, `a::b::make`) into the
-   * receiver/member pair this language's qualified call captures produce for
-   * the same spelling, or `undefined` when the callee is not qualified.
-   *
-   * A factory call types a receiver in two shapes — bound
-   * (`auto x = rp::make(); x.m()`, whose binding records the callee text) and
-   * inline (`rp::make().m()`) — and both reach the compound receiver resolver
-   * as callee TEXT, while the call itself was resolved from its captured
-   * receiver and member. This hook maps the text back onto that pair so the
-   * resolver can ask `resolveQualifiedReceiverMember` for the callee's
-   * definition and read the return type that definition declares (by
-   * definition identity, never by name). Splitting is the language's job: the
-   * separator and which segment counts as the receiver are grammar facts; a
-   * provider may capture `a::b::make` as `b` / `make`. The caller scope and
-   * indexes let it reject dependent or shadowed qualifiers before splitting.
-   * The optional position keeps later local declarations from hiding the
-   * factory expression; bound receivers pass their producer lookup position.
-   *
-   * Consulted only for a free-call head whose name binds no callable, and only
-   * when `resolveQualifiedReceiverMember` is implemented too. It is asked
-   * without call-site arity, so an `'ambiguous'` answer types nothing.
-   */
-  readonly splitQualifiedCallee?: (
-    callee: string,
-    callerScope?: ScopeId,
-    scopes?: ScopeResolutionIndexes,
-    position?: TypeRef['lookupPosition'],
-  ) => { readonly receiver: string; readonly member: string } | undefined;
-
-  /**
    * Every receiver spelling under which a namespace import's target is
    * reachable, and the file each spelling names (#2826). Returning
    * `undefined` keeps the shared default: the local binding name alone,
@@ -2302,6 +2272,12 @@ export interface ScopeResolver {
     | {
         readonly name: string;
         readonly range: ReferenceSite['atRange'];
+        /** A declaration without a function scope may still have a return
+         * annotation in its owning class. Only inspect the selected method. */
+        readonly declaredMemberResult?: (
+          method: SymbolDefinition,
+          index: WorkspaceResolutionIndex,
+        ) => TypeRef | undefined;
         /** A provider with exact subscript evidence can project a selected result
          * even when the call has no base receiver for the shared chain codec. */
         readonly projectIndexedResult?: (

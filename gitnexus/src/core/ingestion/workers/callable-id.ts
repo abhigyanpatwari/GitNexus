@@ -27,6 +27,7 @@ const LOCAL_IDENTITY_SUFFIX = /@\d+:\d+$/;
 
 /** Zero-based (row, column) parsed from a definition id. */
 interface DefinitionPosition {
+  readonly nameRange?: SymbolDefinition['nameRange'];
   readonly row: number;
   readonly column: number;
 }
@@ -56,7 +57,7 @@ function bucketPositions(bucket: DefinitionBucket): readonly DefinitionPosition[
   for (const def of bucket.defs) {
     const position = definitionIdPosition(def.nodeId, def.filePath);
     if (position === undefined) continue;
-    positions.push({ row: position.line - 1, column: position.column });
+    positions.push({ row: position.line - 1, column: position.column, nameRange: def.nameRange });
   }
   positions.sort(compareDefinitionPositions);
   bucket.positions = positions;
@@ -91,6 +92,37 @@ function simpleDefinitionName(def: SymbolDefinition): string | undefined {
   return tail.replace(LOCAL_IDENTITY_SUFFIX, '');
 }
 
+function indexDefinitionsByName(localDefs: readonly SymbolDefinition[]) {
+  let index = definitionsByName.get(localDefs);
+  if (index === undefined) {
+    index = new Map();
+    for (const def of localDefs) {
+      for (const name of new Set([simpleDefinitionName(def), def.qualifiedName])) {
+        if (name === undefined) continue;
+        const key = `${def.type}\0${name}`;
+        const bucket = index.get(key);
+        if (bucket === undefined) index.set(key, { defs: [def], positions: undefined });
+        else bucket.defs.push(def);
+      }
+    }
+    definitionsByName.set(localDefs, index);
+  }
+  return index;
+}
+
+function definitionDistance(
+  position: DefinitionPosition,
+  origin: { row: number; column: number },
+  hasName: boolean,
+) {
+  // A second declarator can be closer to the first name than the start
+  // of the declaration is. Prefer an exact match on the captured name.
+  const { row, column, nameRange } = position;
+  if (hasName && nameRange?.startLine === origin.row + 1 && nameRange.startCol === origin.column)
+    return -1;
+  return Math.abs(row - origin.row) * 1_000_000 + Math.abs(column - origin.column);
+}
+
 /**
  * Zero-based start position that keys the graph-to-scope join for a bound
  * callable (#2735/#3041).
@@ -116,21 +148,7 @@ export function boundCallableStartPosition(
 ): { readonly row: number; readonly column: number } {
   if (localDefs === undefined) return definitionNode.startPosition;
 
-  let index = definitionsByName.get(localDefs);
-  if (index === undefined) {
-    index = new Map();
-    for (const def of localDefs) {
-      for (const name of new Set([simpleDefinitionName(def), def.qualifiedName])) {
-        if (name === undefined) continue;
-        const key = `${def.type}\0${name}`;
-        const bucket = index.get(key);
-        if (bucket === undefined) index.set(key, { defs: [def], positions: undefined });
-        else bucket.defs.push(def);
-      }
-    }
-    definitionsByName.set(localDefs, index);
-  }
-
+  const index = indexDefinitionsByName(localDefs);
   const start = definitionNode.startPosition;
   const bucket = index.get(`${nodeLabel}\0${nodeName}`);
   if (bucket === undefined) return start;
@@ -148,7 +166,7 @@ export function boundCallableStartPosition(
     const { row, column } = positions[i];
     if (row > end.row || (row === end.row && column > end.column)) break;
 
-    const distance = Math.abs(row - origin.row) * 1_000_000 + Math.abs(column - origin.column);
+    const distance = definitionDistance(positions[i], origin, !!nameNode);
     if (best === undefined || distance < best.distance) {
       best = { row, column, distance };
       tied = false;

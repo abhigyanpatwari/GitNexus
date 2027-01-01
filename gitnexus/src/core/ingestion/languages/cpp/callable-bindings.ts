@@ -22,49 +22,63 @@ import { enclosingNamespaces } from './inline-namespaces.js';
 import { cppHeaderVisibleBefore } from './include-closure.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import { cppDependentReturnType, cppTemplateTokens } from './template-parameters.js';
+import type { cppTemplateReturnName } from './type-aliases.js';
+
+function includedOverloads(
+  name: string,
+  bindings: readonly BindingRef[],
+  indexes: ScopeResolutionIndexes,
+) {
+  const additions: BindingRef[] = [];
+  const seen = new Set(bindings.map((binding) => binding.def.nodeId));
+  for (const binding of bindings) {
+    const edge = binding.via;
+    if (
+      edge?.kind !== 'wildcard-expanded' ||
+      edge.targetModuleScope === undefined ||
+      binding.def.type !== 'Function'
+    )
+      continue;
+    const target = indexes.scopeTree.getScope(edge.targetModuleScope);
+    for (const candidate of target?.bindings.get(edge.targetExportedName ?? name) ?? []) {
+      const def = candidate.def;
+      if (
+        def.type !== 'Function' ||
+        def.ownerId !== undefined ||
+        def.qualifiedName !== binding.def.qualifiedName ||
+        seen.has(def.nodeId)
+      )
+        continue;
+      seen.add(def.nodeId);
+      additions.push({
+        ...binding,
+        def,
+        via: { ...edge, targetDefId: def.nodeId },
+        ...(edge.atRange === undefined
+          ? {}
+          : {
+              declarationRange: edge.atRange,
+              availableFrom: {
+                startLine: edge.atRange.endLine,
+                startCol: edge.atRange.endCol,
+              },
+            }),
+      });
+    }
+  }
+  return additions;
+}
 
 /** A literal include exposes every overload declared in the header's module scope. */
-export function populateCppIncludedOverloads(indexes: ScopeResolutionIndexes): void {
+export function populateCppIncludedOverloads(
+  indexes: ScopeResolutionIndexes,
+  returnName?: typeof cppTemplateReturnName,
+): void {
+  if (returnName) callableDefinitionScopes.set(indexes.scopeTree, { returnName });
   const augmentations = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
   for (const [scopeId, names] of indexes.bindings) {
     for (const [name, bindings] of names) {
-      const additions: BindingRef[] = [];
-      const seen = new Set(bindings.map((binding) => binding.def.nodeId));
-      for (const binding of bindings) {
-        const edge = binding.via;
-        if (
-          edge?.kind !== 'wildcard-expanded' ||
-          edge.targetModuleScope === undefined ||
-          binding.def.type !== 'Function'
-        )
-          continue;
-        const target = indexes.scopeTree.getScope(edge.targetModuleScope);
-        for (const candidate of target?.bindings.get(edge.targetExportedName ?? name) ?? []) {
-          const def = candidate.def;
-          if (
-            def.type !== 'Function' ||
-            def.ownerId !== undefined ||
-            def.qualifiedName !== binding.def.qualifiedName ||
-            seen.has(def.nodeId)
-          )
-            continue;
-          seen.add(def.nodeId);
-          additions.push({
-            ...binding,
-            def,
-            via: { ...edge, targetDefId: def.nodeId },
-            ...(edge.atRange === undefined
-              ? {}
-              : {
-                  declarationRange: edge.atRange,
-                  availableFrom: {
-                    startLine: edge.atRange.endLine,
-                    startCol: edge.atRange.endCol,
-                  },
-                }),
-          });
-        }
-      }
+      const additions = includedOverloads(name, bindings, indexes);
       if (additions.length === 0) continue;
       let augmented = augmentations.get(scopeId);
       if (augmented === undefined) {
@@ -218,14 +232,16 @@ function addClaimedConstructors(
   }
 }
 
-const callableDefinitionScopes = new WeakMap<
-  ScopeResolutionIndexes['scopeTree'],
-  {
+interface CallableFacts {
+  readonly returnName?: typeof cppTemplateReturnName;
+  definitions?: {
     readonly files: ReadonlySet<string>;
     readonly anchors: ReadonlySet<string>;
     readonly unnamed: ReadonlyMap<string, readonly string[]>;
-  }
->();
+  };
+}
+
+const callableDefinitionScopes = new WeakMap<ScopeResolutionIndexes['scopeTree'], CallableFacts>();
 
 // A prototype belongs to its block, while a body owns its definition.
 // Both names bind in the same namespace across unnamed reopenings.
@@ -243,8 +259,8 @@ function collectUnnamedFunctions(
 }
 
 function callableDefinitionIndex(scopes: ScopeResolutionIndexes) {
-  let definitions = callableDefinitionScopes.get(scopes.scopeTree);
-  if (definitions === undefined) {
+  const facts = callableDefinitionScopes.get(scopes.scopeTree) ?? {};
+  if (facts.definitions === undefined) {
     const files = new Set<string>();
     const anchors = new Set<string>();
     const unnamed = new Map<string, readonly string[]>();
@@ -256,10 +272,10 @@ function callableDefinitionIndex(scopes: ScopeResolutionIndexes) {
         collectUnnamedFunctions(scope, scopes, unnamed);
       }
     }
-    definitions = { files, anchors, unnamed };
-    callableDefinitionScopes.set(scopes.scopeTree, definitions);
+    facts.definitions = { files, anchors, unnamed };
+    callableDefinitionScopes.set(scopes.scopeTree, facts);
   }
-  return definitions;
+  return facts.definitions;
 }
 
 // Non-type parameters keep their declared type and position. Only omit
@@ -291,20 +307,39 @@ function valueTemplateSlots(def: SymbolDefinition, tokens: readonly string[]) {
   if (start === tokens.length) return kinds;
 }
 
-// A dependent return type participates in the signature of a template. Match
-// renamed template parameters by position while keeping qualified names.
-function templateReturnTypeKey(type: string | undefined, slots: ReadonlyMap<string, number>) {
-  const dependent = cppDependentReturnType(type, slots.keys());
-  if (!dependent) return;
-  return Array.from(
-    cppTemplateTokens(normalizeCppTemplateArgType(dependent)),
-    ([token, bindable]) => (bindable ? (slots.get(token) ?? token) : token),
+// A concrete return can distinguish function templates too. Resolve a named
+// alias at its declaration, retaining cv and declarators from the type-id.
+// Dependent names are rebound by position before considering any aliases.
+function templateReturnTypeKey(
+  def: SymbolDefinition,
+  slots: ReadonlyMap<string, number>,
+  scopes: ScopeResolutionIndexes,
+) {
+  if (!def.returnType || (!def.templateConstraints && !slots.size)) return;
+  const type = normalizeCppTemplateArgType(def.returnType);
+  if (!cppDependentReturnType(type, slots.keys())) {
+    const cv = /^(?:(?:const|volatile)\s+)*/u.exec(type)?.[0] ?? '';
+    const tail = type.slice(cv.length);
+    const end = tail.search(/[*&]/u);
+    const base = end < 0 ? tail : tail.slice(0, end);
+    if (!base || base.includes('<')) return type;
+    const suffix = tail.slice(base.length);
+    const lookup = callableDefinitionScopes.get(scopes.scopeTree)?.returnName;
+    const resolved = !CPP_FUNDAMENTAL_POINTEE.test(base) && lookup?.(base, def, scopes);
+    return [cv, resolved ? normalizeCppTemplateArgType(resolved) : base, suffix];
+  }
+  return Array.from(cppTemplateTokens(type), ([token, bindable]) =>
+    bindable ? (slots.get(token) ?? token) : token,
   );
 }
 
 /** Parameter names can differ between a template prototype and its body.
  * Only rebind direct type slots. Keep richer substitution evidence intact. */
-function callableParameters(def: SymbolDefinition, types: readonly string[]) {
+function callableParameters(
+  def: SymbolDefinition,
+  types: readonly string[],
+  scopes: ScopeResolutionIndexes,
+) {
   const template = def.templateConstraints as CppConstraintPayload | undefined;
   const parameters = template?.parameterListTokens
     ? valueTemplateSlots(def, template.parameterListTokens)
@@ -320,14 +355,13 @@ function callableParameters(def: SymbolDefinition, types: readonly string[]) {
       Object.keys(p).some((key) => key !== 'name' && key !== 'defaultType'),
     )
   ) {
-    const names = def.typeParameters?.map((param) => param.name);
-    const result = cppDependentReturnType(def.returnType, names);
+    const slots = new Map(def.typeParameters?.map((param, i) => [param.name, i]));
     return [
       types,
       def.parameterTypeClasses,
       def.typeParameters,
       template,
-      result && normalizeCppTemplateArgType(result),
+      templateReturnTypeKey(def, slots, scopes),
     ];
   }
   // The constraint payload lists only type parameters. A validated value
@@ -347,8 +381,9 @@ function callableParameters(def: SymbolDefinition, types: readonly string[]) {
     parameters,
     expr,
     template.constraintOrder,
+    template.leadingClauseTokens?.map(canonical),
     template.trailingClause?.tokens.map(canonical),
-    templateReturnTypeKey(def.returnType, slots),
+    templateReturnTypeKey(def, slots, scopes),
   ];
 }
 
@@ -375,7 +410,7 @@ export function callableRedeclarationSignature(
     local ? def.filePath : null,
     unnamed ?? def.namespacePrefix ?? '',
     def.qualifiedName,
-    callableParameters(def, types),
+    callableParameters(def, types, scopes),
   ]);
 }
 

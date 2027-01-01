@@ -2,6 +2,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   cppAnonymousNamespaceSegment,
   cppEnclosingTypeSegment,
+  cppHasGlobalLookup,
   isCppAnonymousNamespace,
 } from '../../class-extractors/configs/c-cpp.js';
 import { stripTemplateArguments } from '../../utils/template-arguments.js';
@@ -260,11 +261,11 @@ function repeatedScopeCount(enclosing: readonly string[], qualifier: readonly st
  * its own spelling (`Pair<int, bool>`). Otherwise `void Outer<int, bool>::Inner::m() {}`
  * and the `m` declared in `Inner` get two owners and become two nodes.
  */
-function joinOwnerSegments(segments: readonly string[]): string {
+function joinOwnerSegments(segments: readonly string[], globalLookup: boolean): string {
   const last = segments.length - 1;
   return segments
     .map((segment, i) =>
-      i < last ? cppEnclosingTypeSegment(segment, undefined, i === 0) : segment,
+      i < last ? cppEnclosingTypeSegment(segment, undefined, i === 0 && globalLookup) : segment,
     )
     .join('.');
 }
@@ -277,7 +278,7 @@ function joinOwnerSegments(segments: readonly string[]): string {
  */
 export function resolveCppDetachedOwnerName(node: SyntaxNode): string | undefined {
   const segments = detachedSegments(node);
-  return segments && joinOwnerSegments(segments);
+  return segments && joinOwnerSegments(segments, cppHasGlobalLookup(node));
 }
 
 function detachedSegments(node: SyntaxNode): string[] | undefined {

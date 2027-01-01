@@ -37,7 +37,7 @@ import {
   unifyCppTypePattern,
   type CppTypeTerm,
 } from './template-specialization.js';
-import { isClassLike } from '../../scope-resolution/scope/walkers.js';
+import { findReceiverTypeBinding, isClassLike } from '../../scope-resolution/scope/walkers.js';
 
 type NumberLiteralClassifier = (raw: string) => ParameterTypeClass | undefined;
 
@@ -1552,6 +1552,14 @@ function matchParamAgainstCtadArg(
   });
 }
 
+// A built-in arrow or subscript consumes the pointer expression, even
+// for T*&. Keep references on class results for ref-qualified members.
+function factoryExpressionSpelling(spelling: string) {
+  return spelling.lastIndexOf('*') > spelling.lastIndexOf('>')
+    ? stripReferenceSuffix(spelling)
+    : spelling;
+}
+
 // Box<T, Tag> is written in the factory's scope. Its substituted T can
 // belong to the caller even when Tag and T end up with the same spelling.
 function factoryDefaultRef(
@@ -1564,7 +1572,7 @@ function factoryDefaultRef(
   const original = normalized(stripReferenceSuffix(raw));
   // The origin supplies the lookup scope, but a default such as U = T*
   // adds indirection to the expression even when T itself is a value.
-  const declaredSpelling = stripReferenceSuffix(spelling);
+  const declaredSpelling = factoryExpressionSpelling(spelling);
   const rawName = normalized(declaredSpelling);
   const args = typeApplicationArguments(original);
   if (!args) return { ...(origins.get(original) ?? declared), rawName, declaredSpelling };
@@ -1575,18 +1583,33 @@ function factoryDefaultRef(
   return { ...declared, rawName, declaredSpelling, typeArgs };
 }
 
-function factoryArgumentSpelling(
+// Bind supplied arguments at their source and defaults in the declaration
+// that provided them, which may be an earlier declaration of the factory.
+function factoryArgument(
   supplied: string | null | undefined,
   defaultType: string | undefined,
-  names: ReadonlySet<string>,
-  bindings: ReadonlyMap<string, CppTypeTerm>,
+  context: FactoryBindings,
+  declared: TypeRef,
+  site: ReferenceSite,
+  origin: TypeRef | undefined,
 ) {
   if (supplied === null) return;
   const raw = supplied ?? defaultType;
   if (!raw) return;
-  const spelling = supplied ?? substituteBindingsInRawType(raw, names, bindings, 'source');
+  const spelling =
+    supplied ?? substituteBindingsInRawType(raw, context.names, context.bindings, 'source');
   // As in fillTemplateArgs, cap defaults such as Pair<T, T> that double.
-  if (spelling && spelling.length <= 4096) return { raw, spelling };
+  if (!spelling || spelling.length > 4096) return;
+  const ref = supplied
+    ? {
+        ...declared,
+        declaredAtScope: origin?.declaredAtScope ?? site.inScope,
+        lookupPosition: origin ? (origin.lookupPosition ?? origin.bindingRange) : site.atRange,
+        declaredSpelling: factoryExpressionSpelling(supplied),
+        rawName: normalizeCppTypeName(supplied, { preserveGlobal: true }),
+      }
+    : factoryDefaultRef(raw, spelling, context.declared, context.origins);
+  return { spelling, ref };
 }
 
 export interface CppDefaultSource {
@@ -1633,6 +1656,32 @@ function factoryDefaultContext(
   return { names, bindings, origins, declared };
 }
 
+// An identifier's type was written where the identifier was declared.
+// A local alias introduced before the call can hide that spelling. For
+// repeated deductions sameDeducedType already selects a visible spelling.
+function factoryArgumentOrigin(
+  name: string,
+  producer: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes | undefined,
+) {
+  if (!scopes || !site.argumentDetails) return;
+  let slot: number | undefined;
+  for (const [i, param] of (producer.parameterTypeClasses ?? []).entries()) {
+    if (i >= site.argumentDetails.length) break;
+    if (
+      param.base !== name &&
+      !param.templateArguments?.some((arg) => mentionsBaseParameter(arg, name))
+    )
+      continue;
+    if (slot !== undefined) return;
+    slot = i;
+  }
+  const source = slot !== undefined && site.argumentDetails[slot]?.lookup;
+  if (source)
+    return findReceiverTypeBinding(site.inScope, source.name, scopes, { position: site.atRange });
+}
+
 /** Bind arguments in order. An earlier deduced parameter can be unknown
  * and still be irrelevant to the result, as in U = Product. */
 export function cppFactoryTypeArgument(
@@ -1643,11 +1692,13 @@ export function cppFactoryTypeArgument(
   declared: TypeRef,
   site: ReferenceSite,
   sameType?: CppSameType,
+  scopes?: ScopeResolutionIndexes,
 ): TypeRef | undefined {
   const parameters = producer.typeParameters;
   if (!parameters?.length) return declared;
   const names = new Set(parameters.map((p) => p.name));
-  const resultType = stripReferenceSuffix(declared.declaredSpelling ?? declared.rawName);
+  // Substitute through the return declarator so T&& can collapse to U&.
+  const resultType = declared.declaredSpelling ?? declared.rawName;
   // A concrete result such as Box<decltype(1)> needs no substitution and
   // can be meaningful even when the term parser cannot represent it.
   if (
@@ -1659,7 +1710,6 @@ export function cppFactoryTypeArgument(
   const bindings = new Map<string, CppTypeTerm>();
   const origins = new Map<string, TypeRef>();
   const current = { names, bindings, origins, declared };
-  const caller = { ...declared, declaredAtScope: site.inScope, lookupPosition: site.atRange };
   for (const [i, { name, defaultType }] of parameters.entries()) {
     const supplied = explicit[i] ?? cppDeducedTemplateArgument(name, producer, site, sameType);
     const context = factoryDefaultContext(
@@ -1668,24 +1718,13 @@ export function cppFactoryTypeArgument(
       i,
       current,
     );
-    const argument = factoryArgumentSpelling(
-      supplied,
-      defaultType,
-      context.names,
-      context.bindings,
-    );
+    const origin =
+      supplied && explicit[i] === undefined
+        ? factoryArgumentOrigin(name, producer, site, scopes)
+        : undefined;
+    const argument = factoryArgument(supplied, defaultType, context, declared, site, origin);
     if (!argument) continue;
-    const { raw, spelling } = argument;
-    // T can be Widget*& after forwarding. Lookup needs Widget, while
-    // member access needs the expression type Widget* to check the arrow.
-    const declaredSpelling = supplied && stripReferenceSuffix(supplied);
-    const ref = declaredSpelling
-      ? {
-          ...caller,
-          declaredSpelling,
-          rawName: normalizeCppTypeName(declaredSpelling, { preserveGlobal: true }),
-        }
-      : factoryDefaultRef(raw, spelling, context.declared, context.origins);
+    const { spelling, ref } = argument;
     if (name === resultType) return ref;
     const term = parseCppTypeTerm(spelling, 'source');
     if (term) bindings.set(name, term);

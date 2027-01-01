@@ -420,7 +420,16 @@ int many();`;
       name: 'build',
       templateArity: 1,
     });
-    expect(cppTypeNameAt(file, { startLine: 6, startCol: 0 })).toBeUndefined();
+    const pack = cppTypeNameAt(file, { startLine: 6, startCol: 0 });
+    expect(pack).toStrictEqual({
+      name: 'many',
+      startLine: 6,
+      startCol: 0,
+      templatePack: true,
+      parameterKinds: ['type'],
+    });
+    expect(pack?.templateArity).toBeUndefined();
+    expect(pack?.requiredTemplateArity).toBeUndefined();
   });
 
   it('replays sparse type names and invalidates positions when the file changes', () => {

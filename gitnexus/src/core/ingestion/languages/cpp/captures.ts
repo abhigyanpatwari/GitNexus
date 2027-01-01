@@ -1534,14 +1534,17 @@ export function extractCppDeclarationReturnType(
     return undefined;
   }
   const typeText = typeNode.text.trim();
-  const layered = cppLayeredReturnType(fnNode, funcDeclarator);
-  if (layered) return layered;
-  if (typeText !== 'auto' && fnNode.parent?.type === 'template_declaration') {
-    // The type node of both const T and T* is just T. A selected factory
-    // needs the complete declarator when substituting its template arguments.
-    return formatMemberOrParamSpelling(fnNode, typeNode, fnNode.childForFieldName('declarator'));
+  if (typeText !== 'auto') {
+    // In "S plain(), *later()" the declaration's first declarator belongs
+    // to plain. Recover the layers around the selected function only.
+    let outer = funcDeclarator;
+    while (
+      outer?.parent?.type === 'pointer_declarator' ||
+      outer?.parent?.type === 'reference_declarator'
+    )
+      outer = outer.parent;
+    return formatMemberOrParamSpelling(fnNode, typeNode, outer) || undefined;
   }
-  if (typeText !== 'auto') return typeText.length > 0 ? typeText : undefined;
   if (funcDeclarator === null) return typeText;
   for (let i = 0; i < funcDeclarator.namedChildCount; i++) {
     const child = funcDeclarator.namedChild(i);

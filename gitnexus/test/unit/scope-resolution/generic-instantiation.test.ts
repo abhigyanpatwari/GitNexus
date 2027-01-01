@@ -304,6 +304,12 @@ describe('heritageTypeArgumentsKey', () => {
 });
 
 describe('extractTemplateArguments', () => {
+  it.each(["'1'", "'!'", "'🦀'", String.raw`'\n'`])('separates a lifetime from %s', (char) => {
+    const spelling = `Foo<'a, ${char}>`;
+    expect(extractTemplateArguments(spelling)).toEqual(["'a", char]);
+    expect(typeApplicationArguments(spelling)).toEqual(["'a", char]);
+  });
+
   it('keeps word boundaries when compacting nested arguments for graph identity', () => {
     expect(
       extractTemplateArguments('Map< Pair < A, B >, Outer<Key\n Code>, Outer<KeyCode> >'),
@@ -321,6 +327,15 @@ describe('extractTemplateArguments', () => {
 });
 
 describe('typeApplicationArguments', () => {
+  it('keeps grouped comparisons inside a single argument', () => {
+    expect(typeApplicationArguments('make<(2 > 1), (x < y), Box<int>>')).toEqual([
+      '(2 > 1)',
+      '(x < y)',
+      'Box<int>',
+    ]);
+    expect(typeApplicationArguments('make<(1 > 0}>')).toBeUndefined();
+  });
+
   it('retains the arguments between lifetimes separated by a line comment', () => {
     expect(typeApplicationArguments("Base<'a, T, // comment\n'b, U, 'c>")).toEqual([
       "'a",

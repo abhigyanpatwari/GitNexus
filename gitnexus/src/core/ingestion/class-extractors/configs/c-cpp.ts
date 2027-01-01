@@ -125,9 +125,16 @@ function globalSeparator(before: string) {
   return /[\p{XID_Continue}>]$/u.test(before) ? '.' : '';
 }
 
-function isAtGlobalScope(node: SyntaxNode) {
+export function cppHasGlobalLookup(node: SyntaxNode) {
   for (let scope = node.parent; scope; scope = scope.parent) {
     if (cppScopeNodeTypes.includes(scope.type)) return false;
+    // Even at file scope, a partial specialization's parameters can hide
+    // a namespace in N::value. Only an empty template<> is transparent.
+    if (
+      scope.type === 'template_declaration' &&
+      scope.childForFieldName('parameters')?.namedChildren.some((child) => child.type !== 'comment')
+    )
+      return false;
   }
   return true;
 }
@@ -193,7 +200,7 @@ export const cppClassConfig: ClassExtractionConfig = {
     if (owner) return [owner.text];
     const name = node.childForFieldName?.('name');
     if (name?.type === 'template_type')
-      return [cppEnclosingTypeSegment(name.text, undefined, isAtGlobalScope(node))];
+      return [cppEnclosingTypeSegment(name.text, undefined, cppHasGlobalLookup(node))];
     return isCppAnonymousNamespace(node) ? [cppAnonymousNamespaceSegment(node)] : undefined;
   },
   extractName: (node) => {
