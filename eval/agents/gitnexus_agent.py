@@ -89,6 +89,7 @@ def _search_option(tool: str, token: str) -> tuple[str, str | None]:
 # Read one shell argument at a time. Quoted fragments can adjoin plain text (-e"foo").
 _FRAGMENT = re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*+"|[^\s'"\\;&|()<>`]+''')
 _EXPANSION = re.compile(r"\$[\w{(@*#?$!\[\-]|`")
+_BRACE_EXPANSION = re.compile(r"\{[^{}]*,[^{}]*\}")
 
 
 def _literal_fragment(raw: str, *, before_single_quote: bool) -> str:
@@ -99,6 +100,8 @@ def _literal_fragment(raw: str, *, before_single_quote: bool) -> str:
     if before_single_quote and raw.endswith("$"):
         raise ValueError("ANSI-C quoting requires shell decoding")
     # Mask escapes rather than deleting them: a literal $ before \| must not join the next word.
+    if _BRACE_EXPANSION.search(raw):
+        raise ValueError("Search depends on shell brace expansion")
     if _EXPANSION.search(re.sub(r"\\.", " ", raw)):
         raise ValueError("Search depends on shell expansion")
     if raw.startswith('"'):
@@ -142,6 +145,42 @@ def _after_shell_command(arguments: str) -> str:
             raise ValueError("Cannot identify the end of the shell command")
         pos = fragment.end()
     return ""
+
+
+def _in_shell_comment(command: str, end: int) -> bool:
+    """Return whether *end* falls after an unquoted shell comment marker."""
+    single = double = escaped = comment = False
+    word_start = True
+    for char in command[:end]:
+        if comment:
+            if char in "\r\n":
+                comment = False
+                word_start = True
+            continue
+        if escaped:
+            escaped = False
+            word_start = False
+            continue
+        if char == "\\" and not single:
+            escaped = True
+            word_start = False
+            continue
+        if char == "'" and not double:
+            single = not single
+            word_start = False
+            continue
+        if char == '"' and not single:
+            double = not double
+            word_start = False
+            continue
+        if not single and not double and char in " \t\r\n;&|()<>":
+            word_start = True
+            continue
+        if not single and not double and char == "#" and word_start:
+            comment = True
+            continue
+        word_start = False
+    return comment
 
 
 def _unwrap_shell(command: str) -> str:
@@ -286,6 +325,8 @@ class GitNexusAgent(DefaultAgent):
         grep = r"(?:bz|xz|z)?[ef]?grep"
         search = rf"(?<![\w.-])({grep}|rg|ag)[ \t]+"
         for match in re.finditer(search, command):
+            if _in_shell_comment(command, match.start()):
+                continue
             try:
                 result = _search_operand(match.group(1), command[match.end():])
             except ValueError:  # Incomplete quoting or a dynamic search term.
