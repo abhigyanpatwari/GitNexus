@@ -368,9 +368,13 @@ export function findLinkedContracts(
       // Thrift's bare-name fallback depends on exact keys and ambiguity
       // across all providers. Other protocols can test just this contract,
       // avoiding a full index scan for every HTTP wildcard.
-      const index = id.startsWith('thrift::')
-        ? (thriftIndex ??= buildProviderIndex(contracts))
-        : new Map([[id, [contract]]]);
+      let index: Map<string, StoredContract[]>;
+      if (id.startsWith('thrift::')) {
+        thriftIndex ??= buildProviderIndex(contracts);
+        index = thriftIndex;
+      } else {
+        index = new Map([[id, [contract]]]);
+      }
       return [...ids].some((linkId) => findMatchingKeys(linkId, index).includes(id));
     }),
   );
