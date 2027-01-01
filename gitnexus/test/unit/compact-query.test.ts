@@ -149,6 +149,25 @@ describe('compact query pointers', () => {
     expect(first('resolve_query docs')).toBe('resolve_query.md');
   });
 
+  it('ranks a retrieved declaration even when it exceeds the lookup phrase limit', () => {
+    const name = 'operator unsigned long int() const';
+    const filename = 'find_operator_unsigned_long_int_const_now.cpp';
+    const result = {
+      compactCandidates: {
+        filePaths: [filename],
+        symbols: [{ filePath: 'vector.cpp', name, startLine: 3 }],
+        exactSymbols: [],
+      },
+    };
+    const first = (text: string) => formatCompactQuery(result, root, 1, root, text);
+    expect(first(`find ${name} now`)).toBe('vector.cpp:4 ' + name);
+    expect(first(`find\t${name}\nnow`)).toBe('vector.cpp:4 ' + name);
+    expect(first(`find my${name} now`)).toBe(filename);
+    expect(first(`find ${name}ant now`)).toBe(filename);
+    expect(first(`find ${name} docs`)).toBe(filename);
+    expect(first(`find ${name} tests`)).toBe(filename);
+  });
+
   it('prefers a complete declaration over a compound name within it or a matching heading', () => {
     const query = 'operator CustomValue';
     const compactCandidates = {
