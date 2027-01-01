@@ -9,7 +9,8 @@ import express from 'express';
 import cors from 'cors';
 import http from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isAllowedOrigin } from '../../src/server/api.js';
+import { createRouteLimiter } from '../../src/server/validation.js';
+import { CORS_EXPOSED_HEADERS, isAllowedOrigin } from '../../src/server/api.js';
 
 /** Mirrors createServer() trust proxy + PNA + cors + json stack. */
 const buildCreateServerCorsStack = (): express.Express => {
@@ -25,9 +26,13 @@ const buildCreateServerCorsStack = (): express.Express => {
       origin: (origin, callback) => {
         callback(null, isAllowedOrigin(origin));
       },
+      exposedHeaders: CORS_EXPOSED_HEADERS,
     }),
   );
   app.use(express.json({ limit: '10mb' }));
+  app.get('/api/repos', createRouteLimiter({ limit: 1 }), (_req, res) => {
+    res.json([]);
+  });
   return app;
 };
 
@@ -97,5 +102,31 @@ describe('createServer CORS/PNA stack — OPTIONS preflight', () => {
     expect(res.status).toBe(204);
     expect(res.headers.get('access-control-allow-origin')).toBe('http://localhost:5173');
     expect(res.headers.get('access-control-allow-private-network')).toBe('true');
+  });
+
+  // #4612: a cross-origin readiness probe must be able to read Retry-After
+  // on a 429, otherwise it re-probes on the short fallback delay while the
+  // limiter window is still closed.
+  it('exposes the limiter headers on a cross-origin 429', async () => {
+    const app = buildCreateServerCorsStack();
+    await start(app);
+
+    const headers = { Origin: 'https://gitnexus.vercel.app' };
+    const url = `${baseUrl}/api/repos`;
+    expect((await fetch(url, { headers })).status).toBe(200);
+    const res = await fetch(url, { headers });
+    expect(res.status).toBe(429);
+    expect(res.headers.get('access-control-allow-origin')).toBe(headers.Origin);
+    expect(res.headers.get('retry-after')).toMatch(/^\d+$/);
+    expect(res.headers.get('ratelimit')).toContain('remaining=0');
+    expect(res.headers.get('ratelimit-policy')).toBe('1;w=60');
+    const exposed = (res.headers.get('access-control-expose-headers') ?? '')
+      .split(',')
+      .map((name) => name.trim());
+    // Exact names, not substrings: 'RateLimit' alone must not be satisfied
+    // by 'RateLimit-Policy'.
+    expect(exposed).toContain('Retry-After');
+    expect(exposed).toContain('RateLimit');
+    expect(exposed).toContain('RateLimit-Policy');
   });
 });
