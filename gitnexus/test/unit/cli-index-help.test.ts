@@ -168,6 +168,17 @@ describe('CLI help surface', () => {
     expect(result.stdout).toContain('-c, --coding-agent <agents>');
   });
 
+  it.each([
+    ['en', 'default: localhost'],
+    ['zh-CN', '默认：localhost'],
+  ])('serve help names the real default host (%s)', (language, expected) => {
+    const result = runHelp('serve', { GITNEXUS_LANG: language });
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain(expected);
+    expect(result.stdout).not.toContain('127.0.0.1');
+  });
+
   it('localizes every registered CLI command and option description in zh-CN help', () => {
     const zhHelpOutput = allHelpCommands
       .map((args) => {

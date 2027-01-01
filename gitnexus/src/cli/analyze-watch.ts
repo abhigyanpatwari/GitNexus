@@ -1,4 +1,5 @@
 /** Local incremental watch (`gitnexus analyze --watch`). Remote auto-sync lives in `auto-sync.ts`. */
+import { isUtf8 } from 'node:buffer';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { getHeapStatistics } from 'node:v8';
@@ -552,6 +553,24 @@ export async function startWatchFileLoop(
   };
 }
 
+async function resolveWatchRepositoryPath(requested: string): Promise<string> {
+  if (process.platform === 'win32') return fs.realpath(requested);
+
+  // The watcher does not follow symlinks. Decoding a non-UTF-8 target with
+  // replacement characters can select a different checkout with its own .git.
+  const original = await fs.stat(requested, { bigint: true });
+  const bytes = await fs.realpath(requested, { encoding: 'buffer' });
+  if (!isUtf8(bytes)) {
+    throw new Error(`Cannot access path (resolved watch path is not valid UTF-8): ${requested}`);
+  }
+  const resolved = bytes.toString();
+  const target = await fs.stat(resolved, { bigint: true });
+  if (original.dev !== target.dev || original.ino !== target.ino) {
+    throw new Error(`Directory changed while resolving path: ${requested}`);
+  }
+  return resolved;
+}
+
 export async function watchCommandWithRunnerIdentity(
   runnerIdentityAtBootstrap: AnalyzerRunnerIdentity,
   inputPath?: string,
@@ -584,8 +603,9 @@ export async function watchCommandWithRunnerIdentity(
       process.exitCode = 1;
       return;
     }
-    const repoPath = await fs.realpath(requestedRepoPath);
+    let repoPath: string;
     try {
+      repoPath = await resolveWatchRepositoryPath(requestedRepoPath);
       validateWatchCliOptions(cliOptions);
       const manualHeap = usesManualAnalysisHeap(cliOptions.memoryBudget);
       const manual = manualHeap ? manualHeapAdmission() : {};

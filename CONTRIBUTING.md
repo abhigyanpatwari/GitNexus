@@ -312,7 +312,8 @@ lockfile therefore pins the same nine audited peers to exactly `0.25.1`.
 and `prepack` to keep installed dependency manifests consistent with that lockfile
 and the published bundle. It leaves grammar sources unchanged and replaces the
 incorrect `linux-arm64` prebuilds in five exact npm releases with audited AArch64
-binaries. It validates package versions, peer ranges, dependency layouts, and
+binaries. It also replaces the runtime's two Linux prebuilds, which need a newer
+libstdc++ than Ubuntu 22.04 and Debian 12 provide. It validates package versions, peer ranges, dependency layouts, and
 replacement checksums and architecture before writing manifests or binaries.
 The upstream ranges remain in the script only as validation inputs; installed and
 published audited manifests require exactly `0.25.1`. See

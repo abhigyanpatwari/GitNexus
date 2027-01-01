@@ -147,6 +147,31 @@ describe('BM25 search', () => {
       vi.clearAllMocks();
     });
 
+    it('widens only the File lookup without changing stock scores or order', async () => {
+      const { queryFTS } = await import('../../src/core/lbug/lbug-adapter.js');
+      const files = ['one.ts', 'two.ts'].map((filePath, i) => ({
+        filePath,
+        name: filePath,
+        nodeId: 'File:' + filePath,
+        score: 5 - i,
+      }));
+      const symbol = { filePath: 'two.ts', name: 'two', nodeId: 'Function:two', score: 2 };
+      vi.mocked(queryFTS)
+        .mockImplementationOnce(async (_t, _i, _q, limit) => files.slice(0, limit))
+        .mockResolvedValueOnce([symbol]);
+      const response = await searchFTSFromLbug('two', 1, undefined, undefined, 2);
+      expect(response.filePaths).toEqual(['one.ts', 'two.ts']);
+      expect(response.results).toEqual([
+        { filePath: 'one.ts', score: 5, nodeIds: ['File:one.ts'], rank: 1 },
+      ]);
+      expect(
+        vi
+          .mocked(queryFTS)
+          .mock.calls.slice(1)
+          .every((call) => call[3] === 1),
+      ).toBe(true);
+    });
+
     it('sums only top-3 scoring nodes per file when more than 3 match', async () => {
       const { queryFTS } = await import('../../src/core/lbug/lbug-adapter.js');
       // File table: empty; Function table: 5 hits for the same file; rest: empty
@@ -262,6 +287,19 @@ describe('BM25 search', () => {
 
     beforeEach(() => {
       mockExecuteParameterized.mockReset();
+    });
+
+    it('widens the pool File query for compact paths independently of the stock limit', async () => {
+      mockExecuteParameterized.mockResolvedValue([]);
+      await searchFTSFromLbug('buffer', 2, REPO, undefined, 50);
+      const searches = mockExecuteParameterized.mock.calls
+        .map(([, query]) => String(query))
+        .filter((query) => query.includes('QUERY_FTS_INDEX'));
+      expect(searches).toHaveLength(FTS_INDEXES.length);
+      for (const query of searches) {
+        const limit = query.trim().split(/\s+/u).slice(-2);
+        expect(limit).toEqual(['LIMIT', query.includes("QUERY_FTS_INDEX('File'") ? '50' : '2']);
+      }
     });
 
     it('queries existing FTS indexes without issuing CREATE_FTS_INDEX', async () => {

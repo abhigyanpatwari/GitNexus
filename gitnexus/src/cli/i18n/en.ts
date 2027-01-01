@@ -363,7 +363,7 @@ export const en = {
   'help.option.index.force': 'Register even if index metadata is missing (stats will be empty)',
   'help.option.index.allowNonGit': 'Allow registering folders that are not Git repositories',
   'help.option.port': 'Port number',
-  'help.option.serve.host': 'Bind address (default: 127.0.0.1, use 0.0.0.0 for remote access)',
+  'help.option.serve.host': 'Bind address (default: localhost, use 0.0.0.0 for remote access)',
   'help.option.mcp.http': 'Serve MCP over HTTP instead of stdio (for remote clients)',
   'help.option.mcp.host':
     'HTTP bind address (only with --http). Default: 127.0.0.1 (loopback). Use 0.0.0.0 to expose to all interfaces.',
