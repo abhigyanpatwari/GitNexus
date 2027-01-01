@@ -39,6 +39,9 @@ export const GRAPH_RAG_TOOL_NAMES = [
   'impact',
 ] as const;
 
+/** GREP_MAX_LIMIT of the server: it never returns more matches than this. */
+const GREP_MAX_RESULTS = 200;
+
 const validLabel = (label: string): boolean => (NODE_TABLES as readonly string[]).includes(label);
 
 const validRelType = (t: string): boolean => (REL_TYPES as readonly string[]).includes(t);
@@ -440,7 +443,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           return `Invalid regex: ${pattern}. Error: ${e instanceof Error ? e.message : String(e)}`;
         }
 
-        const limit = maxResults ?? 100;
+        // The server applies the same bounds. Without them here, a larger
+        // maxResults hides that the server cut the list.
+        const limit = Math.max(1, Math.min(GREP_MAX_RESULTS, Math.trunc(maxResults ?? 100)));
         const { results, timedOut } = await backendGrep(pattern, limit, {
           fileFilter,
           caseSensitive,
@@ -464,7 +469,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
     {
       name: 'grep',
       description:
-        'Search file contents with a regular expression (server executes it as a real regex — alternation like "sign|Sign" works). Matches are case-insensitive unless caseSensitive is set. fileFilter keeps only files whose path contains the substring. Each call caps at maxResults matches (default 100) and the server stops after a few seconds (the tool will say so if the scan was incomplete), so prefer precise patterns over catch-alls.',
+        'Search file contents with a regular expression (server executes it as a real regex — alternation like "sign|Sign" works). Matches are case-insensitive unless caseSensitive is set. fileFilter keeps only files whose path contains the substring. Each call caps at maxResults matches (default 100, at most 200) and the server stops after a few seconds (the tool will say so if the scan was incomplete), so prefer precise patterns over catch-alls.',
       schema: z.object({
         pattern: z
           .string()
@@ -483,7 +488,11 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           .optional()
           .nullable()
           .describe('Case-sensitive search (default: false)'),
-        maxResults: z.number().optional().nullable().describe('Max results (default: 100)'),
+        maxResults: z
+          .number()
+          .optional()
+          .nullable()
+          .describe('Max results (default: 100, at most 200)'),
       }),
     },
   );
