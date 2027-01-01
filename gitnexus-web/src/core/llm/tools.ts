@@ -373,7 +373,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
                 const str = String(val).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
                 return str.length > 60 ? str.slice(0, 57) + '...' : str;
               });
-              return `| ${values.join(' | ')} |`;
+              return values;
             }),
           );
 

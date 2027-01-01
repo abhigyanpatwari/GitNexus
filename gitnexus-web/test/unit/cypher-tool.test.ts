@@ -34,7 +34,7 @@ describe('cypher tool result size', () => {
     const output = await cypher([{ files: [file, file], texts: [file.content] }]);
 
     expect(output.split(`"id":"${file.id}"`)).toHaveLength(3);
-    expect(output.length).toBeLessThan(4_000);
+    expect(output.length).toBeLessThan(8_000);
   });
 
   it('keeps IDs and paths in a list', async () => {

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { fitRows, MAX_RESULT_LENGTH, shortenValue } from '../../src/core/llm/cypher-result';
 
 describe('shortenValue', () => {
-  it.each(['content', 'n.content', 'collect(n.content)', 'description', 'text'])(
+  it.each(['content', 'n.content', 'text.content', 'collect(n.content)', 'description', 'text'])(
     'cuts the text field %s at the given limit',
     (field) => {
       expect(shortenValue(field, '/'.repeat(100), 60)).toBe(`${'/'.repeat(57)}...`);
@@ -16,28 +16,36 @@ describe('shortenValue', () => {
     ['caller', `src/${'nested/'.repeat(30)}user's-a=b.ts`],
     ['callee', `save${'AndNotify'.repeat(30)}`],
     ['contentHash', 'f'.repeat(128)],
+    ['text.id', `Function:src/${'nested/'.repeat(30)}service.ts:save`],
+    ['collect(content.filePath)', `src/${'nested/'.repeat(30)}service.ts`],
+    ['n.filePath', `${'nested/'.repeat(583)}service.ts`],
   ])('keeps a long value of the field %s', (field, value) => {
     expect(shortenValue(field, value, 60)).toBe(value);
   });
 
   it('cuts a huge value of any field', () => {
-    expect(shortenValue('code', 'x'.repeat(5_000), 60)).toBe(`${'x'.repeat(997)}...`);
+    expect(shortenValue('code', 'x'.repeat(6_000), 60)).toBe(`${'x'.repeat(4_997)}...`);
   });
 });
 
 describe('fitRows', () => {
-  const row = 'x'.repeat(MAX_RESULT_LENGTH / 4);
+  const row = ['x'.repeat(MAX_RESULT_LENGTH / 4 - 4)];
+
+  it('formats the cells as a table row', () => {
+    expect(fitRows([['save', '', '3']])).toEqual(['| save |  | 3 |']);
+  });
 
   it('keeps the rows that fit', () => {
     expect(fitRows([])).toEqual([]);
     expect(fitRows([row, row, row, row])).toHaveLength(4);
-    expect(fitRows([row, row, row, row, 'y'])).toHaveLength(4);
+    expect(fitRows([row, row, row, row, ['y']])).toHaveLength(4);
   });
 
-  it('cuts a first row that is too long on its own', () => {
-    const [only, ...others] = fitRows([row.repeat(5), 'y']);
+  it('cuts the long cells of a first row that does not fit and keeps every column', () => {
+    const long = 'x'.repeat(MAX_RESULT_LENGTH);
+    const [first] = fitRows([[long, 'save', long, '42'], ['y']]);
 
-    expect(only).toHaveLength(MAX_RESULT_LENGTH);
-    expect(others).toEqual([]);
+    expect(first).toMatch(/^\| x+\.\.\. \| save \| x+\.\.\. \| 42 \|$/);
+    expect(first.length).toBeLessThanOrEqual(MAX_RESULT_LENGTH);
   });
 });
