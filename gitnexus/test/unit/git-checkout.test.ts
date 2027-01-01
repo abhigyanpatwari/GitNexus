@@ -8,6 +8,7 @@ import {
   getCurrentCheckout,
   getCurrentCommit,
   linkedAnalysisSource,
+  readHeadIdentity,
 } from '../../src/storage/git.js';
 
 describe('getCurrentCheckout', () => {
@@ -124,5 +125,27 @@ describe('getCurrentCheckout', () => {
     init();
     vi.stubEnv('PATH', path.join(root, 'missing-bin'));
     expect(getCurrentCheckout(repo)).toEqual({ commit: '', branch: null });
+  });
+
+  it('tells a branch without a commit from a repository that Git cannot read', async () => {
+    git('init', '--initial-branch=feature/checkout');
+    expect(await readHeadIdentity(repo)).toBe('refs/heads/feature/checkout\n');
+    const commit = init();
+    expect(await readHeadIdentity(repo)).toBe(`${commit}\nfeature/checkout\n`);
+    const poll = new AbortController();
+    const canceled = readHeadIdentity(repo, poll.signal);
+    poll.abort();
+    expect(await canceled).toBeNull();
+    fs.appendFileSync(path.join(repo, '.git', 'config'), '[broken\n');
+    expect(await readHeadIdentity(repo)).toBeNull();
+  });
+
+  it.runIf(process.platform === 'win32')('does not run a git.exe from the repository', async () => {
+    const commit = init();
+    // Windows looks in the working directory first, unless this variable is set.
+    vi.stubEnv('NoDefaultCurrentDirectoryInExePath', undefined);
+    const other = path.join(process.env.SystemRoot!, 'System32', 'where.exe');
+    fs.copyFileSync(other, path.join(repo, 'git.exe'));
+    expect(await readHeadIdentity(repo)).toBe(`${commit}\nfeature/checkout\n`);
   });
 });
