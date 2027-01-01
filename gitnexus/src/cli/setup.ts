@@ -36,6 +36,7 @@ import {
   hookTarget,
   pluginFileTarget,
   detectIndentation,
+  splitBom,
   type EditorId,
 } from './editor-targets.js';
 import { isEnoent } from '../lib/utils.js';
@@ -363,8 +364,9 @@ async function mergeJsoncFile(
   const resolveValue = () => (typeof value === 'function' ? value() : value);
 
   let raw: string;
+  let bom = '';
   try {
-    raw = await fs.readFile(filePath, 'utf-8');
+    ({ bom, text: raw } = splitBom(await fs.readFile(filePath, 'utf-8')));
   } catch (err) {
     // Only an absent file means "start fresh". Any other read failure (EACCES,
     // EIO, cloud-placeholder faults) must not be treated as empty — the write
@@ -379,7 +381,7 @@ async function mergeJsoncFile(
     const formattingOptions = { tabSize: 2, insertSpaces: true };
     const edits = modify('{}', keyPath, resolveValue(), { formattingOptions });
     const result = applyEdits('{}', edits);
-    await fs.writeFile(filePath, result, 'utf-8');
+    await fs.writeFile(filePath, bom + result, 'utf-8');
     return true;
   }
 
@@ -399,7 +401,7 @@ async function mergeJsoncFile(
     const formattingOptions = detectIndentation(raw);
     const edits = modify(raw, keyPath, resolveValue(), { formattingOptions });
     const result = applyEdits(raw, edits);
-    await fs.writeFile(filePath, result, 'utf-8');
+    await fs.writeFile(filePath, bom + result, 'utf-8');
     return true;
   }
 
@@ -550,8 +552,9 @@ async function mergeHooksJsonc(
   entries: Array<{ eventName: string; value: unknown }>,
 ): Promise<boolean> {
   let raw: string;
+  let bom = '';
   try {
-    raw = await fs.readFile(filePath, 'utf-8');
+    ({ bom, text: raw } = splitBom(await fs.readFile(filePath, 'utf-8')));
   } catch (err) {
     // Same contract as mergeJsoncFile: an unreadable (non-ENOENT) settings
     // file must not be rewritten as hooks-only — that would destroy every
@@ -568,7 +571,7 @@ async function mergeHooksJsonc(
     }
     const formattingOptions = { tabSize: 2, insertSpaces: true };
     const edits = modify('{}', ['hooks'], hooks, { formattingOptions });
-    await fs.writeFile(filePath, applyEdits('{}', edits), 'utf-8');
+    await fs.writeFile(filePath, bom + applyEdits('{}', edits), 'utf-8');
     return true;
   }
 
@@ -605,7 +608,7 @@ async function mergeHooksJsonc(
     current = applyEdits(current, edits);
   }
 
-  await fs.writeFile(filePath, current, 'utf-8');
+  await fs.writeFile(filePath, bom + current, 'utf-8');
   return true;
 }
 
@@ -734,10 +737,11 @@ async function installClaudeSchemaHooks(
 
     // Check which hook events need entries (idempotent: skip if already registered)
     let rawHooksConfig = '';
+    let bom = '';
     const hookParseErrors: ParseError[] = [];
     const parsed = await (async () => {
       try {
-        rawHooksConfig = await fs.readFile(settingsPath, 'utf-8');
+        ({ bom, text: rawHooksConfig } = splitBom(await fs.readFile(settingsPath, 'utf-8')));
         return parseJsonc(rawHooksConfig, hookParseErrors);
       } catch {
         return null;
@@ -778,7 +782,7 @@ async function installClaudeSchemaHooks(
         });
       }
       if (upgraded !== rawHooksConfig) {
-        await writeFileAtomic(settingsPath, upgraded);
+        await writeFileAtomic(settingsPath, bom + upgraded);
         migrationNote = ' — migrated timeout 10s → 150s (including customized 10s values)';
       }
     }
@@ -986,7 +990,7 @@ async function installAntigravityHooks(result: SetupResult): Promise<void> {
     const parsed = await (async () => {
       try {
         const r = await fs.readFile(settingsPath, 'utf-8');
-        return parseJsonc(r);
+        return parseJsonc(splitBom(r).text);
       } catch {
         return null;
       }

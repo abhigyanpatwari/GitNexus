@@ -924,6 +924,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
   // TOOL 7: IMPACT (Impact analysis)
   // ============================================================================
 
+  // One query per level; deeper levels are not walked.
+  const MAX_IMPACT_DEPTH = 3;
+
   const impactTool = tool(
     async ({
       target,
@@ -940,7 +943,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       includeTests?: boolean;
       minConfidence?: number;
     }) => {
-      const depth = Math.min(maxDepth ?? 3, 10);
+      const depth = Math.min(maxDepth ?? MAX_IMPACT_DEPTH, MAX_IMPACT_DEPTH);
       const showTests = includeTests ?? false; // Default: exclude test files
       const minConf = minConfidence ?? 0.7; // Default: exclude fuzzy matches (<70% confidence)
 
@@ -1280,6 +1283,8 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       const failedDepths: number[] = [];
       const cappedDepths: number[] = [];
       let omittedNameOnlyCalls = 0;
+      // Counts hidden and repeated rows too: their own callers are not checked either.
+      let deepestLevel = 0;
 
       // Combine results by depth
       interface NodeInfo {
@@ -1303,6 +1308,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           return;
         }
         let rows = result.value;
+        if (rows.length > 0) deepestLevel = d;
         const limit = depthRowLimits[idx];
         if (rows.length > limit) {
           cappedDepths.push(d);
@@ -1355,6 +1361,10 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       if (cappedDepths.length)
         traversalNotes.push(
           `Row limit exceeded at ${cappedDepths.map((d) => 'd=' + d).join(', ')}. Counts are lower bounds.`,
+        );
+      if ((maxDepth ?? 0) > MAX_IMPACT_DEPTH && deepestLevel === MAX_IMPACT_DEPTH)
+        traversalNotes.push(
+          `Only ${MAX_IMPACT_DEPTH} levels are checked, not the requested ${maxDepth}. Counts are lower bounds.`,
         );
       const incompleteWalk = traversalNotes.length > 0;
       const traversalNote = `Incomplete traversal. ${traversalNotes.join(' ')}`;
@@ -1712,7 +1722,7 @@ Additional output sections:
           .number()
           .optional()
           .nullable()
-          .describe('Max traversal depth (default: 3, max: 10)'),
+          .describe(`Max traversal depth (default: ${MAX_IMPACT_DEPTH}, max: ${MAX_IMPACT_DEPTH})`),
         relationTypes: z
           .array(z.string())
           .optional()
