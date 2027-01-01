@@ -22,6 +22,20 @@ const hit = { filePath: 'src/a', name: 'openSession', startLine: 0 };
 const other = { filePath: 'src/b', name: 'reopenSessions', startLine: 1 };
 
 describe('expanded file pointers', () => {
+  it('prefers the exact declaration over a tied semantic chunk for the same symbol', () => {
+    const stock = [{ ...hit, startLine: 12 }];
+    expect(rankFiles('openSession', { ...empty, stock, exact: [hit] }, 5)).toEqual([
+      { ...hit, startLine: 1 },
+    ]);
+  });
+  it('retains a name without a line until a located symbol is available', () => {
+    const pointer = { filePath: hit.filePath, name: hit.name };
+    const stock = stockPointers({ definitions: [pointer] });
+    expect(rankFiles('openSession', { ...empty, stock }, 5, false)).toStrictEqual([pointer]);
+    expect(rankFiles('openSession', { ...empty, stock, exact: [hit] }, 5)).toEqual([
+      { ...hit, startLine: 1 },
+    ]);
+  });
   it('converts display lines once and promotes compounds over substrings', () => {
     const stock = stockPointers({
       process_symbols: [other],

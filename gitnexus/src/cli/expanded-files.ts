@@ -56,11 +56,22 @@ interface ScoredFile {
   pointer: Pointer;
 }
 
-function considerSymbol(file: ScoredFile, row: Pointer, needle: string[], index: number) {
+function considerSymbol(
+  file: ScoredFile,
+  row: Pointer,
+  needle: string[],
+  index: number,
+  exact: boolean,
+) {
   const { filePath, name, startLine } = row;
-  if (!name || startLine == null || startLine < 0) return;
+  if (!name) return;
+  if (startLine == null || startLine < 0) {
+    if (!file.pointer.name) file.pointer = { filePath, name };
+    return;
+  }
   const score = matchScore(needle, name) + 1 / (index + 2);
-  if (score > file.best) {
+  // A tied stock hit can point inside a semantic chunk rather than at the declaration.
+  if (score > file.best || (exact && score === file.best && file.pointer.name === name)) {
     file.best = score;
     file.pointer = { filePath, name, startLine: toDisplayLine(startLine) };
   }
@@ -95,7 +106,7 @@ export function rankFiles(
         file.score += 6 / (6 + seen.size);
         seen.add(filePath);
       }
-      considerSymbol(file, row, needle, index);
+      considerSymbol(file, row, needle, index, source === candidates.exact);
       files.set(filePath, file);
     }
   }

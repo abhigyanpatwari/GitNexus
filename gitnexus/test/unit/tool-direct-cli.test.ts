@@ -127,6 +127,12 @@ describe('direct CLI tool commands', () => {
         expect(queryCompactMock).toHaveBeenCalledWith(
           expect.objectContaining({ repo: '/work/shop' }),
         );
+        selectToolRepositoryMock.mockResolvedValueOnce({ repoPath: '/work/shop' });
+        callToolMock.mockResolvedValueOnce({ partial: true });
+        await tool[command](...args, { repo: '.', expandFiles: true });
+        expect(selectToolRepositoryMock).toHaveBeenCalledWith('/work/shop', undefined, {
+          allowCwdDefault: true,
+        });
       }
     } finally {
       vi.doUnmock('../../src/cli/repo-option.js');

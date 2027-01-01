@@ -5,6 +5,7 @@ import { searchFTSFromLbug } from '../core/search/bm25-index.js';
 import { getFtsDisabledReason } from '../core/search/fts-policy.js';
 import { loadMeta } from '../storage/repo-manager.js';
 import { rankFiles, stockPointers, type Pointer } from './expanded-files.js';
+import { resolveRepoOption } from './repo-option.js';
 import { t } from './i18n/index.js';
 
 const symbolRows = `AND n.filePath <> '' AND n.startLine IS NOT NULL
@@ -70,9 +71,11 @@ export async function expandedQuery(backend: LocalBackend, query: string, option
     return { error: t('tool.query.expandOptions') };
   }
   try {
-    const repo = await backend.selectToolRepository(options.repo, options.branch, {
-      allowCwdDefault: true,
-    });
+    const repo = await backend.selectToolRepository(
+      await resolveRepoOption(options.repo),
+      options.branch,
+      { allowCwdDefault: true },
+    );
     const result = await backend.callTool('query', {
       repo: repo.repoPath,
       branch: options.branch,
