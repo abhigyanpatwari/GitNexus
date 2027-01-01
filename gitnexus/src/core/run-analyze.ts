@@ -2873,13 +2873,14 @@ async function runFullAnalysisInner(
   // wrote, on every run, forever. A stamp is only named when it has the shape
   // SCHEMA_FINGERPRINT produces; anything else degrades to a neutral
   // placeholder, and a non-git repo is additionally told WHY it has no stamp.
-  if (existingMeta && schemaFingerprintMismatch(existingMeta.schemaFingerprint)) {
+  const schemaMatches = !schemaFingerprintMismatch(existingMeta?.schemaFingerprint);
+  const unstampedNonGit = !repoHasGit && existingMeta?.schemaFingerprint === undefined;
+  if (existingMeta && !schemaMatches) {
     const stamped = existingMeta.schemaFingerprint;
     const origin = isSchemaFingerprintShaped(stamped) ? stamped : 'an unidentified GitNexus build';
-    const nonGitNote =
-      stamped === undefined && !repoHasGit
-        ? ' Non-git repositories never record a schema fingerprint, so this run rebuilds regardless.'
-        : '';
+    const nonGitNote = unstampedNonGit
+      ? ' Non-git repositories never record a schema fingerprint, so this run rebuilds regardless.'
+      : '';
     addGateReason({
       key: 'schema-fingerprint',
       text:
@@ -3598,6 +3599,7 @@ async function runFullAnalysisInner(
 
   const stagedRecovery = resolveEmbeddingRecovery(metaDir, existingMeta?.embeddingCheckpoint);
   const stagedCheckpoint = existingMeta?.embeddingCheckpoint;
+  let hasRecoveredEmbeddings = false;
   const inheritedUnsafeNodeIds = new Set([
     ...pendingEmbeddingNodeIds,
     ...(stagedRecovery?.unsafeNodeIds ?? []),
@@ -3817,6 +3819,7 @@ async function runFullAnalysisInner(
           const merged = mergeRecoveredEmbeddings(cachedSnapshot, recovered);
           disposeEmbeddingSpill(cachedSnapshot.spill);
           adoptCachedEmbeddings(merged);
+          hasRecoveredEmbeddings = true;
         }
         log(
           `Recovered ${recovered.rows.length} complete staged embedding chunk(s) ` +
@@ -3881,12 +3884,13 @@ async function runFullAnalysisInner(
   // deferred phases must not write into a finalized emit sink.
   const skipDerivedGraphPhases =
     !streamGraphEmitActive &&
+    !hasRecoveredEmbeddings &&
     !options.force &&
     !!existingMeta &&
     !!existingMeta.fileHashes &&
     Object.keys(existingMeta.fileHashes).length > 0 &&
     repoHasGit &&
-    !schemaFingerprintMismatch(existingMeta.schemaFingerprint);
+    schemaMatches;
 
   // The one pre-pipeline announcement (#3137): the reason inline, several as a
   // numbered block, nothing for an incremental or structural build.
@@ -4082,13 +4086,16 @@ async function runFullAnalysisInner(
   // could skip the embedding cache load and then take the full-rebuild
   // path, silently losing embeddings).
   const incrementalEligible =
+    // A selective write restores vectors only for deleted paths. A recovered
+    // stage can hold the only complete groups even for unchanged files.
+    !hasRecoveredEmbeddings &&
     !options.sourceWorktree &&
     !options.force &&
     !!existingMeta &&
     // Belt and braces, not a second gate: the guard above already set `force`
     // on exactly this condition, and `!options.force` short-circuits before
     // this conjunct is reached. Kept so the eligibility contract reads whole.
-    !schemaFingerprintMismatch(existingMeta.schemaFingerprint) &&
+    schemaMatches &&
     currentAnalysisFeatureMismatches.length === 0 &&
     !!existingMeta.fileHashes &&
     Object.keys(existingMeta.fileHashes).length > 0 &&
@@ -4199,10 +4206,14 @@ async function runFullAnalysisInner(
   if (wantAtomicIncremental && !atomicIncremental) {
     log('atomic-incremental: live index carries orphan sidecars — using in-place writeback');
   }
+  // Record incompatible schemas before the first wipe. A non-git index
+  // omits the stamp by design and can remain readable during replacement.
+  const canRetainSchema = schemaMatches || unstampedNonGit;
   const canKeepFlatGraph =
     !options.graphPublication &&
     !placement.branch &&
     !!existingMeta &&
+    canRetainSchema &&
     !existingMeta.graphPath &&
     !existingMeta.graphGeneration &&
     !existingMeta.incrementalInProgress &&

@@ -584,13 +584,14 @@ describe('shared sibling store analyze (#3352)', () => {
           await closeLbug();
           await change('resumed');
           const stop = new Error('interrupted inline recovery');
-          await expect(
-            runFullAnalysis(main, options, {
-              onProgress(phase) {
-                if (phase === 'parsing') throw stop;
-              },
-            }),
-          ).rejects.toBe(stop);
+          const interruptedRun = await runFullAnalysis(main, options, {
+            onProgress(phase) {
+              if (phase === 'parsing') throw stop;
+            },
+          }).catch((error: unknown) => error);
+          // The pipeline adds phase context and preserves the original error.
+          expect(interruptedRun).toBeInstanceOf(Error);
+          expect((interruptedRun as Error).cause).toBe(stop);
           expect(resolveGraphPath(slot)).toBe(before?.graphPath);
           expect((await loadMeta(slot))?.incrementalInProgress).toEqual(
             before?.incrementalInProgress,

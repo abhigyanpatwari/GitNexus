@@ -43,6 +43,28 @@ describe('withLbugDb read freshness', () => {
   const publishGeneration = async (id: string) => {
     dbPath = await publishIn(root, id);
   };
+  // Reader selection needs a verifiable swap. Some filesystems timestamp the
+  // renamed inodes separately. In that case reproduce the CLI's final flush
+  // of the replacement, leaving the retained graph completely untouched.
+  const installLinkedStage = async (
+    staged: string,
+    live: string,
+    previous = staged + '.previous',
+  ) => {
+    await fs.rename(staged, live);
+    const installed = await fs.stat(live, { bigint: true });
+    const retained = await fs.stat(previous, { bigint: true });
+    if (installed.ctimeNs === retained.ctimeNs) return;
+    const content = await fs.readFile(live);
+    await vi.waitFor(async () => {
+      await fs.writeFile(live, content);
+      const flushed = await fs.stat(live, { bigint: true });
+      expect(flushed.ctimeNs).toBe(flushed.mtimeNs);
+      expect(flushed.mtimeNs).toBeGreaterThan(installed.mtimeNs);
+      expect(flushed.mtimeNs).toBeGreaterThan(retained.ctimeNs);
+    });
+  };
+
   const acquireWriter = () => acquireAnalysisSlotLock(root, { sweep: false, timeoutMs: 10 });
   const open = async () => ({
     db: { close: vi.fn(async () => {}) },
@@ -58,7 +80,7 @@ describe('withLbugDb read freshness', () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-read-fresh-'));
     dbPath = path.join(root, 'lbug');
     await fs.writeFile(dbPath, 'first');
-    native.open.mockImplementation(open);
+    native.open.mockReset().mockImplementation(open);
     adapter = await import('../../src/core/lbug/lbug-adapter.js');
   });
   afterEach(async () => {
@@ -3657,7 +3679,7 @@ describe('withLbugDb read freshness', () => {
           },
         }),
       );
-      await fs.rename(staged, file);
+      await installLinkedStage(staged, file);
       const retry = adapter.withLbugDb(file, operation, { readOnly: true, skipFts: true }, owner);
       if (allowed) {
         await retry;
@@ -3952,7 +3974,7 @@ describe('withLbugDb read freshness', () => {
           },
         }),
       );
-      if (replacement && handoff !== 'recovery') await fs.rename(staged, live);
+      if (replacement && handoff !== 'recovery') await installLinkedStage(staged, live, retained);
       if (mode.endsWith('reclaim')) {
         const writer = await acquireWriter();
         const operation = vi.fn(async () =>
@@ -4121,7 +4143,7 @@ describe('withLbugDb read freshness', () => {
             native.open.mockImplementationOnce(async () => {
               const candidate = await open();
               if (mode.endsWith('before marker')) await mark();
-              await fs.rename(staged, dbPath);
+              await installLinkedStage(staged, dbPath);
               return candidate;
             });
           if (!capture)
@@ -4226,7 +4248,7 @@ describe('withLbugDb read freshness', () => {
       const before = vi
         .spyOn(identities, 'captureSwapInputs')
         .mockImplementationOnce(async (...args) => {
-          await fs.rename(staged, dbPath);
+          await installLinkedStage(staged, dbPath);
           if (mode === 'completed') {
             await writeFileAtomic(
               path.join(root, 'gitnexus.json'),
@@ -4350,6 +4372,27 @@ describe('withLbugDb read freshness', () => {
         await fs.writeFile(retained, 'other');
         await fs.utimes(retained, 12, 12);
         expect((await fs.stat(retained, { bigint: true })).ctimeNs).not.toBe(installed.ctimeNs);
+      });
+      expect(await captureRetainedSwap(staged, dbPath, inputs)).toBeUndefined();
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'does not treat a later metadata change on the replacement as a CLI flush',
+    async () => {
+      const { captureSwapInputs, captureRetainedSwap } =
+        await import('../../src/core/lbug/db-identity.js');
+      const staged = dbPath + '.staging.' + randomUUID();
+      await fs.link(dbPath, staged + '.previous');
+      await fs.writeFile(staged, 'next');
+      await fs.utimes(staged, 12, 12);
+      const inputs = await captureSwapInputs(staged, dbPath, true);
+      if (!inputs) throw new Error('Missing link receipt');
+      await fs.rename(staged, dbPath);
+      const retained = await fs.stat(staged + '.previous', { bigint: true });
+      await vi.waitFor(async () => {
+        await fs.utimes(dbPath, 12, 12);
+        expect((await fs.stat(dbPath, { bigint: true })).ctimeNs).toBeGreaterThan(retained.ctimeNs);
       });
       expect(await captureRetainedSwap(staged, dbPath, inputs)).toBeUndefined();
     },
