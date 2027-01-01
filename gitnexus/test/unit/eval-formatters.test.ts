@@ -254,6 +254,30 @@ describe('formatContextResult', () => {
     expect(result).toContain('  ... and 2 more [calls]');
   });
 
+  it('says when only the list of typed properties was cut', () => {
+    const typed_properties = Array.from({ length: 30 }, (_, i) => ({
+      kind: 'Property',
+      name: `p${i}`,
+      filePath: 'src/b.ts',
+    }));
+    const context = {
+      symbol: { kind: 'Class', name: 'Foo', filePath: 'src/a.ts' },
+      incoming: {},
+      outgoing: {},
+      processes: [],
+      typed_properties,
+    };
+
+    expect(
+      formatContextResult({
+        ...context,
+        truncated: true,
+        truncated_sections: ['typed_properties'],
+      }),
+    ).toContain('Properties of this type: at least 30');
+    expect(formatContextResult(context)).not.toContain('at least');
+  });
+
   it('formats process participation', () => {
     const result = formatContextResult({
       symbol: { kind: 'Function', name: 'foo', filePath: 'src/a.ts' },

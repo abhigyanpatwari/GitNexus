@@ -166,8 +166,10 @@ Omitting these filters preserves the existing response.
 
 `context` reads at most 30 rows for each kind of reference it looks up. When there are
 more, the result has `truncated: true`, and `truncated_sections` names the lists that
-were cut (`incoming`, `outgoing`, `typed_properties`). Page through
-`impact` with `limit` and `offset`, or use `cypher`, to get all callers.
+were cut (`incoming`, `outgoing`, `typed_properties`). To see more callers, page through
+`impact` with `limit` and `offset`. It leaves out test files unless you set
+`includeTests: true`, and calls that were matched only by a global name.
+Use `cypher` to get every indexed `CALLS` edge.
 
 The `query`, `context`, and `impact` tools accept an optional positive-integer `maxTokens` argument. It bounds the complete formatted MCP response, including hints and error text, using a deterministic four-UTF-8-bytes-per-token estimate.
 

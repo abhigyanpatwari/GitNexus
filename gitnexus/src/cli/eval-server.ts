@@ -700,6 +700,12 @@ export function formatContextResult(result: any): string {
     lines.push('');
   }
 
+  if (result.truncated_sections?.includes('typed_properties')) {
+    const count = result.typed_properties?.length ?? 0;
+    lines.push(`Properties of this type: ${total(count, 'typed_properties')} (not listed here)`);
+    lines.push('');
+  }
+
   // Processes
   const procs = result.processes || [];
   if (procs.length > 0) {
