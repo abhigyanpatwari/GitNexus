@@ -176,8 +176,12 @@ describe('independent serve presence', () => {
         vi.spyOn(indexLock, 'acquireIndexLock').mockRejectedValue(new Error('busy'));
       if (failure === 'read only') await fs.writeFile(path.join(home, 'locks'), 'unavailable');
 
+      // The server and analyzer share the registry but can run under
+      // different user homes and with unrelated per-process temp roots.
+      const observerHome = path.join(root, 'observer');
+      await fs.mkdir(observerHome);
       const source = new URL('../../src/core/analysis-publication.ts', import.meta.url).href;
-      const observe = () =>
+      const observe = (registry = home) =>
         JSON.parse(
           execFileSync(
             process.execPath,
@@ -202,7 +206,15 @@ describe('independent serve presence', () => {
             {
               encoding: 'utf8',
               timeout: 15000,
-              env: { ...process.env, TMPDIR: root, TMP: root, TEMP: root },
+              env: {
+                ...process.env,
+                GITNEXUS_HOME: registry,
+                HOME: observerHome,
+                USERPROFILE: observerHome,
+                TMPDIR: root,
+                TMP: root,
+                TEMP: root,
+              },
             },
           ).trim(),
         );
@@ -213,6 +225,14 @@ describe('independent serve presence', () => {
         await first?.();
         await first?.();
         expect(observe()).toEqual([true, false, false]);
+        if (failure === 'read only') {
+          // The same checkout registered independently must not inherit
+          // a listener from the other registry on the same host.
+          const separate = path.join(root, 'separate');
+          await fs.mkdir(separate);
+          await fs.copyFile(path.join(home, 'registry.json'), path.join(separate, 'registry.json'));
+          expect(observe(separate)).toEqual([false, false, false]);
+        }
       } finally {
         await first?.();
         await second?.();

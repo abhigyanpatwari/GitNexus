@@ -218,26 +218,28 @@ export async function registerServePresence() {
   }
 }
 
-// A failed birth probe or a busy registry cannot rule out a live server.
-// A process-specific directory advertises uncertainty without modifying
-// the verified list. The user cache remains common across shells and
-// services with different temporary directories and a read-only registry.
-async function fallbackPresenceDirectory() {
+// Use the host's common temporary directory only when the registry cannot
+// accept a marker. A service account and an analyzer can have unrelated
+// home and temp directories. Each listener owns one empty, private marker;
+// no shared writable subdirectory or listener data is needed.
+const hostPresenceDirectory = () =>
+  process.platform === 'win32'
+    ? path.join(process.env.SystemRoot || 'C:\\Windows', 'Temp')
+    : '/tmp';
+
+async function fallbackMarkerPrefix() {
   const home = await fs.realpath(getGlobalDir()).catch(() => path.resolve(getGlobalDir()));
   const key = process.platform === 'win32' ? home.toLowerCase() : home;
-  return path.join(
-    os.homedir(),
-    '.cache',
-    'gitnexus',
-    'serve-' + hash(JSON.stringify([os.hostname(), key])),
-  );
+  return 'gitnexus-serve-' + hash(JSON.stringify([os.hostname(), key])) + '-';
 }
 
-async function writeFallbackPresence(directory: string) {
+async function writeFallbackPresence(directory: string, prefix = '') {
   try {
-    await fs.mkdir(directory, { mode: 0o700, recursive: true });
-    if (!(await fs.lstat(directory)).isDirectory()) return;
-    const marker = await fs.mkdtemp(path.join(directory, 'listener-' + process.pid + '-'));
+    if (!prefix) {
+      await fs.mkdir(directory, { mode: 0o700, recursive: true });
+      if (!(await fs.lstat(directory)).isDirectory()) return;
+    }
+    const marker = await fs.mkdtemp(path.join(directory, prefix + 'listener-' + process.pid + '-'));
     let closed: Promise<boolean> | undefined;
     return () =>
       (closed ??= fs.rmdir(marker).then(
@@ -253,17 +255,19 @@ export async function registerServeListener() {
   return (
     (await registerServePresence()) ??
     (await writeFallbackPresence(serveDirectory())) ??
-    (await writeFallbackPresence(await fallbackPresenceDirectory()))
+    (await writeFallbackPresence(hostPresenceDirectory(), await fallbackMarkerPrefix()))
   );
 }
 
-async function hasFallbackPresence(directory: string) {
+async function hasFallbackPresence(directory: string, prefix = '') {
   try {
-    if (!(await fs.lstat(directory)).isDirectory()) return true;
+    if (!prefix && !(await fs.lstat(directory)).isDirectory()) return true;
     const records = await fs.opendir(directory);
     for await (const record of records) {
-      if (!record.isDirectory()) continue;
-      const match = /^listener-([1-9]\d{0,9})-[a-zA-Z0-9]{6}$/.exec(record.name);
+      if (!record.name.startsWith(prefix) || !record.isDirectory()) continue;
+      const match = /^listener-([1-9]\d{0,9})-[a-zA-Z0-9]{6}$/.exec(
+        record.name.slice(prefix.length),
+      );
       if (match && Number(match[1]) !== process.pid && isProcessAlive(Number(match[1])))
         return true;
     }
@@ -321,16 +325,16 @@ export async function hasIndependentServe(
     const servers = await readRegisteredServers(directory).catch(() => undefined);
     if (!servers?.length && !options?.stageIfBirthUnknown) return false;
     if (!(await matchesServeSlot(repoPath, storagePath))) return false;
-    const uncertain =
-      options?.stageIfBirthUnknown &&
-      ((await hasFallbackPresence(directory)) ||
-        (await hasFallbackPresence(await fallbackPresenceDirectory())));
-    if (uncertain) return true;
+    if (servers && (await hasLiveListener(servers, options?.stageIfBirthUnknown))) return true;
+    if (options?.stageIfBirthUnknown) {
+      if (await hasFallbackPresence(directory)) return true;
+      if (await hasFallbackPresence(hostPresenceDirectory(), await fallbackMarkerPrefix()))
+        return true;
+    }
     // A malformed or unreadable list can prevent a live server from
     // recording its birth. Preserve this registered generation only if
     // the advisory file still exists. Never trust or overwrite its data.
     if (!servers) return await regularFile(path.join(directory, SERVERS));
-    return await hasLiveListener(servers, options?.stageIfBirthUnknown);
   } catch {
     // An unverified registration cannot request staging.
   }
