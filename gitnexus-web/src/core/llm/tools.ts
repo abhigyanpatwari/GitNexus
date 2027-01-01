@@ -24,7 +24,7 @@ import {
 } from 'gitnexus-shared';
 import type { GrepOptions, GrepResponse, SearchResponse } from '../../services/backend-client';
 import { debugLog } from '../../lib/debug';
-import { isGraphReference } from './graph-reference';
+import { fitRows, shortenValue } from './cypher-result';
 
 /**
  * Tool names registered by createGraphRAGTools — kept in sync with each tool's `name`
@@ -355,9 +355,8 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
           const header = `| ${columnNames.join(' | ')} |`;
           const separator = `|${columnNames.map(() => '---').join('|')}|`;
 
-          const rows = results
-            .slice(0, 50)
-            .map((row) => {
+          const rows = fitRows(
+            results.slice(0, 50).map((row) => {
               const values = columnNames.map((col) => {
                 const val = row[col];
                 if (val === null || val === undefined) return '';
@@ -367,16 +366,15 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
                 // unescaped by a trailing backslash (CodeQL
                 // js/incomplete-sanitization).
                 const str = String(val).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
-                const field = col.slice(col.lastIndexOf('.') + 1);
-                const limit = isGraphReference(field, String(val)) ? 4_000 : 60;
-                return str.length > limit ? str.slice(0, limit - 3) + '...' : str;
+                return shortenValue(col, str, 60);
               });
               return `| ${values.join(' | ')} |`;
-            })
-            .join('\n');
+            }),
+          );
 
-          const truncated = results.length > 50 ? `\n\n_(${results.length - 50} more rows)_` : '';
-          return `**${results.length} results:**\n\n${header}\n${separator}\n${rows}${truncated}`;
+          const hidden = results.length - rows.length;
+          const truncated = hidden > 0 ? `\n\n_(${hidden} more rows)_` : '';
+          return `**${results.length} results:**\n\n${header}\n${separator}\n${rows.join('\n')}${truncated}`;
         }
 
         // Fallback for non-object results

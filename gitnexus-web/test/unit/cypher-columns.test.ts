@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { createGraphRAGTools } from '../../src/core/llm/tools';
 
-const cypher = async (row: Record<string, unknown>): Promise<string> => {
+const cypher = async (...rows: Record<string, unknown>[]): Promise<string> => {
   const tool = createGraphRAGTools({
-    executeQuery: async () => [row],
+    executeQuery: async () => rows,
     search: async () => ({ results: [] }),
     grep: async () => ({ results: [], timedOut: false }),
     readFile: async () => '',
@@ -42,5 +42,16 @@ describe('cypher tool columns', () => {
     const content = 'function(a){return a/2};'.repeat(1_000);
 
     expect(await cypher({ 'n.content': content })).toContain(`| ${content.slice(0, 57)}... |`);
+  });
+
+  it('limits the whole answer when a query renames the source code', async () => {
+    const rows = Array.from({ length: 50 }, () => ({
+      a: 'x '.repeat(5_000),
+      b: 'y '.repeat(5_000),
+    }));
+    const output = await cypher(...rows);
+
+    expect(output.length).toBeLessThan(41_000);
+    expect(output).toMatch(/_\(\d+ more rows\)_$/);
   });
 });
