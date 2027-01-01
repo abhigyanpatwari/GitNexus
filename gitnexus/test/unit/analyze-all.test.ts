@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
 import {
   analyzeAllCommand,
   createChildAnalyzer,
@@ -207,6 +208,72 @@ describe('gitnexus analyze --all', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('rejects a shared --name when analyzing every repository', async () => {
+    for (const forwardedArgs of [['--force', '--name', 'alias'], ['--name=alias']]) {
+      process.exitCode = undefined;
+      const { deps: d, runs, err } = deps({ forwardedArgs });
+
+      await analyzeAllCommand(undefined, { all: true }, d);
+
+      expect(err.join('\n')).toContain('--all cannot be combined with --name');
+      expect(runs).toEqual([]);
+      expect(process.exitCode).toBe(1);
+    }
+  });
+
+  it('stops the bulk run after an interrupted child instead of starting the next one', async () => {
+    const runs: string[] = [];
+    const { deps: d, out } = deps({
+      listRepos: async () => [
+        { name: 'first', path: '/work/first' },
+        { name: 'second', path: '/work/second' },
+      ],
+      runAnalyze: async (path) => {
+        runs.push(path);
+        return 130;
+      },
+      out: (line) => out.push(line),
+    });
+
+    await analyzeAllCommand(undefined, { all: true }, d);
+
+    expect(runs).toEqual(['/work/first']);
+    expect(process.exitCode).toBe(130);
+  });
+
+  it('forwards SIGINT to the running child and resolves only after it exits', async () => {
+    const child = Object.assign(new EventEmitter(), {
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill: vi.fn(),
+    });
+    const beforeSigint = process.listeners('SIGINT').length;
+    const beforeSigterm = process.listeners('SIGTERM').length;
+    const analyzer = createChildAnalyzer({
+      spawnFn: (() => child) as unknown as typeof import('node:child_process').spawn,
+      execArgv: [],
+      argv: ['node', 'cli'],
+    });
+
+    const result = analyzer('/work/repo', ['--force']);
+    expect(process.listeners('SIGINT').length).toBe(beforeSigint + 1);
+    expect(process.listeners('SIGTERM').length).toBe(beforeSigterm + 1);
+
+    const sigint = process.listeners('SIGINT').at(-1) as () => void;
+    const sigterm = process.listeners('SIGTERM').at(-1) as () => void;
+    try {
+      sigint();
+      expect(child.kill).toHaveBeenCalledWith('SIGINT');
+      child.emit('exit', 130, null);
+      await expect(result).resolves.toBe(130);
+    } finally {
+      process.removeListener('SIGINT', sigint);
+      process.removeListener('SIGTERM', sigterm);
+    }
+    expect(process.listeners('SIGINT').length).toBe(beforeSigint);
+    expect(process.listeners('SIGTERM').length).toBe(beforeSigterm);
   });
 
   it('surfaces a registry read failure instead of reporting an empty registry', async () => {

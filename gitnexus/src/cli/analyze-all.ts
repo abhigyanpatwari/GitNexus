@@ -80,8 +80,34 @@ export function createChildAnalyzer({
         [...preservedExecArgv, argv[1] ?? '', 'analyze', repoPath, ...forwardedArgs],
         { stdio: 'inherit', windowsHide: true },
       );
-      child.on('error', () => resolve(1));
-      child.on('exit', (code, signal) => resolve(signal ? 1 : (code ?? 1)));
+      // Stay alive until an interrupted child finishes its cleanup, and pass on
+      // signals sent only to the bulk supervisor.
+      let forwarded: NodeJS.Signals | undefined;
+      const forwardSignal = (signal: NodeJS.Signals) => {
+        if (forwarded) return;
+        forwarded = signal;
+        if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+      };
+      const onSigint = () => forwardSignal('SIGINT');
+      const onSigterm = () => forwardSignal('SIGTERM');
+      const stopListening = () => {
+        process.removeListener('SIGINT', onSigint);
+        process.removeListener('SIGTERM', onSigterm);
+      };
+      process.on('SIGINT', onSigint);
+      process.on('SIGTERM', onSigterm);
+      child.on('error', () => {
+        stopListening();
+        resolve(1);
+      });
+      child.on('exit', (code, signal) => {
+        stopListening();
+        if (forwarded) {
+          resolve(forwarded === 'SIGINT' ? 130 : 143);
+          return;
+        }
+        resolve(signal ? 1 : (code ?? 1));
+      });
     });
 }
 
@@ -127,6 +153,11 @@ export const analyzeAllCommand = async (
     process.exitCode = 1;
     return;
   }
+  if (deps.forwardedArgs.some((arg) => arg === '--name' || arg.startsWith('--name='))) {
+    deps.err('  --all cannot be combined with --name.');
+    process.exitCode = 1;
+    return;
+  }
 
   let repos: AnalyzeAllRepo[];
   try {
@@ -158,6 +189,11 @@ export const analyzeAllCommand = async (
         ? [...deps.forwardedArgs, '--skip-git']
         : deps.forwardedArgs;
     const code = await deps.runAnalyze(repo.path, childArgs);
+    if (code === 130 || code === 143) {
+      // Interrupted: the child has cleaned up, so do not start the next repository.
+      process.exitCode = code;
+      return;
+    }
     if (code === 0) succeeded += 1;
     else {
       failed += 1;
