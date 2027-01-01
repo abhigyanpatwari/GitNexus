@@ -835,20 +835,21 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           return `Unknown node type "${nodeType}" for symbol "${target}".`;
         }
 
+        // The label is quoted because Macro and Union are Cypher keywords.
         const clusterQuery = `
-          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
+          MATCH (n:\`${nodeType}\` {id: '${escapeCypherString(String(nodeId))}'})
           MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
           RETURN c.label AS label, c.description AS description
           LIMIT 1
         `;
         const processQuery = `
-          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
+          MATCH (n:\`${nodeType}\` {id: '${escapeCypherString(String(nodeId))}'})
           MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
           RETURN p.label AS label, r.step AS step, p.stepCount AS stepCount
           ORDER BY r.step
         `;
         const connectionsQuery = `
-          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
+          MATCH (n:\`${nodeType}\` {id: '${escapeCypherString(String(nodeId))}'})
           OPTIONAL MATCH (n)-[r1:CodeRelation]->(dst)
           OPTIONAL MATCH (src)-[r2:CodeRelation]->(n)
           RETURN 
