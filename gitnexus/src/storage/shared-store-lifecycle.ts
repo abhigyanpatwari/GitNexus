@@ -9,6 +9,7 @@
  * publishing or pointing at a graph is never raced.
  */
 
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
@@ -680,6 +681,53 @@ const externalStorageName = async (storagePath: string, managed?: ManagedCheckou
 };
 
 /**
+ * A locked file can stop recursive rm before its other unlinks have finished.
+ * Move the identifying file within the slot so a late unlink cannot target
+ * the name we restore for a retry. Never move files through a directory link.
+ */
+const removeIndexDirectory = async (storagePath: string, verify: () => Promise<void>) => {
+  if (!(await fs.lstat(storagePath)).isDirectory()) {
+    await verify();
+    return fs.rm(storagePath, { force: true });
+  }
+  const read = async (name: string) => {
+    const file = path.join(storagePath, name);
+    try {
+      return { file, content: await fs.readFile(file) };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw err;
+    }
+  };
+  // The legacy file identifies an index only when there is no current one.
+  const metadata = (await read(INDEX_METADATA_FILE)) ?? (await read(LEGACY_METADATA_FILE));
+  await verify();
+  if (!metadata) return fs.rm(storagePath, { recursive: true, force: true });
+
+  const pending = path.join(storagePath, `.gitnexus-delete-${randomUUID()}`);
+  await fs.rename(metadata.file, pending);
+  try {
+    await verify();
+    await fs.rm(storagePath, { recursive: true, force: true });
+  } catch (err) {
+    try {
+      await verify();
+      // Reuse the original file if it survived. Both recovery paths leave
+      // any newer metadata intact.
+      await fs.link(pending, metadata.file).catch(async (error: NodeJS.ErrnoException) => {
+        if (error.code === 'EEXIST') return;
+        await verify();
+        await fs.writeFile(metadata.file, metadata.content, { flag: 'wx' });
+      });
+      await fs.rm(pending, { force: true });
+    } catch {
+      // A replacement slot is off limits. Report the original deletion error.
+    }
+    throw err;
+  }
+};
+
+/**
  * Delete a checkout's index storage and run `unregister`. For a shared-store
  * checkout slot this happens under the slot's index lock, which an analyze
  * holds until it has registered the checkout and written its pointer, so it
@@ -723,8 +771,9 @@ export const removeCheckoutStorage = async (
       const verify = () => registered.verify(external);
       if (managed) await withRegisteredCheckout(managed.entry, managed.directory, verify);
       else await verify();
-      if (!managed?.externalRemoved)
-        await fs.rm(external, { recursive: !!registered.target, force: true });
+      if (managed?.externalRemoved) return;
+      if (registered.target) await removeIndexDirectory(external, verify);
+      else await fs.rm(external, { recursive: false, force: true });
     };
     const removeFiles = async (checkout: RemovalSlot) => {
       await managed?.verify();
