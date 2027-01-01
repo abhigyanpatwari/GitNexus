@@ -34,16 +34,17 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import {
+  createScanner,
   parseTree,
   modify,
   applyEdits,
   findNodeAtLocation,
-  parse as parseJsonc,
+  type Node as JsonNode,
   type ParseError,
   type JSONPath,
 } from 'jsonc-parser';
 import { composeWin32Command } from '../core/embeddings/runtime-install.js';
-import { getEditorTargets, detectIndentation } from './editor-targets.js';
+import { getEditorTargets, detectIndentation, splitBom } from './editor-targets.js';
 import { isEnoent } from '../lib/utils.js';
 import { LEGACY_SKILL_DIR_NAMES } from './setup.js';
 
@@ -79,9 +80,10 @@ async function removeJsoncKey(
   keyPath: JSONPath,
   dryRun: boolean,
 ): Promise<RemovalStatus> {
+  let bom: string;
   let raw: string;
   try {
-    raw = await fs.readFile(filePath, 'utf-8');
+    ({ bom, text: raw } = splitBom(await fs.readFile(filePath, 'utf-8')));
   } catch (err) {
     // ENOENT = genuinely not configured. Any other read failure (EACCES,
     // locks) must not report 'missing' — the file may hold a real gitnexus
@@ -102,9 +104,59 @@ async function removeJsoncKey(
   if (!dryRun) {
     const formattingOptions = detectIndentation(raw);
     const edits = modify(raw, keyPath, undefined, { formattingOptions });
-    await fs.writeFile(filePath, applyEdits(raw, edits), 'utf-8');
+    await fs.writeFile(filePath, bom + applyEdits(raw, edits), 'utf-8');
   }
   return 'removed';
+}
+
+function commentsWithoutSeparator(gap: string): { comments: string; lineBreak: string } {
+  const scanner = createScanner(gap);
+  let comma = 0;
+  // The line break that ends the last comment, if that is a line comment.
+  let lineBreak = '';
+  while (scanner.getPosition() < gap.length) {
+    scanner.scan();
+    const start = scanner.getTokenOffset();
+    if (gap[start] === ',') comma = start;
+    if (gap[start] === '/') {
+      const after = gap.slice(start + scanner.getTokenLength());
+      lineBreak = gap[start + 1] === '/' ? (/^\r?\n|^\r/.exec(after)?.[0] ?? '') : '';
+    }
+  }
+  const comments = (gap.slice(0, comma) + gap.slice(comma + 1)).trimEnd();
+  return { comments, lineBreak };
+}
+
+/**
+ * Remove one array element. jsonc-parser 3.3.1 cuts one character too few when
+ * the last of several elements touches the closing bracket, as in a minified
+ * file, and leaves invalid JSON. Cut that element and the comma before it here
+ * instead, and keep the comments between the two elements.
+ */
+function removeArrayElement(
+  raw: string,
+  arrayPath: JSONPath,
+  index: number,
+  formattingOptions: ReturnType<typeof detectIndentation>,
+): string {
+  const tree = parseTree(raw);
+  const array = tree && findNodeAtLocation(tree, arrayPath);
+  if (array?.type !== 'array' || !array.children?.[index]) {
+    throw new Error(`Missing hook element at ${arrayPath.join('.')}[${index}] — left untouched`);
+  }
+  const elements = array.children;
+  if (index > 0 && index === elements.length - 1) {
+    const previous = elements[index - 1];
+    const last = elements[index];
+    const gapStart = previous.offset + previous.length;
+    const gap = raw.slice(gapStart, last.offset);
+    const { comments, lineBreak } = commentsWithoutSeparator(gap);
+    const rest = raw.slice(last.offset + last.length);
+    // A line comment must not swallow the closing bracket.
+    const separator = /^[ \t]*[\r\n]/.test(rest) ? '' : lineBreak;
+    return raw.slice(0, gapStart) + comments + separator + rest;
+  }
+  return applyEdits(raw, modify(raw, [...arrayPath, index], undefined, { formattingOptions }));
 }
 
 /**
@@ -128,9 +180,10 @@ async function removeHookEntries(
   commandNeedle: string,
   dryRun: boolean,
 ): Promise<{ status: RemovalStatus; count: number }> {
+  let bom: string;
   let raw: string;
   try {
-    raw = await fs.readFile(filePath, 'utf-8');
+    ({ bom, text: raw } = splitBom(await fs.readFile(filePath, 'utf-8')));
   } catch (err) {
     // Masking a non-ENOENT read failure as 'missing' would also let the
     // caller delete the hook scriptDir while the unreadable settings file
@@ -147,54 +200,66 @@ async function removeHookEntries(
     return { status: 'corrupt', count: 0 };
   }
 
-  const parsed = parseJsonc(raw);
+  // parse() takes the last duplicate key, but findNodeAtLocation and modify()
+  // take the first. Require a unique path down to each command, even when
+  // removing the whole matcher entry. A failure also keeps the script in place.
+  const hookField = (parent: JsonNode, key: string, type: JsonNode['type']) => {
+    if (parent.type !== 'object') return undefined;
+    const matches = parent.children?.filter((p) => p.children?.[0].value === key) ?? [];
+    const value = matches[0]?.children?.[1];
+    if (matches.length > 1 || (value && value.type !== type)) {
+      throw new Error(
+        `${path.basename(filePath)} has duplicate or invalid "${key}" — left untouched`,
+      );
+    }
+    return value;
+  };
+
+  const hooks = hookField(tree, 'hooks', 'object');
+  if (!hooks) return { status: 'absent', count: 0 };
   const formattingOptions = detectIndentation(raw);
   let current = raw;
   let total = 0;
 
-  const isGitnexusHook = (hh: any): boolean =>
-    typeof hh?.command === 'string' && hh.command.includes(commandNeedle);
-
   for (const eventName of eventNames) {
-    const entries = parsed?.hooks?.[eventName];
-    if (!Array.isArray(entries)) continue;
+    const entries = hookField(hooks, eventName, 'array')?.children;
+    if (!entries) continue;
 
     // Walk entries high → low so removing a later one never shifts the
     // index of an earlier one.
     for (let entryIdx = entries.length - 1; entryIdx >= 0; entryIdx--) {
-      const entry = entries[entryIdx];
-      if (!Array.isArray(entry?.hooks)) continue;
+      const commands = hookField(entries[entryIdx], 'hooks', 'array')?.children;
+      if (!commands) continue;
 
       const hookIdxs: number[] = [];
-      entry.hooks.forEach((hh: any, hi: number) => {
-        if (isGitnexusHook(hh)) hookIdxs.push(hi);
+      commands.forEach((hook, hi) => {
+        if (hookField(hook, 'command', 'string')?.value.includes(commandNeedle)) hookIdxs.push(hi);
       });
       if (hookIdxs.length === 0) continue;
 
       total += 1;
       if (dryRun) continue;
 
-      if (hookIdxs.length === entry.hooks.length) {
+      if (hookIdxs.length === commands.length) {
         // The entry held only gitnexus command(s) — drop the whole entry.
-        const edits = modify(current, ['hooks', eventName, entryIdx], undefined, {
-          formattingOptions,
-        });
-        current = applyEdits(current, edits);
+        current = removeArrayElement(current, ['hooks', eventName], entryIdx, formattingOptions);
       } else {
         // The entry also holds user command(s) — delete only ours, keep
         // the rest. Highest hook index first to keep lower indices valid.
         for (const hi of hookIdxs.reverse()) {
-          const edits = modify(current, ['hooks', eventName, entryIdx, 'hooks', hi], undefined, {
+          current = removeArrayElement(
+            current,
+            ['hooks', eventName, entryIdx, 'hooks'],
+            hi,
             formattingOptions,
-          });
-          current = applyEdits(current, edits);
+          );
         }
       }
     }
   }
 
   if (total === 0) return { status: 'absent', count: 0 };
-  if (!dryRun) await fs.writeFile(filePath, current, 'utf-8');
+  if (!dryRun) await fs.writeFile(filePath, bom + current, 'utf-8');
   return { status: 'removed', count: total };
 }
 
