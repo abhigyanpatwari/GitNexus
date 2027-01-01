@@ -17,6 +17,9 @@ import {
   fetchRepos,
   fetchServerInfo,
   getBackendUrl,
+  getBackendSelectionSignal,
+  getGraphRetryAt,
+  backendCooldownKey,
   normalizeServerUrl,
   connectHeartbeat,
   BackendError,
@@ -93,6 +96,29 @@ const AppContent = () => {
     }
   });
   const wasDisconnectedRef = useRef(false);
+  // Every post-analysis connection needs both metadata GETs. Their quota
+  // outlives the candidate and its Retry button, but belongs to this backend.
+  const repoRetryAt = useRef(new Map<string, number>());
+  const analysisConnect = useRef<{
+    cancel: () => void;
+    interrupt: () => void;
+  } | null>(null);
+  // Cancelling a candidate must leave the installed repo's pending start intact.
+  const installedAnalysis = useRef<{ resumeEmbeddings?: () => void } | null>(null);
+  const retryFocus = useRef<HTMLElement | null>(null);
+  const retryButton = useRef<HTMLButtonElement>(null);
+  const dismissButton = useRef<HTMLButtonElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const [analysisRetry, setAnalysisRetry] = useState<{
+    repo: string;
+    seconds: number;
+    focusDismiss: boolean;
+  } | null>(null);
+  const cancelAnalysisConnect = useCallback(() => {
+    analysisConnect.current?.cancel();
+    analysisConnect.current = null;
+    setAnalysisRetry(null);
+  }, []);
   const refreshSeqRef = useRef(0);
 
   const refreshServerInfo = useCallback(async (): Promise<void> => {
@@ -126,8 +152,12 @@ const AppContent = () => {
     }
   }, [serverInfo?.latestVersion]);
 
+  const hasConnected = useRef(false);
   const handleServerConnect = useCallback(
-    async (result: ConnectResult): Promise<void> => {
+    async (
+      result: ConnectResult,
+      { afterAnalysis, serverUrl }: { afterAnalysis?: boolean; serverUrl?: string } = {},
+    ): Promise<void> => {
       // Use the canonical repo name from the server response so all subsequent
       // backend calls (queries, search, grep, readFile) scope to this repo.
       const repoPath = result.repoInfo.repoPath ?? result.repoInfo.path;
@@ -158,14 +188,21 @@ const AppContent = () => {
       // string) so a refresh restores this exact repo even when duplicate display
       // names exist (#2419); `project` stays as the readable display name.
       const urlObj = new URL(window.location.href);
+      // A subsequent analysis can replace this repo while agent setup is pending.
+      if (serverUrl) urlObj.searchParams.set('server', normalizeServerUrl(serverUrl));
       urlObj.searchParams.set('project', projectName);
       if (repoPath) {
         urlObj.searchParams.set('repo', repoPath);
       }
       window.history.replaceState(null, '', urlObj.toString());
 
-      // Transition directly to exploring view
+      // Publish the connected backend with the graph. A late URL change after
+      // agent setup would invalidate queries already running in this view.
+      setServerBaseUrl(getBackendUrl());
       setViewMode('exploring');
+      hasConnected.current = true;
+      const installation = afterAnalysis ? {} : null;
+      installedAnalysis.current = installation;
 
       // Initialize agent with backend queries, then start embeddings. Pass the
       // chat-only flag so the agent's prompt matches the loaded/skipped graph (#2178).
@@ -173,13 +210,23 @@ const AppContent = () => {
         if (getActiveProviderConfig()) {
           await initializeAgent(projectName, { chatOnly: result.graphSkipped, repo: repoIdentity });
         }
-        startEmbeddingsWithFallback();
+        if (installation !== installedAnalysis.current || result.superseded) return;
+        // Agent setup may finish offline after the graph was installed.
+        // Keep the one pending start with this selection until it reconnects.
+        if (wasDisconnectedRef.current && installedAnalysis.current) {
+          installedAnalysis.current.resumeEmbeddings = () => {
+            if (!result.superseded) startEmbeddingsWithFallback();
+          };
+        } else {
+          startEmbeddingsWithFallback();
+        }
       } catch (err) {
         console.warn('Failed to initialize agent:', err);
       }
     },
     [
       setViewMode,
+      setServerBaseUrl,
       setGraph,
       setGraphMode,
       setChatOnlyNodeCount,
@@ -196,14 +243,22 @@ const AppContent = () => {
   // was deleted) fails visibly via the error overlay → onboarding — it must
   // NOT silently fall back to a name-based connect, which could reconnect a
   // same-named sibling repo (#2419).
-  const autoConnectRan = useRef(false);
+  // The initial list can outlive auto-connect. A newer list wins even if
+  // its graph is throttled and the previous repository stays installed.
+  const initialRepoList = useRef<AbortController | null>(null);
+  const repoListVersion = useRef(0);
+  const publishRepos = (repos: BackendRepo[]) => {
+    initialRepoList.current?.abort();
+    ++repoListVersion.current;
+    setAvailableRepos(repos);
+  };
   const tRef = useRef(t);
   useEffect(() => {
     tRef.current = t;
   }, [t]);
 
   useEffect(() => {
-    if (autoConnectRan.current) return;
+    if (initialRepoList.current) return;
     const params = new URLSearchParams(window.location.search);
     const serverUrlParam = params.get('server');
     const restoreRepoParam = pickRestoreRepo(params);
@@ -212,7 +267,8 @@ const AppContent = () => {
     const skipGraphParam = parseSkipGraphParam(params.get('skipGraph'));
 
     if (!serverUrlParam && !restoreRepoParam) return;
-    autoConnectRan.current = true;
+    const list = new AbortController();
+    initialRepoList.current = list;
 
     setProgress({
       phase: 'extracting',
@@ -223,12 +279,13 @@ const AppContent = () => {
     setViewMode('loading');
 
     const serverUrl = serverUrlParam || window.location.origin;
-    const baseUrl = normalizeServerUrl(serverUrl);
 
     const tryConnect = async () => {
       return await connectToServer(
         serverUrl,
         (phase, downloaded, total) => {
+          // A newer connection owns the status bar as well as the graph.
+          if (hasConnected.current) return;
           if (phase === 'validating') {
             setProgress({
               phase: 'extracting',
@@ -260,21 +317,40 @@ const AppContent = () => {
       );
     };
 
-    tryConnect()
+    // Start after the onboarding probe's mount effects (including Strict
+    // Mode replay) have finished selecting their initial backend.
+    Promise.resolve()
+      .then(tryConnect)
       .then(async (result) => {
-        // Set serverBaseUrl BEFORE handleServerConnect: the latter transitions
-        // to 'exploring' (rendering the chat-only overlay + its "Load graph
-        // anyway" button) and then awaits agent init, leaving a window where
-        // loadGraphAnyway would silently no-op on a still-null serverBaseUrl.
-        setServerBaseUrl(baseUrl);
+        if (result.superseded) {
+          if (!hasConnected.current) {
+            setProgress(null);
+            setViewMode('onboarding');
+          }
+          return;
+        }
+        // Loading the full graph replaces the connection but still needs
+        // the initial list unless a newer list or backend has taken over.
+        const backend = getBackendUrl();
+        const selection = getBackendSelectionSignal();
+        const ownsList = () => !list.signal.aborted && backend === getBackendUrl();
         void refreshServerInfo();
         await handleServerConnect(result);
-        setProgress(null);
-        fetchRepos()
-          .then((repos) => setAvailableRepos(repos))
-          .catch((e) => console.warn('Failed to fetch repo list:', e));
+        if (!result.superseded) setProgress(null);
+        if (selection.aborted || !ownsList()) return;
+        const cancelList = () => list.abort();
+        selection.addEventListener('abort', cancelList);
+        try {
+          const repos = await fetchRepos(list.signal);
+          if (ownsList()) setAvailableRepos(repos);
+        } catch (e) {
+          if (ownsList()) console.warn('Failed to fetch repo list:', e);
+        } finally {
+          selection.removeEventListener('abort', cancelList);
+        }
       })
       .catch((err) => {
+        if (hasConnected.current) return;
         console.error('Auto-connect failed:', err);
         setProgress({
           phase: 'error',
@@ -283,18 +359,12 @@ const AppContent = () => {
           detail: formatBackendError(err, tRef.current),
         });
         setTimeout(() => {
+          if (hasConnected.current) return;
           setViewMode('onboarding');
           setProgress(null);
         }, ERROR_RESET_DELAY_MS);
       });
-  }, [
-    handleServerConnect,
-    refreshServerInfo,
-    setProgress,
-    setViewMode,
-    setServerBaseUrl,
-    setAvailableRepos,
-  ]);
+  }, [handleServerConnect, refreshServerInfo, setProgress, setViewMode, setAvailableRepos]);
 
   const handleFocusNode = useCallback((nodeId: string) => {
     graphCanvasRef.current?.focusNode(nodeId);
@@ -327,17 +397,29 @@ const AppContent = () => {
         setQueryServerConnected(true);
         if (wasDisconnectedRef.current) {
           wasDisconnectedRef.current = false;
+          const connection = installedAnalysis.current;
+          if (connection?.resumeEmbeddings) {
+            connection.resumeEmbeddings();
+            connection.resumeEmbeddings = undefined;
+          }
           void refreshServerInfo();
         }
       },
       () => {
         wasDisconnectedRef.current = true;
+        // Move focus before disabling Retry would leave it on the document body.
+        if (document.activeElement === retryButton.current) dismissButton.current?.focus();
+        analysisConnect.current?.interrupt();
         setQueryServerConnected(false);
       },
     );
 
-    return cleanup;
-  }, [viewMode, refreshServerInfo, setQueryServerConnected]);
+    return () => {
+      cleanup();
+      installedAnalysis.current = null;
+      cancelAnalysisConnect();
+    };
+  }, [viewMode, serverBaseUrl, refreshServerInfo, setQueryServerConnected, cancelAnalysisConnect]);
 
   // Render based on view mode
   if (viewMode === 'onboarding') {
@@ -347,17 +429,10 @@ const AppContent = () => {
           // Refresh repo list before transitioning so it's ready in the header
           void refreshServerInfo();
           const repos = await fetchRepos().catch(() => [] as BackendRepo[]);
-          setAvailableRepos(repos);
-          await handleServerConnect(result);
-          setProgress(null);
-          if (serverUrl) {
-            const base = normalizeServerUrl(serverUrl);
-            setServerBaseUrl(base);
-            // Add ?server= so F5 reconnects to this server
-            const url = new URL(window.location.href);
-            url.searchParams.set('server', base);
-            window.history.replaceState(null, '', url.toString());
-          }
+          if (result.superseded) return;
+          publishRepos(repos);
+          await handleServerConnect(result, { serverUrl });
+          if (!result.superseded) setProgress(null);
         }}
       />
     );
@@ -367,52 +442,211 @@ const AppContent = () => {
     return <LoadingOverlay progress={progress} />;
   }
 
+  const restoreRetryFocus = () => {
+    const target = retryFocus.current;
+    if (target?.isConnected) {
+      target.focus();
+      if (document.activeElement === target) return target;
+    }
+    // An attached control can have become disabled during the cooldown.
+    mainRef.current?.focus();
+    return mainRef.current;
+  };
+
+  // The header stays interactive during post-analysis connection attempts.
+  // A newer selection owns the view, even if an old response arrives late.
+  const connectAfterAnalysis = async (repoName: string, retry = false) => {
+    if (!serverBaseUrl || serverBaseUrl !== getBackendUrl()) return;
+    if (!retry) {
+      const active = document.activeElement;
+      // A new analysis can replace a focused banner before its cooldown ends.
+      // Return to the original trigger before removing either button.
+      if (active === dismissButton.current || active === retryButton.current) {
+        restoreRetryFocus();
+      } else {
+        retryFocus.current =
+          active instanceof HTMLElement && active !== document.body ? active : null;
+      }
+    }
+    cancelAnalysisConnect();
+    let restored = retry ? restoreRetryFocus() : null;
+
+    // The selection owns the Retry action and timer. A lost heartbeat
+    // interrupts only the current request, even during HTTP backoff.
+    const selection = getBackendSelectionSignal();
+    const controller = new AbortController();
+    const { signal } = controller;
+    // A new focus choice during Retry takes precedence, even on returning
+    // to the same control. Disabling a control can blur it without a focusin.
+    const keepEditingFocus = () => {
+      restored = null;
+    };
+    // A collapsed caret can move without input or select. Compare the range
+    // even if the response beats the browser's queued selectionchange event.
+    const editor =
+      restored instanceof HTMLTextAreaElement || restored instanceof HTMLInputElement
+        ? restored
+        : null;
+    const start = editor?.selectionStart;
+    const end = editor?.selectionEnd;
+    const moved = () => editor?.selectionStart !== start || editor?.selectionEnd !== end;
+    editor?.addEventListener(
+      'selectionchange',
+      () => {
+        if (moved()) keepEditingFocus();
+      },
+      { signal },
+    );
+    restored?.addEventListener('input', keepEditingFocus, { once: true, signal });
+    restored?.addEventListener('select', keepEditingFocus, { once: true, signal });
+    if (restored) document.addEventListener('focusin', keepEditingFocus, { once: true, signal });
+    let stage: 'connecting' | 'installed' | 'failed' = 'connecting';
+    let downloading = false;
+    const key = backendCooldownKey(serverBaseUrl);
+    const retryDeadline = () =>
+      downloading ? getGraphRetryAt(serverBaseUrl) : (repoRetryAt.current.get(key) ?? 0);
+    const onRetryAt = (deadline: number) => {
+      repoRetryAt.current.set(key, Math.max(repoRetryAt.current.get(key) ?? 0, deadline));
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const showRetry = (deadline = 0) => {
+      const remaining = Math.max(0, deadline - Date.now());
+      setAnalysisRetry({
+        repo: repoName,
+        seconds: Math.ceil(remaining / 1000),
+        focusDismiss:
+          restored !== null &&
+          !moved() &&
+          (document.activeElement === restored ||
+            (document.activeElement === document.body && restored.matches(':disabled'))),
+      });
+      if (remaining) timer = setTimeout(() => showRetry(deadline), Math.min(remaining, 1000));
+    };
+    selection.addEventListener('abort', cancelAnalysisConnect);
+    analysisConnect.current = {
+      cancel: () => {
+        selection.removeEventListener('abort', cancelAnalysisConnect);
+        clearTimeout(timer);
+        controller.abort();
+      },
+      interrupt: () => {
+        // A heartbeat interruption can cancel a download, but it does not
+        // supersede the installed graph while its agent is initializing.
+        if (stage === 'installed' || signal.aborted) return;
+        controller.abort();
+        if (stage === 'connecting') {
+          showRetry(retryDeadline());
+        }
+      },
+    };
+    if (wasDisconnectedRef.current || retryDeadline() > Date.now()) {
+      analysisConnect.current.interrupt();
+      return;
+    }
+    repoRetryAt.current.delete(key);
+
+    const stale = () => signal.aborted || serverBaseUrl !== getBackendUrl();
+    // Header can publish a newer list without superseding the graph selection.
+    const refreshRepos = async () => {
+      const version = repoListVersion.current;
+      const repos = await fetchRepos(signal, onRetryAt);
+      if (!stale() && version === repoListVersion.current) publishRepos(repos);
+    };
+    for (let attempt = 0; attempt < 2 && !stale(); attempt++) {
+      try {
+        downloading = false;
+        await refreshRepos();
+        if (stale()) return;
+        const result = await connectToServer(
+          serverBaseUrl,
+          (phase) => {
+            downloading = phase === 'downloading';
+          },
+          signal,
+          repoName,
+          { onRetryAt },
+        );
+        if (stale()) return;
+        stage = 'installed';
+        if (result.superseded) return;
+        await handleServerConnect(result, { afterAnalysis: true });
+        if (!stale()) setProgress(null);
+        return;
+      } catch (err: unknown) {
+        if (stale()) return;
+        const limited = err instanceof BackendError && err.code === 'rate_limited';
+        // A newly indexed repo can be unavailable while the server reloads.
+        if (!limited && attempt === 0 && err instanceof BackendError) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          continue;
+        }
+        stage = 'failed';
+        // Retry owns the next refresh. A background GET could be throttled
+        // while the button is already available for another attempt.
+        if (limited || retry) {
+          // Reading the error body may have used up part or all of Retry-After.
+          showRetry(limited ? retryDeadline() || Date.now() + (err.retryAfterMs ?? 0) : 0);
+          return;
+        }
+        console.error('Failed to connect after analyze:', err);
+        refreshRepos().catch(() => {});
+        return;
+      }
+    }
+  };
+
   // Exploring view
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-void">
       <Header
         onFocusNode={handleFocusNode}
         availableRepos={availableRepos}
-        onSwitchRepo={switchRepo}
-        onReposChanged={(repos) => setAvailableRepos(repos)}
-        onAnalyzeComplete={async (repoName) => {
-          // A new repo was just indexed via the header dropdown.
-          // Refresh the repo list, connect to the new repo, and switch to it.
-          // Retry once after 1s if the repo isn't found yet (server may still
-          // be reinitializing after the worker completed).
-          const url = serverBaseUrl ?? 'http://localhost:4747';
-          for (let attempt = 0; attempt < 2; attempt++) {
-            try {
-              const repos = await fetchRepos();
-              setAvailableRepos(repos);
-              // Auto-detect by size for a freshly-analyzed repo (#2178). A stale
-              // ?skipGraph from a previously-viewed repo must NOT leak in here —
-              // that would bypass the size guard and could re-trigger the hang.
-              const result = await connectToServer(url, undefined, undefined, repoName);
-              await handleServerConnect(result);
-              setServerBaseUrl(normalizeServerUrl(url));
-              setProgress(null);
-              return;
-            } catch (err: unknown) {
-              // Server may still be reinitializing after the worker completed:
-              // that surfaces as a 404 (repo not registered yet) OR a transient
-              // 5xx/binder error while the freshly-written DB becomes readable.
-              // Either way, wait and retry once before giving up.
-              if (attempt === 0 && err instanceof BackendError) {
-                await new Promise((r) => setTimeout(r, 1500));
-                continue;
-              }
-              console.error('Failed to connect after analyze:', err);
-              fetchRepos()
-                .then((repos) => setAvailableRepos(repos))
-                .catch(() => {});
-              return;
-            }
-          }
+        onSwitchRepo={(repo) => {
+          installedAnalysis.current = null;
+          cancelAnalysisConnect();
+          void switchRepo(repo);
         }}
+        onReposChanged={publishRepos}
+        onAnalyzeComplete={connectAfterAnalysis}
       />
 
-      <main className="flex min-h-0 flex-1">
+      {analysisRetry && (
+        <div className="flex items-center justify-center gap-3 bg-surface p-2 text-sm text-amber-200">
+          <span role="alert">
+            {analysisRetry.repo} — {t('common:progress.failedSwitchRepository')}
+          </span>
+          {analysisRetry.seconds > 0 && (
+            <span role="timer">
+              {t('errors:backend.rateLimited', { seconds: analysisRetry.seconds })}
+            </span>
+          )}
+          <span role="status" className="sr-only">
+            {!analysisRetry.seconds && !serverDisconnected && t('common:actions.tryAgain')}
+          </span>
+          <button
+            type="button"
+            className="underline disabled:opacity-50"
+            ref={retryButton}
+            disabled={analysisRetry.seconds > 0 || serverDisconnected}
+            onClick={() => void connectAfterAnalysis(analysisRetry.repo, true)}
+          >
+            {t('common:actions.retry')}
+          </button>
+          <button
+            type="button"
+            ref={dismissButton}
+            autoFocus={analysisRetry.focusDismiss}
+            onClick={() => {
+              cancelAnalysisConnect();
+              restoreRetryFocus();
+            }}
+          >
+            {t('common:actions.dismiss')}
+          </button>
+        </div>
+      )}
+
+      <main ref={mainRef} tabIndex={-1} className="flex min-h-0 flex-1">
         {/* Left Panel - File Tree */}
         <FileTreePanel onFocusNode={handleFocusNode} />
 

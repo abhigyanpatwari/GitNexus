@@ -41,11 +41,11 @@ export interface ResilientFetchOptions {
   /** Clock override propagated into Retry-After HTTP-date math and breaker. */
   now?: () => number;
   /**
-   * Treat an exhausted 429 as breaker-neutral instead of an origin failure.
-   * Opt in when 429 is a per-route budget signal from a healthy server
-   * (e.g. the web backend's route limiters): throttling one route must not
-   * open a breaker shared by unrelated routes on the same origin. The 429
-   * still retries per the retry budget and still surfaces to the caller.
+   * Per-route throttling on a healthy server must not open an origin-wide
+   * breaker. With a caller signal, an explicit Retry-After can outlast
+   * exponential backoff, bounded by the signal and retryAfterCapMs from
+   * request start. Without cancellation, capDelayMs still limits the wait.
+   * Surface the 429 immediately if the full delay won't fit.
    */
   rateLimitBreakerNeutral?: boolean;
 }
@@ -59,10 +59,30 @@ const DEFAULT_RETRY = {
   capDelayMs: 5_000,
 };
 
+// Require a complete HTTP-date before handing it to the permissive JS parser.
+// The first capture in each supported format is the day of the month.
+const IMF_FIXDATE =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+const RFC850_DATE =
+  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-([A-Z][a-z]{2})-(\d{2}) ((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d) GMT$/;
+const ASCTIME_DATE =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [A-Z][a-z]{2} ([ \d]\d) \d{2}:\d{2}:\d{2} \d{4}$/;
+
+// RFC 9110 §5.6.7 uses a rolling 50-year cutoff, unlike JS two-digit years.
+function parseRfc850Date(match: RegExpExecArray, now: number): Date {
+  const [, day, month, shortYear, time] = match;
+  const limit = new Date(now);
+  limit.setUTCFullYear(limit.getUTCFullYear() + 50);
+  const year = Math.floor(limit.getUTCFullYear() / 100) * 100 + Number(shortYear);
+  const inYear = (fullYear: number) => new Date(`${day} ${month} ${fullYear} ${time} GMT`);
+  const candidate = inYear(year);
+  return candidate > limit ? inYear(year - 100) : candidate;
+}
+
 /**
  * Parse a `Retry-After` header value into milliseconds.
  * Accepts either a delta-seconds integer (`"30"`) or an HTTP-date.
- * Returns null on parse failure or negative deltas.
+ * Returns null on parse failure or unrepresentable millisecond durations.
  */
 export function parseRetryAfter(value: string | null, now: () => number = Date.now): number | null {
   if (!value) return null;
@@ -70,27 +90,29 @@ export function parseRetryAfter(value: string | null, now: () => number = Date.n
   if (trimmed === '') return null;
 
   if (/^[0-9]+$/.test(trimmed)) {
-    const seconds = parseInt(trimmed, 10);
-    if (Number.isNaN(seconds) || seconds < 0) return null;
-    return seconds * 1000;
+    const delay = Number(trimmed) * 1000;
+    return Number.isSafeInteger(delay) ? delay : null;
   }
 
-  const target = Date.parse(trimmed);
-  if (Number.isNaN(target)) return null;
-  const delta = target - now();
+  const obsolete = RFC850_DATE.exec(trimmed);
+  const date = obsolete ?? IMF_FIXDATE.exec(trimmed) ?? ASCTIME_DATE.exec(trimmed);
+  if (!date) return null;
+  const current = now();
+  // asctime omits the implicit GMT zone. Reject invalid dates and rollovers
+  // such as February 31 or 24:00:00 instead of persisting a bogus deadline.
+  const target = obsolete
+    ? parseRfc850Date(obsolete, current)
+    : new Date(trimmed.endsWith('GMT') ? trimmed : trimmed + ' GMT');
+  if (target.getUTCDate() !== Number(date[1])) return null;
+  const delta = target.getTime() - current;
   return delta >= 0 ? delta : 0;
 }
 
 /** Internal: outcome classification used by the resilientFetch loop. */
 type Outcome =
   | { kind: 'success'; resp: Response }
-  | { kind: 'terminal-client'; resp: Response } // 4xx other than 429: no retry, breaker neutral
-  | {
-      kind: 'retryable-status';
-      resp: Response;
-      afterMs: number | undefined;
-      breakerNeutral?: boolean;
-    } // 5xx, 429
+  | { kind: 'terminal-client'; resp: Response } // 4xx including route limits beyond the retry budget
+  | { kind: 'retryable-status'; resp: Response; afterMs: number | undefined } // 5xx, 429
   | { kind: 'terminal-network'; err: unknown } // TimeoutError or AbortError: no retry, breaker neutral
   | { kind: 'retryable-network'; err: unknown }; // DNS, ECONNRESET, etc.
 
@@ -136,19 +158,30 @@ export function classifyOutcome(
     const retryAfterHeader =
       typeof resp.headers?.get === 'function' ? resp.headers.get('Retry-After') : null;
     const parsed = parseRetryAfter(retryAfterHeader, now);
+    if (rateLimitBreakerNeutral && parsed !== null && parsed > retryAfterCapMs) {
+      return { kind: 'terminal-client', resp };
+    }
     return {
       kind: 'retryable-status',
       resp,
       afterMs: parsed !== null ? Math.min(parsed, retryAfterCapMs) : undefined,
-      breakerNeutral: rateLimitBreakerNeutral,
     };
   }
   if (resp.status >= 500) return { kind: 'retryable-status', resp, afterMs: undefined };
   return { kind: 'terminal-client', resp };
 }
 
-const defaultSleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+const defaultSleep = (ms: number, signal?: AbortSignal | null): Promise<void> =>
+  new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    if (signal?.aborted) finish();
+    else signal?.addEventListener('abort', finish, { once: true });
+  });
 
 function defaultBreakerKey(input: string | URL): string {
   try {
@@ -171,14 +204,13 @@ export class ResilientFetchExhaustedError extends Error {
  * Wrap `fetch` with bounded retries and a per-process circuit breaker.
  *
  * Semantics:
- * - 5xx and 429 responses are retried; 429 honors `Retry-After` (capped).
+ * - 5xx and, by default, 429 responses retry with capped backoff.
  * - Network throws are retried unless they are `TimeoutError` DOMExceptions.
  * - Timeouts and 4xx (other than 429) are returned/thrown without retry
  *   AND without incrementing the breaker — they reflect caller config
  *   or local network state, not registry health.
- * - Each `fetch` call carries the caller-supplied `signal` (e.g. an
- *   `AbortSignal.timeout()`) — that timeout bounds each individual
- *   attempt, not the whole retry sequence.
+ * - All attempts share the caller's signal. For breaker-neutral route
+ *   limits it also cancels the built-in retry wait.
  * - When the breaker is open, throws `CircuitOpenError` synchronously
  *   without invoking `fetch`.
  * - When retries are exhausted on a 5xx / 429, throws
@@ -190,6 +222,8 @@ export class ResilientFetchExhaustedError extends Error {
  *   timeout from the caller's signal, worst case is ~3 × (15s + 5s) = 60s.
  *   Callers that want a tighter total bound should reduce `maxAttempts` or
  *   wrap `resilientFetch` in their own outer `AbortSignal.timeout()`.
+ *   For cancellable, breaker-neutral 429s, the explicit server delay
+ *   uses the remaining retryAfterCapMs budget described above.
  */
 export async function resilientFetch(
   input: string | URL,
@@ -207,13 +241,19 @@ export async function resilientFetch(
     capDelayMs: opts.retry?.capDelayMs ?? DEFAULT_RETRY.capDelayMs,
     retryAfterCapMs: opts.retry?.retryAfterCapMs ?? RETRY_AFTER_CAP_MS,
   };
-  const sleep = opts.retry?.sleep ?? defaultSleep;
+  const signal = opts.rateLimitBreakerNeutral ? init?.signal : undefined;
+  const retryAfterDeadline = signal ? now() + retryConfig.retryAfterCapMs : undefined;
+  const sleep = opts.retry?.sleep ?? ((ms: number) => defaultSleep(ms, signal));
   const random = opts.retry?.random ?? Math.random;
 
   // Fail fast on an open breaker, before invoking fetch.
   breaker.check();
 
   for (let attempt = 0; attempt < retryConfig.maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      breaker.recordNeutral();
+      throw signal.reason;
+    }
     let result: { kind: 'error'; err: unknown } | { kind: 'response'; resp: Response };
     try {
       // CodeQL js/server-side-request-forgery — flagged because `input`
@@ -232,12 +272,13 @@ export async function resilientFetch(
       result = { kind: 'error', err };
     }
 
-    const outcome = classifyOutcome(
-      result,
-      now,
-      retryConfig.retryAfterCapMs,
-      opts.rateLimitBreakerNeutral,
-    );
+    // Reserve time for the request itself. A wait that reaches the deadline
+    // can only produce a timeout, so return the original throttle instead.
+    const retryAfterBudget =
+      retryAfterDeadline === undefined
+        ? Math.min(retryConfig.retryAfterCapMs, retryConfig.capDelayMs)
+        : Math.min(retryConfig.retryAfterCapMs, retryAfterDeadline - now() - 1);
+    const outcome = classifyOutcome(result, now, retryAfterBudget, opts.rateLimitBreakerNeutral);
 
     switch (outcome.kind) {
       case 'success':
@@ -264,17 +305,20 @@ export async function resilientFetch(
 
       case 'retryable-status':
         if (attempt + 1 >= retryConfig.maxAttempts) {
-          // A breaker-neutral 429 (per-route throttling on a healthy
-          // origin) must neither increment nor reset the failure count.
-          if (outcome.breakerNeutral) breaker.recordNeutral();
+          if (opts.rateLimitBreakerNeutral && outcome.resp.status === 429) breaker.recordNeutral();
           else breaker.recordFailure();
           throw new ResilientFetchExhaustedError(outcome.resp);
         }
+        // Only this intermediate response is discarded. Release it before
+        // backoff without letting slow or failed cleanup delay the retry.
+        void outcome.resp.body?.cancel().catch(() => {});
         await sleep(
           computeBackoffMs(
             attempt,
             retryConfig.baseDelayMs,
-            retryConfig.capDelayMs,
+            signal && outcome.afterMs !== undefined
+              ? retryConfig.retryAfterCapMs
+              : retryConfig.capDelayMs,
             outcome.afterMs,
             random,
           ),

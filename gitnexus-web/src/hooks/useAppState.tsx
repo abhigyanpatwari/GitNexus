@@ -24,10 +24,12 @@ import {
   getProviderCapabilities,
   saveSettings,
 } from '../core/llm/settings-service';
-import type { AgentMessage } from '../core/llm/agent';
+import type { AgentMessage, createGraphRAGAgent } from '../core/llm/agent';
 import { chatHistoryKey, loadChatHistory, saveChatHistory } from '../core/llm/chat-history-store';
 import { type EdgeType } from '../lib/constants';
 import {
+  BackendError,
+  backendCooldownKey,
   connectToServer,
   getBackendUrl,
   runQuery as backendRunQuery,
@@ -46,6 +48,7 @@ import {
   type ConnectResult,
   type GrepOptions,
   type JobProgress,
+  type RateLimitObserver,
   type SearchOptions,
 } from '../services/backend-client';
 import { ERROR_RESET_DELAY_MS, QUERY_READINESS_RETRY_DELAYS_MS } from '../config/ui-constants';
@@ -200,7 +203,8 @@ interface AppState {
   loadGraphAnyway: () => Promise<void>;
 
   // Worker API (shared across app)
-  runQuery: (cypher: string) => Promise<any[]>;
+  runQuery: (cypher: string, onRateLimit?: () => void) => Promise<QueryResult['rows']>;
+  captureConnection: () => () => boolean;
   isDatabaseReady: () => Promise<boolean>;
   queryReadiness: 'checking' | 'ready' | 'unavailable';
   serverDisconnected: boolean;
@@ -304,7 +308,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
 
   const {
     graph,
-    setGraph,
+    setGraph: setGraphState,
     selectedNode,
     setSelectedNode,
     visibleLabels,
@@ -568,88 +572,277 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   // Backend client — direct HTTP calls (no Worker/Comlink)
   const repoRef = useRef<string | undefined>(undefined);
 
-  const setCurrentRepo = useCallback((repoName: string | undefined) => {
-    repoRef.current = repoName;
-    setCurrentRepoState(repoName);
-  }, []);
-
-  const runQuery = useCallback(async (cypher: string): Promise<any[]> => {
-    return backendRunQuery(cypher, repoRef.current);
-  }, []);
-
   const [queryReadiness, setQueryReadiness] = useState<AppState['queryReadiness']>('checking');
   const [serverDisconnected, setServerDisconnected] = useState(false);
   const serverDisconnectedRef = useRef(false);
-  const queryProbeId = useRef(0);
+  // A probe controls readiness only while its connection is active. A 429
+  // belongs to the backend and route, even across repository switches.
+  const connectionId = useRef(0);
+  const queryProbeId = useRef<(() => void) | 'exhausted' | null>(null);
+  const queryRetryAt = useRef(new Map<string, number>());
+  const probeRetryAt = useRef(new Map<string, number>());
+  const searchRetryAt = useRef(new Map<string, number>());
+
   const queryRetryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelQueryRetry = useCallback(() => {
+    // Release the superseded Run even if its probe hasn't received headers.
+    // The request can still report a later server-wide query deadline.
+    if (typeof queryProbeId.current === 'function') queryProbeId.current();
+    queryProbeId.current = null;
     if (queryRetryTimer.current === null) return;
     clearTimeout(queryRetryTimer.current);
     queryRetryTimer.current = null;
   }, []);
 
-  const invalidateQueryProbe = useCallback(() => {
-    ++queryProbeId.current;
+  const pendingChatInit = useRef<((ready: boolean) => void) | null>(null);
+  const cancelPendingSend = useCallback(() => {
+    pendingChatInit.current?.(false);
+    pendingChatInit.current = null;
+  }, []);
+
+  // Losing the heartbeat retires requests, but the loaded graph is still valid.
+  const cancelPendingRequests = useCallback(() => {
+    ++connectionId.current;
     cancelQueryRetry();
-  }, [cancelQueryRetry]);
+    cancelPendingSend();
+  }, [cancelQueryRetry, cancelPendingSend]);
+
+  const graphRef = useRef(graph);
+  const invalidateQueryProbe = useCallback(() => {
+    cancelPendingRequests();
+    if (graphRef.current) clearQueryHighlights();
+  }, [cancelPendingRequests, clearQueryHighlights]);
+
+  // As with a repository change, retire the old connection before the
+  // first request on the new server, even when the path is identical.
+  const serverRef = useRef<string | null>(null);
+  const selectServer = useCallback(
+    (url: string | null) => {
+      if (url !== serverRef.current) invalidateQueryProbe();
+      serverRef.current = url;
+      setServerBaseUrl(url);
+    },
+    [invalidateQueryProbe],
+  );
+
+  const setCurrentRepo = useCallback(
+    (repoName: string | undefined) => {
+      // Agent requests can start before React commits the new repository.
+      if (repoName !== repoRef.current) invalidateQueryProbe();
+      repoRef.current = repoName;
+      setCurrentRepoState(repoName);
+    },
+    [invalidateQueryProbe],
+  );
+
+  // Re-analysis can replace a graph without changing the server or repo.
+  // Retire old requests before initialization starts on the replacement.
+  const setGraph = useCallback(
+    (next: KnowledgeGraph | null) => {
+      if (next !== graphRef.current) invalidateQueryProbe();
+      graphRef.current = next;
+      setGraphState(next);
+    },
+    [invalidateQueryProbe, setGraphState],
+  );
 
   const isDatabaseReady = useCallback((): Promise<boolean> => {
-    const probe = async (attempt: number): Promise<boolean> => {
+    const probe = async (
+      attempt: number,
+      throttles = 0,
+      release?: () => void,
+    ): Promise<boolean> => {
       cancelQueryRetry();
       if (serverDisconnectedRef.current) return false;
-      const probeId = ++queryProbeId.current;
+      const server = getBackendUrl();
+      const key = backendCooldownKey(server);
+      const repo = repoRef.current;
+      const probeId = () => release?.();
+      queryProbeId.current = probeId;
+      const stale = () =>
+        probeId !== queryProbeId.current || repo !== repoRef.current || server !== getBackendUrl();
       if (attempt === 0) setQueryReadiness('checking');
-      const backendOk = (await probeBackendStatus()) === 'ok';
-      const queryProbe = backendOk
-        ? await probeQueryService(repoRef.current)
-        : ({ status: 'unavailable' } as const);
-      if (probeId !== queryProbeId.current) return false;
-      const ready = queryProbe.status === 'ready';
-      // A rate-limited probe is indeterminate, not verified-ready: the
-      // limiter rejected it before the repo was resolved. Stay in
-      // 'checking' and re-probe once the limit window resets (the
-      // server's Retry-After when sent, else the next scheduled delay),
-      // so a missing/broken repo is still caught after the limit.
-      const rateLimited = queryProbe.status === 'rate-limited';
-      setQueryReadiness(ready ? 'ready' : rateLimited ? 'checking' : 'unavailable');
-      if (!ready && attempt < QUERY_READINESS_RETRY_DELAYS_MS.length) {
-        const scheduledDelay = QUERY_READINESS_RETRY_DELAYS_MS[attempt];
-        const delay =
-          rateLimited && queryProbe.retryAfterMs !== undefined
-            ? Math.max(scheduledDelay, queryProbe.retryAfterMs + 250)
-            : scheduledDelay;
-        queryRetryTimer.current = setTimeout(() => {
-          queryRetryTimer.current = null;
-          void probe(attempt + 1);
-        }, delay);
-      } else if (rateLimited) {
-        // Bounded schedule exhausted while still throttled: readiness was
-        // never verified, so report unavailable rather than ready.
-        setQueryReadiness('unavailable');
+      const remaining =
+        Math.max(queryRetryAt.current.get(key) ?? 0, probeRetryAt.current.get(key) ?? 0) -
+        Date.now();
+      if (remaining > 0) {
+        // Browsers use signed 32-bit delays. Each wake reads the original deadline.
+        queryRetryTimer.current = setTimeout(
+          () => {
+            if (!stale()) void probe(attempt, throttles);
+          },
+          Math.min(remaining, 2_147_483_647),
+        );
+        return false;
       }
-      return ready;
+
+      const backendOk = (await probeBackendStatus()) === 'ok';
+      if (stale()) return false;
+      const result = backendOk
+        ? await probeQueryService(repo)
+        : ({ status: 'unavailable' } as const);
+      const delay = QUERY_READINESS_RETRY_DELAYS_MS[attempt];
+      if (result.status === 'rate-limited') {
+        // Headerless throttles back off independently of availability failures.
+        const backoff = QUERY_READINESS_RETRY_DELAYS_MS[throttles];
+        const wait = result.retryAfterMs ?? backoff ?? QUERY_READINESS_RETRY_DELAYS_MS.at(-1);
+        if (wait !== undefined) {
+          const deadline = Date.now() + wait;
+          queryRetryAt.current.set(key, Math.max(queryRetryAt.current.get(key) ?? 0, deadline));
+          // Only automatic probes need the reset margin. A zero delay
+          // allows immediate manual retry but must not spin the probe loop.
+          if (result.retryAfterMs !== undefined) {
+            probeRetryAt.current.set(
+              key,
+              Math.max(probeRetryAt.current.get(key) ?? 0, deadline + (wait === 0 ? 1_000 : 250)),
+            );
+          }
+          // A late 429 may extend the current repo's wait. Never revive an
+          // abandoned check or apply its retry count to another repository.
+          if (queryProbeId.current !== null && key === backendCooldownKey()) {
+            setQueryReadiness('checking');
+            const nextThrottle =
+              result.retryAfterMs === undefined && backoff !== undefined
+                ? throttles + 1
+                : throttles;
+            if (stale()) void probe(0);
+            else void probe(attempt, nextThrottle);
+          }
+          return false;
+        }
+      }
+      if (stale()) return false;
+      if (result.status === 'ready') {
+        setQueryReadiness('ready');
+        return true;
+      }
+
+      setQueryReadiness('unavailable');
+      if (delay !== undefined) {
+        queryRetryTimer.current = setTimeout(() => {
+          if (!stale()) void probe(attempt + 1, throttles);
+        }, delay);
+      } else {
+        queryProbeId.current = 'exhausted';
+      }
+      return false;
     };
-    return probe(0);
+    return new Promise<boolean>((resolve, reject) => {
+      probe(0, 0, () => resolve(false)).then(resolve, reject);
+    });
   }, [cancelQueryRetry]);
+
+  // A Run spans two requests. Its owner can change synchronously before
+  // React commits the new graph or runs the previous view's cleanup.
+  const captureConnection = useCallback(() => {
+    const server = getBackendUrl();
+    const repo = repoRef.current;
+    const connection = connectionId.current;
+    return () =>
+      connection === connectionId.current && repo === repoRef.current && server === getBackendUrl();
+  }, []);
+
+  const withRouteCooldown = useCallback(
+    async <T,>(
+      route: 'Query' | 'Search',
+      request: (onRateLimit: RateLimitObserver) => Promise<T>,
+    ): Promise<T> => {
+      if (serverDisconnectedRef.current) throw new Error('Server disconnected');
+      const key = backendCooldownKey();
+      const retryAt = route === 'Query' ? queryRetryAt.current : searchRetryAt.current;
+      const remainingMs = () => Math.max(0, (retryAt.get(key) ?? 0) - Date.now());
+      const remaining = remainingMs();
+      if (remaining > 0) {
+        throw new BackendError(`${route} rate limit reached`, 429, 'rate_limited', remaining);
+      }
+      const current = captureConnection();
+      const fallback = QUERY_READINESS_RETRY_DELAYS_MS[0];
+      let observed = false;
+      const onRateLimit: RateLimitObserver = (delay) => {
+        observed = true;
+        const deadline = Date.now() + (delay ?? fallback);
+        if ((retryAt.get(key) ?? 0) > deadline) return;
+        retryAt.set(key, deadline);
+        // Recheck the active repository only. Never replay the failed request.
+        if (
+          route === 'Query' &&
+          key === backendCooldownKey() &&
+          (current() || queryProbeId.current)
+        ) {
+          void isDatabaseReady();
+        }
+      };
+      try {
+        const result = await request(onRateLimit);
+        if (current()) return result;
+      } catch (error) {
+        // Throttles belong to the backend. Other errors belong to the initiating connection.
+        if (error instanceof BackendError && error.code === 'rate_limited') {
+          // A client can also fail without a response. Never restart a wait
+          // already observed at the headers when the message finally arrives.
+          if (!observed) onRateLimit(error.retryAfterMs);
+          const left = remainingMs();
+          if (error.retryAfterMs !== undefined || left > fallback) {
+            throw new BackendError(error.message, 429, 'rate_limited', left);
+          }
+          throw error;
+        }
+        if (current()) throw error;
+      }
+      throw new DOMException(
+        'Connection changed. The previous result was discarded.',
+        'AbortError',
+      );
+    },
+    [captureConnection, isDatabaseReady],
+  );
+
+  const runQuery = useCallback(
+    (cypher: string, onRateLimit?: () => void) =>
+      withRouteCooldown('Query', (observe) =>
+        backendRunQuery(cypher, repoRef.current, (delay) => {
+          observe(delay);
+          onRateLimit?.();
+        }),
+      ),
+    [withRouteCooldown],
+  );
 
   const setQueryServerConnected = useCallback(
     (connected: boolean) => {
+      // A late initial heartbeat can restart an exhausted schedule. Leave
+      // active probes, cooldowns and an already-ready connection alone.
+      if (connected && !serverDisconnectedRef.current && queryProbeId.current !== 'exhausted')
+        return;
       serverDisconnectedRef.current = !connected;
       setServerDisconnected(!connected);
       if (connected) {
         void isDatabaseReady();
       } else {
-        invalidateQueryProbe();
+        cancelPendingRequests();
+        // Context queries spanning the disconnect are stale, even if the
+        // same backend reconnects. Let the next send start a fresh setup.
+        if (agentInitId.current) {
+          agentInitId.current = null;
+          setIsAgentInitializing(false);
+          setIsAgentReady(false);
+        }
         setQueryReadiness('unavailable');
       }
     },
-    [invalidateQueryProbe, isDatabaseReady],
+    [cancelPendingRequests, isDatabaseReady],
   );
 
   useEffect(() => {
-    if (viewMode !== 'exploring' || !graph) return;
-    void isDatabaseReady();
-    return invalidateQueryProbe;
+    if (viewMode === 'exploring' && graph) void isDatabaseReady();
+    return () => {
+      if (
+        graph === graphRef.current &&
+        currentRepo === repoRef.current &&
+        serverBaseUrl === serverRef.current
+      )
+        invalidateQueryProbe();
+    };
   }, [viewMode, graph, currentRepo, serverBaseUrl, invalidateQueryProbe, isDatabaseReady]);
 
   // Embedding methods — now trigger server-side via /api/embed
@@ -719,20 +912,24 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     });
   }, [startEmbeddings]);
 
-  const semanticSearch = useCallback(async (query: string, k: number = 10): Promise<any[]> => {
-    return backendSearch(query, { limit: k, mode: 'semantic', repo: repoRef.current });
-  }, []);
+  const semanticSearch = useCallback(
+    (query: string, k = 10) =>
+      withRouteCooldown('Search', (observe) =>
+        backendSearch(query, { limit: k, mode: 'semantic', repo: repoRef.current }, observe),
+      ),
+    [withRouteCooldown],
+  );
 
   const semanticSearchWithContext = useCallback(
-    async (query: string, k: number = 5, _hops: number = 2): Promise<any[]> => {
-      return backendSearch(query, {
-        limit: k,
-        mode: 'semantic',
-        enrich: true,
-        repo: repoRef.current,
-      });
-    },
-    [],
+    (query: string, k = 5, _hops = 2) =>
+      withRouteCooldown('Search', (observe) =>
+        backendSearch(
+          query,
+          { limit: k, mode: 'semantic', enrich: true, repo: repoRef.current },
+          observe,
+        ),
+      ),
+    [withRouteCooldown],
   );
 
   // LLM methods
@@ -749,7 +946,11 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   }, []);
 
   // Agent state — agent runs on main thread now (I/O-bound, not CPU-bound)
-  const agentRef = useRef<any>(null);
+  const agentRef = useRef<{
+    agent: ReturnType<typeof createGraphRAGAgent>;
+    providerCapabilities: ReturnType<typeof getProviderCapabilities>;
+  } | null>(null);
+  const agentInitId = useRef<symbol | null>(null);
   const chatAbortRef = useRef<AbortController | null>(null);
   const flushChatFrameRef = useRef<(() => void) | null>(null);
   const chatStateRef = useRef<'idle' | 'streaming' | 'aborting'>('idle');
@@ -761,7 +962,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   useEffect(() => {
     graphModeRef.current = graphMode;
   }, [graphMode]);
-  // Same trick for the display name: initializeAgent has empty deps, so a plain
+  // Same trick for the display name: initializeAgent is stable, so a plain
   // `projectName` read would be trapped at the initial '' for callers that pass
   // no override (settings-saved re-init, lazy init from sendChatMessage) and
   // the system prompt would label the codebase the literal 'project'.
@@ -775,8 +976,22 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       overrideProjectName?: string,
       opts?: { chatOnly?: boolean; repo?: string },
     ): Promise<void> => {
+      // A settings save replaces the previous provider even if setup cannot
+      // finish while disconnected. The next send must use the new settings.
+      agentRef.current = null;
+      setIsAgentReady(false);
+      const initId = Symbol();
+      agentInitId.current = initId;
+      const finishInit = (ready: boolean) => {
+        if (initId !== agentInitId.current) return;
+        agentInitId.current = null;
+        setIsAgentInitializing(false);
+        pendingChatInit.current?.(ready);
+        pendingChatInit.current = null;
+      };
       const config = getActiveProviderConfig();
       if (!config) {
+        finishInit(false);
         setAgentError('Please configure an LLM provider in settings');
         return;
       }
@@ -787,51 +1002,88 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       setIsAgentInitializing(true);
       setAgentError(null);
 
+      // Sync repoRef so all agent backend calls target the correct repo.
+      // initializeAgent can be called from App.tsx (handleServerConnect) which
+      // never sets repoRef.current directly — without this, queries default to repo[0].
+      // Only opts.repo may write the identity: overrideProjectName is a display
+      // name, and a name-only caller must never clobber the path identity with
+      // an ambiguous name (#2419).
+      if (opts?.repo) {
+        setCurrentRepo(opts.repo);
+      }
+      const repo = repoRef.current;
+      const server = getBackendUrl();
+      const currentRepoAndServer = () => repo === repoRef.current && server === getBackendUrl();
+      // Settings changes can also supersede initialization for the same repository.
+      const currentInit = () =>
+        initId === agentInitId.current && !serverDisconnectedRef.current && currentRepoAndServer();
+
+      let initialized = false;
       try {
         const effectiveProjectName = overrideProjectName || projectNameRef.current || 'project';
-
-        // Sync repoRef so all agent backend calls target the correct repo.
-        // initializeAgent can be called from App.tsx (handleServerConnect) which
-        // never sets repoRef.current directly — without this, queries default to repo[0].
-        // Only opts.repo may write the identity: overrideProjectName is a display
-        // name, and a name-only caller must never clobber the path identity with
-        // an ambiguous name (#2419).
-        if (opts?.repo) {
-          setCurrentRepo(opts.repo);
-        }
-        const repo = repoRef.current;
 
         // Build backend interface for Graph RAG tools
         const { createGraphRAGAgent } = await import('../core/llm/agent');
         const { buildCodebaseContext } = await import('../core/llm/context-builder');
+        if (!currentInit()) return;
 
-        const executeQuery = (cypher: string) => backendRunQuery(cypher, repo);
-        const codebaseContext = await buildCodebaseContext(executeQuery, effectiveProjectName);
+        // Agent tools and Run spend the same query allowance. Keep this
+        // callback bound to the repository the agent was initialized for.
+        const executeQuery = async (cypher: string) => {
+          if (!currentRepoAndServer()) throw new Error('Repository changed');
+          return runQuery(cypher);
+        };
+        const codebaseContext = await buildCodebaseContext(async (cypher) => {
+          if (!currentInit()) throw new Error('Agent initialization canceled');
+          return executeQuery(cypher);
+        }, effectiveProjectName);
+        if (!currentInit()) return;
 
-        const backend = {
-          executeQuery,
-          search: (query: string, opts?: SearchOptions) =>
-            backendSearchWithMetadata(query, { ...opts, repo }),
-          grep: (pattern: string, limit?: number, opts?: GrepOptions) =>
-            backendGrep(pattern, repo, limit, opts),
-          readFile: (filePath: string) =>
-            backendReadFile(filePath, { repo }).then((r) => r.content),
+        // File tools have no query or search cooldown. Capture each call so the
+        // agent can be reused on reconnect without forwarding old replies or errors.
+        const withFileConnection = async <T,>(request: () => Promise<T>) => {
+          if (serverDisconnectedRef.current) throw new Error('Server disconnected');
+          if (!currentRepoAndServer()) throw new Error('Repository changed');
+          const current = captureConnection();
+          return request().finally(() => {
+            if (!current()) {
+              throw new Error('Connection changed. The previous result was discarded.');
+            }
+          });
         };
 
-        agentRef.current = createGraphRAGAgent(config, backend, codebaseContext, chatOnly);
+        const backend = {
+          isDisconnected: () => serverDisconnectedRef.current,
+          executeQuery,
+          search: (query: string, opts?: SearchOptions) =>
+            withRouteCooldown('Search', (observe) => {
+              if (!currentRepoAndServer()) throw new Error('Repository changed');
+              return backendSearchWithMetadata(query, { ...opts, repo }, observe);
+            }),
+          grep: (pattern: string, limit?: number, opts?: GrepOptions) =>
+            withFileConnection(() => backendGrep(pattern, repo, limit, opts)),
+          readFile: (filePath: string) =>
+            withFileConnection(async () => (await backendReadFile(filePath, { repo })).content),
+        };
+
+        agentRef.current = {
+          agent: createGraphRAGAgent(config, backend, codebaseContext, chatOnly),
+          providerCapabilities: getProviderCapabilities(config.provider),
+        };
+        initialized = true;
         setIsAgentReady(true);
         setAgentError(null);
         debugLog('agent', 'agent initialized successfully');
       } catch (error) {
+        if (!currentInit()) return;
         const message = error instanceof Error ? error.message : String(error);
         setAgentError(message);
         setIsAgentReady(false);
       } finally {
-        setIsAgentInitializing(false);
+        finishInit(initialized);
       }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [], // repoRef is a stable ref — we sync it explicitly on entry; no state deps needed
+    [captureConnection, runQuery, setCurrentRepo, withRouteCooldown],
   );
 
   const sendChatMessage = useCallback(
@@ -846,12 +1098,35 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       // Also clear previous tool-driven AI highlights (highlight_in_graph)
       clearAIToolHighlights();
 
-      if (!isAgentReady) {
-        // A reconnect or Clear can replace the conversation during setup.
+      if (!isAgentReady || agentInitId.current) {
+        // A settings save can supersede lazy setup. Wait for the winning
+        // initialization without starting another one or replaying a message.
         const startingChat = chatSnapshotRef.current;
-        await initializeAgent();
-        if (!agentRef.current || chatSnapshotRef.current !== startingChat) return;
+        const connection = connectionId.current;
+        const server = getBackendUrl();
+        const ready = await new Promise<boolean>((resolve, reject) => {
+          pendingChatInit.current?.(false);
+          setIsChatLoading(true);
+          pendingChatInit.current = (initialized) => {
+            setIsChatLoading(false);
+            resolve(initialized);
+          };
+          if (!agentInitId.current) initializeAgent().catch(reject);
+        });
+        if (
+          !ready ||
+          connection !== connectionId.current ||
+          server !== getBackendUrl() ||
+          chatSnapshotRef.current !== startingChat
+        ) {
+          return;
+        }
       }
+
+      // Settings may have changed while a lazy send was suspended. History
+      // and streaming must both use the provider that built the winning agent.
+      if (!agentRef.current) return;
+      const { agent, providerCapabilities } = agentRef.current;
 
       // Add user message
       const userMessage: ChatMessage = {
@@ -886,8 +1161,6 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       chatAbortRef.current?.abort();
       const chatAbortController = new AbortController();
       chatAbortRef.current = chatAbortController;
-
-      const providerCapabilities = getProviderCapabilities(llmSettings.activeProvider);
 
       // Prepare message history for agent (convert our format to AgentMessage format)
       const history: AgentMessage[] = conversation.flatMap<AgentMessage>((m) => {
@@ -1239,8 +1512,6 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
 
         // Stream agent response using the full streaming generator
         // (handles reasoning, tool_call, tool_result, content, and done events)
-        const agent = agentRef.current;
-        if (!agent) throw new Error('Agent not initialized');
         const { streamAgentResponse } = await import('../core/llm/agent');
         for await (const chunk of streamAgentResponse(agent, history, {
           captureHistory: providerCapabilities.preserveAssistantTranscript,
@@ -1268,7 +1539,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
         // unwinding after a new message went out, and must not end that one.
         // Stop and Clear null the ref, and a new send replaces it.
         const current = chatAbortRef.current;
-        if (current === null || current === chatAbortController) {
+        if ((!current && !pendingChatInit.current) || current === chatAbortController) {
           chatStateRef.current = 'idle';
           setIsChatLoading(false);
           setCurrentToolCalls([]);
@@ -1286,11 +1557,11 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       clearAIToolHighlights,
       graph,
       embeddingStatus,
-      llmSettings.activeProvider,
     ],
   );
 
   const stopChatResponse = useCallback(() => {
+    if (pendingChatInit.current) return cancelPendingSend();
     if (!chatAbortRef.current) return;
 
     // Include chunks that arrived before Stop, then reject anything later.
@@ -1304,9 +1575,10 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     setCurrentToolCalls((prev) => prev.map((tc) => markToolCallStopped(tc, stoppedLabel)));
     setChatMessages(markReplyStopped(chatSnapshotRef.current.messages, stoppedLabel));
     setIsChatLoading(false);
-  }, [setChatMessages]);
+  }, [setChatMessages, cancelPendingSend]);
 
   const clearChat = useCallback(() => {
+    cancelPendingSend();
     flushChatFrameRef.current = null;
     chatAbortRef.current?.abort();
     chatAbortRef.current = null;
@@ -1315,7 +1587,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     setCurrentToolCalls([]);
     setAgentError(null);
     setIsChatLoading(false);
-  }, [setChatMessages]);
+  }, [setChatMessages, cancelPendingSend]);
 
   // The current conversation as it stands, saved under its own key, with a
   // reply still streaming saved as stopped. For leaving a conversation while
@@ -1334,10 +1606,10 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   // references, highlights). As with Stop, a message can go out right away:
   // the stopped reply's `finally` leaves a newer reply's state alone.
   const leaveStreamingChat = useCallback(() => {
-    if (chatStateRef.current !== 'streaming') return;
+    if (chatStateRef.current !== 'streaming') return cancelPendingSend();
     saveStreamingChat();
     stopChatResponse();
-  }, [saveStreamingChat, stopChatResponse]);
+  }, [saveStreamingChat, stopChatResponse, cancelPendingSend]);
 
   const restoreChatHistory = useCallback(
     (serverUrl: string, repoIdentity: string, branch?: string) => {
@@ -1462,6 +1734,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
           repoName,
           { awaitAnalysis: true }, // enable backend hold-queue for repos still being analyzed
         );
+
+        if (result.superseded) return;
 
         // Build graph for visualization
         const repoPath = result.repoInfo.repoPath ?? result.repoInfo.path;
@@ -1637,7 +1911,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       // repo while this load was in flight (the late result must not clobber the
       // new repo's state). Guard keyed on the ref — an abort surfaces as a
       // BackendError, not a DOMException AbortError.
-      if (!loadGraphMountedRef.current || repoRef.current !== repo) return;
+      if (!loadGraphMountedRef.current || repoRef.current !== repo || result.superseded) return;
 
       const built = buildGraphFromConnectResult(result);
       setGraph(built.graph);
@@ -1652,7 +1926,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       // the chat-only note (#2178, KTD2). Guarded on a configured provider, like
       // switchRepo; runs inside the mounted/stale guard above.
       if (getActiveProviderConfig()) {
-        // Pass the display name explicitly — initializeAgent's empty-deps
+        // Pass the display name explicitly — initializeAgent's stable
         // closure traps `projectName` at its initial '', so relying on the
         // state fallback would label the prompt the literal 'project'. The
         // path identity travels separately via opts.repo.
@@ -1768,13 +2042,14 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     currentRepo,
     // Multi-repo switching
     serverBaseUrl,
-    setServerBaseUrl,
+    setServerBaseUrl: selectServer,
     availableRepos,
     setAvailableRepos,
     switchRepo,
     setCurrentRepo,
     loadGraphAnyway,
     runQuery,
+    captureConnection,
     isDatabaseReady,
     queryReadiness,
     serverDisconnected,

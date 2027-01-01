@@ -130,6 +130,15 @@ export {
 } from './update-controller.js';
 
 /**
+ * Response headers cross-origin browser clients may read. The query
+ * readiness probe honors Retry-After before re-probing a rate-limited
+ * route, and RateLimit(-Policy) describes the budget; without
+ * exposedHeaders the browser hides all three (#4612). Exported so tests
+ * exercise the production value instead of a hard-coded copy.
+ */
+export const CORS_EXPOSED_HEADERS = ['Retry-After', 'RateLimit', 'RateLimit-Policy'];
+
+/**
  * Determine whether an HTTP Origin header value is allowed by CORS policy.
  *
  * Permitted origins:
@@ -152,15 +161,6 @@ export {
  *                 when the header is absent (non-browser request).
  * @returns `true` if the origin is allowed, `false` otherwise.
  */
-/**
- * Response headers cross-origin browser clients may read. The query
- * readiness probe honors Retry-After before re-probing a rate-limited
- * route, and RateLimit(-Policy) describes the budget; without
- * exposedHeaders the browser hides all three (#4612). Exported so tests
- * exercise the production value instead of a hard-coded copy.
- */
-export const CORS_EXPOSED_HEADERS = ['Retry-After', 'RateLimit', 'RateLimit-Policy'];
-
 export const isAllowedOrigin = (origin: string | undefined): boolean => {
   if (origin === undefined) {
     // Non-browser requests (curl, server-to-server) have no Origin header

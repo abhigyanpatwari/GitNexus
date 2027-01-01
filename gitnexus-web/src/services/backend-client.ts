@@ -7,7 +7,13 @@
  */
 
 import type { GraphNode, GraphRelationship } from 'gitnexus-shared';
-import { CircuitOpenError, ResilientFetchExhaustedError, resilientFetch } from 'gitnexus-shared';
+import {
+  CircuitOpenError,
+  ResilientFetchExhaustedError,
+  isTerminalNetworkError,
+  parseRetryAfter,
+  resilientFetch,
+} from 'gitnexus-shared';
 import {
   SAME_ORIGIN_BACKEND_URL,
   AUTH_TOKEN_STORAGE_KEY,
@@ -417,6 +423,23 @@ export function streamSSE<T = unknown>(
 // ── Configuration ──────────────────────────────────────────────────────────
 
 let _backendUrl = 'http://localhost:4747';
+let backendRevision = 0;
+let selectedRevision = 0;
+let graphSelection = new AbortController();
+const pendingConnections = new Map<number, AbortController>();
+const graphRetryAt = new Map<string, number>();
+
+// The published backend owns standalone downloads. Pending connections
+// have their own lifetimes and a newer candidate can still succeed.
+let standaloneGraphs = new AbortController();
+
+function publishBackend(base: string, revision: number) {
+  const previous = standaloneGraphs;
+  standaloneGraphs = new AbortController();
+  _backendUrl = base;
+  selectedRevision = revision;
+  previous.abort();
+}
 
 /**
  * Validate that a backend URL is a safe http:// or https:// origin before
@@ -443,10 +466,25 @@ export function validateBackendUrl(url: string): void {
 export const setBackendUrl = (url: string): void => {
   const trimmed = url.replace(/\/$/, '');
   validateBackendUrl(trimmed);
-  _backendUrl = trimmed;
+  // Even reselecting the current URL supersedes a pending candidate.
+  // Publish the new selection before abort handlers can start another request.
+  const previous = graphSelection;
+  graphSelection = new AbortController();
+  publishBackend(trimmed, ++backendRevision);
+  previous.abort();
 };
 
 export const getBackendUrl = (): string => _backendUrl;
+
+/** Aborted by an explicit backend selection, including the same URL. */
+export const getBackendSelectionSignal = (): AbortSignal => graphSelection.signal;
+
+// URL serialization folds host casing and default ports but retains path prefixes.
+export const backendCooldownKey = (base = _backendUrl): string => new URL(base).href;
+
+/** Includes graph throttles still being handled inside the HTTP retry loop. */
+export const getGraphRetryAt = (base: string): number =>
+  graphRetryAt.get(backendCooldownKey(base)) ?? 0;
 
 /**
  * Strip `user[:password]@` userinfo from an http(s) URL so credentials never
@@ -566,10 +604,38 @@ const PROBE_TIMEOUT_MS = 2_000;
  *  their mutation is safe to retry can opt in via `forceRetry`. */
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
+// Keep cancellation wired through retry waits and response body consumption.
+// AbortSignal.any forwards arbitrary caller reasons, which can look like network
+// failures. Normalize cancellation here and preserve genuine timeout errors.
+function requestTimeout(timeoutMs: number, sources: AbortSignal[] = []) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (!sources.length) return { timeoutMs, signal: timeout };
+  const signals = [timeout, ...sources];
+  const controller = new AbortController();
+  const abort = () => {
+    const reason = signals.find((source) => source.aborted)?.reason;
+    controller.abort(
+      isTerminalNetworkError(reason) ? reason : new DOMException('Request aborted', 'AbortError'),
+    );
+  };
+  for (const source of signals) {
+    if (source.aborted) {
+      abort();
+      break;
+    }
+    source.addEventListener('abort', abort, { once: true });
+  }
+  return {
+    timeoutMs,
+    signal: controller.signal,
+    dispose: () => signals.forEach((source) => source.removeEventListener('abort', abort)),
+  };
+}
+
 const fetchWithTimeout = async (
   url: string,
   init: RequestInit = {},
-  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+  timeout: number | ReturnType<typeof requestTimeout> = DEFAULT_TIMEOUT_MS,
   /**
    * Force a retry budget on non-idempotent methods. Default false.
    * Pass true only when the endpoint is known-idempotent (e.g. DELETE
@@ -577,6 +643,7 @@ const fetchWithTimeout = async (
    * the duplicate-side-effect window is acceptable.
    */
   forceRetry = false,
+  fetchImpl?: typeof fetch,
 ): Promise<Response> => {
   // Merge the external caller signal (if any) with an
   // `AbortSignal.timeout()` so a timer-fired abort produces a
@@ -585,7 +652,8 @@ const fetchWithTimeout = async (
   // `AbortController.abort()`'s AbortError as terminal-network (no
   // retry, breaker-neutral via recordNeutral), so caller-driven
   // cancellation never penalizes the breaker.
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const { timeoutMs, signal: timeoutSignal } =
+    typeof timeout === 'number' ? requestTimeout(timeout) : timeout;
   const externalSignal = init.signal;
   const signal = externalSignal ? AbortSignal.any([timeoutSignal, externalSignal]) : timeoutSignal;
 
@@ -599,18 +667,13 @@ const fetchWithTimeout = async (
   const isIdempotent = IDEMPOTENT_METHODS.has(method);
   const maxAttempts = isIdempotent || forceRetry ? 2 : 1;
 
-  // Key the breaker by the current backend origin so switching backend
-  // URLs (e.g. recovering from a flapping local server by pointing at
-  // a different host) gives the new origin a fresh breaker state. A
-  // single shared `'web-backend'` key would otherwise leave a user
-  // locked out for the full cooldown after one bad host trips the
-  // circuit. The malformed-URL fallback is defensive — `setBackendUrl`
-  // normalizes input, so this branch shouldn't fire in practice.
-  let breakerKey: string;
+  // A pending connection may target a different server from the active
+  // one. Use the requested origin for both the breaker and diagnostics.
+  let origin: string;
   try {
-    breakerKey = `web-backend:${new URL(_backendUrl).origin}`;
+    origin = new URL(url).origin;
   } catch {
-    breakerKey = 'web-backend:invalid';
+    origin = 'invalid';
   }
 
   try {
@@ -622,7 +685,8 @@ const fetchWithTimeout = async (
       url,
       { ...init, headers, signal },
       {
-        breakerKey,
+        fetchImpl,
+        breakerKey: `web-backend:${origin}`,
         // Route-level 429s (#4612) throttle one endpoint, not the origin:
         // they must not open this shared per-origin breaker and block
         // unrelated backend requests on a healthy server.
@@ -634,7 +698,7 @@ const fetchWithTimeout = async (
   } catch (error: unknown) {
     if (error instanceof CircuitOpenError) {
       throw new BackendError(
-        `GitNexus backend at ${_backendUrl} is unhealthy; retry in ${Math.ceil(error.retryAfterMs / 1000)}s`,
+        `GitNexus backend at ${origin} is unhealthy; retry in ${Math.ceil(error.retryAfterMs / 1000)}s`,
         0,
         'network',
       );
@@ -655,7 +719,7 @@ const fetchWithTimeout = async (
     }
     if (error instanceof TypeError) {
       throw new BackendError(
-        `Network error reaching GitNexus backend at ${_backendUrl}: ${error.message}`,
+        `Network error reaching GitNexus backend at ${origin}: ${error.message}`,
         0,
         'network',
       );
@@ -664,8 +728,18 @@ const fetchWithTimeout = async (
   }
 };
 
-const assertOk = async (response: Response): Promise<void> => {
+export type RateLimitObserver = (retryAfterMs: number | undefined) => void;
+
+const readRetryAfter = (response: Response) =>
+  parseRetryAfter(response.headers.get('Retry-After')) ?? undefined;
+
+const assertOk = async (response: Response, onRateLimit?: RateLimitObserver): Promise<void> => {
   if (response.ok) return;
+
+  // Publish the wait before a slow error body can let another POST through.
+  const retryAfterMs = response.status === 429 ? readRetryAfter(response) : undefined;
+  const retryAt = retryAfterMs === undefined ? undefined : Date.now() + retryAfterMs;
+  if (response.status === 429) onRateLimit?.(retryAfterMs);
 
   let message = response.statusText;
   let bodyCode: string | undefined;
@@ -700,26 +774,9 @@ const assertOk = async (response: Response): Promise<void> => {
     code = 'client';
   }
 
-  // Retry-After is the standard HTTP signal for when the client may try again.
-  // express-rate-limit emits it on 429 with seconds (integer) or HTTP-date.
-  // We accept both shapes; an unparseable header yields undefined retryAfterMs.
-  let retryAfterMs: number | undefined;
-  if (response.status === 429) {
-    const header = response.headers.get('retry-after');
-    if (header) {
-      const seconds = Number(header);
-      if (Number.isFinite(seconds) && seconds >= 0) {
-        retryAfterMs = seconds * 1000;
-      } else {
-        const dateMs = Date.parse(header);
-        if (Number.isFinite(dateMs)) {
-          retryAfterMs = Math.max(0, dateMs - Date.now());
-        }
-      }
-    }
-  }
-
-  throw new BackendError(message, response.status, code, retryAfterMs);
+  // Direct callers only need to wait out the time left after reading the body.
+  const remaining = retryAt === undefined ? undefined : Math.max(0, retryAt - Date.now());
+  throw new BackendError(message, response.status, code, remaining);
 };
 
 const repoParam = (repo?: string): string => (repo ? `repo=${encodeURIComponent(repo)}` : '');
@@ -863,30 +920,53 @@ export const probeQueryService = async (repo?: string): Promise<QueryProbeResult
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ cypher: 'RETURN 1', repo }),
     });
-    if (response.ok) return { status: 'ready' };
+    // Schedule cooldowns and availability retries as soon as the headers arrive.
+    void response.body?.cancel().catch(() => {});
     if (response.status === 429) {
-      const header = response.headers.get('retry-after');
-      const seconds = header === null ? Number.NaN : Number(header);
-      const retryAfterMs =
-        Number.isFinite(seconds) && seconds >= 0
-          ? seconds * 1000
-          : header !== null && Number.isFinite(Date.parse(header))
-            ? Math.max(0, Date.parse(header) - Date.now())
-            : undefined;
-      return { status: 'rate-limited', retryAfterMs };
+      return { status: 'rate-limited', retryAfterMs: readRetryAfter(response) };
     }
-    return { status: 'unavailable' };
+    return { status: response.ok ? 'ready' : 'unavailable' };
   } catch {
     return { status: 'unavailable' };
   }
 };
 
+// A heartbeat can interrupt the HTTP retry wait before the caller sees a 429.
+// Keep its absolute deadline with this connection, including metadata-only loads.
+type RetryObserver = (deadline: number) => void;
+
+function observeRepoRetry(onRetryAt?: RetryObserver): typeof fetch | undefined {
+  if (!onRetryAt) return;
+  return async (input, init) => {
+    const response = await fetch(input, init);
+    if (response.status === 429) {
+      const delay = parseRetryAfter(response.headers.get('Retry-After'));
+      if (delay) onRetryAt(Date.now() + delay);
+    }
+    return response;
+  };
+}
+
 /** Fetch list of indexed repositories. */
-export const fetchRepos = async (): Promise<BackendRepo[]> => {
-  const response = await fetchWithTimeout(`${_backendUrl}/api/repos`);
-  await assertOk(response);
-  const repos = (await response.json()) as BackendRepo[];
-  return repos.map((r) => ({ ...r, repoPath: r.repoPath ?? r.path }));
+export const fetchRepos = async (
+  signal?: AbortSignal,
+  onRetryAt?: RetryObserver,
+): Promise<BackendRepo[]> => {
+  const timeout = requestTimeout(DEFAULT_TIMEOUT_MS, signal ? [signal] : []);
+  try {
+    const response = await fetchWithTimeout(
+      `${_backendUrl}/api/repos`,
+      {},
+      timeout,
+      false,
+      observeRepoRetry(onRetryAt),
+    );
+    await assertOk(response);
+    const repos = (await response.json()) as BackendRepo[];
+    return repos.map((r) => ({ ...r, repoPath: r.repoPath ?? r.path }));
+  } finally {
+    timeout.dispose?.();
+  }
 };
 
 /** Fetch repo metadata.
@@ -902,13 +982,30 @@ export const fetchRepoInfo = async (
   repo?: string,
   opts?: { awaitAnalysis?: boolean },
 ): Promise<BackendRepo> => {
-  const url = `${_backendUrl}/api/repo${repo ? `?${repoParam(repo)}` : ''}`;
-  const timeout = opts?.awaitAnalysis ? HOLD_QUEUE_TIMEOUT_MS : undefined;
-  const response = await fetchWithTimeout(url, {}, timeout);
-  await assertOk(response);
-  const data = await response.json();
-  return { ...data, repoPath: data.repoPath ?? data.path };
+  return fetchRepoInfoFrom(_backendUrl, repo, opts?.awaitAnalysis);
 };
+
+async function fetchRepoInfoFrom(
+  base: string,
+  repo?: string,
+  awaitAnalysis?: boolean,
+  signals?: AbortSignal[],
+  onRetryAt?: RetryObserver,
+): Promise<BackendRepo> {
+  const url = `${base}/api/repo${repo ? `?${repoParam(repo)}` : ''}`;
+  const timeout = requestTimeout(
+    awaitAnalysis ? HOLD_QUEUE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS,
+    signals,
+  );
+  try {
+    const response = await fetchWithTimeout(url, {}, timeout, false, observeRepoRetry(onRetryAt));
+    await assertOk(response);
+    const data = await response.json();
+    return { ...data, repoPath: data.repoPath ?? data.path };
+  } finally {
+    timeout.dispose?.();
+  }
+}
 
 /** A graph download that receives no data for this long fails as stalled. Every
  * chunk restarts the clock, so a large graph that keeps streaming finishes. */
@@ -956,10 +1053,19 @@ export const fetchGraph = async (
     maxEdges?: number;
   },
 ): Promise<{ nodes: GraphNode[]; relationships: GraphRelationship[] }> => {
+  return fetchGraphFrom(_backendUrl, repo, opts);
+};
+
+const fetchGraphFrom = async (
+  base: string,
+  repo?: string,
+  opts?: Parameters<typeof fetchGraph>[1],
+  selection = [standaloneGraphs.signal],
+) => {
   const params = [repoParam(repo), opts?.includeContent ? 'includeContent=true' : '', 'stream=true']
     .filter(Boolean)
     .join('&');
-  const url = `${_backendUrl}/api/graph${params ? `?${params}` : ''}`;
+  const url = `${base}/api/graph${params ? `?${params}` : ''}`;
 
   // fetchWithTimeout's timeout also covers the response body, so a fixed limit
   // cut large downloads off while rows were still arriving (#705). An idle timer
@@ -974,15 +1080,50 @@ export const fetchGraph = async (
       GRAPH_IDLE_TIMEOUT_MS,
     );
   };
-  const signal = opts?.signal ? AbortSignal.any([idle.signal, opts.signal]) : idle.signal;
+  const timeout = requestTimeout(GRAPH_DOWNLOAD_MAX_MS, [
+    idle.signal,
+    ...selection,
+    ...(opts?.signal ? [opts.signal] : []),
+  ]);
   const onProgress = (downloaded: number, total: number | null) => {
     restartIdleTimer();
     opts?.onProgress?.(downloaded, total);
   };
 
+  // All repositories on this backend share one graph quota. Observe each
+  // attempt, including a short 429 hidden inside the HTTP retry loop.
+  const key = backendCooldownKey(base);
+  const graphLimit = (remaining?: number) =>
+    new BackendError('Graph rate limit reached', 429, 'rate_limited', remaining);
+  let blocked: BackendError | undefined;
+  const attempt: typeof fetch = async (input, init) => {
+    const remaining = (graphRetryAt.get(key) ?? 0) - Date.now();
+    if (remaining > 0) {
+      blocked = graphLimit(remaining);
+      // Stop the retry loop without charging the shared circuit breaker.
+      throw new DOMException(blocked.message, 'AbortError');
+    }
+    graphRetryAt.delete(key);
+    const response = await fetch(input, init);
+    if (response.status === 429) {
+      const delay = parseRetryAfter(response.headers.get('Retry-After'));
+      if (delay) graphRetryAt.set(key, Math.max(graphRetryAt.get(key) ?? 0, Date.now() + delay));
+    }
+    return response;
+  };
+
   restartIdleTimer();
   try {
-    const response = await fetchWithTimeout(url, { signal }, GRAPH_DOWNLOAD_MAX_MS);
+    const response = await fetchWithTimeout(url, {}, timeout, false, attempt);
+    // Graph recovery only needs the status and deadline. A stalled error
+    // body (or its cancellation) must not hold up the manual Retry action.
+    if (response.status === 429) {
+      void response.body?.cancel().catch(() => {});
+      const deadline = graphRetryAt.get(key);
+      throw graphLimit(
+        deadline === undefined ? readRetryAfter(response) : Math.max(0, deadline - Date.now()),
+      );
+    }
     restartIdleTimer();
     await assertOk(response);
 
@@ -1018,8 +1159,9 @@ export const fetchGraph = async (
     }
     return JSON.parse(new TextDecoder().decode(combined));
   } catch (error: unknown) {
-    throw graphDownloadError(error, url, idle.signal.aborted);
+    throw blocked ?? graphDownloadError(error, url, idle.signal.aborted);
   } finally {
+    timeout.dispose?.();
     clearTimeout(idleTimer);
   }
 };
@@ -1114,13 +1256,14 @@ const parseNdjsonGraphResponse = async (
 export const runQuery = async (
   cypher: string,
   repo?: string,
+  onRateLimit?: RateLimitObserver,
 ): Promise<Record<string, unknown>[]> => {
   const response = await fetchWithTimeout(`${_backendUrl}/api/query`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ cypher, repo }),
   });
-  await assertOk(response);
+  await assertOk(response, onRateLimit);
   const body = await response.json();
   return (body.result ?? body) as Record<string, unknown>[];
 };
@@ -1129,6 +1272,7 @@ export const runQuery = async (
 export const searchWithMetadata = async (
   query: string,
   opts?: SearchOptions,
+  onRateLimit?: RateLimitObserver,
 ): Promise<SearchResponse> => {
   const response = await fetchWithTimeout(`${_backendUrl}/api/search`, {
     method: 'POST',
@@ -1141,7 +1285,7 @@ export const searchWithMetadata = async (
       repo: opts?.repo,
     }),
   });
-  await assertOk(response);
+  await assertOk(response, onRateLimit);
   const body = await response.json();
   const result: SearchResponse = { results: body.results ?? [] };
   if (typeof body.warning === 'string' && body.warning.trim()) {
@@ -1165,7 +1309,8 @@ export const searchWithMetadata = async (
 export const search = async (
   query: string,
   opts?: SearchOptions,
-): Promise<EnrichedSearchResult[]> => (await searchWithMetadata(query, opts)).results;
+  onRateLimit?: RateLimitObserver,
+): Promise<EnrichedSearchResult[]> => (await searchWithMetadata(query, opts, onRateLimit)).results;
 
 /** Options for {@link grep} beyond pattern/repo/limit. */
 export interface GrepOptions {
@@ -1439,6 +1584,8 @@ export const streamEmbeddingProgress = (
 // ── Convenience: connect to server ─────────────────────────────────────────
 
 export interface ConnectResult {
+  /** A newer successful connection or explicit selection now owns the view. */
+  readonly superseded?: boolean;
   nodes: GraphNode[];
   relationships: GraphRelationship[];
   repoInfo: BackendRepo;
@@ -1452,6 +1599,9 @@ export interface ConnectResult {
   graphSkipped: boolean;
 }
 
+type ConnectProgress = (phase: string, downloaded: number, total: number | null) => void;
+type ConnectOptions = { awaitAnalysis?: boolean; skipGraph?: boolean; onRetryAt?: RetryObserver };
+
 /**
  * Connect to a server: validate, fetch repo info, download graph.
  * Content is NOT included (use readFile/grep for file access).
@@ -1462,16 +1612,67 @@ export interface ConnectResult {
  */
 export async function connectToServer(
   url: string,
-  onProgress?: (phase: string, downloaded: number, total: number | null) => void,
+  onProgress?: ConnectProgress,
   signal?: AbortSignal,
   repoName?: string,
-  opts?: { awaitAnalysis?: boolean; skipGraph?: boolean },
+  opts?: ConnectOptions,
 ): Promise<ConnectResult> {
-  const baseUrl = normalizeServerUrl(url);
-  setBackendUrl(baseUrl);
+  const base = normalizeServerUrl(url);
+  validateBackendUrl(base);
+  const revision = ++backendRevision;
+  signal?.throwIfAborted();
+  const superseded = new AbortController();
+  pendingConnections.set(revision, superseded);
+  let result: ConnectResult;
+  try {
+    result = await loadRepo(base, superseded.signal, onProgress, signal, repoName, opts);
+  } catch (error) {
+    // fetchWithTimeout maps cancellation to a network error. Connection
+    // callers distinguish their own cancellation from a backend failure.
+    signal?.throwIfAborted();
+    throw error;
+  } finally {
+    pendingConnections.delete(revision);
+  }
+  signal?.throwIfAborted();
+  // Publish only successful connections. A newer success or explicit
+  // selection wins, but a newer failed attempt cannot mask this success.
+  if (revision > selectedRevision) {
+    publishBackend(base, revision);
+    // Cancel older metadata and graph work, including waits inside resilientFetch.
+    // A newer connection may still be loading its own graph on this server.
+    for (const [pending, controller] of pendingConnections) {
+      if (pending < revision) controller.abort();
+    }
+  }
+  // A caller may still be awaiting other work (such as the repo list)
+  // when the winning selection changes. Check ownership at publication.
+  return {
+    ...result,
+    get superseded() {
+      return revision !== selectedRevision;
+    },
+  };
+}
 
+async function loadRepo(
+  base: string,
+  superseded: AbortSignal,
+  onProgress?: ConnectProgress,
+  signal?: AbortSignal,
+  repoName?: string,
+  opts?: ConnectOptions,
+): Promise<ConnectResult> {
+  const selection = graphSelection.signal;
   onProgress?.('validating', 0, null);
-  const repoInfo = await fetchRepoInfo(repoName, { awaitAnalysis: opts?.awaitAnalysis });
+  const repoInfo = await fetchRepoInfoFrom(
+    base,
+    repoName,
+    opts?.awaitAnalysis,
+    [selection, superseded, ...(signal ? [signal] : [])],
+    opts?.onRetryAt,
+  );
+  signal?.throwIfAborted();
 
   // Decide whether to skip the (potentially huge) graph download. The AI chat
   // talks to the backend HTTP API directly and does not need the in-memory
@@ -1498,18 +1699,25 @@ export async function connectToServer(
 
   onProgress?.('downloading', 0, null);
   try {
-    const { nodes, relationships } = await fetchGraph(repoName, {
-      signal,
-      onProgress: (downloaded, total) => onProgress?.('downloading', downloaded, total),
-      maxNodes: enforceLimits ? LARGE_GRAPH_NODE_THRESHOLD : undefined,
-      maxEdges: enforceLimits ? LARGE_GRAPH_EDGE_THRESHOLD : undefined,
-    });
+    const { nodes, relationships } = await fetchGraphFrom(
+      base,
+      repoName,
+      {
+        signal,
+        onProgress: (downloaded, total) => onProgress?.('downloading', downloaded, total),
+        maxNodes: enforceLimits ? LARGE_GRAPH_NODE_THRESHOLD : undefined,
+        maxEdges: enforceLimits ? LARGE_GRAPH_EDGE_THRESHOLD : undefined,
+      },
+      [selection, superseded],
+    );
     return { nodes, relationships, repoInfo, graphSkipped: false };
   } catch (err) {
-    // The breaker tripped mid-stream → fall into chat-only, the same result the
-    // pre-fetch skip path produces. Re-throw every other error (genuine
-    // BackendErrors must still surface to the caller's catch).
-    if (err instanceof GraphTooLargeError) {
+    // A canceled graph still has valid metadata. Only absorb cancellation:
+    // a transport that ignored the signal can still report a real HTTP error.
+    const canceled =
+      superseded.aborted &&
+      (err === superseded.reason || (err instanceof BackendError && err.code === 'network'));
+    if (canceled || err instanceof GraphTooLargeError) {
       return { nodes: [], relationships: [], repoInfo, graphSkipped: true };
     }
     throw err;

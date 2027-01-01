@@ -16,7 +16,7 @@
  *      Windows CI runners; each test uses a fresh limiter so counter state
  *      never carries between tests.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import express, { type Express } from 'express';
 import http from 'node:http';
 import path from 'node:path';
@@ -168,58 +168,55 @@ describe('createRouteLimiter — integration with a real route', () => {
   });
 });
 
-// Behavioral pin of the production default budget: 60 requests pass and
-// request 61 is rejected within the window, so the default cannot drift.
-describe('createRouteLimiter — production default', () => {
-  it('default policy permits exactly 60 requests in a minute, then 429s (#4612)', async () => {
-    // Build an app that uses the production-default limiter (no opts override).
-    // Pin the promised 60 rpm budget itself, not just the route wiring:
-    // raising DEFAULT_RATE_LIMIT_RPM must fail here instead of silently
-    // loosening /api/query and /api/search, which use this default.
-    const { server, baseUrl } = await startServer(
-      (() => {
-        const app = express();
-        app.set('trust proxy', 'loopback, linklocal, uniquelocal');
-        app.get('/test/file', createRouteLimiter(), async (_req, res) => {
-          const content = await fs.readFile(tmpFile, 'utf-8');
-          res.json({ content });
-        });
-        return app;
-      })(),
-    );
+describe('data route budgets', () => {
+  it('shares the graph budget across formats and keeps query and search independent', async () => {
+    const app = express();
+    const ok: express.RequestHandler = (_req, res) => res.json({ ok: true });
+    app.get('/graph', createRouteLimiter({ limit: 10 }), ok);
+    app.post('/query', createRouteLimiter(), ok);
+    app.post('/search', createRouteLimiter(), ok);
+    const { server, baseUrl } = await startServer(app);
+    // Freeze only Date so the loopback server and fetch continue to run.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const start = Date.now();
     try {
-      // Send 60 requests — all should succeed under the default policy.
-      for (let i = 1; i <= 60; i++) {
-        const res = await fetch(`${baseUrl}/test/file`);
-        if (res.status !== 200) {
-          throw new Error(`request ${i}/60 returned ${res.status} under default policy`);
+      for (const route of ['graph', 'query', 'search']) {
+        const limit = route === 'graph' ? 10 : 60;
+        const method = route === 'graph' ? 'GET' : 'POST';
+        const send = (i: number) => {
+          const params = route === 'graph' && i % 2 ? '?stream=true' : '';
+          return fetch(`${baseUrl}/${route}${params}`, { method });
+        };
+        for (let i = 1; i <= limit; i++) {
+          const res = await send(i);
+          expect(res.status).toBe(200);
+          expect(res.headers.get('ratelimit-policy')).toBe(`${limit};w=60`);
+          expect(res.headers.get('ratelimit')).toBe(
+            `limit=${limit}, remaining=${limit - i}, reset=60`,
+          );
         }
-        if (i === 60) {
-          expect(res.headers.get('ratelimit')).toMatch(/limit=60(?![0-9])/);
-          // Pin the window too, not just the count: 60 per 60s is the
-          // promised budget; widening windowMs alone must fail here.
-          // (?![0-9]) so w=600 does not satisfy w=60.
-          expect(res.headers.get('ratelimit-policy')).toMatch(/60;w=60(?![0-9])/);
+        const limited = await send(limit + 1);
+        expect(limited.status).toBe(429);
+        expect(limited.headers.get('retry-after')).toBe('60');
+        expect(await limited.json()).toEqual({
+          error: 'Too many requests, please try again later.',
+        });
+      }
+      for (const elapsed of [59_999, 60_000]) {
+        vi.setSystemTime(start + elapsed);
+        for (const route of ['graph', 'query', 'search']) {
+          const method = route === 'graph' ? 'GET' : 'POST';
+          const res = await fetch(`${baseUrl}/${route}`, { method });
+          expect(res.status).toBe(elapsed < 60_000 ? 429 : 200);
         }
       }
-      const overLimit = await fetch(`${baseUrl}/test/file`);
-      expect(overLimit.status).toBe(429);
     } finally {
+      vi.useRealTimers();
       await stopServer(server);
     }
   });
 });
 
-// Production-wiring assertions — proves each of the 4 protected routes in
-// api.ts actually has rate-limit middleware. Closes the gap reviewers flagged
-// where a maintainer could drop createRouteLimiter from a route and no test
-// would fail (only CodeQL would re-fire next scan).
-//
-// Walks the express router stack on a real createServer-built app, finds
-// each protected route by method+path, and asserts the middleware chain
-// includes the express-rate-limit handler. This is intentionally a
-// structural check (not behavioral) — the behavioral guarantees are
-// covered by the integration tests above.
 describe('production routes — rate-limit middleware wiring', () => {
   // Small structural check that does not require booting the full server
   // (which depends on LadybugDB, MCP transport, fork(), etc.). We grep the
@@ -246,9 +243,7 @@ describe('production routes — rate-limit middleware wiring', () => {
   // default so interactive typing/searching does not trip it. Pin the exact
   // budgets so a silent loosening fails here, not in production.
   it('GET /api/graph is wired with a 10 rpm createRouteLimiter (#4612)', () => {
-    expect(apiSource).toMatch(
-      /app\.get\('\/api\/graph',\s*createRouteLimiter\(\{ limit: 10 \}\),/,
-    );
+    expect(apiSource).toMatch(/app\.get\('\/api\/graph',\s*createRouteLimiter\(\{ limit: 10 \}\),/);
   });
 
   it('POST /api/query is wired with the default createRouteLimiter (#4612)', () => {

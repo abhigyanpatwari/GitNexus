@@ -21,6 +21,59 @@ describe('parseRetryAfter', () => {
     expect(parseRetryAfter('   ')).toBeNull();
     expect(parseRetryAfter('not-a-number')).toBeNull();
   });
+  it.each(['45.5', '.5', '-45', '+45', '45, 5', '45/5', '45.5 GMT'])(
+    'rejects invalid delta-seconds %s instead of parsing a date',
+    (value) => {
+      expect(parseRetryAfter(value)).toBeNull();
+    },
+  );
+  it.each([
+    'Thu, 01/01/2099 00:00:00 GMT',
+    'Thu, 01 January 2099 00:00:00 GMT',
+    'Thu, 31 Feb 2099 00:00:00 GMT',
+    'Thu, 01 Jan 2099 24:00:00 GMT',
+    'Foo, 01 Jan 2099 00:00:00 GMT',
+    'Thursday, 01-Jan-2099 00:00:00 GMT',
+    'Thu Jan 1 00:00:00 2099',
+  ])('rejects malformed HTTP dates such as %s', (value) => {
+    expect(parseRetryAfter(value)).toBeNull();
+  });
+  it('keeps padded integers and HTTP dates including the obsolete formats', () => {
+    const now = () => Date.UTC(1994, 10, 6, 8, 49, 7);
+    expect(parseRetryAfter(' 0030 ', now)).toBe(30_000);
+    expect(parseRetryAfter('Sun, 06 Nov 1994 08:49:37 GMT', now)).toBe(30_000);
+    expect(parseRetryAfter('Sunday, 06-Nov-94 08:49:37 GMT', now)).toBe(30_000);
+    expect(parseRetryAfter('Sun Nov  6 08:49:37 1994', now)).toBe(30_000);
+  });
+  it('resolves RFC 850 years against the supplied clock across century changes', () => {
+    const now = vi.fn(() => Date.UTC(2049, 11, 31, 23, 59, 59));
+    expect(parseRetryAfter('Saturday, 01-Jan-50 00:00:00 GMT', now)).toBe(1_000);
+    expect(now).toHaveBeenCalledOnce();
+    const nextCentury = () => Date.UTC(2099, 11, 31, 23, 59, 59);
+    expect(parseRetryAfter('Friday, 01-Jan-00 00:00:00 GMT', nextCentury)).toBe(1_000);
+    expect(parseRetryAfter('Sunday, 06-Nov-94 08:49:37 GMT', () => Date.UTC(2026, 0))).toBe(0);
+  });
+  it('rolls RFC 850 dates back only beyond the exact 50-year boundary', () => {
+    const target = 'Saturday, 01-Jan-50 12:34:56 GMT';
+    const boundary = Date.UTC(2000, 0, 1, 12, 34, 56);
+    const delay = Date.UTC(2050, 0, 1, 12, 34, 56) - boundary;
+    expect(parseRetryAfter(target, () => boundary + 1)).toBe(delay - 1);
+    expect(parseRetryAfter(target, () => boundary)).toBe(delay);
+    expect(parseRetryAfter(target, () => boundary - 1)).toBe(0);
+  });
+  it('validates RFC 850 dates in the selected century', () => {
+    const leapDay = 'Tuesday, 29-Feb-00 00:00:00 GMT';
+    expect(parseRetryAfter(leapDay, () => Date.UTC(2000, 1, 28))).toBe(86_400_000);
+    expect(parseRetryAfter(leapDay, () => Date.UTC(2099, 0))).toBeNull();
+    expect(parseRetryAfter('Tuesday, 31-Apr-50 00:00:00 GMT')).toBeNull();
+    expect(parseRetryAfter('Saturday, 01-Jan-50 24:00:00 GMT')).toBeNull();
+  });
+  it('rejects delays that overflow seconds, milliseconds or safe integer precision', () => {
+    for (const digits of [310, 306, 14]) {
+      expect(parseRetryAfter('9'.repeat(digits))).toBeNull();
+    }
+    expect(parseRetryAfter('5184000')).toBe(5_184_000_000);
+  });
   it('parses HTTP-date form against an injected clock', () => {
     const now = () => Date.parse('Wed, 21 Oct 2025 07:28:00 GMT');
     expect(parseRetryAfter('Wed, 21 Oct 2025 07:28:30 GMT', now)).toBe(30_000);
@@ -169,6 +222,112 @@ describe('resilientFetch', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(sleep).toHaveBeenCalledTimes(1);
     expect(breaker.getConsecutiveFailures()).toBe(0);
+  });
+
+  it('returns a route 429 once without erasing or incrementing existing failures', async () => {
+    const { breaker } = makeBreaker();
+    breaker.recordFailure();
+    const limited = jsonResp(429, { 'Retry-After': '45' });
+    const fetchImpl = vi.fn(async () => limited);
+    const sleep = vi.fn(async () => {});
+    const response = await resilientFetch(URL_STR, undefined, {
+      fetchImpl,
+      breaker,
+      rateLimitBreakerNeutral: true,
+      retry: { sleep },
+    });
+    expect(response).toBe(limited);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(breaker.getConsecutiveFailures()).toBe(1);
+  });
+
+  it('never shortens a route cooldown to the exponential backoff cap', async () => {
+    const { breaker } = makeBreaker();
+    const limited = jsonResp(429, { 'Retry-After': '2' });
+    const fetchImpl = vi.fn(async () => limited);
+    const sleep = vi.fn(async () => {});
+    await expect(
+      resilientFetch(URL_STR, undefined, {
+        fetchImpl,
+        breaker,
+        rateLimitBreakerNeutral: true,
+        retry: { sleep, capDelayMs: 1500 },
+      }),
+    ).resolves.toBe(limited);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(sleep).not.toHaveBeenCalled();
+    expect(breaker.getConsecutiveFailures()).toBe(0);
+  });
+
+  it('honors the full server delay on a cancellable route retry', async () => {
+    const { breaker } = makeBreaker();
+    const signal = new AbortController().signal;
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResp(429, { 'Retry-After': '2' }))
+      .mockResolvedValueOnce(jsonResp(204));
+    const sleep = vi.fn(async () => {});
+    const response = await resilientFetch(
+      URL_STR,
+      { signal },
+      {
+        fetchImpl,
+        breaker,
+        rateLimitBreakerNeutral: true,
+        retry: { sleep, capDelayMs: 1500 },
+      },
+    );
+    expect(response.status).toBe(204);
+    expect(sleep).toHaveBeenCalledWith(2000);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops waiting and preserves breaker history when a throttle wait times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const { breaker } = makeBreaker();
+      breaker.recordFailure();
+      const controller = new AbortController();
+      const fetchImpl = vi.fn(async () => jsonResp(429, { 'Retry-After': '2' }));
+      const result = resilientFetch(
+        URL_STR,
+        { signal: controller.signal },
+        {
+          fetchImpl,
+          breaker,
+          rateLimitBreakerNeutral: true,
+        },
+      ).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(10);
+      const timeout = new DOMException('timeout', 'TimeoutError');
+      controller.abort(timeout);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await Promise.race([result, Promise.resolve('still waiting')])).toBe(timeout);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      expect(breaker.getConsecutiveFailures()).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a short retry breaker-neutral when the route is still throttled', async () => {
+    const { breaker } = makeBreaker();
+    breaker.recordFailure();
+    const fetchImpl = vi.fn(async () => jsonResp(429, { 'Retry-After': '1' }));
+    const sleep = vi.fn(async () => {});
+    await expect(
+      resilientFetch(URL_STR, undefined, {
+        fetchImpl,
+        breaker,
+        rateLimitBreakerNeutral: true,
+        retry: { sleep, maxAttempts: 2 },
+      }),
+    ).rejects.toBeInstanceOf(ResilientFetchExhaustedError);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(sleep).toHaveBeenCalledWith(1000);
+    expect(breaker.getConsecutiveFailures()).toBe(1);
   });
 
   it('429 with Retry-After honored (capped at RETRY_AFTER_CAP_MS)', async () => {

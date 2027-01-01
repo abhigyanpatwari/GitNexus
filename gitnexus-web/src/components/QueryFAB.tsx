@@ -9,6 +9,7 @@ import {
   Sparkles,
   Table,
 } from '@/lib/lucide-icons';
+import { BackendError } from '../services/backend-client';
 import { useAppState } from '../hooks/useAppState';
 import { useTranslation } from 'react-i18next';
 
@@ -44,17 +45,47 @@ export const QueryFAB = () => {
     clearQueryHighlights,
     graph,
     runQuery,
+    captureConnection,
     isDatabaseReady,
     queryReadiness,
     serverDisconnected,
+    serverBaseUrl,
+    currentRepo,
   } = useAppState();
 
   const [isExpanded, setIsExpanded] = useState(false);
   const [query, setQuery] = useState('');
   const [isRunning, setIsRunning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Error | null>(null);
   const [showExamples, setShowExamples] = useState(false);
   const [showResults, setShowResults] = useState(true);
+
+  // Completed diagnostics belong to the loaded graph across heartbeat outages.
+  useEffect(() => {
+    setError(null);
+  }, [graph, currentRepo, serverBaseUrl]);
+
+  // A stale response must not overwrite another connection's results or errors.
+  const requestId = useRef<symbol | null>(null);
+  useEffect(() => {
+    setIsRunning(false);
+    return () => {
+      // Only an interrupted Run leaves a superseded table behind. A heartbeat
+      // outage alone does not invalidate completed results for this graph.
+      if (requestId.current) clearQueryHighlights();
+      requestId.current = null;
+    };
+  }, [graph, currentRepo, serverBaseUrl, serverDisconnected, clearQueryHighlights]);
+
+  useEffect(() => {
+    if (
+      (serverDisconnected || queryReadiness === 'ready') &&
+      error instanceof BackendError &&
+      error.code === 'rate_limited'
+    ) {
+      setError(null);
+    }
+  }, [serverDisconnected, queryReadiness, error]);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -94,20 +125,34 @@ export const QueryFAB = () => {
     if (!query.trim() || isRunning || queryReadiness !== 'ready') return;
 
     if (!graph) {
-      setError(t('graph:queryFab.noProject'));
+      setError(new Error(t('graph:queryFab.noProject')));
       return;
     }
 
+    const id = Symbol();
+    requestId.current = id;
+    const current = captureConnection();
+    const ownsRequest = () => requestId.current === id && current();
     setIsRunning(true);
     setError(null);
 
     try {
-      if (!(await isDatabaseReady())) {
+      const ready = await isDatabaseReady();
+      if (!ownsRequest()) return;
+      if (!ready) {
         clearQueryHighlights();
+        // Recovery only checks readiness. The user must submit again.
+        setError(new Error(t('graph:queryFab.notSent')));
         return;
       }
       const startTime = performance.now();
-      const rows = await runQuery(query);
+      const rows = await runQuery(query, () => {
+        // The 429 is final. Readiness gates the next Run while the error body loads.
+        if (!ownsRequest()) return;
+        clearQueryHighlights();
+        setIsRunning(false);
+      });
+      if (!ownsRequest()) return;
       const executionTime = performance.now() - startTime;
 
       // Extract node IDs from results - handles various formats
@@ -152,17 +197,23 @@ export const QueryFAB = () => {
       setQueryResult({ rows, nodeIds, executionTime });
       setHighlightedNodeIds(new Set(nodeIds));
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('graph:queryFab.executionFailed'));
+      if (!ownsRequest()) return;
+      setError(err instanceof Error ? err : new Error(t('graph:queryFab.executionFailed')));
       setQueryResult(null);
       setHighlightedNodeIds(new Set());
     } finally {
-      setIsRunning(false);
+      if (requestId.current === id) {
+        // A disconnect may release the probe before the effect cleanup runs.
+        if (current()) requestId.current = null;
+        setIsRunning(false);
+      }
     }
   }, [
     query,
     isRunning,
     queryReadiness,
     graph,
+    captureConnection,
     isDatabaseReady,
     clearQueryHighlights,
     runQuery,
@@ -318,7 +369,9 @@ export const QueryFAB = () => {
 
       {error && (
         <div className="border-t border-red-500/20 bg-red-500/10 px-4 py-2">
-          <p className="font-mono text-xs text-red-400">{error}</p>
+          <p role="alert" className="font-mono text-xs text-red-400">
+            {error.message}
+          </p>
         </div>
       )}
 
@@ -362,7 +415,7 @@ export const QueryFAB = () => {
           </div>
 
           {showResults && queryResult.rows.length > 0 && (
-            <div className="scrollbar-thin max-h-48 overflow-auto border-t border-border-subtle">
+            <div className="max-h-48 scrollbar-thin overflow-auto border-t border-border-subtle">
               <table className="w-full text-xs">
                 <thead className="sticky top-0 bg-surface">
                   <tr>
