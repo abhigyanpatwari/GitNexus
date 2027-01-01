@@ -96,6 +96,27 @@ describe('uninstallCommand', () => {
     },
   );
 
+  it.each([
+    ['after the comma', '{MINE}, // note, one\n      {OURS}\n    ]', '{MINE} // note, one\n    ]'],
+    ['before the comma', '{MINE} /* note, one */, {OURS}]', '{MINE} /* note, one */]'],
+    ['and no line break after', '{MINE}, // note, one\n{OURS}]', '{MINE} // note, one\n]'],
+  ])('keeps a comment %s when the last hook is removed', async (_label, before, after) => {
+    const settingsJson = path.join(tempHome, '.claude', 'settings.json');
+    const entry = (command: string) =>
+      `{ "hooks": [{ "type": "command", "command": "${command}" }] }`;
+    const settings = (list: string) =>
+      `{ "hooks": { "PreToolUse": [${list}`
+        .replace('{MINE}', entry('mine'))
+        .replace('{OURS}', entry('gitnexus-hook.cjs')) + ' } }\n';
+    await fs.mkdir(path.dirname(settingsJson), { recursive: true });
+    await fs.writeFile(settingsJson, settings(before));
+
+    const uninstallCommand = await importUninstall();
+    await uninstallCommand({ force: true });
+
+    expect(await fs.readFile(settingsJson, 'utf-8')).toBe(settings(after));
+  });
+
   it('removes the gitnexus MCP entry from ~/.claude.json, preserving others', async () => {
     const claudeJson = path.join(tempHome, '.claude.json');
     await fs.writeFile(

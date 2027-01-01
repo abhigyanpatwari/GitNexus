@@ -34,6 +34,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import {
+  createScanner,
   parseTree,
   modify,
   applyEdits,
@@ -110,7 +111,8 @@ async function removeJsoncKey(
 /**
  * Remove one array element. jsonc-parser 3.3.1 cuts one character too few when
  * the last of several elements touches the closing bracket, as in a minified
- * file, and leaves invalid JSON. Cut that element here instead.
+ * file, and leaves invalid JSON. Cut that element and the comma before it here
+ * instead, and keep the comments between the two elements.
  */
 function removeArrayElement(
   raw: string,
@@ -123,7 +125,17 @@ function removeArrayElement(
   if (index > 0 && index === elements.length - 1) {
     const previous = elements[index - 1];
     const last = elements[index];
-    return raw.slice(0, previous.offset + previous.length) + raw.slice(last.offset + last.length);
+    const gapStart = previous.offset + previous.length;
+    const gap = raw.slice(gapStart, last.offset);
+    const scanner = createScanner(gap);
+    do scanner.scan();
+    while (gap[scanner.getTokenOffset()] !== ',' && scanner.getPosition() < gap.length);
+    const comma = scanner.getTokenOffset();
+    const comments = (gap.slice(0, comma) + gap.slice(comma + 1)).trimEnd();
+    const rest = raw.slice(last.offset + last.length);
+    // A line comment must not swallow the closing bracket.
+    const lineBreak = comments.includes('//') && !/^[ \t]*\r?\n/.test(rest) ? '\n' : '';
+    return raw.slice(0, gapStart) + comments + lineBreak + rest;
   }
   return applyEdits(raw, modify(raw, [...arrayPath, index], undefined, { formattingOptions }));
 }
