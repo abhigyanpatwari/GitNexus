@@ -572,7 +572,8 @@ export interface RepoMeta {
     /** Settled write plan at the FTS boundary (in-place vs unpublished staging). */
     writePlan?: 'in-place' | 'staging';
     /** Identity of the prior graph during POSIX writeback or shared promotion.
-     * Only the reader may use this evidence. Recovery still sees a dirty slot. */
+     * Readers can verify a predecessor, recovery can carry its receipt forward,
+     * and cleanup uses it to retain required files. The slot remains dirty. */
     stagedSwap?: { version: 1; id: string; inputs: string };
     /** Whether the converged graph-boundary CHECKPOINT succeeded. */
     checkpointSucceeded?: boolean;

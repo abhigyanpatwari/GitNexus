@@ -154,6 +154,8 @@ describe('independent serve presence', () => {
       await fs.mkdir(home);
       await fs.mkdir(slot);
       vi.stubEnv('GITNEXUS_HOME', home);
+      vi.stubEnv('HOME', root);
+      vi.stubEnv('USERPROFILE', root);
       await fs.writeFile(
         path.join(home, 'registry.json'),
         JSON.stringify([{ name: 'example', path: root, storagePath: slot }]),
@@ -187,7 +189,11 @@ describe('independent serve presence', () => {
               root,
               slot,
             ],
-            { encoding: 'utf8', timeout: 15000 },
+            {
+              encoding: 'utf8',
+              timeout: 15000,
+              env: { ...process.env, TMPDIR: root, TMP: root, TEMP: root },
+            },
           ).trim(),
         );
       const first = await registerServeListener();

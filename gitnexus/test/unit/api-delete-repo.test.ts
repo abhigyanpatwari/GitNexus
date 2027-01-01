@@ -763,6 +763,108 @@ describe('DELETE /api/repo (#3374)', () => {
     }
   });
 
+  it.each(['retry', 'new file', 'new index', 'unmarked'])(
+    'only finishes a pending checkout after removing its external index (%s)',
+    async (mode) => {
+      const { clone, external, lookup } = await externalCheckout();
+      const real = await vi.importActual<typeof import('../../src/storage/storage-resolver.js')>(
+        '../../src/storage/storage-resolver.js',
+      );
+      const validate = vi.mocked(requireDeletableStoragePath);
+      const realRm = fs.rm;
+      const rm = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+        if (
+          typeof file === 'string' &&
+          file.endsWith(path.sep + 'checkout') &&
+          file.includes('.gitnexus-remove-')
+        )
+          throw new Error('temporary cleanup failure');
+        return realRm(file, options);
+      });
+      try {
+        validate.mockImplementation(real.requireDeletableStoragePath);
+        if (mode === 'unmarked') {
+          await realRm(external, { recursive: true });
+        } else {
+          expect((await invokeDeleteRepo('local')).statusCode).toBe(500);
+        }
+        rm.mockRestore();
+        expect(existsSync(external)).toBe(false);
+        expect(await readRegistry()).toMatchObject([{ storagePath: external }]);
+        if (mode === 'new file') await fs.writeFile(path.join(clone, 'other.txt'), 'new');
+        if (mode === 'new index') {
+          const local = path.join(clone, '.gitnexus');
+          const read = fs.readdir;
+          const listing = vi.spyOn(fs, 'readdir').mockImplementation(async (...args) => {
+            const entries = await read(...args);
+            if (args[0] === clone) {
+              // Publish once, between inspecting the placeholder and moving it.
+              listing.mockRestore();
+              await fs.mkdir(local);
+              await fs.writeFile(path.join(local, 'lbug'), 'new index');
+            }
+            return entries;
+          });
+          try {
+            expect((await invokeDeleteRepo('local')).statusCode).toBe(500);
+            expect(await fs.readFile(path.join(local, 'lbug'), 'utf8')).toBe('new index');
+            expect(await readRegistry()).toMatchObject([{ storagePath: external }]);
+          } finally {
+            listing.mockRestore();
+          }
+          return;
+        }
+        const result = await invokeDeleteRepo('local');
+        if (mode !== 'retry') {
+          expect(result.statusCode).toBe(400);
+          expect(existsSync(clone)).toBe(true);
+          return;
+        }
+        expect(result.statusCode).toBe(200);
+        expect(existsSync(clone)).toBe(false);
+        expect(existsSync(external)).toBe(false);
+        expect(await readRegistry()).toEqual([]);
+      } finally {
+        rm.mockRestore();
+        lookup.mockRestore();
+        validate.mockReset();
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'cleans a restore reservation when opening it fails',
+    async () => {
+      const { clone, external, lookup } = await externalCheckout();
+      const realOpen = fs.open;
+      const realRm = fs.rm;
+      let restoring = false;
+      let refused = false;
+      const rm = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+        if (file !== external) return realRm(file, options);
+        restoring = true;
+        throw new Error('busy');
+      });
+      const open = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+        if (restoring && args[0] === clone) {
+          refused = true;
+          throw Object.assign(new Error('file handles exhausted'), { code: 'EMFILE' });
+        }
+        return realOpen(...args);
+      });
+      try {
+        expect((await invokeDeleteRepo('local')).statusCode).toBe(500);
+        expect(refused).toBe(true);
+        expect(existsSync(clone)).toBe(false);
+        expect(await fs.readFile(path.join(external, 'lbug'), 'utf8')).toBe('new graph');
+      } finally {
+        open.mockRestore();
+        rm.mockRestore();
+        lookup.mockRestore();
+      }
+    },
+  );
+
   it('preserves external storage replaced during managed checkout retirement', async () => {
     process.env.GITNEXUS_INDEX_LOCK_BACKEND = 'file';
     const { clone, external, lookup } = await externalCheckout();

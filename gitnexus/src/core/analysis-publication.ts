@@ -220,11 +220,17 @@ export async function registerServePresence() {
 
 // A failed birth probe or a busy registry cannot rule out a live server.
 // A process-specific directory advertises uncertainty without modifying
-// the verified list. On a read-only mount use the host's temporary area.
+// the verified list. The user cache remains common across shells and
+// services with different temporary directories and a read-only registry.
 async function fallbackPresenceDirectory() {
   const home = await fs.realpath(getGlobalDir()).catch(() => path.resolve(getGlobalDir()));
   const key = process.platform === 'win32' ? home.toLowerCase() : home;
-  return path.join(os.tmpdir(), 'gitnexus-serve-' + hash(JSON.stringify([os.hostname(), key])));
+  return path.join(
+    os.homedir(),
+    '.cache',
+    'gitnexus',
+    'serve-' + hash(JSON.stringify([os.hostname(), key])),
+  );
 }
 
 async function writeFallbackPresence(directory: string) {

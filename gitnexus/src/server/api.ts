@@ -651,6 +651,14 @@ const snapshotManagedCheckout = (directory: string) =>
     return undefined;
   });
 
+// A partial retirement can leave just the old checkout's debris after
+// external storage is gone. Only this registration's placeholder may be
+// retried, never a newly populated checkout or a link to another location.
+async function verifyPendingRetirement(directory: string, pendingName: string) {
+  const entries = await fs.readdir(directory, { withFileTypes: true });
+  return entries.length === 1 && entries[0].name === pendingName && entries[0].isDirectory();
+}
+
 // Storage validation and reader shutdown can both yield to another deletion.
 // A failed restore can leave the registration intact but a new checkout at its path.
 const pinManagedCheckout = async (entry: RegistryEntry) => {
@@ -666,7 +674,15 @@ const pinManagedCheckout = async (entry: RegistryEntry) => {
     .digest('hex')
     .slice(0, 24);
   const retired = path.join(path.dirname(directory), '.gitnexus-remove-' + key, 'checkout');
+  const pendingName = '.gitnexus-remove-pending-' + key;
+  let externalRemoved = false;
   const original = await snapshotManagedCheckout(directory);
+  const resumePendingExternal = async () => {
+    if (!original?.isDirectory() || (await snapshotManagedCheckout(entry.storagePath)))
+      return false;
+    externalRemoved = await verifyPendingRetirement(directory, pendingName);
+    return externalRemoved;
+  };
   // On POSIX pin the inode until removal finishes. A directory rename or
   // reserving its index can change birthtime when it falls back to ctime.
   const pin =
@@ -680,7 +696,11 @@ const pinManagedCheckout = async (entry: RegistryEntry) => {
       );
     }
     const actual = await snapshotManagedCheckout(location);
-    if (actual?.dev !== original?.dev || actual?.ino !== original?.ino) {
+    if (
+      actual?.dev !== original?.dev ||
+      actual?.ino !== original?.ino ||
+      (externalRemoved && !(await verifyPendingRetirement(location, pendingName)))
+    ) {
       throw new Error('Managed checkout changed during removal. Retry the delete.');
     }
   };
@@ -688,6 +708,10 @@ const pinManagedCheckout = async (entry: RegistryEntry) => {
     directory,
     entry,
     present: !!original,
+    resumePendingExternal,
+    get externalRemoved() {
+      return externalRemoved;
+    },
     close: () => pin?.close(),
     verify,
     retire: (
@@ -698,6 +722,7 @@ const pinManagedCheckout = async (entry: RegistryEntry) => {
         entry,
         directory,
         retired,
+        pendingName,
         async (location = directory) => {
           await verify(location);
           await verifySlot(location);
@@ -713,6 +738,7 @@ const retireManagedCheckout = async (
   entry: RegistryEntry,
   directory: string,
   retired: string,
+  pendingName: string,
   verify: (location?: string) => Promise<void>,
   removeExternal?: () => Promise<void>,
 ): Promise<void> => {
@@ -756,7 +782,7 @@ const retireManagedCheckout = async (
       // Do not place anything inside a replacement checkout.
       try {
         await fs.mkdir(directory, { mode: 0o700 });
-        await fs.rename(retired, path.join(directory, '.gitnexus-remove-pending'));
+        await fs.rename(retired, path.join(directory, pendingName));
       } catch {
         throw new Error(`Could not finish removing the retired checkout at ${retired}.`, {
           cause: error,
@@ -1751,12 +1777,17 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       try {
         storagePath = await requireDeletableStoragePath(entry);
       } catch (err: any) {
-        if (err instanceof StorageDeletionError) {
-          res.status(400).json({ error: err.message });
+        if (
+          err instanceof StorageDeletionError &&
+          err.inspection?.state === 'missing' &&
+          (await retirement?.resumePendingExternal())
+        ) {
+          // The completion path locks this name but never deletes it again.
+          storagePath = err.actualStoragePath;
+        } else {
+          res.status(400).json({ error: err.message || 'Unsafe index storage path' });
           return;
         }
-        res.status(400).json({ error: err.message || 'Unsafe index storage path' });
-        return;
       }
 
       // Acquire repo lock — prevents deleting while analyze/embed is in flight

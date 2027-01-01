@@ -556,6 +556,7 @@ export const removeLegacyLocalIndex = async (
 
 type ManagedCheckout = {
   entry: RegistryEntry;
+  readonly externalRemoved?: boolean;
   present: boolean;
   directory: string;
   verify: () => Promise<void>;
@@ -702,6 +703,8 @@ export const removeCheckoutStorage = async (
     !relative.startsWith('..' + path.sep) &&
     !path.isAbsolute(relative);
   await withRemovalSlot(storagePath, shared, local ? managed : undefined, async (registered) => {
+    if (managed?.externalRemoved && registered.target)
+      throw new Error('External storage reappeared during checkout cleanup.');
     let unregistered = false;
     const unregisterShared = async () => {
       await unregister();
@@ -712,7 +715,8 @@ export const removeCheckoutStorage = async (
       if (managed)
         await withRegisteredCheckout(managed.entry, managed.directory, registered.verify);
       else await registered.verify();
-      await fs.rm(storagePath, { recursive: !!registered.target, force: true });
+      if (!managed?.externalRemoved)
+        await fs.rm(storagePath, { recursive: !!registered.target, force: true });
     };
     const removeFiles = async (checkout: RemovalSlot) => {
       await managed?.verify();
@@ -750,7 +754,9 @@ export const removeCheckoutStorage = async (
     };
     if (shared && !managed) await unregisterShared();
     try {
-      if (managed && localPath && !local) {
+      // The retry owns only a placeholder. Never create or adopt a local index
+      // there. Its contents are checked both before and after the move.
+      if (managed && localPath && !local && !managed.externalRemoved) {
         await withRemovalSlot(localPath, false, managed, removeFiles, registered);
       } else {
         await removeFiles(registered);

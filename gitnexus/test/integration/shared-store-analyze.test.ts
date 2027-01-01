@@ -38,7 +38,7 @@ import {
   resolveSharedStore,
   type SharedStoreLayout,
 } from '../../src/storage/shared-store.js';
-import { createTempDir } from '../helpers/test-db.js';
+import { createTempDir, supportsHardLinks } from '../helpers/test-db.js';
 
 // These suites exercise sharing; an inherited opt-out would silently disable it.
 const savedSharedStoreSwitch = process.env.GITNEXUS_SHARED_STORE;
@@ -1230,14 +1230,17 @@ describe('publishSharedGraph race (#3352)', () => {
     return loadMeta(layout.checkoutSlot);
   };
 
-  it.skipIf(process.platform === 'win32').each(['pointer', 'metadata', 'replaced', 'foreign link'])(
+  it.skipIf(process.platform === 'win32').for(['pointer', 'metadata', 'replaced', 'foreign link'])(
     'recovers only the named graph installed by an interrupted publication (%s)',
-    async (phase) => {
+    async (phase, context) => {
       const {
         checkouts: [main, other],
         head,
       } = await setup();
       const layout = layoutOf(main);
+      // Keep copy fallback coverage on mounts without hard links.
+      if (!(await supportsHardLinks(layout.checkoutSlot)))
+        context.skip('Fixture filesystem cannot create hard links');
       const slot = layout.checkoutSlot;
       const meta = await loadMeta(slot);
       if (!meta) throw new Error('Missing private generation');
@@ -1284,14 +1287,17 @@ describe('publishSharedGraph race (#3352)', () => {
     },
   );
 
-  it.skipIf(process.platform === 'win32').each(['publish', 'interrupted', 'no links'])(
+  it.skipIf(process.platform === 'win32').for(['publish', 'interrupted', 'no links'])(
     'keeps a named private generation available until commit installation (%s)',
-    async (mode) => {
+    async (mode, context) => {
       const {
         checkouts: [main, other],
         head,
       } = await setup();
       const layout = layoutOf(main);
+      // Keep copy fallback coverage on mounts without hard links.
+      if (mode !== 'no links' && !(await supportsHardLinks(layout.checkoutSlot)))
+        context.skip('Fixture filesystem cannot create hard links');
       const slot = layout.checkoutSlot;
       const meta = await loadMeta(slot);
       if (!meta) throw new Error('Missing private graph metadata');

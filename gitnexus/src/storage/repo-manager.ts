@@ -1480,22 +1480,26 @@ export const moveRegisteredCheckout = (
     // destination exclusively before restoring. Windows already refuses it.
     if (process.platform === 'win32') return fs.rename(retired, directory);
     await fs.mkdir(directory, { mode: 0o700 });
-    const reservation = await fs.open(
-      directory,
-      fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | (fs.constants.O_NOFOLLOW ?? 0),
-    );
+    const owned = await fs.lstat(directory, { bigint: true });
+    let reservation: Awaited<ReturnType<typeof fs.open>> | undefined;
     try {
+      reservation = await fs.open(
+        directory,
+        fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | (fs.constants.O_NOFOLLOW ?? 0),
+      );
+      const pinned = await reservation.stat({ bigint: true });
+      if (pinned.dev !== owned.dev || pinned.ino !== owned.ino)
+        throw new Error('Checkout changed during restoration.');
       await fs.rename(retired, directory);
     } catch (error) {
-      // Undo only our empty reservation. A replacement owns its own inode.
-      const owned = await reservation.stat({ bigint: true });
+      // Opening the reservation can fail too. Keep any replacement intact.
       const current = await fs.lstat(directory, { bigint: true }).catch(() => undefined);
       if (current?.dev === owned.dev && current.ino === owned.ino) {
         await fs.rmdir(directory).catch(() => {});
       }
       throw error;
     } finally {
-      await reservation.close();
+      await reservation?.close();
     }
   });
 

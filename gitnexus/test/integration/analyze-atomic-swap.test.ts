@@ -103,7 +103,7 @@ import {
 import { runWorkerAnalysis } from '../../src/server/analyze-worker-core.js';
 import { MAX_INCREMENTAL_WRITES } from '../../src/core/incremental/compaction-policy.js';
 import type { WorkerMessage } from '../../src/core/analyze-worker-protocol.js';
-import { createTempDir } from '../helpers/test-db.js';
+import { createTempDir, supportsHardLinks } from '../helpers/test-db.js';
 import {
   readEmbeddingNodeIds,
   seedEmbeddingsForFiles,
@@ -1005,7 +1005,7 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
     180_000,
   );
 
-  it('keeps both inputs of an unconsumed swap when another writer sweeps the slot', async () => {
+  it('keeps both inputs of an unconsumed swap when another writer sweeps the slot', async (context) => {
     const { repo, cleanup } = await makeRepo();
     const options = { force: true, skipAgentsMd: true, skipSkills: true };
     const callbacks = { onProgress() {} };
@@ -1013,6 +1013,9 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
     const { captureSwapInputs } = await import('../../src/core/lbug/db-identity.js');
     const { acquireAnalysisSlotLock } = await import('../../src/storage/analysis-slot-lock.js');
     try {
+      // This receipt records two names for the same inode.
+      if (!(await supportsHardLinks(repo)))
+        context.skip('Fixture filesystem cannot create hard links');
       await runFullAnalysis(repo, options, callbacks);
       const { lbugPath, storagePath } = getStoragePaths(repo);
       const prior = await loadMeta(storagePath);
@@ -1280,13 +1283,16 @@ describe.skipIf(isWin)('atomic full-rebuild swap (#2)', () => {
     }
   }, 120_000);
 
-  it('preserves a rejected swap when the metadata rollback also fails', async () => {
+  it('preserves a rejected swap when the metadata rollback also fails', async (context) => {
     const { repo, cleanup } = await makeRepo();
     const options = { force: true, skipAgentsMd: true, skipSkills: true };
     const callbacks = { onProgress() {} };
     const { lbugPath, storagePath } = getStoragePaths(repo);
     const { acquireAnalysisSlotLock } = await import('../../src/storage/analysis-slot-lock.js');
     try {
+      // This receipt records two names for the same inode.
+      if (!(await supportsHardLinks(repo)))
+        context.skip('Fixture filesystem cannot create hard links');
       await runFullAnalysis(repo, options, callbacks);
       const [owner] = await readRegistry();
       const before = await fs.readFile(lbugPath);
