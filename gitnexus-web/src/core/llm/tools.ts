@@ -24,6 +24,7 @@ import {
 } from 'gitnexus-shared';
 import type { GrepOptions, GrepResponse, SearchResponse } from '../../services/backend-client';
 import { debugLog } from '../../lib/debug';
+import { isGraphReference } from './graph-reference';
 
 /**
  * Tool names registered by createGraphRAGTools — kept in sync with each tool's `name`
@@ -111,12 +112,10 @@ const toDisplayLine = (graphLine: number): number => graphLine + 1;
 
 /**
  * A node holds its whole source code, so long strings inside an object are shortened.
- * IDs and file paths stay whole, because the agent needs them for its next call. In a list
- * they have no field name, so text without spaces counts as one of them up to 4,000 characters.
  */
 const shortenLongStrings = (key: string, value: unknown): unknown => {
-  if (typeof value !== 'string' || /^(id|filePath|\w+Id)$/.test(key)) return value;
-  const limit = /\s/.test(value) ? 200 : 4_000;
+  if (typeof value !== 'string') return value;
+  const limit = isGraphReference(key, value) ? 4_000 : 200;
   return value.length > limit ? `${value.slice(0, limit - 3)}...` : value;
 };
 

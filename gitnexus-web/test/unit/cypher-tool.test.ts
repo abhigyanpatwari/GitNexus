@@ -11,7 +11,7 @@ const cypher = async (rows: Record<string, unknown>[]): Promise<string> => {
   return tool.invoke({ cypher: 'MATCH (f:File) RETURN f' });
 };
 
-const longPath = `src/${'nested/'.repeat(40)}service.ts`;
+const longPath = `src/my documents/${'nested/'.repeat(40)}service.ts`;
 const file = {
   id: `File:${longPath}`,
   filePath: longPath,
@@ -45,10 +45,10 @@ describe('cypher tool result size', () => {
     );
   });
 
-  it('also limits source code without spaces', async () => {
+  it('also cuts source code without spaces', async () => {
     const output = await cypher([{ f: { ...file, content: 'x'.repeat(100_000) } }]);
 
-    expect(output.length).toBeLessThan(6_000);
+    expect(output.length).toBeLessThan(1_500);
   });
 
   it('leaves values that are not long as they are', async () => {
