@@ -81,6 +81,19 @@ function addHits(
   }
 }
 
+// Match the literal spelling, including punctuation inside a declaration.
+// Only whitespace or surrounding prose delimiters can separate it from the query.
+function mentionsPhrase(query: string, phrase: string): boolean {
+  for (let i = query.indexOf(phrase); i !== -1; i = query.indexOf(phrase, i + 1)) {
+    const before = query[i - 1] ?? ' ';
+    const after = query[i + phrase.length] ?? ' ';
+    if (/[ ,;:"'`\p{Ps}\p{Pi}]/u.test(before) && /[ ,.;:!?"'`\p{Pe}\p{Pf}]/u.test(after)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function declarationPriority(text: string, allowEmbedded: boolean) {
   const compounds = new Set<string>();
   if (allowEmbedded) {
@@ -88,8 +101,7 @@ function declarationPriority(text: string, allowEmbedded: boolean) {
       if (/\s/u.test(name) || terms(name).length > 1) compounds.add(name);
     }
   }
-  const padded = (value: string) => ' ' + value.replace(/\s+/gu, ' ') + ' ';
-  const query = padded(text);
+  const query = text.replace(/\s+/gu, ' ');
 
   return (name: string): number => {
     if (!text) return 0;
@@ -97,8 +109,7 @@ function declarationPriority(text: string, allowEmbedded: boolean) {
     if (!allowEmbedded) return 0;
     if (compounds.has(name)) return 1;
     // A retrieved declaration can exceed the graph lookup's phrase budget.
-    // Match complete words so a prefix of a longer name does not get a boost.
-    return Number(/\s/u.test(name) && query.includes(padded(name)));
+    return Number(/\s/u.test(name) && mentionsPhrase(query, name.replace(/\s+/gu, ' ')));
   };
 }
 
