@@ -122,18 +122,20 @@ describe('probeFtsExtensionLoad (#2374)', () => {
 
   it('tries a vendored path LOAD before the name-only LOAD', async () => {
     h.query.mockResolvedValue(closeable());
-    const vendoredPath = '/tmp/gn-fts-vendor/libfts.lbug_extension';
+    const vendoredPath = "/tmp/O'Brien/gn-fts-vendor/libfts.lbug_extension";
 
     await expect(
       probeFtsExtensionLoad(undefined, { vendoredPath, policy: 'load-only' }),
     ).resolves.toEqual({ loaded: true });
 
-    expect(h.query).toHaveBeenCalledWith(`LOAD EXTENSION '${path.resolve(vendoredPath)}'`);
+    expect(h.query).toHaveBeenCalledWith(
+      `LOAD EXTENSION '${escapeCypherString(path.resolve(vendoredPath))}'`,
+    );
     expect(h.query).not.toHaveBeenCalledWith('LOAD EXTENSION fts');
   });
 
   it('falls back to name-only LOAD when the vendored path LOAD fails', async () => {
-    const vendoredPath = '/tmp/gn-fts-vendor/libfts.lbug_extension';
+    const vendoredPath = "/tmp/O'Brien/gn-fts-vendor/libfts.lbug_extension";
     h.query
       .mockRejectedValueOnce(new Error('IO exception: missing vendored file'))
       .mockResolvedValueOnce(closeable());
@@ -145,7 +147,10 @@ describe('probeFtsExtensionLoad (#2374)', () => {
       }),
     ).resolves.toEqual({ loaded: true });
 
-    expect(h.query).toHaveBeenNthCalledWith(1, `LOAD EXTENSION '${path.resolve(vendoredPath)}'`);
+    expect(h.query).toHaveBeenNthCalledWith(
+      1,
+      `LOAD EXTENSION '${escapeCypherString(path.resolve(vendoredPath))}'`,
+    );
     expect(h.query).toHaveBeenNthCalledWith(2, 'LOAD EXTENSION fts');
   });
 

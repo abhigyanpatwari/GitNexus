@@ -27,6 +27,9 @@
     "codebase-indexing"
   ],
   "type": "module",
+  "imports": {
+    "#vendor/tree-sitter-*": "./vendor/tree-sitter-*/bindings/node/index.js"
+  },
   "bin": {
     "gitnexus": "dist/cli/index.js",
     "gitnexus-hook": "hooks/claude/gitnexus-hook.cjs"
@@ -134,7 +137,7 @@
     "proxy-addr": "^2.0.7",
     "smol-toml": "^1.8.0",
     "tree-sitter": "0.25.1",
-    "tree-sitter-c-sharp": "0.25.0",
+    "tree-sitter-c-sharp": "0.25.1",
     "tree-sitter-cpp": "0.23.4",
     "tree-sitter-go": "0.25.0",
     "tree-sitter-java": "0.23.5",

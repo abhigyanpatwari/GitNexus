@@ -89,10 +89,8 @@ export function absoluteAutoSyncRemoteUrl(remoteUrl: string): string {
  */
 const MAX_REPO_GIT_TIMEOUT_MS = 3_600_000;
 
-// Mirrors REPO_NAME_PATTERN in server/git-clone.ts. Deliberately duplicated
-// rather than imported: git-clone.ts already imports from this module, so the
-// reverse edge would be a cycle.
-const REMOTE_REPO_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
+// Clone, sync and upload must accept the same repository name characters.
+export const REMOTE_REPO_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
 // Same charset for a namespace segment: GitLab subgroups allow exactly these,
 // and excluding separators is what stops a segment smuggling in traversal.
 const REMOTE_PATH_SEGMENT_PATTERN = REMOTE_REPO_NAME_PATTERN;

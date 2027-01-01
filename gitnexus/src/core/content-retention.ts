@@ -1,11 +1,7 @@
 import fs from 'node:fs/promises';
 import type { KnowledgeGraph } from './graph/types.js';
-import {
-  CONTENT_RETENTION_SCHEMA_VERSION,
-  type ContentRetention,
-  type FtsProfile,
-  type RepoMeta,
-} from '../storage/repo-meta.js';
+import { CONTENT_RETENTION_SCHEMA_VERSION } from '../storage/storage-constants.js';
+import type { ContentRetention, FtsProfile, RepoMeta } from '../storage/repo-meta.js';
 
 export const CONTENT_RETENTION_ENV = 'GITNEXUS_CONTENT_RETENTION';
 
