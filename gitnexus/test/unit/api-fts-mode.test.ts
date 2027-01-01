@@ -566,24 +566,25 @@ it.each(['query', 'graph', 'stream'])(
     fs.writeFileSync(path.join(storagePath, 'gitnexus.json'), JSON.stringify(metadata));
     mocks.loadMeta.mockResolvedValue(metadata);
     mocks.listRegisteredRepos.mockResolvedValue([owner]);
-    mocks.withRetainedReader.mockImplementation(async (_name, authorize, read) => {
-      if (!(await authorize(owner))) return false;
+    mocks.withRetainedReader.mockImplementation(async (name, authorize, read) => {
+      if (name !== owner.name || !(await authorize(owner))) return false;
       await read();
       return true;
     });
-    const request = (status: number) => {
+    const request = (status: number, repo = owner.name) => {
       // Discovery may still find a published branch while primary validation fails.
       vi.mocked(storage.requireRegisteredStoragePath).mockImplementationOnce(
         real.requireRegisteredStoragePath,
       );
       return invoke(
         route === 'query' ? '/api/query' : '/api/graph',
-        { repo: owner.name, stream: String(route === 'stream') },
+        { repo, stream: String(route === 'stream') },
         {},
         status,
       );
     };
-    const res = await request(200);
+    await request(200);
+    const res = await request(200, owner.name.toUpperCase());
     if (route === 'stream') expect(res.writableEnded).toBe(true);
     else if (route === 'query') expect(res.body.result).toEqual([{ value: 1 }]);
     else expect(res.body.nodes).toEqual([]);

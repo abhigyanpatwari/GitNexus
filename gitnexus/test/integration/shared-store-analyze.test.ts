@@ -1230,6 +1230,60 @@ describe('publishSharedGraph race (#3352)', () => {
     return loadMeta(layout.checkoutSlot);
   };
 
+  it.skipIf(process.platform === 'win32').each(['pointer', 'metadata', 'replaced', 'foreign link'])(
+    'recovers only the named graph installed by an interrupted publication (%s)',
+    async (phase) => {
+      const {
+        checkouts: [main, other],
+        head,
+      } = await setup();
+      const layout = layoutOf(main);
+      const slot = layout.checkoutSlot;
+      const meta = await loadMeta(slot);
+      if (!meta) throw new Error('Missing private generation');
+      const generation = 'lbug.generation.' + 'a'.repeat(32);
+      const own = path.join(slot, generation);
+      await fs.rename(path.join(slot, 'lbug'), own);
+      await saveMeta(slot, { ...meta, graphPath: generation });
+      const target = commitGraphDir(layout, head, featureKeyOf(meta));
+      const shared = path.join(target, 'lbug');
+      const original = fs.rename;
+      const afterPointer = phase !== 'metadata';
+      const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (!afterPointer && to === path.join(target, 'gitnexus.json'))
+          throw new Error('interrupted publication');
+        await original(from, to);
+        if (afterPointer && to === path.join(slot, 'gitnexus.json') && existsSync(shared))
+          throw new Error('interrupted publication');
+      });
+      const publish = () => publishSharedGraph(layout, main, head, () => {});
+      try {
+        await expect(publish()).rejects.toThrow('interrupted publication');
+      } finally {
+        rename.mockRestore();
+      }
+      expect(resolveGraphPath(slot)).toBe(shared);
+      expect(await loadMeta(target)).toBeNull();
+      expect(existsSync(own)).toBe(afterPointer);
+      expect((await seedFreshSlot(other))?.graphPath).toBeUndefined();
+      if (phase === 'replaced') {
+        await fs.rename(shared, shared + '.old');
+        await fs.writeFile(shared, 'replacement');
+      }
+      if (phase === 'foreign link') await fs.link(shared, own + '.extra');
+      await publish();
+      if (phase === 'replaced' || phase === 'foreign link') {
+        expect(await loadMeta(target)).toBeNull();
+        expect(await fs.readFile(own, 'utf8')).toBe('graph from ' + main);
+        return;
+      }
+      expect(await loadMeta(target)).toMatchObject({ lastCommit: head });
+      expect(existsSync(own)).toBe(false);
+      expect((await fs.stat(shared)).nlink).toBe(1);
+      expect((await seedFreshSlot(other))?.graphPath).toBe(shared);
+    },
+  );
+
   it.skipIf(process.platform === 'win32').each(['publish', 'interrupted', 'no links'])(
     'keeps a named private generation available until commit installation (%s)',
     async (mode) => {

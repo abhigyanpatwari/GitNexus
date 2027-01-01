@@ -633,7 +633,9 @@ const withRemovalSlot = async (
   }
   const lock = await acquireIndexLock(
     lockPath,
-    shared ? undefined : { sweep: false, timeoutMs: 1 },
+    // A partial file must survive the one-second recovery grace. A live
+    // writer (including socket contention) still gets an immediate conflict.
+    shared ? undefined : { sweep: false, failIfHeld: true, timeoutMs: 2000, pollMs: 50 },
   );
   try {
     requireExclusiveIndexLock(lock, `Cannot acquire the index lock at ${storagePath}.`);

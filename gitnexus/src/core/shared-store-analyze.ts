@@ -530,6 +530,94 @@ export const listStoreMetaRoots = async (
   return { roots, complete };
 };
 
+// The checkout pointer and the commit metadata cannot be installed in
+// one rename. Keep a receipt in the unpublished directory to identify
+// the exact link we may retire after a restart. Link changes affect ctime.
+const LINKED_RECEIPT = /^\.linked-(lbug\.generation\.[a-f0-9]{32})-[a-f0-9]{64}$/;
+
+async function linkedCommitReceipt(graph: string, own: string, metadata: string) {
+  const stat = await fs.lstat(graph, { bigint: true });
+  if (!stat.isFile() || !stat.ino) return;
+  const digest = createHash('sha256')
+    .update(
+      JSON.stringify([
+        own,
+        String(stat.dev),
+        String(stat.ino),
+        String(stat.size),
+        String(stat.mtimeNs),
+      ]),
+    )
+    .update(metadata)
+    .digest('hex');
+  return '.linked-' + path.basename(own) + '-' + digest;
+}
+
+// Preserve the inode of a named generation on POSIX. On Windows a
+// reader could prevent detaching the private name, so install a copy.
+async function prepareLinkedGraph(own: string, stagedGraph: string, commitMeta: RepoMeta) {
+  if (
+    process.platform === 'win32' ||
+    path.basename(own) === LBUG_DIRECTORY ||
+    !(await capturePrivateGraph(own))
+  )
+    return;
+  try {
+    await fs.link(own, stagedGraph);
+  } catch {
+    return;
+  }
+  const metadata = JSON.stringify(commitMeta);
+  const receipt = await linkedCommitReceipt(stagedGraph, own, metadata);
+  if (!receipt) throw new Error('Cannot identify the linked graph.');
+  await fs.writeFile(path.join(path.dirname(stagedGraph), receipt), '', { flag: 'wx' });
+  return { receipt, metadata };
+}
+
+async function finishLinkedCommit(target: string, own: string, receipt: string, metadata: string) {
+  const graph = path.join(target, LBUG_DIRECTORY);
+  if ((await linkedCommitReceipt(graph, own, metadata)) !== receipt) return false;
+  const shared = await fs.lstat(graph, { bigint: true });
+  const local = await fs.lstat(own, { bigint: true }).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  if (local) {
+    if (
+      !local.isFile() ||
+      local.dev !== shared.dev ||
+      local.ino !== shared.ino ||
+      shared.nlink !== 2n ||
+      (await inspectLbugSidecars(own)).kind !== 'clean'
+    )
+      return false;
+    await fs.unlink(own);
+  }
+  if (
+    !(await capturePrivateGraph(graph)) ||
+    (await linkedCommitReceipt(graph, own, metadata)) !== receipt
+  )
+    return false;
+  await writeFileAtomic(path.join(target, INDEX_METADATA_FILE), metadata);
+  await fs.unlink(path.join(target, receipt));
+  return true;
+}
+
+async function recoverCommitGraph(slot: string, target: string, meta: RepoMeta) {
+  const graph = path.join(target, LBUG_DIRECTORY);
+  if (meta.graphPath !== graph || !(await fs.lstat(target)).isDirectory()) return false;
+  const files = await fs.readdir(target);
+  if (files.includes(INDEX_METADATA_FILE) || (await inspectLbugSidecars(graph)).kind !== 'clean')
+    return false;
+  const receipts = files.filter((name) => LINKED_RECEIPT.test(name));
+  if (receipts.length !== 1) return false;
+  const [receipt] = receipts;
+  const generation = LINKED_RECEIPT.exec(receipt)?.[1];
+  if (!generation || !(await fs.lstat(path.join(target, receipt))).isFile()) return false;
+  const metadata = commitMetadata(await retainSharedMetadata(slot, target, meta));
+  return finishLinkedCommit(target, path.join(slot, generation), receipt, JSON.stringify(metadata));
+}
+
 /**
  * After a successful analyze of the flat slot: publish or reuse the commit
  * graph when the checkout is clean at HEAD, and make sure the registry points
@@ -583,7 +671,7 @@ export const publishSharedGraph = async (
       // Windows has no POSIX identity receipt. Keep the private graph
       // until the checkout points at the installed or reused commit.
       const retireAfterSave = process.platform === 'win32';
-      let linkedGeneration: RepoMeta | undefined;
+      let linkedGeneration: { receipt: string; metadata: string } | undefined;
       // Retirement can temporarily remove the checkout's only visible file.
       // Keep the verified reader eligible until the new pointer is durable.
       let movingPrivateGraph = false;
@@ -644,8 +732,8 @@ export const publishSharedGraph = async (
       if (published && !targetMeta) {
         // A named generation is not available for adoption before its
         // private name has been retired and commit metadata installed.
-        published = false;
-        log('Shared store: ignoring an incomplete commit graph.');
+        published = await recoverCommitGraph(slot, target, meta);
+        if (!published) log('Shared store: ignoring an incomplete commit graph.');
       } else if (ownIsBetter) {
         published = false;
         log(
@@ -690,21 +778,7 @@ export const publishSharedGraph = async (
             throw new Error('Previous shared publication awaits cleanup.');
           const commitMeta = commitMetadata(await retainSharedMetadata(slot, staging, meta));
           const stagedGraph = path.join(staging, LBUG_DIRECTORY);
-          // Preserve the inode of a named generation. Its commit stays
-          // invisible to other checkouts until the link is detached. Windows
-          // readers can prevent that detachment, so install a separate copy.
-          if (
-            !retireAfterSave &&
-            path.basename(own) !== LBUG_DIRECTORY &&
-            (await capturePrivateGraph(own))
-          ) {
-            try {
-              await fs.link(own, stagedGraph);
-              linkedGeneration = commitMeta;
-            } catch {
-              // A filesystem without links can still install a private copy.
-            }
-          }
+          linkedGeneration = await prepareLinkedGraph(own, stagedGraph, commitMeta);
           if (!linkedGeneration) {
             await copyPrivateGraph(own, stagedGraph);
             await fs.writeFile(path.join(staging, INDEX_METADATA_FILE), JSON.stringify(commitMeta));
@@ -741,13 +815,15 @@ export const publishSharedGraph = async (
         meta.graphPath = targetGraph;
         await saveMeta(slot, meta);
         if (linkedGeneration) {
-          await wipeLbugDbFiles(own);
-          if (!(await capturePrivateGraph(targetGraph)))
-            throw new Error('Cannot share a graph while its private name is still linked.');
-          await writeFileAtomic(
-            path.join(target, INDEX_METADATA_FILE),
-            JSON.stringify(linkedGeneration),
-          );
+          if (
+            !(await finishLinkedCommit(
+              target,
+              own,
+              linkedGeneration.receipt,
+              linkedGeneration.metadata,
+            ))
+          )
+            throw new Error('Cannot verify the linked graph during publication.');
         } else if (retireAfterSave) {
           // Windows readers may still hold the duplicate. The commit is
           // already current and a later publication can retry cleanup.

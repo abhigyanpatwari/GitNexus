@@ -149,6 +149,8 @@ export interface AcquireOptions {
    * orphan guard is never automatically taken over.
    */
   timeoutMs?: number;
+  /** Reject a live writer immediately, while allowing normal partial-record recovery. */
+  failIfHeld?: boolean;
   /** Base poll interval (ms); jittered. Default 250. */
   pollMs?: number;
   /** Called once when we start waiting on a live holder. */
@@ -714,7 +716,7 @@ const acquireViaFile = async (
             `refreshing this index — waiting for it to finish.`,
         );
       }
-      if (waited >= timeoutMs) throw new IndexLockTimeoutError(holder, waited);
+      if (opts.failIfHeld || waited >= timeoutMs) throw new IndexLockTimeoutError(holder, waited);
       if (Date.now() - lastDiagnosticAt >= DIAGNOSTIC_INTERVAL_MS) {
         lastDiagnosticAt = Date.now();
         if (waited >= DIAGNOSTIC_INTERVAL_MS) {
@@ -871,7 +873,8 @@ const acquireViaSocket = async (
     }
     const waited = Date.now() - startedAt;
     // Socket backend exposes no owner metadata → holder identity is unknown (M3).
-    if (waited >= timeoutMs) throw new IndexLockTimeoutError(unknownHolder(), waited, false);
+    if (opts.failIfHeld || waited >= timeoutMs)
+      throw new IndexLockTimeoutError(unknownHolder(), waited, false);
     if (Date.now() - lastDiagnosticAt >= DIAGNOSTIC_INTERVAL_MS) {
       lastDiagnosticAt = Date.now();
       if (waited >= DIAGNOSTIC_INTERVAL_MS) {

@@ -1418,6 +1418,28 @@ export const registerRepo = async (
   return name;
 };
 
+// Moving a managed clone leaves its registered symlink dangling. Resolve
+// the missing leaf relative to the real parent, including relative links,
+// so a different target still fails the registration check.
+async function verifiedCheckoutPath(location: string): Promise<string> {
+  let current = path.resolve(location);
+  for (let depth = 0; depth < 40; depth++) {
+    try {
+      return stripWindowsLongPathPrefix(await fs.realpath(current));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    const parent = canonicalizePath(path.dirname(current));
+    const link = await fs.readlink(current).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return undefined;
+    });
+    if (!link) return path.join(parent, path.basename(current));
+    current = path.resolve(parent, stripWindowsLongPathPrefix(link));
+  }
+  throw new Error('Cannot verify the moved checkout through its registered links.');
+}
+
 /** A writer can change the registration without taking the old slot lock.
  * Check the complete owner before modifying a local slot or moving its checkout.
  * Never wait for an index lock or recursively delete files under the registry lock. */
@@ -1430,7 +1452,10 @@ export const withRegisteredCheckout = <T>(
     const current = findRegistryEntryByRepoPath(await readRegistryStrict(), expected.path);
     if (
       current?.name !== expected.name ||
-      !registryPathEquals(canonicalizePath(current.path), canonicalizePath(directory)) ||
+      !registryPathEquals(
+        await verifiedCheckoutPath(current.path),
+        await verifiedCheckoutPath(directory),
+      ) ||
       !registryPathEquals(path.resolve(current.storagePath), path.resolve(expected.storagePath)) ||
       current.indexedAt !== expected.indexedAt ||
       current.lastCommit !== expected.lastCommit

@@ -282,6 +282,31 @@ describe('createLaunchAnalysisWorker — collapsed index is never published', ()
   it('withholds graph-visible on a failed published graph probe in the first shared slot', () =>
     rejectPublicationAt(sharedStoreLayout('sample', REPO_PATH).checkoutSlot));
 
+  it('probes a newly registered shared slot even without a graph preparation message', async () => {
+    const storagePath = sharedStoreLayout('sample', REPO_PATH).checkoutSlot;
+    const releaseRepoLock = vi.fn();
+    const launch = createLaunchAnalysisWorker({
+      jobManager,
+      backend: { init: backendInit },
+      acquireRepoLock: () => null,
+      releaseRepoLock,
+      closeDbHandle,
+    });
+    const job = jobManager.createJob({ repoPath: REPO_PATH });
+    await launch(job, REPO_PATH, { embeddings: true });
+    H.requireStoragePath.mockResolvedValueOnce(storagePath);
+    closeDbHandle.mockRejectedValueOnce(new Error('replacement probe failed'));
+    child.emit('message', { type: 'graph-ready' });
+    await vi.waitFor(() => expect(child.send).toHaveBeenCalledWith({ type: 'cancel' }));
+    expect(closeDbHandle).toHaveBeenCalledWith(
+      expect.objectContaining({ path: REPO_PATH, storagePath }),
+    );
+    expect(child.send).not.toHaveBeenCalledWith({ type: 'graph-visible' });
+    child.emit('exit', 0);
+    expect(job.status).toBe('failed');
+    expect(releaseRepoLock).toHaveBeenCalledWith(H.STORAGE_PATH);
+  });
+
   it('still treats eviction without a published graph probe as best effort', async () => {
     closeDbHandle.mockRejectedValueOnce(new Error('eviction failed'));
     const complete = completeMessage();

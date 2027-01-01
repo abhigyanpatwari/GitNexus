@@ -402,7 +402,16 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
         if (msg.type === 'graph-ready') {
           // Core has closed the writer and verified publication. Refresh readers
           // while this job is still active, then admit the independent vector phase.
-          void closeDbHandle(publicationFor(continuation?.prepared.handoff.storagePath))
+          // A seeded, up-to-date checkout can skip preparation entirely.
+          // Its newly registered slot is visible now, while the launch lock
+          // must still be released under the original key.
+          const refreshPublished = async () => {
+            const storagePath =
+              continuation?.prepared.handoff.storagePath ??
+              (await requireStoragePath(targetPath, ANALYZE_STORAGE_REQUIREMENTS));
+            await closeDbHandle(publicationFor(storagePath));
+          };
+          void refreshPublished()
             .then(() => backend.init())
             .then(() => {
               if (childExited) return;

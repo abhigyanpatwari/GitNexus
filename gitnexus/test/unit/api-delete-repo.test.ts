@@ -232,6 +232,15 @@ describe('DELETE /api/repo (#3374)', () => {
     return storagePath;
   };
 
+  it('recovers an interrupted file-lock write before flat removal', async () => {
+    process.env.GITNEXUS_INDEX_LOCK_BACKEND = 'file';
+    const directory = await registerFlat();
+    await fs.writeFile(path.join(directory, 'analyze.lock'), '{"pid":');
+    expect((await invokeDeleteRepo('local')).statusCode).toBe(200);
+    expect(existsSync(directory)).toBe(false);
+    expect(await readRegistry()).toEqual([]);
+  });
+
   it('refuses a busy flat index before retiring readers and allows a retry', async () => {
     const directory = await registerFlat();
     const writer = await acquireIndexLock(directory, { sweep: false });
@@ -724,6 +733,35 @@ describe('DELETE /api/repo (#3374)', () => {
     const lookup = vi.spyOn(gitClone, 'getCloneDir').mockReturnValue(clone);
     return { directory, clone, external, source, lookup };
   };
+
+  it('restores and retries a moved clone registered through a symlink', async () => {
+    const { clone, external, source, lookup } = await externalCheckout();
+    const alias = clone + '-alias';
+    const realRm = fs.rm;
+    const rm = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+      if (file === external) throw new Error('external storage in use');
+      return realRm(file, options);
+    });
+    try {
+      await fs.symlink(clone, alias, process.platform === 'win32' ? 'junction' : 'dir');
+      const [entry] = await readRegistry();
+      await fs.writeFile(
+        path.join(path.dirname(clone), 'home', 'registry.json'),
+        JSON.stringify([{ ...entry, path: alias }]),
+      );
+      expect((await invokeDeleteRepo('local')).statusCode).toBe(500);
+      expect(await fs.readFile(source, 'utf8')).toBe('original');
+      expect(await readRegistry()).toMatchObject([{ path: alias, storagePath: external }]);
+      rm.mockRestore();
+      expect((await invokeDeleteRepo('local')).statusCode).toBe(200);
+      expect(existsSync(clone)).toBe(false);
+      expect(existsSync(external)).toBe(false);
+      expect(await readRegistry()).toEqual([]);
+    } finally {
+      rm.mockRestore();
+      lookup.mockRestore();
+    }
+  });
 
   it('preserves external storage replaced during managed checkout retirement', async () => {
     process.env.GITNEXUS_INDEX_LOCK_BACKEND = 'file';

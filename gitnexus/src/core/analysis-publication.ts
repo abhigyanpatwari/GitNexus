@@ -218,6 +218,83 @@ export async function registerServePresence() {
   }
 }
 
+// A failed birth probe or a busy registry cannot rule out a live server.
+// A process-specific directory advertises uncertainty without modifying
+// the verified list. On a read-only mount use the host's temporary area.
+async function fallbackPresenceDirectory() {
+  const home = await fs.realpath(getGlobalDir()).catch(() => path.resolve(getGlobalDir()));
+  const key = process.platform === 'win32' ? home.toLowerCase() : home;
+  return path.join(os.tmpdir(), 'gitnexus-serve-' + hash(JSON.stringify([os.hostname(), key])));
+}
+
+async function writeFallbackPresence(directory: string) {
+  try {
+    await fs.mkdir(directory, { mode: 0o700, recursive: true });
+    if (!(await fs.lstat(directory)).isDirectory()) return;
+    const marker = await fs.mkdtemp(path.join(directory, 'listener-' + process.pid + '-'));
+    let closed: Promise<boolean> | undefined;
+    return () =>
+      (closed ??= fs.rmdir(marker).then(
+        () => true,
+        () => false,
+      ));
+  } catch {
+    return;
+  }
+}
+
+export async function registerServeListener() {
+  return (
+    (await registerServePresence()) ??
+    (await writeFallbackPresence(serveDirectory())) ??
+    (await writeFallbackPresence(await fallbackPresenceDirectory()))
+  );
+}
+
+async function hasFallbackPresence(directory: string) {
+  try {
+    if (!(await fs.lstat(directory)).isDirectory()) return true;
+    const records = await fs.opendir(directory);
+    for await (const record of records) {
+      if (!record.isDirectory()) continue;
+      const match = /^listener-([1-9]\d{0,9})-[a-zA-Z0-9]{6}$/.exec(record.name);
+      if (match && Number(match[1]) !== process.pid && isProcessAlive(Number(match[1])))
+        return true;
+    }
+    return false;
+  } catch (error) {
+    // An unreadable directory cannot disprove the presence of a listener.
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+}
+
+async function matchesServeSlot(repoPath: string, storagePath: string) {
+  const { canonicalizePath, registryPathEquals, readRegistry, findRegistryEntryByRepoPath } =
+    await import('../storage/repo-manager.js');
+  const entry = findRegistryEntryByRepoPath(await readRegistry(), repoPath);
+  return (
+    !!entry?.name?.trim() &&
+    path.isAbsolute(entry.path) &&
+    path.isAbsolute(entry.storagePath) &&
+    registryPathEquals(canonicalizePath(entry.storagePath), canonicalizePath(storagePath))
+  );
+}
+
+async function hasLiveListener(servers: ServeInstance[], stageIfBirthUnknown = false) {
+  const deadline = Date.now() + getAnalysisWriterProbeTimeoutMs();
+  for (const server of servers) {
+    if (server.pid === process.pid || !isProcessAlive(server.pid)) continue;
+    const birth = await readAnalysisWriterBirth(server.pid, deadline - Date.now());
+    // A timeout cannot rule out a live registered listener. A writer can
+    // preserve the generation in that case, even at the cost of staging
+    // for a recycled PID. This is never evidence for admitting a reader.
+    if (!birth && stageIfBirthUnknown && isProcessAlive(server.pid)) return true;
+    if (birth && birth.kind === server.birth.kind && birth.value === server.birth.value)
+      return true;
+  }
+  return false;
+}
+
 /** This registry is the set of repositories exposed by serve. Require the
  * exact checkout and storage, and check process birth again for PID reuse. */
 export async function hasIndependentServe(
@@ -228,32 +305,18 @@ export async function hasIndependentServe(
   try {
     const directory = serveDirectory();
     const servers = await readRegisteredServers(directory).catch(() => undefined);
-    if (servers ? !servers.length : !options?.stageIfBirthUnknown) return false;
-    const { canonicalizePath, registryPathEquals, readRegistry, findRegistryEntryByRepoPath } =
-      await import('../storage/repo-manager.js');
-    const entry = findRegistryEntryByRepoPath(await readRegistry(), repoPath);
-    if (
-      !entry?.name?.trim() ||
-      !path.isAbsolute(entry.path) ||
-      !path.isAbsolute(entry.storagePath) ||
-      !registryPathEquals(canonicalizePath(entry.storagePath), canonicalizePath(storagePath))
-    )
-      return false;
+    if (!servers?.length && !options?.stageIfBirthUnknown) return false;
+    if (!(await matchesServeSlot(repoPath, storagePath))) return false;
+    const uncertain =
+      options?.stageIfBirthUnknown &&
+      ((await hasFallbackPresence(directory)) ||
+        (await hasFallbackPresence(await fallbackPresenceDirectory())));
+    if (uncertain) return true;
     // A malformed or unreadable list can prevent a live server from
     // recording its birth. Preserve this registered generation only if
     // the advisory file still exists. Never trust or overwrite its data.
     if (!servers) return await regularFile(path.join(directory, SERVERS));
-    const deadline = Date.now() + getAnalysisWriterProbeTimeoutMs();
-    for (const server of servers) {
-      if (server.pid === process.pid || !isProcessAlive(server.pid)) continue;
-      const birth = await readAnalysisWriterBirth(server.pid, deadline - Date.now());
-      // A timeout cannot rule out a live registered listener. A writer can
-      // preserve the generation in that case, even at the cost of staging
-      // for a recycled PID. This is never evidence for admitting a reader.
-      if (!birth && options?.stageIfBirthUnknown && isProcessAlive(server.pid)) return true;
-      if (birth && birth.kind === server.birth.kind && birth.value === server.birth.value)
-        return true;
-    }
+    return await hasLiveListener(servers, options?.stageIfBirthUnknown);
   } catch {
     // An unverified registration cannot request staging.
   }

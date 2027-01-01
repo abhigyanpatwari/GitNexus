@@ -8,7 +8,7 @@ import { recordLegacyEmbeddingSource } from '../../src/storage/legacy-embedding-
 import { reclaimAnalysisArtifacts } from '../../src/storage/analysis-artifact-cleanup.js';
 import { adoptEmbeddingArtifact } from '../../src/storage/embedding-artifact.js';
 import { writeEmbeddingJobRecord } from '../../src/storage/embedding-job.js';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   beginInPlaceAnalysis,
@@ -17,6 +17,7 @@ import {
   publishPreparedAnalysis,
   readPreparedAnalysis,
   registerServePresence,
+  registerServeListener,
 } from '../../src/core/analysis-publication.js';
 import { getStoragePaths, loadMeta, saveMeta } from '../../src/storage/repo-manager.js';
 import { resolveGraphPath } from '../../src/storage/shared-store.js';
@@ -143,6 +144,67 @@ describe('independent serve presence', () => {
     expect(await attached()).toBe(false);
     expect(await protect()).toBe(false);
   }, 60_000);
+
+  it.each(['birth', 'contention', 'read only'])(
+    'protects the registered generation when listener registration fails (%s)',
+    async (failure) => {
+      const { root } = await fixture();
+      const home = path.join(root, 'home');
+      const slot = path.join(root, 'slot');
+      await fs.mkdir(home);
+      await fs.mkdir(slot);
+      vi.stubEnv('GITNEXUS_HOME', home);
+      await fs.writeFile(
+        path.join(home, 'registry.json'),
+        JSON.stringify([{ name: 'example', path: root, storagePath: slot }]),
+      );
+      if (failure === 'birth')
+        vi.spyOn(writerIdentity, 'readAnalysisWriterBirth').mockResolvedValue(undefined);
+      if (failure === 'contention')
+        vi.spyOn(indexLock, 'acquireIndexLock').mockRejectedValue(new Error('busy'));
+      if (failure === 'read only') await fs.writeFile(path.join(home, 'locks'), 'unavailable');
+
+      const source = new URL('../../src/core/analysis-publication.ts', import.meta.url).href;
+      const observe = () =>
+        JSON.parse(
+          execFileSync(
+            process.execPath,
+            [
+              '--import',
+              'tsx',
+              '--input-type=module',
+              '-e',
+              `
+          import {hasIndependentServe} from ${JSON.stringify(source)};
+          const [root,slot] = process.argv.slice(1);
+          const options = { stageIfBirthUnknown: true };
+          console.log(JSON.stringify([
+            await hasIndependentServe(root, slot, options),
+            await hasIndependentServe(root, slot),
+            await hasIndependentServe(root, root, options),
+          ]));
+        `,
+              root,
+              slot,
+            ],
+            { encoding: 'utf8', timeout: 15000 },
+          ).trim(),
+        );
+      const first = await registerServeListener();
+      const second = await registerServeListener();
+      try {
+        if (failure === 'read only') await fs.unlink(path.join(home, 'locks'));
+        await first?.();
+        await first?.();
+        expect(observe()).toEqual([true, false, false]);
+      } finally {
+        await first?.();
+        await second?.();
+      }
+      expect(observe()).toEqual([false, false, false]);
+    },
+    60_000,
+  );
 
   it('leaves unavailable or unrecognized advisory state alone', async () => {
     const { root, stage } = await fixture();

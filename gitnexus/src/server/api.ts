@@ -15,7 +15,7 @@ import {
   type IndexLockHandle,
 } from '../storage/index-lock.js';
 import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
-import { registerServePresence } from '../core/analysis-publication.js';
+import { registerServeListener } from '../core/analysis-publication.js';
 import { ensurePrivateSharedGraph } from '../core/shared-store-analyze.js';
 import { resolveGraphPath, storeRootOfCheckoutSlot } from '../storage/shared-store.js';
 import { readEmbeddingJobProgress } from '../storage/embedding-job-progress.js';
@@ -1209,13 +1209,17 @@ const readInterruptedCheckout =
   (read: () => Promise<void>): MissingReader =>
   async (requested, expected) => {
     const registration = async () => {
-      const entries = (await listRegisteredRepos({ validate: false })).filter(
-        (row) => !requested || row.name === requested || row.path === requested,
-      );
-      const [entry] = entries;
-      if (entries.length !== 1 || !entry || (expected && !sameRegistration(expected, entry)))
-        return;
-      return entry;
+      const entries = await listRegisteredRepos({ validate: false });
+      const entry = resolveRegisteredRepoEntry(entries, requested);
+      if (!entry || (expected && !sameRegistration(expected, entry))) return;
+      // Preserve normal exact-name priority, but never guess between two
+      // registrations for a missing primary or an omitted selector.
+      const ambiguous = entries.some((other) => {
+        if (other === entry) return false;
+        if (requested === entry.name) return other.name === requested;
+        return !!resolveRegisteredRepoEntry([other], requested);
+      });
+      if (!ambiguous) return entry;
     };
     const entry = await registration();
     if (!entry) return false;
@@ -1235,7 +1239,7 @@ const readInterruptedCheckout =
       }
     }
     return withRetainedReader(
-      requested,
+      entry.name,
       async (owner) => {
         if (!sameRegistration(entry, owner)) return false;
         const current = await registration();
@@ -2912,11 +2916,11 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
   // Wrap listen in a promise so errors (EADDRINUSE, EACCES, etc.) propagate
   // to the caller instead of crashing with an unhandled 'error' event.
   await new Promise<void>((resolve, reject) => {
-    let presence: ReturnType<typeof registerServePresence> | undefined;
+    let presence: ReturnType<typeof registerServeListener> | undefined;
     const releasePresence = async () => (await presence)?.();
     const server = app.listen(port, host, async () => {
       if (server.listening) {
-        presence = registerServePresence();
+        presence = registerServeListener();
         await presence;
       }
       const displayHost = host === '::' || host === '0.0.0.0' ? 'localhost' : host;
