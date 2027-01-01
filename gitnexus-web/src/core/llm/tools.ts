@@ -1063,14 +1063,14 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       const targetPattern = isFileTarget
         ? '(target)'
         : `(target {id: '${escapeCypherString(targetId)}'})`;
-      const targetScope = (others: string[]) => {
-        if (!isFileTarget) return 'affected.id <> target.id';
-        const file = `'${escapeCypherString(targetFilePath || target)}'`;
-        return [
-          `target.filePath = ${file}`,
-          ...others.map((node) => `${node}.filePath <> ${file}`),
-        ].join(' AND ');
-      };
+      const targetFile = `'${escapeCypherString(targetFilePath || target)}'`;
+      // Communities and processes have no filePath, and NULL <> 'x' is not true.
+      const outsideTargetFile = (node: string) =>
+        `(${node}.filePath IS NULL OR ${node}.filePath <> ${targetFile})`;
+      const targetScope = (others: string[]) =>
+        isFileTarget
+          ? [`target.filePath = ${targetFile}`, ...others.map(outsideTargetFile)].join(' AND ')
+          : 'affected.id <> target.id';
 
       // Depth 1 query - direct connections with edge metadata
       // For File targets: find callers of any code element with matching filePath
@@ -1079,9 +1079,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           ? isFileTarget
             ? `
             MATCH (affected)-[r:CodeRelation]->(callee)
-            WHERE callee.filePath = '${escapeCypherString(targetFilePath || target)}'
+            WHERE callee.filePath = ${targetFile}
               AND r.type IN [${relTypeFilter}]
-              AND affected.filePath <> callee.filePath
+              AND ${outsideTargetFile('affected')}
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
@@ -1115,9 +1115,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           : isFileTarget
             ? `
             MATCH (caller)-[r:CodeRelation]->(affected)
-            WHERE caller.filePath = '${escapeCypherString(targetFilePath || target)}'
+            WHERE caller.filePath = ${targetFile}
               AND r.type IN [${relTypeFilter}]
-              AND caller.filePath <> affected.filePath
+              AND ${outsideTargetFile('affected')}
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
