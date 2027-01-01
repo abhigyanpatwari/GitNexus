@@ -406,6 +406,86 @@ describe('Graph-RAG impact risk contract', () => {
     expect(output).toContain('- Clusters affected: unavailable');
   });
 
+  it.each([
+    { maxDepth: 3, levels: 3, incomplete: false },
+    { maxDepth: 4, levels: 3, incomplete: true },
+    { maxDepth: 10, levels: 2, incomplete: false },
+  ])(
+    'reports levels it does not walk for maxDepth $maxDepth and $levels levels',
+    async ({ maxDepth, levels, incomplete }) => {
+      const executeQuery = vi.fn(async (query: string) => {
+        if (query.includes("WHERE n.name = 'target'"))
+          return [{ id: 'target-id', nodeType: 'Function', filePath: 'target.ts' }];
+        const level = Number(/(\d) AS depth/.exec(query)?.[1]);
+        return level <= levels
+          ? [{ id: 'level' + level, name: 'level' + level, filePath: level + '.ts' }]
+          : [];
+      });
+      const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target: 'target',
+        direction: 'upstream',
+        maxDepth,
+      });
+      expect(output.includes('Only 3 levels are checked')).toBe(incomplete);
+      expect(output.includes('GRAPH ANALYSIS COMPLETE')).toBe(!incomplete);
+    },
+  );
+
+  it.each(['upstream', 'downstream'] as const)(
+    'distinguishes a cut %s file walk from one that runs out of calls',
+    async (direction) => {
+      const file = { id: 'File:src/base.ts', nodeType: 'File', filePath: 'src/base.ts' };
+      const walk = (hops: number) => {
+        const executeQuery = async (query: string) => {
+          if (query.includes("CONTAINS 'src/base.ts'")) return [file];
+          // The CALLS chain starts at a symbol in the file. The File node has no calls.
+          if (query.includes(file.id) || !query.includes(".filePath = 'src/base.ts'")) return [];
+          const level = Number(/(\d+) AS depth/.exec(query)?.[1]);
+          return level <= hops
+            ? [{ id: 'level' + level, name: 'level' + level, filePath: level + '.ts' }]
+            : [];
+        };
+        return impactTool({ ...noOpBackend, executeQuery }).invoke({
+          target: file.filePath,
+          direction,
+          relationTypes: ['CALLS'],
+          maxDepth: 6,
+        });
+      };
+
+      const cut = await walk(6);
+      expect(cut).toContain('at least 3 affected');
+      expect(cut).toContain('Only 3 levels are checked, not the requested 6');
+      expect(cut).toContain('RISK: UNKNOWN');
+      expect(cut).not.toContain('GRAPH ANALYSIS COMPLETE');
+
+      const exhausted = await walk(2);
+      expect(exhausted).toContain('2 affected');
+      expect(exhausted).toContain('GRAPH ANALYSIS COMPLETE');
+    },
+  );
+
+  it.each([
+    { hidden: 'a test file', row: { id: 'helper', name: 'helper', filePath: 'helper.test.ts' } },
+    { hidden: 'a repeated node', row: { id: 'direct', name: 'direct', filePath: 'direct.ts' } },
+  ])('reports an unchecked level when the last one only holds $hidden', async ({ row }) => {
+    const executeQuery = vi.fn(async (query: string) => {
+      if (query.includes("WHERE n.name = 'target'"))
+        return [{ id: 'target-id', nodeType: 'Function', filePath: 'target.ts' }];
+      if (query.includes('1 AS depth'))
+        return [{ id: 'direct', name: 'direct', filePath: 'direct.ts' }];
+      return query.includes('3 AS depth') ? [row] : [];
+    });
+    const invoke = (maxDepth: number) =>
+      impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target: 'target',
+        direction: 'upstream',
+        maxDepth,
+      });
+    expect(await invoke(4)).toContain('Only 3 levels are checked');
+    expect(await invoke(3)).toContain('GRAPH ANALYSIS COMPLETE');
+  });
+
   it('does not invent direct/indirect cluster classification after its query fails', async () => {
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes("WHERE n.name = 'target'")) {
