@@ -223,6 +223,11 @@ namespace n {
 template<class T> S reopened() { return {}; }
 template<class T> S qualified() { return {}; }
 }
+namespace { struct Inner {}; template<class T = int> Inner unnamed(); }
+namespace { template<class T> ::Inner unnamed() { return {}; } }
+using Outer = Inner;
+template<class T = int> Outer outside();
+template<class T> Inner outside() { return {}; }
 void useAlias() { alias().run(); }
 void useReopened() { n::reopened().run(); }`,
   });
@@ -235,11 +240,13 @@ void useReopened() { n::reopened().run(); }`,
       'header',
       'instance',
       'nested',
+      'outside',
       'pointer',
       'qualified',
       'reference',
       'reopened',
       'unknown',
+      'unnamed',
     ];
     expect(functionIds(result(), /^(?!use)/)).toEqual(names.map(one));
     const run = 'Method:main.cpp:S.run#0';
@@ -276,7 +283,13 @@ template<class T> std::enable_if_t<std::is_integral_v<T>, std::string> trait(T);
 template<class T> std::enable_if_t<!std::is_integral_v<T>, std::string> trait(T) { return {}; }
 template<class T> typename std::enable_if<std::is_integral<T>::value>::type member(T);
 template<class T>
-typename std::enable_if<std::is_pointer<T>::value>::type member(T) {}`,
+typename std::enable_if<std::is_pointer<T>::value>::type member(T) {}
+namespace { struct S {}; template<class T = int> S hidden(); template<class T> ::S hidden(); }
+namespace m {
+struct S {};
+using Direct = S;
+inline namespace v { struct S {}; template<class T = int> S nearer(); template<class T> Direct nearer(); }
+}`,
   });
 
   it('keeps one node for every distinct type', () => {
@@ -284,10 +297,14 @@ typename std::enable_if<std::is_pointer<T>::value>::type member(T) {}`,
       decodeURIComponent(id).replace(/^Function:main\.cpp:(.*)~c:\w+$/, '$1'),
     );
     expect(ids).toEqual([
+      'hidden#0~return:::S',
+      'hidden#0~return:S',
       'instance#0~return:Box<R>',
       'instance#0~return:Box<W>',
       'member#1~T~return:typename std::enable_if<std::is_integral<T>::value>::type',
       'member#1~T~return:typename std::enable_if<std::is_pointer<T>::value>::type',
+      'nearer#0~return:Direct',
+      'nearer#0~return:S',
       'pointer#0~return:const P',
       'pointer#0~return:const S*',
       'scoped#0~return:S',

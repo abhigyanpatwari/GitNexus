@@ -36,7 +36,7 @@ function* namespaceDeclarators(node: SyntaxNode) {
 
 interface NamespaceFunction {
   readonly node: SyntaxNode;
-  /** Qualified name of the namespace, without unnamed and inline ones. */
+  /** Path of the namespace. An @ marks an unnamed or inline one. */
   readonly scope: string;
 }
 
@@ -75,11 +75,12 @@ function namespaceFunctions(root: SyntaxNode) {
   return { functions, types };
 }
 
-// Lookup from an enclosing namespace also finds the members of these two.
+// Lookup from an enclosing namespace also finds the members of a marked one.
+// Every unnamed block in a scope reopens the same namespace.
 function namespaceScope(node: SyntaxNode, scope: string) {
-  const name = node.childForFieldName('name')?.text.replaceAll(/\s/g, '');
-  if (!name || isInlineNamespace(node)) return scope;
-  return scope ? scope + '::' + name : name;
+  const name = node.childForFieldName('name')?.text.replaceAll(/\s/g, '') ?? '';
+  const segment = !name || isInlineNamespace(node) ? '@' + name : name;
+  return scope ? scope + '::' + segment : segment;
 }
 
 function signature(node: SyntaxNode) {

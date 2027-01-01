@@ -34,6 +34,8 @@ const TYPE_KEYWORD =
 export class CppNamespaceTypes {
   // Conditional branches can declare different types of the same name.
   private readonly types = new Map<string, DeclaredType | null>();
+  // The members that unnamed and inline namespaces add to an enclosing one.
+  private readonly added = new Map<string, string | null>();
   readonly defs = { get: (id: string) => this.types.get(id)?.def };
 
   private declare(name: string | undefined, scope: string, node: SyntaxNode, target?: string) {
@@ -56,6 +58,9 @@ export class CppNamespaceTypes {
       typeParameters: slots?.map(({ name = '', defaultType }) => ({ name, defaultType })),
     };
     this.types.set(path, { def, facts, scope, at: node.startIndex });
+    const named = path.split('::').filter((segment) => !segment.startsWith('@'));
+    const outer = named.join('::');
+    if (outer !== path) this.added.set(outer, this.added.has(outer) ? null : path);
   }
 
   add(node: SyntaxNode, scope: string) {
@@ -84,15 +89,23 @@ export class CppNamespaceTypes {
     }
   }
 
-  /** Lexical lookup from a namespace, ignoring declarations that follow the use. */
+  private addedMember(path: string) {
+    const added = this.added.get(path);
+    return typeof added === 'string' ? this.types.get(added) : added;
+  }
+
+  /** Lexical lookup from a namespace, ignoring declarations that follow the use.
+   * A direct member hides one that an unnamed or inline namespace adds. */
   find(name: string, from: { readonly scope: string; readonly at: number }) {
     const absolute = name.startsWith('::');
     const path = absolute ? name.slice(2) : name;
     let scope = absolute ? '' : from.scope;
     for (;;) {
-      const type = this.types.get(scope ? scope + '::' + path : path);
-      if (type === null) return;
-      if (type && type.at < from.at) return type;
+      const member = scope ? scope + '::' + path : path;
+      const type = [this.types.get(member), this.addedMember(member)].find(
+        (found) => found === null || (found && found.at < from.at),
+      );
+      if (type !== undefined) return type ?? undefined;
       if (!scope) return;
       scope = scope.slice(0, Math.max(0, scope.lastIndexOf('::')));
     }
