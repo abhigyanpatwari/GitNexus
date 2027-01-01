@@ -245,6 +245,40 @@ describe('Graph-RAG impact risk contract', () => {
     },
   );
 
+  it.each(['upstream', 'downstream'] as const)(
+    'distinguishes a cut %s file walk from one that runs out of calls',
+    async (direction) => {
+      const file = { id: 'File:src/base.ts', nodeType: 'File', filePath: 'src/base.ts' };
+      const walk = (hops: number) => {
+        const executeQuery = async (query: string) => {
+          if (query.includes("CONTAINS 'src/base.ts'")) return [file];
+          // The CALLS chain starts at a symbol in the file. The File node has no calls.
+          if (query.includes(file.id) || !query.includes(".filePath = 'src/base.ts'")) return [];
+          const level = Number(/(\d+) AS depth/.exec(query)?.[1]);
+          return level <= hops
+            ? [{ id: 'level' + level, name: 'level' + level, filePath: level + '.ts' }]
+            : [];
+        };
+        return impactTool({ ...noOpBackend, executeQuery }).invoke({
+          target: file.filePath,
+          direction,
+          relationTypes: ['CALLS'],
+          maxDepth: 6,
+        });
+      };
+
+      const cut = await walk(6);
+      expect(cut).toContain('at least 3 affected');
+      expect(cut).toContain('Only 3 levels are checked, not the requested 6');
+      expect(cut).toContain('RISK: UNKNOWN');
+      expect(cut).not.toContain('GRAPH ANALYSIS COMPLETE');
+
+      const exhausted = await walk(2);
+      expect(exhausted).toContain('2 affected');
+      expect(exhausted).toContain('GRAPH ANALYSIS COMPLETE');
+    },
+  );
+
   it.each([
     { hidden: 'a test file', row: { id: 'helper', name: 'helper', filePath: 'helper.test.ts' } },
     { hidden: 'a repeated node', row: { id: 'direct', name: 'direct', filePath: 'direct.ts' } },

@@ -1061,6 +1061,20 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       const edgeEvidence = (edge: 'r1' | 'r2') =>
         `${impactEdgePredicate(edge)} AND ${edgeConfidence(edge)}`;
 
+      // Deeper walks start at every symbol in a target file, as the first hop does.
+      // The other nodes stay outside the file: its direct neighbours are depth 1.
+      const targetPattern = isFileTarget
+        ? '(target)'
+        : `(target {id: '${escapeCypherString(targetId)}'})`;
+      const targetFile = `'${escapeCypherString(targetFilePath || target)}'`;
+      // Communities and processes have no filePath, and NULL <> 'x' is not true.
+      const outsideTargetFile = (node: string) =>
+        `(${node}.filePath IS NULL OR ${node}.filePath <> ${targetFile})`;
+      const targetScope = (others: string[]) =>
+        isFileTarget
+          ? [`target.filePath = ${targetFile}`, ...others.map(outsideTargetFile)].join(' AND ')
+          : 'affected.id <> target.id';
+
       // Depth 1 query - direct connections with edge metadata
       // For File targets: find callers of any code element with matching filePath
       const d1Query =
@@ -1068,9 +1082,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           ? isFileTarget
             ? `
             MATCH (affected)-[r:CodeRelation]->(callee)
-            WHERE callee.filePath = '${escapeCypherString(targetFilePath || target)}'
+            WHERE callee.filePath = ${targetFile}
               AND r.type IN [${relTypeFilter}]
-              AND affected.filePath <> callee.filePath
+              AND ${outsideTargetFile('affected')}
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
@@ -1104,9 +1118,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           : isFileTarget
             ? `
             MATCH (caller)-[r:CodeRelation]->(affected)
-            WHERE caller.filePath = '${escapeCypherString(targetFilePath || target)}'
+            WHERE caller.filePath = ${targetFile}
               AND r.type IN [${relTypeFilter}]
-              AND caller.filePath <> affected.filePath
+              AND ${outsideTargetFile('affected')}
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
@@ -1145,11 +1159,11 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const d2Query =
           direction === 'upstream'
             ? `
-            MATCH (target {id: '${escapeCypherString(targetId)}'})
+            MATCH ${targetPattern}
             MATCH (a)-[r1:CodeRelation]->(target)
             MATCH (affected)-[r2:CodeRelation]->(a)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}]
-              AND affected.id <> target.id
+              AND ${targetScope(['a', 'affected'])}
               AND ${edgeEvidence('r1')}
               AND ${edgeConfidence('r2')}
             RETURN DISTINCT 
@@ -1165,11 +1179,11 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
             LIMIT ${depthRowLimits[1] + 1}
           `
             : `
-            MATCH (target {id: '${escapeCypherString(targetId)}'})
+            MATCH ${targetPattern}
             MATCH (target)-[r1:CodeRelation]->(a)
             MATCH (a)-[r2:CodeRelation]->(affected)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}]
-              AND affected.id <> target.id
+              AND ${targetScope(['a', 'affected'])}
               AND ${edgeEvidence('r1')}
               AND ${edgeConfidence('r2')}
             RETURN DISTINCT 
@@ -1192,12 +1206,12 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const d3Query =
           direction === 'upstream'
             ? `
-            MATCH (target {id: '${escapeCypherString(targetId)}'})
+            MATCH ${targetPattern}
             MATCH (a)-[r1:CodeRelation]->(target)
             MATCH (b)-[r2:CodeRelation]->(a)
             MATCH (affected)-[r3:CodeRelation]->(b)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}] AND r3.type IN [${relTypeFilter}]
-              AND affected.id <> target.id AND affected.id <> a.id
+              AND ${targetScope(['a', 'b', 'affected'])} AND affected.id <> a.id
               AND ${edgeEvidence('r1')}
               AND ${edgeEvidence('r2')}
               AND ${edgeConfidence('r3')}
@@ -1214,12 +1228,12 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
             LIMIT ${depthRowLimits[2] + 1}
           `
             : `
-            MATCH (target {id: '${escapeCypherString(targetId)}'})
+            MATCH ${targetPattern}
             MATCH (target)-[r1:CodeRelation]->(a)
             MATCH (a)-[r2:CodeRelation]->(b)
             MATCH (b)-[r3:CodeRelation]->(affected)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}] AND r3.type IN [${relTypeFilter}]
-              AND affected.id <> target.id AND affected.id <> a.id
+              AND ${targetScope(['a', 'b', 'affected'])} AND affected.id <> a.id
               AND ${edgeEvidence('r1')}
               AND ${edgeEvidence('r2')}
               AND ${edgeConfidence('r3')}
