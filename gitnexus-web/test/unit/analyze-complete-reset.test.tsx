@@ -1176,8 +1176,10 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
   it.each([
     ['C:\\Work\\Repo', 'c:\\work\\repo', false],
     ['\\\\Host\\Share\\Repo', '\\\\host\\share\\repo', false],
+    ['\\\\Host\\Share\\Repo', '//HOST/share/Repo', false],
     ['C:\\Work\\Repo', 'c:\\work\\repo', true],
     ['\\\\Host\\Share\\Repo', '\\\\host\\share\\repo', true],
+    ['\\\\Host\\Share\\Repo', '//HOST/share/Repo', true],
   ] as const)(
     'refreshes a dismissed Windows path %s submitted as %s (opaque ID %s)',
     async (path, submitted, opaque) => {

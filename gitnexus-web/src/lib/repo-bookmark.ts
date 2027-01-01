@@ -1,8 +1,11 @@
 // Registry selectors on Windows may differ in spelling between the picker,
 // an installed bookmark and a subsequent publication.
-const windowsPath = /^(?:[a-z]:[/\\]|\\\\)/i;
-export const localPathKey = (path: string) => {
-  const windows = windowsPath.test(path);
+const windowsPath = /^(?:[a-z]:[/\\]|\\\\[^/\\])/i;
+export const localPathKey = (path: string, other?: string) => {
+  // "//host/share" can also be a case-sensitive POSIX path. Only fold it
+  // when the other selector establishes that we're comparing UNC paths.
+  const windows =
+    windowsPath.test(path) || (/^\/\/[^/\\]/.test(path) && !!other?.startsWith('\\\\'));
   // Match the registry's long-path comparison for drive and UNC roots.
   const normalized = windows
     ? path
@@ -22,13 +25,22 @@ export const localPathKey = (path: string) => {
       parts.push(part);
     }
   }
-  return parts.join('/');
+  // Keep network shares distinct from local roots and relative selectors.
+  const key = parts.join('/');
+  if (root === 2) return '\\\\' + key;
+  return normalized.startsWith('/') ? '/' + key : key;
 };
 
 export const repoPathKey = (path: string) => (windowsPath.test(path) ? localPathKey(path) : path);
 
+export const sameLocalPath = (path: string, other: string) =>
+  localPathKey(path, other) === localPathKey(other, path);
+
 export const sameRepoPath = (path: string, selector?: string) =>
-  path === selector || (!!selector && repoPathKey(path) === repoPathKey(selector));
+  path === selector ||
+  (!!selector &&
+    (windowsPath.test(path) || windowsPath.test(selector)) &&
+    sameLocalPath(path, selector));
 
 /** A browser can reject a history update even though the graph is available. */
 export function replaceRepoBookmark(url: URL): void {

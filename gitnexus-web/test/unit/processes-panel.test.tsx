@@ -211,6 +211,11 @@ describe('ProcessesPanel Cypher queries', () => {
 
   it('clears cached process steps and focus when graph changes', async () => {
     const originalGraph = appState.graph;
+    const originalHighlights = appState.highlightedNodeIds;
+    // An always-empty mock would clear focus on every render.
+    setHighlightedNodeIds.mockImplementation((ids: Set<string>) => {
+      appState.highlightedNodeIds = ids;
+    });
     try {
       const { rerender } = render(<ProcessesPanel />);
 
@@ -218,16 +223,28 @@ describe('ProcessesPanel Cypher queries', () => {
       openProcess('focus');
       expect(runQuery).toHaveBeenCalledTimes(1);
       expect(setHighlightedNodeIds).toHaveBeenCalledTimes(2);
+      expect(setHighlightedNodeIds).toHaveBeenLastCalledWith(new Set());
+      openProcess('focus');
+      expect(runQuery).toHaveBeenCalledTimes(1);
+      expect(setHighlightedNodeIds).toHaveBeenCalledTimes(3);
+      expect(setHighlightedNodeIds).toHaveBeenLastCalledWith(
+        new Set(['Function:src/auth.ts:verify']),
+      );
+      const focus = screen.getByTestId('process-highlight-button');
+      expect(focus).toHaveAttribute('title', 'graph:processes.removeHighlightTitle');
 
       appState.graph = { ...originalGraph, nodes: [...originalGraph.nodes] };
       rerender(<ProcessesPanel />);
+      expect(focus).toHaveAttribute('title', 'graph:processes.highlightTitle');
 
       runQuery.mockResolvedValueOnce([['Function:new']]);
       await act(async () => openProcess('focus'));
       expect(runQuery).toHaveBeenCalledTimes(2);
       expect(setHighlightedNodeIds).toHaveBeenLastCalledWith(new Set(['Function:new']));
+      expect(focus).toHaveAttribute('title', 'graph:processes.removeHighlightTitle');
     } finally {
       appState.graph = originalGraph;
+      appState.highlightedNodeIds = originalHighlights;
     }
   });
 });

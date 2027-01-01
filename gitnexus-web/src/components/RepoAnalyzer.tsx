@@ -15,7 +15,7 @@ import {
   useId,
   type DragEvent as ReactDragEvent,
 } from 'react';
-import { localPathKey, sameRepoPath } from '../lib/repo-bookmark';
+import { sameLocalPath, sameRepoPath } from '../lib/repo-bookmark';
 import {
   Github,
   Gitlab,
@@ -363,17 +363,17 @@ function resolveAnalysisIdentity({
   if (publication?.identity) return { identity: publication.identity };
   const { repoId } = data;
   const repos = knownRepos?.();
-  const localKey = requestedPath && localPathKey(requestedPath);
-  const local = localKey ? repos?.find((repo) => localPathKey(repo.path) === localKey) : undefined;
+  const local = requestedPath
+    ? repos?.find((repo) => sameLocalPath(repo.path, requestedPath))
+    : undefined;
   // Windows metadata can use different casing from the selector that
   // owns this session. Match against the active and pending selectors.
   const reconnectPath = (path: string) => {
     if (!path) return path;
-    const key = localPathKey(path);
     const pending = getAnalysisTarget?.()?.previous;
     return (
       [getCurrentRepo?.(), pending?.repoPath ?? pending?.path].find(
-        (candidate) => candidate && localPathKey(candidate) === key,
+        (candidate) => candidate && sameLocalPath(candidate, path),
       ) ?? path
     );
   };
@@ -381,7 +381,9 @@ function resolveAnalysisIdentity({
   const download = getAnalysisTarget?.();
   const same = download?.receipt?.repoId === repoId ? download?.previous : undefined;
   const cached = repoId && (byId(repos) ?? same?.repoPath ?? same?.path);
-  const path = data.repoPath || cached || (!local?.id && local?.path);
+  // Legacy completions without an ID still have the submitted selector.
+  // An opaque ID must be checked before falling back to an unverified path.
+  const path = data.repoPath || cached || (!local?.id && local?.path) || (!repoId && requestedPath);
   const fallback = local?.path ?? requestedPath ?? displayName;
   const picker = !requestedPath && download?.metadata && !download.receipt ? download : undefined;
   // An in-flight picker also needs the published version.
@@ -510,7 +512,7 @@ function resolveAnalysisIdentity({
     if (!requestedPath && detail.id === repoId && samePath) return 'match';
     if (Date.parse(detail.indexedAt) <= Date.parse(active.indexedAt)) return;
     if (!requestedPath && resolved) return 'match';
-    if (localKey && localPathKey(exact) === localKey) return 'match';
+    if (requestedPath && sameLocalPath(exact, requestedPath)) return 'match';
     if (!samePath) return;
     if (requestedPath) return 'verify-alias';
     recordNewerIndex(active, detail, check);
@@ -801,10 +803,10 @@ export const RepoAnalyzer = ({
 
     // The request controller owns both the late job ID and its progress stream.
     const controller = renewRequestController();
-    const localKey = mode === 'local' && localPathKey(source);
-    const target = localKey
-      ? knownRepos?.().find((repo) => localPathKey(repo.path) === localKey)?.path
-      : undefined;
+    const target =
+      mode === 'local'
+        ? knownRepos?.().find((repo) => sameLocalPath(repo.path, source))?.path
+        : undefined;
     controller.signal.addEventListener(
       'abort',
       () => {

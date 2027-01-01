@@ -12,9 +12,11 @@ import {
 import type { BackendRepo } from '../../src/services/backend-client';
 
 let installedRepo: BackendRepo | undefined;
+let viewMode: 'exploring' | 'loading' = 'exploring';
 
 vi.mock('../../src/hooks/useAppState', () => ({
   useAppState: () => ({
+    viewMode,
     projectName: 'reels',
     currentRepo: installedRepo?.path ?? '/workspace/group-b/reels',
     isCurrentRepo: (repo: string) => repo === (installedRepo?.path ?? '/workspace/group-b/reels'),
@@ -92,6 +94,7 @@ describe('Header', () => {
 
   afterEach(() => {
     installedRepo = undefined;
+    viewMode = 'exploring';
     vi.unstubAllGlobals();
     // Reset the URL mutated by the delete handler's hygiene pass.
     window.history.replaceState(null, '', '/');
@@ -447,8 +450,8 @@ describe('Header', () => {
       const active = { ...makeRepo(0), path: '/workspace/group-b/reels' };
       const other = makeRepo(1);
       const repos = [active, other];
-      installedRepo =
-        outcome === 'unverified' ? undefined : outcome === 'inactive' ? other : active;
+      installedRepo = outcome === 'inactive' ? other : active;
+      if (outcome === 'unverified') installedRepo = undefined;
       vi.mocked(startAnalyze).mockResolvedValueOnce({ jobId: 'pending', status: 'running' });
       const stream = vi.mocked(streamAnalyzeProgress).mockReturnValue(new AbortController());
       const { rerender } = render(<Header availableRepos={repos} repoSession={1} />);
@@ -458,7 +461,9 @@ describe('Header', () => {
       // Every picker attempt advances the request session. Only a successful read
       // replaces the installation, including a later return to the same path.
       if (outcome === 'successful' || outcome === 'reinstalled') installedRepo = other;
+      if (outcome === 'during switch') viewMode = 'loading';
       rerender(<Header availableRepos={repos} repoSession={2} />);
+      if (outcome === 'during switch') expect(screen.queryByRole('banner')).toBeNull();
       if (outcome === 'reinstalled') {
         installedRepo = { ...active };
         rerender(<Header availableRepos={repos} repoSession={3} />);
@@ -466,7 +471,9 @@ describe('Header', () => {
       act(() => stream.mock.calls[0][3]('Refresh failed'));
       if (outcome === 'during switch') {
         // The error arrived while the original graph was still hidden behind the loader.
+        expect(screen.queryByRole('alert')).toBeNull();
         installedRepo = other;
+        viewMode = 'exploring';
         rerender(<Header availableRepos={repos} repoSession={2} />);
       }
       const retry = screen.getByTitle('Re-analyze reels');

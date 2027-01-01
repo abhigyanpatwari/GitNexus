@@ -1,4 +1,4 @@
-import { act, cleanup, render } from '@testing-library/react';
+import { act, render } from '@testing-library/react';
 import Graph from 'graphology';
 import { createRef, useImperativeHandle } from 'react';
 import Sigma, { DEFAULT_CAMERA_STATE } from 'sigma';
@@ -67,7 +67,15 @@ function renderGraph(
     useImperativeHandle(ref, () => view);
     return <div ref={view.containerRef} />;
   }
-  render(<Canvas />);
+  const { rerender } = render(<Canvas />);
+  const replaceGraph = (next: Graph<SigmaNodeAttributes, SigmaEdgeAttributes>) => {
+    // App keys the canvas subtree by repository session.
+    rerender(<Canvas key="next-session" />);
+    const replacement = ref.current;
+    if (!replacement) throw new Error('Replacement canvas did not mount');
+    act(() => replacement.setGraph(next));
+    return replacement;
+  };
   const [graph, , options] = vi.mocked(Sigma).mock.calls[0];
   const view = ref.current;
   const camera = view?.sigmaRef.current?.getCamera();
@@ -85,12 +93,13 @@ function renderGraph(
     const data = evaluateEdgeStyle(options.styles?.edges, attrs, state, graphState, graph);
     return { ...data, ...options.edgeReducer?.(key, data, attrs, state, graphState, graph) };
   };
-  return { view, graph, options, camera, nodeDisplay, edgeDisplay };
+  return { view, graph, options, camera, nodeDisplay, edgeDisplay, replaceGraph };
 }
 
 describe('Sigma graph rendering', () => {
   it('stops the renderer before its container is detached on graph replacement', () => {
-    const { view } = renderGraph();
+    vi.useFakeTimers();
+    const { view, replaceGraph } = renderGraph({ layoutMode: 'tree' });
     const renderer = view.sigmaRef.current;
     const container = view.containerRef.current;
     if (!renderer || !container) throw new Error('Sigma did not initialize');
@@ -98,10 +107,18 @@ describe('Sigma graph rendering', () => {
     vi.mocked(renderer.kill).mockImplementation(() => {
       connectedAtKill = container.isConnected;
     });
-    cleanup();
+    const next = new Graph<SigmaNodeAttributes, SigmaEdgeAttributes>();
+    next.addNode('next', node);
+    const replacement = replaceGraph(next);
     expect(renderer.kill).toHaveBeenCalledTimes(1);
     expect(connectedAtKill).toBe(true);
     expect(container.isConnected).toBe(false);
+    expect(replacement.containerRef.current?.isConnected).toBe(true);
+    expect(replacement.sigmaRef.current).not.toBe(renderer);
+    expect(replacement.sigmaRef.current?.setGraph).toHaveBeenCalledWith(next);
+    act(() => {
+      vi.runAllTimers();
+    });
   });
 
   it('preserves idle graph styles and only raises the hovered label', () => {
