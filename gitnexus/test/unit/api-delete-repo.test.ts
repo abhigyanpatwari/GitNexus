@@ -1471,6 +1471,28 @@ describe('DELETE /api/repo (#3374)', () => {
     expect(captured.retire).not.toHaveBeenCalled();
   });
 
+  it('reports orphan recovery if removing the pointer fails after unregistering', async () => {
+    const pointer = path.join(checkout, '.gitnexus', SHARED_STORE_POINTER);
+    const realRm = fs.rm;
+    const blocked = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+      if (file === pointer) throw new Error('pointer is busy');
+      return realRm(file, options);
+    });
+    try {
+      const response = await invokeDeleteRepo('checkout');
+      expect(response.statusCode).toBe(500);
+      expect(response.body).toMatchObject({
+        error: expect.stringContaining('gitnexus clean --gc --force'),
+      });
+      expect(response.body).toMatchObject({ error: expect.stringContaining('pointer is busy') });
+      expect(await readRegistry()).toEqual([]);
+      expect(existsSync(pointer)).toBe(true);
+      expect(existsSync(slot)).toBe(true);
+    } finally {
+      blocked.mockRestore();
+    }
+  });
+
   it('removes the pointer, the slot and the registry entry', async () => {
     const res = await invokeDeleteRepo('checkout');
 

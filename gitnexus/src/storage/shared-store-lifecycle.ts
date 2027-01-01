@@ -760,8 +760,8 @@ export const removeCheckoutStorage = async (
         await fs.rm(storagePath, { recursive: true, force: true });
       });
     };
-    if (shared && !managed) await unregisterShared();
     try {
+      if (shared && !managed) await unregisterShared();
       // The retry owns only a placeholder. Never create or adopt a local index
       // there. Its contents are checked both before and after the move.
       if (managed && localPath && !local && !managed.externalRemoved) {

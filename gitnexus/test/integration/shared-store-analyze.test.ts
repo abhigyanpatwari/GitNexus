@@ -988,7 +988,7 @@ describe('publishSharedGraph race (#3352)', () => {
     return { checkouts: [main, wt], head };
   };
 
-  it.each(['new target', 'reuse target', 'restore', 'failed restore'])(
+  it.each(['new target', 'reuse target', 'failed install'])(
     'protects the owned graph at a shared handoff (%s)',
     async (mode) => {
       const {
@@ -1006,11 +1006,7 @@ describe('publishSharedGraph race (#3352)', () => {
         gaps.push(await loadMeta(slot));
       };
       const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
-        if (
-          String(from).includes('.publish-') &&
-          mode.endsWith('restore') &&
-          (String(to) !== own || mode === 'failed restore')
-        )
+        if (mode === 'failed install' && path.basename(String(from)).startsWith('.publish-'))
           throw Error('controlled promotion failure');
         await realRename(from, to);
         if (from === own) await inspect();
@@ -1026,7 +1022,7 @@ describe('publishSharedGraph race (#3352)', () => {
         remove.mockRestore();
       }
       const after = await loadMeta(slot);
-      if (mode.endsWith('restore')) {
+      if (mode === 'failed install') {
         expect(gaps).toEqual([]);
         expect(after?.incrementalInProgress).toBeUndefined();
         expect(after?.graphPath).toBeUndefined();
@@ -1049,6 +1045,40 @@ describe('publishSharedGraph race (#3352)', () => {
       expect(after?.graphPath).toBeTruthy();
     },
   );
+
+  it('retains the staging copy when installation fails after the private name disappears', async () => {
+    const {
+      checkouts: [main],
+      head,
+    } = await setup();
+    const layout = layoutOf(main);
+    const slot = layout.checkoutSlot;
+    const own = path.join(slot, 'lbug');
+    const meta = (await loadMeta(slot)) as RepoMeta;
+    const target = commitGraphDir(layout, head, featureKeyOf(meta));
+    const realRename = fs.rename;
+    const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === target) {
+        // Model losing the private name after staging has captured its contents.
+        await fs.unlink(own);
+        throw new Error('controlled installation failure');
+      }
+      return realRename(from, to);
+    });
+    try {
+      await publishSharedGraph(layout, main, head, () => {});
+    } finally {
+      rename.mockRestore();
+    }
+    expect(existsSync(own)).toBe(false);
+    expect(existsSync(target)).toBe(false);
+    const stages = (await fs.readdir(layout.commitsDir)).filter((name) =>
+      name.startsWith('.publish-'),
+    );
+    expect(stages).toHaveLength(1);
+    const retained = path.join(layout.commitsDir, stages[0], 'lbug');
+    expect(await fs.readFile(retained, 'utf8')).toBe(`graph from ${main}`);
+  });
 
   it.skipIf(process.platform === 'win32').each(['new', 'reused'])(
     'keeps the private publication when the %s commit cannot be verified',
@@ -1190,18 +1220,20 @@ describe('publishSharedGraph race (#3352)', () => {
       );
   };
 
-  // #3374: never lose the checkout's only graph when installation and
-  // restoration both fail. The snapshot leaves it in the original slot.
-  it('keeps the completed graph when installation and restoration are both blocked', async () => {
+  // #3374: the snapshot stays in the private slot during installation.
+  it('needs no restore rename after a blocked installation', async () => {
     const { checkouts, head } = await setup();
     const [main] = checkouts;
     const layout = layoutOf(main);
     const slot = layout.checkoutSlot;
     const meta = (await loadMeta(slot)) as RepoMeta;
     const target = commitGraphDir(layout, head, featureKeyOf(meta));
-    const spy = blockRenamesOnto(new Set([target, path.join(slot, 'lbug')]));
+    const own = path.join(slot, 'lbug');
+    const spy = blockRenamesOnto(new Set([target, own]));
     try {
       await publishSharedGraph(layout, main, head, () => {});
+      expect(spy).toHaveBeenCalledWith(expect.any(String), target);
+      expect(spy).not.toHaveBeenCalledWith(expect.any(String), own);
     } finally {
       spy.mockRestore();
     }

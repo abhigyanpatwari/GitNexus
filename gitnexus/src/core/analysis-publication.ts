@@ -304,8 +304,7 @@ async function hasLiveListener(servers: ServeInstance[], stageIfBirthUnknown = f
     // preserve the generation in that case, even at the cost of staging
     // for a recycled PID. This is never evidence for admitting a reader.
     if (!birth && stageIfBirthUnknown && isProcessAlive(server.pid)) return true;
-    if (birth && birth.kind === server.birth.kind && birth.value === server.birth.value)
-      return true;
+    if (birth?.kind === server.birth.kind && birth.value === server.birth.value) return true;
   }
   return false;
 }
