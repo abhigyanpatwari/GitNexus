@@ -126,6 +126,18 @@ def test_file_pattern_does_not_augment_the_search_path():
 @pytest.mark.parametrize(
     ("command", "expected"),
     [
+        ("rg - source.py", None),
+        ("grep - source.py", None),
+        ("bash -c 'rg \"needle\"' wrapper arg", "needle"),
+        ("sh -c 'grep needle' wrapper", "needle"),
+        ('PATTERN=needle; rg "$PATTERN" src', None),
+        ("rg ${PATTERN} src", None),
+        ("rg '$PATTERN' src", "$PATTERN"),
+        ("rg prefix$(echo needle) src", None),
+        ('rg "prefix$(echo needle)" src', None),
+        ('rg "prefix`echo needle`" src', None),
+        ('rg "needle$" src', "needle$"),
+        ("rg needle $FILES", "needle"),
         ("ag -f needle src", "needle"),
         ("ag -G pattern needle src", "needle"),
         ("rg -rreplacement needle src", "needle"),
@@ -162,7 +174,7 @@ def test_search_operand_respects_tool_and_shell_boundaries(command, expected):
         (r'grep "Foo\$Bar" file', "Foo$Bar"),
         (r'grep "Foo\`Bar" file', "Foo`Bar"),
         (r"rg 'Foo\$Bar' src", r"Foo\$Bar"),
-        (r'rg "Foo\\$Bar" src', r"Foo\$Bar"),
+        (r'rg "Foo\\$Bar" src', None),
         (r'rg -e"Foo\.Bar" src', r"Foo\.Bar"),
     ],
 )
