@@ -12307,22 +12307,17 @@ export class LocalBackend {
         MATCH (p:Process)
         RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount
         ORDER BY p.stepCount DESC, p.id
-        LIMIT ${limit}
       `,
       );
-      const [count] = await executeQuery(
-        repo.lbugPath,
-        'MATCH (p:Process) RETURN count(p) AS total',
-      );
       return {
-        processes: processes.map((p: any) => ({
+        processes: processes.slice(0, limit).map((p: any) => ({
           id: p.id || p[0],
           label: p.label || p[1],
           heuristicLabel: p.heuristicLabel || p[2],
           processType: p.processType || p[3],
           stepCount: p.stepCount || p[4],
         })),
-        total: Number(count?.total ?? processes.length),
+        total: processes.length,
       };
     } catch {
       return { processes: [], total: 0 };
