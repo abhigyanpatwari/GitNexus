@@ -1267,6 +1267,38 @@ describe('generateSkillFiles — file output', () => {
     expect(content).toContain('## Connected Areas');
   });
 
+  /** The graph stores lines 0-based. SKILL.md must show the editor line. */
+  it('writes 1-based line numbers and leaves out an unknown line', async () => {
+    const graph = createKnowledgeGraph();
+    graph.addNode(makeNode('fn:first', 'firstFn', 'Function', 'src/a.ts', 0, true));
+    graph.addNode(makeNode('fn:later', 'laterFn', 'Function', 'src/a.ts', 11, true));
+    const unknown = makeNode('fn:unknown', 'unknownFn', 'Function', 'src/b.ts', 0, true);
+    delete unknown.properties.startLine;
+    graph.addNode(unknown);
+
+    await generateSkillFiles(
+      tmpDir,
+      'TestProject',
+      buildPipelineResult({
+        graph,
+        repoPath: tmpDir,
+        communities: [makeCommunity('c1', 'Lines', 3)],
+        memberships: ['fn:first', 'fn:later', 'fn:unknown'].map((id) => makeMembership(id, 'c1')),
+      }),
+    );
+
+    const content = await fs.readFile(
+      path.join(tmpDir, '.claude', 'skills', 'gitnexus-area-lines', 'SKILL.md'),
+      'utf-8',
+    );
+    expect(content).toContain('- **`firstFn`** (Function) — `src/a.ts:1`');
+    expect(content).toContain('- **`laterFn`** (Function) — `src/a.ts:12`');
+    expect(content).toContain('- **`unknownFn`** (Function) — `src/b.ts`');
+    expect(content).toContain('| `firstFn` | Function | `src/a.ts` | 1 |');
+    expect(content).toContain('| `laterFn` | Function | `src/a.ts` | 12 |');
+    expect(content).toContain('| `unknownFn` | Function | `src/b.ts` |  |');
+  });
+
   /**
    * A community with no exports, no processes, and no cross-community
    * calls should omit the optional sections entirely.

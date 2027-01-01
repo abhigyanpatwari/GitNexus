@@ -6,15 +6,18 @@
  * the exact repo even when basenames collide — while the done screen keeps
  * rendering the display NAME and never shows an absolute path. Current servers
  * omit repoPath and send an opaque repoId, resolved against /api/repos; with
- * neither, the name fallback must be preserved.
+ * neither, use a typed local path before falling back to a display name.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { RepoAnalyzer } from '../../src/components/RepoAnalyzer';
+import { repoPathKey, sameRepoPath } from '../../src/lib/repo-bookmark';
 import { i18nReady } from '../../src/i18n';
 import {
+  type BackendRepo,
   cancelAnalyze,
   fetchRepos,
+  startAnalyze,
   streamAnalyzeProgress,
   uploadFolder,
 } from '../../src/services/backend-client';
@@ -54,11 +57,11 @@ afterEach(() => {
 });
 
 /**
- * Render RepoAnalyzer, drive a folder-upload analyze to the SSE stream, and
+ * Render RepoAnalyzer, drive a local analyze to the SSE stream, and
  * return the onComplete spy plus the captured SSE complete callback. Uses fake
  * timers because completion holds a ~1200ms timer before firing onComplete.
  */
-async function startTrackedJob() {
+async function startTrackedJob(requestedPath?: string, knownRepos: BackendRepo[] = []) {
   let sseComplete: ((data: CompleteData) => void) | undefined;
   vi.mocked(streamAnalyzeProgress).mockImplementation((_jobId, _onProgress, onComplete) => {
     sseComplete = onComplete;
@@ -67,12 +70,21 @@ async function startTrackedJob() {
 
   vi.useFakeTimers();
   const onDone = vi.fn<(repoIdentity: string) => void>();
-  const { unmount } = render(<RepoAnalyzer variant="onboarding" onComplete={onDone} />);
+  const { unmount } = render(
+    <RepoAnalyzer variant="onboarding" knownRepos={() => knownRepos} onComplete={onDone} />,
+  );
   fireEvent.click(screen.getByRole('tab', { name: 'Local Folder' }));
-  fireEvent.change(screen.getByTestId('folder-upload-input'), {
-    target: { files: [new File(['x'], 'a.ts')] },
-  });
-  // Flush the upload promise so trackJob subscribes to the SSE stream.
+  if (requestedPath) {
+    vi.mocked(startAnalyze).mockResolvedValueOnce({ jobId: JOB.jobId, status: 'queued' });
+    fireEvent.change(screen.getByTestId('local-path-input'), { target: { value: requestedPath } });
+    fireEvent.click(screen.getByRole('button', { name: /analyze repository/i }));
+    expect(startAnalyze).toHaveBeenCalledWith({ path: requestedPath });
+  } else {
+    fireEvent.change(screen.getByTestId('folder-upload-input'), {
+      target: { files: [new File(['x'], 'a.ts')] },
+    });
+  }
+  // Flush the submission so trackJob subscribes to the SSE stream.
   await act(async () => {});
   expect(streamAnalyzeProgress).toHaveBeenCalledTimes(1);
 
@@ -80,6 +92,58 @@ async function startTrackedJob() {
 }
 
 describe('analyze completion identity', () => {
+  it('checks the completed ID before using an ID-less picker path', async () => {
+    const submitted = { name: 'reels', path: '/ws/b/reels', indexedAt: '' };
+    const published = { ...submitted, id: 'id-a', path: '/ws/a/reels' };
+    vi.mocked(fetchRepos).mockResolvedValueOnce([submitted, published]);
+    const { onDone, complete } = await startTrackedJob(submitted.path, [submitted]);
+    act(() => complete({ repoName: 'reels', repoId: published.id }));
+    await act(async () => vi.advanceTimersByTimeAsync(1200));
+    expect(fetchRepos).toHaveBeenCalledTimes(1);
+    expect(onDone).toHaveBeenCalledExactlyOnceWith(published.path);
+  });
+
+  it.each([
+    [{ repoName: 'reels' }, '/ws/b/reels'],
+    [{ repoName: 'reels', repoPath: '/ws/a/reels' }, '/ws/a/reels'],
+    [{ repoName: 'reels', repoId: 'id-a' }, '/ws/a/reels'],
+  ] as const)(
+    'uses the typed path only when the completion has no identity (%o)',
+    async (data, expected) => {
+      vi.mocked(fetchRepos).mockResolvedValue([
+        { id: 'id-a', name: 'reels', path: '/ws/a/reels', indexedAt: '' },
+        { id: 'id-b', name: 'reels', path: '/ws/b/reels', indexedAt: '' },
+      ]);
+      const { onDone, complete } = await startTrackedJob('/ws/b/reels');
+      act(() => complete(data));
+      expect(screen.getByText('reels')).toBeInTheDocument();
+      expect(screen.queryByText(/\/ws\//)).toBeNull();
+      expect(onDone).not.toHaveBeenCalled();
+      await act(async () => vi.advanceTimersByTimeAsync(1200));
+      expect(onDone).toHaveBeenCalledExactlyOnceWith(expected);
+    },
+  );
+
+  it('requires Windows evidence before treating double-slash selectors as UNC', () => {
+    expect(sameRepoPath('\\\\SERVER\\Share', '//server/share')).toBe(true);
+    expect(sameRepoPath('//server/SHARE', '\\\\SERVER\\Share')).toBe(true);
+    expect(sameRepoPath('//server/share', '//SERVER/share')).toBe(false);
+    expect(sameRepoPath('/server/share', '/SERVER/share')).toBe(false);
+    expect(sameRepoPath('/server/share', '\\\\SERVER\\Share')).toBe(false);
+    expect(sameRepoPath('///server/share', '\\\\SERVER\\Share')).toBe(false);
+    expect(sameRepoPath('server/share', '\\\\SERVER\\Share')).toBe(false);
+  });
+
+  it('keeps case-sensitive map entries separate until an explicit UNC selector matches', () => {
+    const entries = new Map([['//Host/Share', 42]]);
+    expect(entries.get(repoPathKey('//host/share', entries))).toBeUndefined();
+    expect(entries.get(repoPathKey('/Host/Share', entries))).toBeUndefined();
+    const key = repoPathKey('\\\\host\\share', entries);
+    expect(entries.get(key)).toBe(42);
+    entries.delete(key);
+    expect(entries.size).toBe(0);
+  });
+
   it('passes repoPath to onComplete but renders only the display name', async () => {
     const { onDone, complete } = await startTrackedJob();
 

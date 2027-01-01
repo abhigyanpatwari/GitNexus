@@ -351,16 +351,23 @@ describe('direct CLI tool commands', () => {
     expect(queryCompactMock.mock.calls[1]).toEqual(queryCompactMock.mock.calls[0]);
     expect(callToolMock).toHaveBeenCalledTimes(1);
     expect(writeSyncMock.mock.calls[1][1]).toBe('Partial results\nFTS degraded\nbuffer.json\n');
+    expect(writeSyncMock.mock.calls[2][1]).toContain(
+      'Partial results\nFTS degraded\nbuffer.json\n',
+    );
     expect(writeSyncMock.mock.calls[2][1]).toContain('worker.ts:7 flush');
     expect(process.exitCode).toBe(1);
     expect(disconnectMock).toHaveBeenCalledTimes(3);
   });
 
-  it('preserves selection failures without dispatching a compact query', async () => {
+  it.each([
+    ['missing branch', 'missing branch'],
+    ['', 'query failed'],
+    ['  ', 'query failed'],
+  ])('reports a compact selection failure for %j', async (message, expected) => {
     const { queryCommand } = await import('../../src/cli/tool.js');
-    queryCompactMock.mockRejectedValueOnce(new Error('missing branch'));
+    queryCompactMock.mockRejectedValueOnce(new Error(message));
     await queryCommand('buffer', { compact: true, branch: 'missing' });
-    expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toEqual({ error: 'missing branch' });
+    expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toEqual({ error: expected });
     expect(callToolMock).not.toHaveBeenCalled();
     expect(disconnectMock).toHaveBeenCalledTimes(1);
     expect(process.exitCode).toBe(1);
