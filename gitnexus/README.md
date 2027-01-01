@@ -363,7 +363,10 @@ gitnexus group impact <name> --target <symbol> --repo <groupPath>  # Cross-repo 
 analysis and then debounces scanner-admitted working-tree changes for 300 ms by
 default into serialized incremental refreshes. Events arriving during a run
 remain queued, and retryable failures retain the same batch with bounded
-backoff. Invalid `.gitnexusrc` or ignore-file reloads pause ordinary refreshes
+backoff. A new commit or a checkout also starts a refresh, so the index stays
+current with `HEAD` and follows branch switches. `--branch` pins the watcher to
+one named branch instead: while another branch is checked out, refreshes fail
+and are retried. Invalid `.gitnexusrc` or ignore-file reloads pause ordinary refreshes
 until the control file is fixed. Watch refreshes update only the graph: they
 intentionally skip AGENTS.md / CLAUDE.md injection and standard skill
 installation. Run a one-shot `gitnexus analyze` when those generated files need

@@ -1,4 +1,4 @@
-import { execFileSync, execSync, spawnSync } from 'child_process';
+import { execFile, execFileSync, execSync, spawnSync } from 'child_process';
 import {
   accessSync,
   constants as fsConstants,
@@ -8,6 +8,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import path from 'path';
+import { promisify } from 'node:util';
 import os from 'os';
 import { logger } from '../core/logger.js';
 import { toZeroBasedLine } from '../core/ingestion/utils/line-base.js';
@@ -430,6 +431,37 @@ export const getCurrentCommit = (repoPath: string): string => {
       .trim();
   } catch {
     return '';
+  }
+};
+
+/**
+ * Commit and branch of `HEAD` as one value, to notice when either changes. Only
+ * the branch when it has no commit yet, and `null` when Git fails, takes too long
+ * or is canceled through `signal`. Does not block.
+ */
+export const readHeadIdentity = async (
+  repoPath: string,
+  signal?: AbortSignal,
+): Promise<string | null> => {
+  // Windows would run a `git.exe` from the repository before the one on PATH.
+  const gitBin = gitExecutableAbsolute();
+  if (!gitBin) return null;
+  const execFileAsync = promisify(execFile);
+  const git = (...args: string[]) =>
+    execFileAsync(gitBin, args, { cwd: repoPath, windowsHide: true, timeout: 5_000, signal });
+  try {
+    return (await git('rev-parse', 'HEAD', '--abbrev-ref', 'HEAD')).stdout;
+  } catch {
+    // Exit code 1 means that there is no commit. Other failures have other codes.
+    const noCommit = await git('rev-parse', '-q', '--verify', 'HEAD').then(
+      () => false,
+      (error: { code?: unknown }) => error.code === 1,
+    );
+    if (!noCommit) return null;
+    return git('symbolic-ref', 'HEAD').then(
+      ({ stdout }) => stdout,
+      () => null,
+    );
   }
 };
 
