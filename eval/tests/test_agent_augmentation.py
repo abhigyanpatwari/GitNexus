@@ -211,3 +211,17 @@ def test_escaped_dollar_before_a_quote_stays_literal():
 def test_comment_after_a_dynamic_script_ends_at_the_newline():
     command = 'bash -c "$SCRIPT" # ; rg decoy src\nrg needle src'
     assert GitNexusAgent._extract_search_pattern(command) == "needle"
+
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("rg -g '*.py' # rg decoy", None),
+        ("rg -g '*.py' # rg decoy\nrg needle src", "needle"),
+        ("rg -g '*.py' {needle,other} src", None),
+        ("rg -g '*.py' '{needle,other}' src", "{needle,other}"),
+    ],
+)
+def test_comments_and_brace_expansion_do_not_mislead_augmentation(command, expected):
+    assert GitNexusAgent._extract_search_pattern(command) == expected
