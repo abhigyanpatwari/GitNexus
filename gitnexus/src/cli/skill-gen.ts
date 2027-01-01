@@ -19,6 +19,7 @@ import { ProcessNode } from '../core/ingestion/process-processor.js';
 import { KnowledgeGraph } from '../core/graph/types.js';
 import { shouldMirrorSkillsToAgents } from '../instructions/ai-context.js';
 import type { GeneratedSkillInfo } from '../instructions/generated-skill.js';
+import { toDisplayLine } from '../mcp/local/line-display.js';
 
 const GENERATED_SKILL_PREFIX = 'gitnexus-area-';
 const MAX_SKILL_NAME_LENGTH = 64;
@@ -40,7 +41,8 @@ interface MemberSymbol {
   name: string;
   label: string;
   filePath: string;
-  startLine: number;
+  /** 1-based, as editors show it. */
+  line?: number;
   isExported: boolean;
 }
 
@@ -444,7 +446,7 @@ const gatherMembers = (
         name: node.properties.name,
         label: node.label,
         filePath: node.properties.filePath || '',
-        startLine: node.properties.startLine || 0,
+        line: toDisplayLine(node.properties.startLine),
         isExported: node.properties.isExported === true,
       });
     }
@@ -658,7 +660,8 @@ const renderSkillMarkdown = (
     lines.push('Start here when exploring this area:');
     lines.push('');
     for (const ep of entryPoints.slice(0, 5)) {
-      lines.push(`- **\`${ep.name}\`** (${ep.label}) \u2014 \`${ep.filePath}:${ep.startLine}\``);
+      const location = ep.line === undefined ? ep.filePath : `${ep.filePath}:${ep.line}`;
+      lines.push(`- **\`${ep.name}\`** (${ep.label}) \u2014 \`${location}\``);
     }
     lines.push('');
   }
@@ -673,7 +676,7 @@ const renderSkillMarkdown = (
     return a.label.localeCompare(b.label);
   });
   for (const m of sortedMembers.slice(0, 20)) {
-    lines.push(`| \`${m.name}\` | ${m.label} | \`${m.filePath}\` | ${m.startLine} |`);
+    lines.push(`| \`${m.name}\` | ${m.label} | \`${m.filePath}\` | ${m.line ?? ''} |`);
   }
   lines.push('');
 

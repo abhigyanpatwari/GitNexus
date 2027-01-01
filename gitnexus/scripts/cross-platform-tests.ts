@@ -111,6 +111,8 @@ const PLATFORM_LOGIC = [
   'test/unit/lbug-config-pagesize.test.ts',
   'test/unit/worker-pool-windows-quarantine.test.ts',
   'test/unit/lbug-pool-fts-load.test.ts',
+  // In-place refresh uses Windows named pipes, Linux sockets and macOS file locks.
+  'test/unit/lbug-read-freshness.test.ts',
   // U7 arm B: Windows FTS names a vendor-neutral OpenSSL/VC++ prerequisite
   // and must never recommend borrowing Git for Windows DLLs. The file's
   // assertions are unconditional so a skip-only suite cannot stay green.
@@ -182,6 +184,8 @@ const PLATFORM_LOGIC = [
   // POSIX and Windows — the fail-closed path-claim semantics must hold on the
   // real windows-latest path implementation (#2419/#2420).
   'test/unit/server-api-repo-resolution.test.ts',
+  // Registered readers must accept storage aliases with the native separator.
+  'test/unit/api-fts-mode.test.ts',
   // #3073: cwd-based repository selection canonicalizes real paths, compares
   // platform separators/case, and rejects nested Git-boundary fallthrough.
   'test/unit/calltool-dispatch.test.ts',
@@ -255,6 +259,7 @@ const LBUG_NATIVE = [
   // Native COPY, cached vectors and cold shared-store readers vary by platform.
   'test/integration/embedding-identity-integrity.test.ts',
   'test/integration/shared-store-embedding-reuse.test.ts',
+  'test/integration/shared-store-analyze.test.ts',
   // Real endpoint retries include native index writes and cold database reads.
   'test/integration/embedding-input-isolation.test.ts',
   'test/integration/lbug-vector-extension.test.ts',
@@ -462,6 +467,8 @@ const FILESYSTEM = [
   'test/unit/canonicalize-path-long-path-prefix.test.ts',
   'test/unit/vector-generation.test.ts',
   'test/unit/storage-resolver.test.ts',
+  // Checkout deletion must retire readers and respect the platform's slot lock.
+  'test/unit/api-delete-repo.test.ts',
   // The denied-directory case uses icacls and runs only on Windows.
   'test/unit/storage-writable-preflight-os.test.ts',
   // Dart package metadata is captured during the shared scan on every platform.
@@ -480,6 +487,7 @@ const FILESYSTEM = [
   // Windows, a directory symlink elsewhere. glob does not walk `**` into a
   // link, so the scan starts from the real path.
   'test/unit/filesystem-walker-linked-root.test.ts',
+  'test/unit/analyze-missing-path.test.ts',
   'test/integration/analyze-directory-symlinks.test.ts',
   'test/integration/analyze-linked-root.test.ts',
   'test/integration/watch-filesystem.test.ts',

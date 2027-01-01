@@ -1,6 +1,7 @@
 export const compactQueryEn = {
   'tool.query.empty': 'No file pointers found.',
   'tool.query.partial': 'Partial results',
+  'tool.query.indexedBranch': 'Indexed branch: {{branch}}',
   'tool.query.contentConflict': 'Use --compact or --content separately.',
   'tool.query.limit': 'With --compact, --limit must be an integer from 1 to 20.',
   'help.option.query.compact':
@@ -10,6 +11,7 @@ export const compactQueryEn = {
 export const compactQueryZhCN = {
   'tool.query.empty': '未找到文件位置。',
   'tool.query.partial': '结果不完整',
+  'tool.query.indexedBranch': '索引分支：{{branch}}',
   'tool.query.contentConflict': '--compact 和 --content 不能同时使用。',
   'tool.query.limit': '使用 --compact 时，--limit 必须是 1 到 20 之间的整数。',
   'help.option.query.compact':

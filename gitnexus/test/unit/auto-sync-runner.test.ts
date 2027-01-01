@@ -19,6 +19,7 @@ import type {
   AutoSyncRunDeps,
   AutoSyncWatchPaths,
 } from '../../src/core/auto-sync/index.js';
+import { buildStateKey, type AutoSyncCommitStateEntry } from '../../src/core/auto-sync/state.js';
 import { AutoSyncAnalysisError } from '../../src/core/auto-sync/analysis-worker-launch.js';
 
 const config: AutoSyncConfig = {
@@ -52,14 +53,17 @@ function withCloneRoot(deps: Partial<AutoSyncRunDeps>): Partial<AutoSyncRunDeps>
   return {
     resolveCloneRoot: vi.fn(async () => cloneRoot),
     getExistingPdgMode: vi.fn(async () => false),
+    hasGraph: vi.fn(async () => true),
     ...deps,
   };
 }
 
 async function runWithOnDiskPdgState(options: {
   metadata?: Record<string, unknown>;
-  createLbug?: boolean;
+  createLbug?: boolean | 'directory';
   pdg?: boolean;
+  previous?: AutoSyncCommitStateEntry;
+  deps?: Partial<AutoSyncRunDeps>;
 }) {
   const base = path.join(process.cwd(), '.tmp-test');
   await fs.mkdir(base, { recursive: true });
@@ -67,10 +71,13 @@ async function runWithOnDiskPdgState(options: {
   const targetDir = path.join(localPath, 'github.com', 'team', 'repo');
   const indexDir = path.join(targetDir, '.gitnexus');
   await fs.mkdir(indexDir, { recursive: true });
+  const state = options.previous ? { [buildStateKey(targetDir, 'main')]: options.previous } : {};
   if (options.metadata) {
     await fs.writeFile(path.join(indexDir, 'gitnexus.json'), JSON.stringify(options.metadata));
   }
-  if (options.createLbug) await fs.mkdir(path.join(indexDir, 'lbug'));
+  const lbugPath = path.join(indexDir, 'lbug');
+  if (options.createLbug === 'directory') await fs.mkdir(lbugPath);
+  else if (options.createLbug) await fs.writeFile(lbugPath, '');
 
   const runAnalysis = vi.fn(async () => ({ stats: { files: 1 } }) as any);
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -98,12 +105,13 @@ async function runWithOnDiskPdgState(options: {
     getCurrentCommit: vi.fn(async () => 'commit-1'),
     runAnalysis,
     registerRepo: vi.fn(async () => 'repo'),
-    loadState: vi.fn<AutoSyncRunDeps['loadState']>(async () => ({})),
+    loadState: vi.fn<AutoSyncRunDeps['loadState']>(async () => state),
     saveState: vi.fn(async () => {}),
     writeCommitInfo: vi.fn(async () => {}),
     addRepoToGroup: vi.fn(async () => false),
     syncGroupByName: vi.fn(async () => {}),
     getAvailableMemoryGB: vi.fn(() => 8),
+    ...options.deps,
   };
 
   try {
@@ -371,6 +379,96 @@ describe('auto-sync runner', () => {
       }
     },
   );
+
+  describe('checking the graph on disk', () => {
+    const metadata = { branch: 'main', lastCommit: 'commit-1' };
+    const previous: AutoSyncCommitStateEntry = {
+      codeCommitId: 'commit-1',
+      analyzedCommitId: 'commit-1',
+      lastAnalyzeStatus: 'success',
+      requestedPdg: false,
+      analyzeConsecutiveFailures: 0,
+      lastSyncTime: '2026-01-01T00:00:00.000Z',
+    };
+
+    it.each([undefined, false])('analyzes again when the index is gone (pdg: %s)', async (pdg) => {
+      const { result, runAnalysis } = await runWithOnDiskPdgState({ previous, pdg });
+
+      expect(result).toEqual({ synced: 1, analyzed: 1, skippedAnalysis: 0, failed: 0 });
+      expect(runAnalysis).toHaveBeenCalledTimes(1);
+    });
+
+    it('analyzes again when only the metadata is left', async () => {
+      const { result, runAnalysis } = await runWithOnDiskPdgState({
+        previous,
+        metadata: { branch: 'main' },
+      });
+
+      expect(result).toEqual({ synced: 1, analyzed: 1, skippedAnalysis: 0, failed: 0 });
+      expect(runAnalysis).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['matching state', { previous, metadata }],
+      ['a PDG change', { previous, metadata, pdg: true }],
+      ['no state', { metadata }],
+      ['stale state', { previous: { ...previous, analyzedCommitId: 'commit-0' }, metadata }],
+      ['missing metadata and a PDG override', { pdg: false }],
+    ] as const)('rejects a directory at the graph path with %s', async (_label, options) => {
+      const { result, runAnalysis, logger, targetDir } = await runWithOnDiskPdgState({
+        ...options,
+        createLbug: 'directory',
+      });
+
+      expect(result).toEqual({ synced: 0, analyzed: 0, skippedAnalysis: 0, failed: 1 });
+      expect(runAnalysis).not.toHaveBeenCalled();
+      const lbugPath = path.join(targetDir, '.gitnexus', 'lbug');
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.stringContaining(`Expected a regular graph file at ${lbugPath}`),
+      );
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+
+    it('still skips when the index exists', async () => {
+      const { result, runAnalysis } = await runWithOnDiskPdgState({
+        previous,
+        metadata: { branch: 'main' },
+        createLbug: true,
+      });
+
+      expect(result).toEqual({ synced: 1, analyzed: 0, skippedAnalysis: 1, failed: 0 });
+      expect(runAnalysis).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, false])('reports a graph that cannot be checked (pdg: %s)', async (pdg) => {
+      const { result, runAnalysis, logger } = await runWithOnDiskPdgState({
+        previous,
+        pdg,
+        metadata: { branch: 'main' },
+        deps: { hasGraph: vi.fn().mockRejectedValue(new Error('EACCES: graph')) },
+      });
+
+      expect(result).toEqual({ synced: 0, analyzed: 0, skippedAnalysis: 0, failed: 1 });
+      expect(runAnalysis).not.toHaveBeenCalled();
+      expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('EACCES: graph'));
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+
+    it('keeps the failure threshold when the index is missing', async () => {
+      const { result, runAnalysis } = await runWithOnDiskPdgState({
+        previous: {
+          ...previous,
+          analyzedCommitId: undefined,
+          lastAnalyzeStatus: 'failed',
+          requestedPdg: undefined,
+          analyzeConsecutiveFailures: 3,
+        },
+      });
+
+      expect(result).toEqual({ synced: 1, analyzed: 0, skippedAnalysis: 1, failed: 0 });
+      expect(runAnalysis).not.toHaveBeenCalled();
+    });
+  });
 
   it('refuses to overwrite an index when its on-disk PDG mode is ambiguous', async () => {
     const { result, runAnalysis, logger, targetDir } = await runWithOnDiskPdgState({

@@ -409,7 +409,7 @@ export const en = {
   'help.option.repo.targetOmitOne': 'Target repository (omit if only one indexed)',
   'help.option.query.context': 'Task context to improve ranking',
   'help.option.query.goal': 'What you want to find',
-  'help.option.query.limit': 'Max processes to return (default: 5)',
+  'help.option.query.limit': 'Max processes, or files with --compact (1–20 files, default 5)',
   'help.option.content': 'Include full symbol source code',
   'help.option.repo.target': 'Target repository',
   'help.option.branch': 'Scope to a specific branch index (multi-branch repos)',
