@@ -256,35 +256,97 @@ export const saveChatHistory = (
   return false;
 };
 
+// Only unresolved migrations need a record. The first key holds the
+// original history. Later keys may hold newer, quota-trimmed turns.
+const PENDING_ALIASES = 'gitnexus-chat-aliases:v1';
+
 type PendingChatHistory = {
   keys: Set<string>;
-  messages: ChatMessage[];
+  messages?: ChatMessage[];
 };
 
-const hasStoredChat = (key: string): boolean => {
+const parseHistoryKey = (key: unknown): string | undefined => {
+  if (typeof key !== 'string') return;
+  let fields: unknown;
   try {
-    return getStorage()?.getItem(storageKey(key)) !== null;
+    fields = JSON.parse(key);
   } catch {
-    // If the old value cannot be checked, avoid replacing it with a partial one.
-    return true;
+    return undefined;
   }
+  if (!Array.isArray(fields) || fields.length !== 3 || !fields.every((v) => typeof v === 'string'))
+    return;
+  const [server, repo, branch] = fields;
+  if (server && repo) return JSON.stringify([server, branch]);
 };
 
-/** Keep failed migrations local to this provider, keyed by server, repo and
- * branch. Only a verified path change links two keys. Other conversations
- * continue to use the ordinary session storage path. */
-export function createChatHistorySession() {
+const validAliasKeys = (keys: unknown): keys is string[] => {
+  if (!Array.isArray(keys) || keys.length === 0) return false;
+  const scope = parseHistoryKey(keys[0]);
+  return !!scope && keys.every((key) => parseHistoryKey(key) === scope);
+};
+
+function readPendingAliases() {
   const pending = new Map<string, PendingChatHistory>();
+  try {
+    const records: unknown = JSON.parse(getStorage()?.getItem(PENDING_ALIASES) ?? '[]');
+    if (!Array.isArray(records)) return pending;
+    for (const record of records) {
+      if (!isObject(record) || !validAliasKeys(record.keys)) continue;
+      const keys = new Set(record.keys);
+      // A refused clear can leave exactly one stale key to remove on reload.
+      if (keys.size < 2 && record.cleared !== true) continue;
+      if (record.keys.some((key) => pending.has(key))) continue;
+      const history = { keys, messages: record.cleared === true ? [] : undefined };
+      for (const key of keys) pending.set(key, history);
+    }
+  } catch {
+    // Unreadable alias records cannot redirect a conversation.
+  }
+  return pending;
+}
+
+function storePendingAliases(pending: Map<string, PendingChatHistory>) {
+  try {
+    const records = Array.from(new Set(pending.values()), ({ keys, messages }) => ({
+      keys: [...keys],
+      cleared: messages?.length === 0,
+    }));
+    const storage = getStorage();
+    if (records.length) storage?.setItem(PENDING_ALIASES, JSON.stringify(records));
+    else storage?.removeItem(PENDING_ALIASES);
+  } catch {
+    // Even a small key list may be refused. Keep the live session usable.
+  }
+}
+
+function mergeStoredTurns(keys: Set<string>): ChatMessage[] {
+  const messages = new Map<string, ChatMessage>();
+  for (const key of keys) {
+    // The newer copy can overlap the original or finish a streaming reply.
+    for (const message of loadChatHistory(key)) messages.set(message.id, message);
+  }
+  return trimChatHistory([...messages.values()]);
+}
+
+/** Track only verified path changes. Keys already include server and branch.
+ * A completed write or an explicit clear can retire the other spellings. */
+export function createChatHistorySession() {
+  const pending = readPendingAliases();
 
   const linkAliases = (from: string, to: string, messages: readonly ChatMessage[]) => {
     const keys = new Set([
-      from,
-      to,
-      ...(pending.get(from)?.keys ?? []),
-      ...(pending.get(to)?.keys ?? []),
+      ...(pending.get(from)?.keys ?? [from]),
+      ...(pending.get(to)?.keys ?? [to]),
     ]);
     const history = { keys, messages: trimChatHistory(messages) };
     for (const key of keys) pending.set(key, history);
+  };
+
+  const load = (key: string) => {
+    const history = pending.get(key);
+    if (!history) return loadChatHistory(key);
+    history.messages ??= mergeStoredTurns(history.keys);
+    return history.messages;
   };
 
   const saveSnapshot = (
@@ -298,10 +360,18 @@ export function createChatHistorySession() {
       return;
     }
     history.messages = trimChatHistory(messages);
-    const complete = saveChatHistory(key, messages, hasStoredChat(key) ? 'preserve' : 'trim');
-    // An incomplete write never retires the other copies. Explicit clears
-    // still try every alias, even when one of the removals was refused.
-    if (phase === 'streaming' || (!complete && messages.length > 0)) return;
+    const complete = saveChatHistory(key, messages, 'preserve');
+    if (!complete && messages.length) {
+      // Reserve room for the binding before spending any remaining quota
+      // on a partial copy. Never truncate the original to make it fit.
+      storePendingAliases(pending);
+      if (key !== history.keys.values().next().value) {
+        const tail = trimChatHistory(history.messages.slice(1));
+        if (tail.length) saveChatHistory(key, tail);
+      }
+      return;
+    }
+    if (phase === 'streaming') return;
     for (const alias of history.keys) {
       if (alias !== key && saveChatHistory(alias, [])) {
         history.keys.delete(alias);
@@ -309,11 +379,8 @@ export function createChatHistorySession() {
       }
     }
     if (complete && history.keys.size === 1) pending.delete(key);
+    storePendingAliases(pending);
   };
 
-  return {
-    linkAliases,
-    load: (key: string) => pending.get(key)?.messages ?? loadChatHistory(key),
-    saveSnapshot,
-  };
+  return { linkAliases, load, saveSnapshot };
 }

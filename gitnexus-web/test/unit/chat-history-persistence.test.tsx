@@ -708,6 +708,62 @@ describe('migrating chat history with limited storage', () => {
     });
   };
 
+  it.each([1, 2])('recovers all %i saved turns after reloading a quota-limited alias', (count) => {
+    const alias = '/resolved/app';
+    const history = [
+      ...turn('old question', 'old answer', 1),
+      ...turn('new question', 'new answer', 3),
+    ].slice(0, count * 2);
+    save(REPO_A, history);
+    const first = renderAppState();
+    act(() => first.result.current.restoreChatHistory(SERVER, REPO_A));
+    const quota = rejectFullTranscript();
+    try {
+      act(() => {
+        first.result.current.setCurrentRepo(REPO_A, { name: 'app', path: alias, indexedAt: '' });
+        first.result.current.restoreChatHistory(SERVER, alias);
+      });
+      first.unmount();
+      const fresh = renderAppState();
+      act(() => fresh.result.current.restoreChatHistory(SERVER, alias));
+      expect(fresh.result.current.chatMessages).toEqual(history);
+      act(() => fresh.result.current.clearChat());
+      expect(storedFor(REPO_A)).toBeNull();
+      expect(storedFor(alias)).toBeNull();
+    } finally {
+      quota.mockRestore();
+    }
+  });
+
+  it('updates the partial copy with a new reply and recovers the full chat after reload', async () => {
+    const alias = '/resolved/app';
+    const latest = turn('new question', 'new answer', 3);
+    const history = [...turn('old question', 'old answer', 1), ...latest];
+    save(REPO_A, history);
+    const hook = renderAppState();
+    await startInRepoA(hook);
+    const quota = rejectFullTranscript();
+    try {
+      act(() => {
+        hook.result.current.setCurrentRepo(REPO_A, { name: 'app', path: alias, indexedAt: '' });
+        hook.result.current.restoreChatHistory(SERVER, alias);
+      });
+      const { sending } = await sendUntilReplyShows(hook, 'follow up');
+      const streamed = storedContents(alias);
+      await finishReply(sending);
+      expect(streamed).toContain('follow up');
+      const completed = contentsOf(hook.result.current.chatMessages);
+      expect(storedContents(alias)).toEqual(completed.slice(2));
+      expect(storedContents(REPO_A)).toEqual(contentsOf(history));
+      hook.unmount();
+      const fresh = renderAppState();
+      act(() => fresh.result.current.restoreChatHistory(SERVER, alias));
+      expect(contentsOf(fresh.result.current.chatMessages)).toEqual(completed);
+    } finally {
+      quota.mockRestore();
+    }
+  });
+
   it.each(['original', 'alias'])(
     'recovers and clears both keys from the %s after visiting another repository',
     (from) => {
@@ -748,6 +804,69 @@ describe('migrating chat history with limited storage', () => {
       }
     },
   );
+
+  it('isolates a malformed record from another pending migration', () => {
+    const alias = '/resolved/app';
+    const history = turn('question', 'answer', 1);
+    save(REPO_A, history);
+    const keys = [chatHistoryKey(SERVER, REPO_A), chatHistoryKey(SERVER, alias)];
+    sessionStorage.setItem(
+      'gitnexus-chat-aliases:v1',
+      JSON.stringify([{ keys: ['broken', 'record'] }, { keys }]),
+    );
+    const { result } = renderAppState();
+    act(() => result.current.restoreChatHistory(SERVER, alias));
+    expect(result.current.chatMessages).toEqual(history);
+    expect(storedFor(REPO_A)).toBeNull();
+  });
+
+  it('retries the last refused clear after reload without restoring a partial reply', () => {
+    const alias = '/resolved/app';
+    save(REPO_A, [
+      ...turn('old question', 'old answer', 1),
+      ...turn('new question', 'new answer', 3),
+    ]);
+    const first = renderAppState();
+    act(() => first.result.current.restoreChatHistory(SERVER, REPO_A));
+    const quota = rejectFullTranscript();
+    try {
+      act(() => {
+        first.result.current.setCurrentRepo(REPO_A, { name: 'app', path: alias, indexedAt: '' });
+        first.result.current.restoreChatHistory(SERVER, alias);
+      });
+    } finally {
+      quota.mockRestore();
+    }
+    const blocked = vi.spyOn(Storage.prototype, 'removeItem').mockImplementationOnce(() => {
+      throw new Error('temporarily unavailable');
+    });
+    try {
+      act(() => first.result.current.clearChat());
+      expect(storedFor(REPO_A)).toBeNull();
+      expect(storedFor(alias)).not.toBeNull();
+    } finally {
+      blocked.mockRestore();
+    }
+    first.unmount();
+    const fresh = renderAppState();
+    act(() => fresh.result.current.restoreChatHistory(SERVER, alias));
+    expect(fresh.result.current.chatMessages).toEqual([]);
+    expect(storedFor(alias)).toBeNull();
+  });
+
+  it.each(['server', 'branch'])('ignores an alias record crossing a %s boundary', (dimension) => {
+    const history = turn('private question', 'answer', 1);
+    const server = dimension === 'server' ? OTHER_SERVER : SERVER;
+    const branch = dimension === 'branch' ? 'release' : undefined;
+    const original = chatHistoryKey(server, REPO_A, branch);
+    saveChatHistory(original, history);
+    const keys = [original, chatHistoryKey(SERVER, REPO_B)];
+    sessionStorage.setItem('gitnexus-chat-aliases:v1', JSON.stringify([{ keys }]));
+    const { result } = renderAppState();
+    act(() => result.current.restoreChatHistory(SERVER, REPO_B));
+    expect(result.current.chatMessages).toEqual([]);
+    expect(loadChatHistory(original)).toEqual(history);
+  });
 
   it('retries a refused removal without bringing back the cleared conversation', () => {
     const alias = '/resolved/app';
