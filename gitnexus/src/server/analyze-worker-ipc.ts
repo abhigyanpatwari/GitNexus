@@ -32,36 +32,7 @@
  * fields, JSON-safe by construction.
  */
 import type { AnalyzeResult } from '../core/run-analyze.js';
-
-/**
- * The JSON-safe subset of `AnalyzeResult` that crosses the analyze-worker IPC
- * boundary. A `Pick` allowlist — NOT `Omit<…, 'pipelineResult'>`. With `Pick`
- * the allowlist IS the type, so the projection is exhaustive by construction:
- * `projectAnalyzeResultForIpc`'s return literal must name exactly these keys
- * (omitting one is a compile error), and a new field added to `AnalyzeResult`
- * is simply absent from the wire until it is *deliberately* added here. `Omit`
- * couldn't give that guarantee — it kept every other field, including OPTIONAL
- * ones (e.g. `isPrimaryBranch?`), so an optional non-serializable field could be
- * advertised by the type yet silently dropped by the runtime allowlist.
- *
- * `isPrimaryBranch` IS on the wire, under exactly the rule this comment used to
- * cite for excluding it: a server-side consumer now needs it. `analyze-launch.ts`
- * settles the index the run actually wrote, and only the worker knows whether
- * core chose the flat slot or a `branches/<slug>/` sub-slot. It is a boolean, so
- * it is JSON-safe by construction.
- */
-export type AnalyzeResultIpc = Pick<
-  AnalyzeResult,
-  | 'repoName'
-  | 'repoPath'
-  | 'stats'
-  | 'alreadyUpToDate'
-  | 'ftsRepairedOnly'
-  | 'ftsSkipped'
-  | 'graphWriteCollapsed'
-  | 'isPrimaryBranch'
-  | 'storagePath'
->;
+import type { AnalyzeResultIpc } from '../core/analyze-worker-protocol.js';
 
 /**
  * Project an `AnalyzeResult` down to the JSON-safe fields the parent consumes,

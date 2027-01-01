@@ -35,7 +35,10 @@ import {
   compileRExportPattern,
   type RExportMatcher,
 } from '../../../../src/core/ingestion/languages/r/export-pattern.js';
-import { resolveRImportTarget } from '../../../../src/core/ingestion/languages/r/import-target.js';
+import {
+  resolveRImportTarget,
+  resolveRNamedImport,
+} from '../../../../src/core/ingestion/languages/r/import-target.js';
 import { CountingSet } from '../../../helpers/counting-file-set.js';
 
 // ─── builders ───────────────────────────────────────────────────────────────
@@ -80,7 +83,7 @@ const namedImportsOf = (parsed: ParsedFile): string[] =>
     .sort();
 
 const populate = (files: ParsedFile[], cfg: RPackageConfig | null): ParsedFile[] => {
-  populateRNamespaceImports(files, { resolutionConfig: cfg ?? undefined });
+  populateRNamespaceImports(files, { resolutionConfig: cfg ?? undefined }, resolveRNamedImport);
   return files;
 };
 

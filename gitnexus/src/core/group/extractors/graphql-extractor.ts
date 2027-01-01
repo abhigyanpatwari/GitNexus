@@ -9,6 +9,7 @@ import {
 } from 'graphql';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
+import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import { getMaxFileSizeBytes } from '../../ingestion/utils/max-file-size.js';
 import { logger } from '../../logger.js';
@@ -677,9 +678,10 @@ export class GraphqlExtractor implements ContractExtractor {
   ): Promise<ExtractedContract[]> {
     if (!dbExecutor) return [];
     const ignore = await createIgnoreFilter(repoPath);
+    const cwd = await resolveGlobRoot(repoPath);
     const [providerFiles, documentFiles] = await Promise.all([
-      glob(PROVIDER_GLOB, { cwd: repoPath, ignore, nodir: true }),
-      glob(DOCUMENT_GLOB, { cwd: repoPath, ignore, nodir: true }),
+      glob(PROVIDER_GLOB, { cwd, ignore, nodir: true }),
+      glob(DOCUMENT_GLOB, { cwd, ignore, nodir: true }),
     ]);
     const contracts = [
       ...(await this.extractProviders(dbExecutor, repoPath, providerFiles)),

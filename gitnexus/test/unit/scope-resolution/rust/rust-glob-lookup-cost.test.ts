@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { ParsedFile, ParsedImport, SymbolDefinition } from 'gitnexus-shared';
 import { resolveRustImportTarget } from '../../../../src/core/ingestion/languages/rust/import-target.js';
+import {
+  findSrcRoot,
+  layoutFor,
+  layoutRootsIn,
+  rustInlineScopePath,
+  rustNearestLayoutCrateRoot,
+} from '../../../../src/core/ingestion/languages/rust/module-layout.js';
 
 import {
   RustInlineImports,
@@ -52,6 +59,74 @@ const named = (module: string, name: string): ParsedImport => ({
   targetRaw: `crate::${module}::${name}`,
   localName: name,
   importedName: name,
+});
+
+describe('Rust module layout', () => {
+  it('resolves a deep inline path once, preserving module order and raw identifiers', () => {
+    const parsed = file('lib');
+    const root = parsed.scopes[0];
+    const scopes = [root];
+    const depth = 12_000;
+    const names = new Map([
+      [0, 'r#outer'],
+      [depth - 1, 'inner'],
+    ]);
+    let reads = 0;
+    for (let i = 0; i < depth; i++) {
+      const name = names.get(i);
+      const parent = scopes[i].id;
+      scopes.push({
+        ...root,
+        id: `s${i}`,
+        get parent() {
+          reads++;
+          return parent;
+        },
+        kind: name ? 'Namespace' : 'Function',
+        ownedDefs: name ? [{ type: 'Namespace', qualifiedName: name } as SymbolDefinition] : [],
+      });
+    }
+    const files = [{ ...parsed, scopes }];
+    expect(rustInlineScopePath(`s${depth - 1}`, files)).toBe('outer::inner');
+    const firstPass = reads;
+    expect(rustInlineScopePath(`s${depth - 2}`, files)).toBe('outer');
+    expect(reads).toBe(firstPass);
+  });
+
+  it('stops when a parent chain cycles', () => {
+    const parsed = file('lib');
+    const root = parsed.scopes[0];
+    const loop = { ...root, parent: root.id };
+    expect(rustInlineScopePath(root.id, [{ ...parsed, scopes: [loop] }])).toBe('');
+  });
+
+  it('finds the nearest src directory with either path separator', () => {
+    expect(findSrcRoot('project\\src\\nested\\src\\lib.rs')).toBe('project/src/nested/src');
+    expect(findSrcRoot('src/lib.rs')).toBe('src');
+    expect(findSrcRoot('src2\\build.rs')).toBe('');
+  });
+
+  it('treats a declared lib module and a build file under src as ordinary modules', () => {
+    const lib = { type: 'Namespace', qualifiedName: 'lib' } as SymbolDefinition;
+    const parent = file('nested', [], [lib]);
+    const files = new Set([
+      parent.filePath,
+      'src/nested/lib.rs',
+      'src/nested/main.rs',
+      'src/nested/build.rs',
+    ]);
+
+    expect(layoutRootsIn('src/nested', layoutFor([parent]), files)).toEqual(['src/nested/main.rs']);
+  });
+
+  it('chooses the nearest crate root outside src and prefers main.rs to a build script', () => {
+    const files = new Set(['pkg/lib.rs', 'pkg/bin/main.rs', 'pkg/bin/build.rs']);
+    const rootOf = (path: string) => rustNearestLayoutCrateRoot(path, { parsedFiles: [] }, files);
+
+    expect(rootOf('pkg/bin/tools/helper.rs')).toBe('pkg/bin/main.rs');
+    expect(rootOf('pkg\\modules\\helper.rs')).toBe('pkg/lib.rs');
+    expect(rootOf('other/helper.rs')).toBeNull();
+  });
 });
 
 describe('Rust import resolver operation counts', () => {

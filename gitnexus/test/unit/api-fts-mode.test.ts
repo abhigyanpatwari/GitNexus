@@ -29,9 +29,13 @@ const mocks = vi.hoisted(() => ({
   releaseIndexLock: vi.fn(),
   ensurePrivateSharedGraph: vi.fn(),
   runEmbeddingPipeline: vi.fn(),
-  semanticSearch: vi.fn(async () => [
-    { nodeId: 'Function:a.ts:alpha', name: 'alpha', distance: 0 },
-  ]),
+  semanticSearch: vi.fn(
+    async (
+      ..._args: Parameters<
+        typeof import('../../src/core/embeddings/embedding-pipeline.js').semanticSearch
+      >
+    ) => [{ nodeId: 'Function:a.ts:alpha', name: 'alpha', distance: 0 }],
+  ),
   embedQuery: vi.fn(async () => [1, 0, 0, 0]),
   isEmbedderReady: vi.fn(() => false),
   runAnalysisEmbeddingPhase: vi.fn(),
@@ -684,6 +688,80 @@ describe('/api/search search-lane degradation', () => {
         expect.objectContaining({ name: 'alpha', sources: ['semantic'] }),
       ]);
       expect(body.warning).toMatch(/keyword search degraded/i);
+    },
+  );
+
+  it.each([true, false])(
+    'keeps keyword hits and reports a failed semantic search (enrich: %s)',
+    async (enrich) => {
+      const log = _captureLogger();
+      try {
+        mocks.search.mockResolvedValue({
+          results: [{ filePath: 'keyword.ts', score: 2, rank: 1 }],
+          ftsAvailable: true,
+        });
+        mocks.semanticSearch.mockRejectedValueOnce(
+          new Error('VECTOR extension unavailable at private-path', {
+            cause: new Error('private-cause'),
+          }),
+        );
+        const { body } = await invoke('/api/search', {}, { mode: 'hybrid', enrich });
+        expect(body.results).toContainEqual(
+          expect.objectContaining({ filePath: 'keyword.ts', sources: ['bm25'] }),
+        );
+        expect(body.warning).toMatch(/semantic search failed/i);
+        expect(log.records()).toContainEqual(
+          expect.objectContaining({
+            category: 'vector-extension-unavailable',
+            msg: 'HTTP search semantic lane failed',
+          }),
+        );
+        expect(JSON.stringify(body) + log.text()).not.toMatch(/private-path|private-cause/);
+
+        mocks.semanticSearch.mockResolvedValueOnce([]);
+        const healthy = await invoke('/api/search', {}, { mode: 'hybrid', enrich });
+        expect(healthy.body.warning).toBeUndefined();
+      } finally {
+        log.restore();
+      }
+    },
+  );
+
+  it('reports both failed search lanes without promising keyword results', async () => {
+    mocks.search.mockRejectedValueOnce(new Error('connection reset'));
+    mocks.semanticSearch.mockRejectedValueOnce(new Error('vector lookup failed'));
+    const { body } = await invoke('/api/search', {}, { mode: 'hybrid' });
+    expect(body.results).toEqual([]);
+    expect(body.warning).toMatch(/keyword search failed/i);
+    expect(body.warning).toMatch(/semantic search failed/i);
+    expect(body.warning).not.toContain('keyword-only');
+  });
+
+  it.each(['semantic', 'hybrid'])(
+    'returns surviving %s matches with a warning when semantic metadata fails',
+    async (mode) => {
+      mocks.search.mockResolvedValue({
+        results: [{ filePath: 'keyword.ts', score: 2, rank: 1 }],
+        ftsAvailable: true,
+      });
+      mocks.semanticSearch.mockImplementationOnce(async (...args) => {
+        if (args[6]) args[6].metadataErrorCategory = 'timeout';
+        return [{ nodeId: 'Function:a.ts:alpha', name: 'alpha', distance: 0 }];
+      });
+      const log = _captureLogger();
+      try {
+        const { body } = await invoke('/api/search', {}, { mode, enrich: false });
+        expect(body.results).toContainEqual(expect.objectContaining({ name: 'alpha' }));
+        if (mode === 'hybrid') {
+          expect(body.results).toContainEqual(expect.objectContaining({ filePath: 'keyword.ts' }));
+        }
+        expect(body.warning).toMatch(/semantic search.*metadata/i);
+        expect(log.records()).toContainEqual(expect.objectContaining({ category: 'timeout' }));
+        const healthy = await invoke('/api/search', {}, { mode, enrich: false });
+        expect(healthy.body.warning).toBeUndefined();
+      } finally {
+        log.restore();
+      }
     },
   );
 

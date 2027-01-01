@@ -19,17 +19,18 @@
  */
 
 import { createHash } from 'crypto';
-import fs from 'fs/promises';
 import path from 'path';
 import { chunk } from '../lib/utils.js';
+import { readFileBufferWithRetry } from '../lib/read-file-retry.js';
 
 /**
  * Compute SHA-256 of a single file. Returns null when the file can't be
- * read — caller treats that as "no signature, assume changed".
+ * read — caller treats that as "no signature, assume changed". Transient locks
+ * are retried briefly, so a file that was just saved is not reported missing.
  */
 export const computeFileHash = async (absPath: string): Promise<string | null> => {
   try {
-    const buf = await fs.readFile(absPath);
+    const buf = await readFileBufferWithRetry(absPath);
     return createHash('sha256').update(buf).digest('hex');
   } catch {
     return null;

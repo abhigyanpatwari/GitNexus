@@ -55,7 +55,7 @@ vi.mock('../../src/core/lbug/lbug-config.js', async (importOriginal) => ({
   STORAGE_VERSION_MISMATCH_SUGGESTION: '',
 }));
 
-vi.mock('../../src/mcp/stdio-capture.js', () => ({
+vi.mock('../../src/lib/stdio-capture.js', () => ({
   realStdoutWrite: vi.fn(),
   realStderrWrite: stderrWriteMock,
   setActiveStdoutWrite: vi.fn(),

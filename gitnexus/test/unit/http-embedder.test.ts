@@ -129,6 +129,32 @@ describe('HTTP embedding backend', () => {
       expect(result.length).toBe(384);
     });
 
+    it('sanitizes lone UTF-16 surrogates before sending embedding inputs (#4806)', async () => {
+      process.env.GITNEXUS_EMBEDDING_URL = 'http://test:8080/v1';
+      process.env.GITNEXUS_EMBEDDING_MODEL = 'test-model';
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue({
+          ok: true,
+          json: async () => ({ data: [{ embedding: mockVec }] }),
+        }),
+      );
+
+      const loneLow = `Function: fn_7_29\nLoc: tools/glob.ts\n${String.fromCharCode(0xde00)} rest`;
+      const { httpEmbed } = await import('../../src/core/embeddings/http-client.js');
+      await httpEmbed([loneLow]);
+
+      const body = JSON.parse((fetch as any).mock.calls[0][1].body);
+      const toWellFormed = (text: string): string =>
+        (String.prototype as unknown as { toWellFormed(this: string): string }).toWellFormed.call(
+          text,
+        );
+      expect(body.input).toEqual([toWellFormed(loneLow)]);
+      expect(body.input[0]).not.toBe(loneLow);
+      expect(body.input[0]).toBe(toWellFormed(body.input[0]));
+    });
+
     it('omits dimensions from request body when GITNEXUS_EMBEDDING_DIMS is unset', async () => {
       process.env.GITNEXUS_EMBEDDING_URL = 'http://test:8080/v1';
       process.env.GITNEXUS_EMBEDDING_MODEL = 'test-model';
