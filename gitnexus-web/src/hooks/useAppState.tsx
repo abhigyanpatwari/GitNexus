@@ -47,6 +47,7 @@ import {
   // a plain named import of this helper.
   repoIdentity as repoIdentityOf,
   type BackendRepo,
+  type ConnectResult,
   type GrepOptions,
   type JobProgress,
   type SearchOptions,
@@ -73,6 +74,27 @@ const displayNameForIdentity = (repos: BackendRepo[], identity: string): string 
   repos.find((r) => repoIdentityOf(r) === identity)?.name ??
   identity.split(/[/\\]/).filter(Boolean).at(-1) ??
   identity;
+
+function persistPickerBookmark(pNameStr: string, connectedRepo?: BackendRepo) {
+  if (pNameStr) {
+    // Persist the selected project in the URL so a refresh re-opens it.
+    // `repo` carries the server-resolved path identity (never the
+    // request-side string) so the refresh restores this exact repo even
+    // when duplicate display names exist (#2419); `project` stays as the
+    // readable display name.
+    // Drop any `?skipGraph` override: a deliberate repo switch should make a
+    // fresh per-repo decision (auto-detect) on the next refresh rather than
+    // carry the previous repo's forced mode (#2178).
+    const urlObj = new URL(window.location.href);
+    urlObj.searchParams.set('project', pNameStr);
+    const resolvedRepoPath = connectedRepo?.repoPath ?? connectedRepo?.path;
+    if (resolvedRepoPath) {
+      urlObj.searchParams.set('repo', resolvedRepoPath);
+    }
+    urlObj.searchParams.delete('skipGraph');
+    replaceRepoBookmark(urlObj);
+  }
+}
 
 export type ViewMode = 'onboarding' | 'loading' | 'exploring';
 export interface RepoSwitchOptions {
@@ -1544,14 +1566,57 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       });
       setViewMode('loading');
 
-      let connectedRepo: BackendRepo | undefined;
-      // Bare declarations: both are always assigned on the success path before
-      // any read, and the catch below returns early (CodeQL alerts 825/826).
-      let pNameStr: string;
-      let repoIdentity: string | undefined;
-      let connectedChatOnly = false;
-      let replaced = false;
+      const failSwitch = (err: unknown) => {
+        if (session !== repoSession.current) return;
+        console.error('Repo switch failed:', err);
+        setProgress({
+          phase: 'error',
+          percent: 0,
+          message: i18n.t('common:progress.failedSwitchRepository'),
+          detail: err instanceof Error ? err.message : i18n.t('common:progress.unknownError'),
+        });
+        setIsAgentReady(false);
+        agentRef.current = null;
+        setTimeout(() => {
+          if (session !== repoSession.current) return;
+          setViewMode(options?.afterDeletion ? 'onboarding' : 'exploring');
+          setProgress(null);
+        }, ERROR_RESET_DELAY_MS);
+      };
+      const installSelection = (result: ConnectResult | undefined, replaced: boolean) => {
+        const connectedRepo =
+          result?.repoInfo ?? availableRepos.find((repo) => repoIdentityOf(repo) === repoName);
 
+        // Build graph for visualization
+        const repoPath = connectedRepo?.repoPath ?? connectedRepo?.path;
+        // Prefer the registry name, then normalize Windows \ and Unix / paths
+        const pName =
+          connectedRepo?.name ||
+          (repoPath || '').replace(/\\/g, '/').split('/').filter(Boolean).pop() ||
+          repoName ||
+          'server-project';
+        const repoIdentity = repoPath || repoName || pName;
+        setProjectName(pName);
+        setCurrentRepo(repoName, connectedRepo);
+
+        // In chat-only mode the graph download was skipped; the shared builder
+        // keeps an empty (but non-null) graph so existing `graph?.` consumers
+        // stay happy, and reports the mode + node count in lockstep.
+        const built = !replaced && result ? buildGraphFromConnectResult(result) : null;
+        resetEmbeddings();
+        setGraph(built?.graph ?? null);
+        setGraphMode(built?.graphMode ?? 'full');
+        setChatOnlyNodeCount(built?.graphMode === 'chatOnly' ? built.nodeCount : null);
+        return {
+          connectedRepo,
+          repoIdentity,
+          pNameStr: pName,
+          connectedChatOnly: built?.graphMode === 'chatOnly',
+        };
+      };
+
+      let selection: ReturnType<typeof installSelection>;
+      let replaced = false;
       try {
         const response = await connectToServer(
           serverBaseUrl,
@@ -1586,81 +1651,22 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
           repoName,
           { awaitAnalysis: true }, // enable backend hold-queue for repos still being analyzed
         ).then(
-          (result) => ({ result }),
-          (error: unknown) => ({ error }),
+          (result) => ({ result, error: undefined, failed: false }),
+          (error: unknown) => ({ result: undefined, error, failed: true }),
         );
         // A selection can outlive its original graph read. Resolve a pending
         // publication before acting on either a success or a stale failure.
-        const result = 'result' in response ? response.result : undefined;
-        if (options?.isReplaced)
-          replaced = await options.isReplaced(
-            'error' in response ? response.error : undefined,
-            result?.repoInfo,
-          );
+        const { result, error } = response;
+        if (options?.isReplaced) replaced = await options.isReplaced(error, result?.repoInfo);
         if (session !== repoSession.current || options?.signal?.aborted) return;
-        if ('error' in response && !replaced) throw response.error;
-        connectedRepo =
-          result?.repoInfo ?? availableRepos.find((repo) => repoIdentityOf(repo) === repoName);
-
-        // Build graph for visualization
-        const repoPath = connectedRepo?.repoPath ?? connectedRepo?.path;
-        // Prefer the registry name, then normalize Windows \ and Unix / paths
-        const pName =
-          connectedRepo?.name ||
-          (repoPath || '').replace(/\\/g, '/').split('/').filter(Boolean).pop() ||
-          repoName ||
-          'server-project';
-        repoIdentity = repoPath || repoName || pName;
-        setProjectName(pName);
-        setCurrentRepo(repoName, connectedRepo);
-        pNameStr = pName;
-
-        // In chat-only mode the graph download was skipped; the shared builder
-        // keeps an empty (but non-null) graph so existing `graph?.` consumers
-        // stay happy, and reports the mode + node count in lockstep.
-        const built = !replaced && result ? buildGraphFromConnectResult(result) : null;
-        resetEmbeddings();
-        setGraph(built?.graph ?? null);
-        setGraphMode(built?.graphMode ?? 'full');
-        setChatOnlyNodeCount(built?.graphMode === 'chatOnly' ? built.nodeCount : null);
-        connectedChatOnly = built?.graphMode === 'chatOnly';
+        if (response.failed && !replaced) throw error;
+        selection = installSelection(result, replaced);
       } catch (err: unknown) {
-        if (session !== repoSession.current) return;
-        console.error('Repo switch failed:', err);
-        setProgress({
-          phase: 'error',
-          percent: 0,
-          message: i18n.t('common:progress.failedSwitchRepository'),
-          detail: err instanceof Error ? err.message : i18n.t('common:progress.unknownError'),
-        });
-        setIsAgentReady(false);
-        agentRef.current = null;
-        setTimeout(() => {
-          if (session !== repoSession.current) return;
-          setViewMode(options?.afterDeletion ? 'onboarding' : 'exploring');
-          setProgress(null);
-        }, ERROR_RESET_DELAY_MS);
-        return; // Abort the whole switchRepo process
+        failSwitch(err);
+        return;
       }
-
-      if (pNameStr) {
-        // Persist the selected project in the URL so a refresh re-opens it.
-        // `repo` carries the server-resolved path identity (never the
-        // request-side string) so the refresh restores this exact repo even
-        // when duplicate display names exist (#2419); `project` stays as the
-        // readable display name.
-        // Drop any `?skipGraph` override: a deliberate repo switch should make a
-        // fresh per-repo decision (auto-detect) on the next refresh rather than
-        // carry the previous repo's forced mode (#2178).
-        const urlObj = new URL(window.location.href);
-        urlObj.searchParams.set('project', pNameStr);
-        const resolvedRepoPath = connectedRepo?.repoPath ?? connectedRepo?.path;
-        if (resolvedRepoPath) {
-          urlObj.searchParams.set('repo', resolvedRepoPath);
-        }
-        urlObj.searchParams.delete('skipGraph');
-        replaceRepoBookmark(urlObj);
-      }
+      const { connectedRepo, repoIdentity, pNameStr, connectedChatOnly } = selection;
+      persistPickerBookmark(pNameStr, connectedRepo);
 
       // Keep the explicit picker destination and bookmark. Its publication
       // owns the graph, chat and agent initialization.

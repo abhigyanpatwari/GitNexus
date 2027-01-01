@@ -76,6 +76,20 @@ function isValidAzureUrl(value: string): boolean {
   return AZURE_RE.test(value.trim());
 }
 
+const sourceValidators = {
+  github: isValidGithubUrl,
+  gitlab: isValidGitlabUrl,
+  azure: isValidAzureUrl,
+  local: (path: string) => path.length > 1,
+};
+
+function sourceBorder(error: boolean, valid: boolean) {
+  if (error) return 'border-red-500/50';
+  return valid
+    ? 'border-accent/50 shadow-[0_0_0_3px_rgba(124,58,237,0.08)]'
+    : 'border-border-default focus-within:border-accent/40';
+}
+
 /** i18n key (under onboarding:repoAnalyzer.upload) for a refused folder drop. */
 function dropRejectionKey(reason: DropRejectionReason): string {
   switch (reason) {
@@ -293,6 +307,330 @@ export interface RepoAnalyzerProps {
   onCancel?: () => void;
 }
 
+type AnalysisIdentityOptions = Pick<
+  RepoAnalyzerProps,
+  | 'knownRepos'
+  | 'getCurrentRepo'
+  | 'getInstalledRepo'
+  | 'getAnalysisTarget'
+  | 'onIdentityPending'
+  | 'pendingRepos'
+> & {
+  data: AnalysisResult;
+  requestedPath?: string;
+  displayName: string;
+  publication?: AnalysisReceipt['publication'];
+  needsRefresh: (repo: string) => boolean | undefined;
+};
+
+interface AnalysisIdentity {
+  identity: Promise<string>;
+  confirmDestination?: () => void;
+  readonly stalePath?: string;
+}
+
+interface Verification {
+  readonly list: BackendRepo[] | null;
+  readonly installed: BackendRepo | undefined;
+  readonly resolved: string | undefined;
+  unavailable: boolean;
+  outdated?: string;
+  version?: Promise<string | undefined>;
+}
+
+function graphPath(repo: BackendRepo) {
+  return repo.repoPath ?? repo.path;
+}
+
+function listedGraph(list: BackendRepo[] | null, graph: BackendRepo) {
+  return list?.find((entry) => sameRepoPath(graphPath(graph), entry.path));
+}
+
+/** One lookup per publication. Only verified identity can reconnect the visible graph. */
+function resolveAnalysisIdentity({
+  data,
+  requestedPath,
+  displayName,
+  publication,
+  needsRefresh,
+  knownRepos,
+  getCurrentRepo,
+  getInstalledRepo,
+  getAnalysisTarget,
+  onIdentityPending,
+  pendingRepos,
+}: AnalysisIdentityOptions): AnalysisIdentity {
+  if (publication?.identity) return { identity: publication.identity };
+  const { repoId } = data;
+  const repos = knownRepos?.();
+  const localKey = requestedPath && localPathKey(requestedPath);
+  const local = localKey ? repos?.find((repo) => localPathKey(repo.path) === localKey) : undefined;
+  // Windows metadata can use different casing from the selector that
+  // owns this session. Match against the active and pending selectors.
+  const reconnectPath = (path: string) => {
+    if (!path) return path;
+    const key = localPathKey(path);
+    const pending = getAnalysisTarget?.()?.previous;
+    return (
+      [getCurrentRepo?.(), pending?.repoPath ?? pending?.path].find(
+        (candidate) => candidate && localPathKey(candidate) === key,
+      ) ?? path
+    );
+  };
+  const byId = (list?: readonly BackendRepo[]) => list?.find((repo) => repo.id === repoId)?.path;
+  const download = getAnalysisTarget?.();
+  const same = download?.receipt?.repoId === repoId ? download?.previous : undefined;
+  const cached = repoId && (byId(repos) ?? same?.repoPath ?? same?.path);
+  const path = data.repoPath || cached || (!local?.id && local?.path);
+  const fallback = local?.path ?? requestedPath ?? displayName;
+  const picker = !requestedPath && download?.metadata && !download.receipt ? download : undefined;
+  // An in-flight picker also needs the published version.
+  const checkPicker = picker && cached && sameRepoPath(cached, picker.previous?.path);
+  if (!repoId || (path && !checkPicker)) {
+    return { identity: Promise.resolve(path ? reconnectPath(path) : displayName) };
+  }
+
+  let confirmDestination: (() => void) | undefined;
+  let stalePath: string | undefined;
+  let confirmListed: ((path: string) => void) | undefined;
+  if (publication) {
+    publication.listedDestination = new Promise((resolve) => {
+      confirmListed = resolve;
+    });
+  }
+  // An explicit local destination remains usable on confirmation
+  // when there is no installed graph at risk.
+  function waitForLocalConfirmation() {
+    if (!requestedPath || getInstalledRepo?.()) return;
+    return new Promise<string>((resolve) => {
+      confirmDestination = () => resolve(requestedPath);
+    });
+  }
+  const localConfirmation = waitForLocalConfirmation();
+  // Both the visible graph and a pending destination can be replaced.
+  // A local alias may change the display name as well as the path.
+  const candidates = () =>
+    [getInstalledRepo?.(), getAnalysisTarget?.()?.previous].filter(
+      (repo): repo is BackendRepo =>
+        !!repo && (!!requestedPath || !data.repoName || repo.name === displayName),
+    );
+  // A timestamp proves only that the graph is stale. A visible
+  // confirmation must still wait for the exact job identity.
+  const refreshOnly = async (path?: string) => {
+    // Dismissing the sheet releases an already verified decision,
+    // even when the detail or download arrived before dismissal.
+    if (publication?.confirmation) await publication.confirmation;
+    if (path) stalePath = reconnectPath(path);
+    return '';
+  };
+
+  // Compare the graph response itself. A row can predate the publication
+  // or use a different spelling of the same path.
+  function downloadToCompare(published: BackendRepo | undefined) {
+    if (!published || !download?.metadata || download !== getAnalysisTarget?.()) return;
+    if (picker || (!publication?.confirmation && !needsRefresh(reconnectPath(published.path)))) {
+      return download.metadata;
+    }
+  }
+
+  function compareDownload(
+    loaded: BackendRepo,
+    published: BackendRepo,
+    list: BackendRepo[] | null,
+  ) {
+    const installed = getInstalledRepo?.();
+    if (loaded === installed) return;
+    if (
+      picker &&
+      sameRepoPath(graphPath(loaded), published.path) &&
+      (!cached || Date.parse(published.indexedAt) > Date.parse(picker.previous?.indexedAt ?? '')) &&
+      Date.parse(loaded.indexedAt) >= Date.parse(published.indexedAt)
+    )
+      return '';
+    // A third publication can hold both graphs. Release them together
+    // only if both exact versions are still listed.
+    if (
+      installed &&
+      !needsRefresh(reconnectPath(published.path)) &&
+      [installed, loaded].every(
+        (graph) => graph.indexedAt && listedGraph(list, graph)?.indexedAt === graph.indexedAt,
+      )
+    )
+      return published.path;
+  }
+
+  function candidatePath(active: BackendRepo, check: Verification) {
+    const { installed, list, resolved } = check;
+    // A distinct listed selector rules out an alias. If the old
+    // selector disappeared, verify where it now resolves.
+    if (resolved && !requestedPath && (active !== installed || listedGraph(list, active))) return;
+    // Agent setup can keep the picker open after installation.
+    // Its older list entry cannot date the graph on screen.
+    const installedPath = graphPath(active);
+    if (installed && active !== installed && sameRepoPath(installedPath, graphPath(installed)))
+      return;
+    if (!installedPath || !Number.isFinite(Date.parse(active.indexedAt))) {
+      check.unavailable = true;
+      return;
+    }
+    return installedPath;
+  }
+
+  function recordNewerIndex(active: BackendRepo, detail: BackendRepo, check: Verification) {
+    const { installed } = check;
+    const installedPath = graphPath(active);
+    // A download can already contain the newer version, even when the
+    // picker row predates that publication.
+    const pending = getAnalysisTarget?.();
+    if (pending?.previous === active && pending.metadata) {
+      check.version = pending.metadata.then((loaded) => {
+        if (!loaded && !pending.receipt) return refreshOnly(installedPath);
+        if (!loaded || !sameRepoPath(graphPath(loaded), installedPath)) return;
+        const difference = Date.parse(detail.indexedAt) - Date.parse(loaded.indexedAt);
+        if (difference > 0) return refreshOnly(installedPath);
+        if (difference === 0) return refreshOnly();
+      });
+      check.unavailable = true;
+    } else {
+      check.outdated = installedPath;
+      if (publication && active === installed) publication.stale = active;
+    }
+  }
+
+  function matchDetail(active: BackendRepo, detail: BackendRepo | null, check: Verification) {
+    const { resolved } = check;
+    if (!detail || !graphPath(detail) || !Number.isFinite(Date.parse(detail.indexedAt))) {
+      check.unavailable = true;
+      return;
+    }
+    const exact = graphPath(detail);
+    if (!candidates().includes(active) || (resolved && !sameRepoPath(exact, resolved))) return;
+    const samePath = sameRepoPath(exact, graphPath(active));
+    // An exact ID also identifies an already-current index.
+    if (!requestedPath && detail.id === repoId && samePath) return 'match';
+    if (Date.parse(detail.indexedAt) <= Date.parse(active.indexedAt)) return;
+    if (!requestedPath && resolved) return 'match';
+    if (localKey && localPathKey(exact) === localKey) return 'match';
+    if (!samePath) return;
+    if (requestedPath) return 'verify-alias';
+    recordNewerIndex(active, detail, check);
+  }
+
+  async function verifyCandidates(check: Verification) {
+    for (const active of new Set(candidates())) {
+      const installedPath = candidatePath(active, check);
+      if (!installedPath) continue;
+      const detail = await fetchRepoInfo(installedPath).catch(() => null);
+      const result = matchDetail(active, detail, check);
+      if (result === 'match') return installedPath;
+      if (result !== 'verify-alias' || !requestedPath) continue;
+      // A different job can have updated the active index. A local alias
+      // must resolve to it in the other direction.
+      const submitted = await fetchRepoInfo(requestedPath).catch(() => null);
+      const submittedPath = submitted?.repoPath ?? submitted?.path;
+      if (!submittedPath) check.unavailable = true;
+      if (candidates().includes(active) && sameRepoPath(installedPath, submittedPath)) {
+        return installedPath;
+      }
+    }
+    // Register the retry before yielding control to another observer.
+    return nextDecision(check);
+  }
+
+  function nextDecision({ resolved, outdated, unavailable, version }: Verification) {
+    // An older installed graph does not identify this job. Check
+    // the selected destination first, including its exact ID.
+    if (outdated && !unavailable) {
+      const refreshed = refreshOnly(outdated);
+      if (!publication?.confirmation) return refreshed;
+      version = refreshed;
+      unavailable = true;
+    }
+    // Even an exact listing can be an alias for the installed
+    // index. Keep it paused until detail can rule that out.
+    if (
+      !retryIdentity ||
+      ((requestedPath || resolved) &&
+        (!unavailable || needsRefresh(reconnectPath(resolved ?? fallback))))
+    )
+      return resolved ?? fallback;
+    // The listing proves where to navigate, independently of
+    // whether the old graph can safely become interactive again.
+    if (resolved) confirmListed?.(resolved);
+    // A verified unchanged graph can resume. The open sheet still
+    // needs the exact destination, never an ambiguous display name.
+    if (!unavailable && !publication?.confirmation) return '';
+    const retry = retryIdentity(!unavailable);
+    const choices: Promise<string | boolean>[] = [retry];
+    if (version) choices.push(version.then<string | boolean>((path) => path ?? retry));
+    if (localConfirmation && !getInstalledRepo?.()) choices.push(localConfirmation);
+    if (!unavailable && publication?.confirmation) choices.push(publication.confirmation);
+    return Promise.race(choices);
+  }
+
+  function resolveListing(
+    list: BackendRepo[] | null,
+    published: BackendRepo | undefined,
+    resolved: string | undefined,
+    loaded: BackendRepo | undefined,
+  ) {
+    if (published && loaded) {
+      const decision = compareDownload(loaded, published, list);
+      if (decision !== undefined) return decision;
+    }
+    if (resolved && needsRefresh(reconnectPath(resolved))) return resolved;
+  }
+
+  const identify = async (): Promise<string> => {
+    for (;;) {
+      const list = await (pendingRepos?.(repoId, publication) ?? fetchRepos().catch(() => null));
+      const published = list?.find((repo) => repo.id === repoId);
+      const resolved = published?.path ?? (cached || byId(knownRepos?.()));
+      const metadata = downloadToCompare(published);
+      const immediate = resolveListing(
+        list,
+        published,
+        resolved,
+        metadata ? await metadata : undefined,
+      );
+      if (immediate !== undefined) return immediate;
+      // A cached ID cannot rule out re-registration under another ID.
+      // A new destination may only acquire its first verifiable path
+      // and timestamp when the graph response arrives.
+      const incoming = getAnalysisTarget?.();
+      if (incoming && !incoming.previous && incoming.metadata) await incoming.metadata;
+      const check: Verification = {
+        list,
+        resolved,
+        installed: getInstalledRepo?.(),
+        unavailable: !!incoming && !incoming.previous,
+      };
+      const decision = await verifyCandidates(check);
+      if (decision !== true) return decision || '';
+    }
+  };
+
+  const identity = identify().then((path) => {
+    const target = reconnectPath(path);
+    const stale = publication?.stale;
+    // A retry identified a sibling. Offer it to the open sheet and
+    // keep the stale graph paused until confirmation or dismissal.
+    if (target && stale && stale === getInstalledRepo?.() && !needsRefresh(target)) {
+      confirmListed?.(target);
+      return refreshOnly(stale.repoPath ?? stale.path);
+    }
+    return target;
+  });
+  const retryIdentity = onIdentityPending?.(candidates(), identity, publication);
+  return {
+    identity,
+    confirmDestination,
+    get stalePath() {
+      return stalePath;
+    },
+  };
+}
+
 export const RepoAnalyzer = ({
   variant,
   knownRepos,
@@ -438,31 +776,23 @@ export const RepoAnalyzer = ({
 
   // A folder walk in progress (readingCount) blocks Analyze as well: starting a
   // request would abort the walk through renewRequestController.
-  const canSubmit =
-    readingCount === null &&
-    (mode === 'github'
-      ? isValidGithubUrl(githubUrl) && (phase === 'input' || phase === 'error')
-      : mode === 'gitlab'
-        ? isValidGitlabUrl(gitlabUrl) && (phase === 'input' || phase === 'error')
-        : mode === 'azure'
-          ? isValidAzureUrl(azureUrl) && (phase === 'input' || phase === 'error')
-          : localPath.trim().length > 1 && (phase === 'input' || phase === 'error'));
+  const source = { github: githubUrl, gitlab: gitlabUrl, azure: azureUrl, local: localPath }[
+    mode
+  ].trim();
+  const valid = sourceValidators[mode](source);
+  const inputBorder = sourceBorder(!!validationError && phase === 'error', valid);
+  const canSubmit = readingCount === null && valid && (phase === 'input' || phase === 'error');
 
   const handleAnalyze = async () => {
-    if (mode === 'github' && !isValidGithubUrl(githubUrl)) {
-      setValidationError(t('errors:invalidGithubUrl'));
-      return;
-    }
-    if (mode === 'gitlab' && !isValidGitlabUrl(gitlabUrl)) {
-      setValidationError('Please enter a valid GitLab repository URL.');
-      return;
-    }
-    if (mode === 'azure' && !isValidAzureUrl(azureUrl)) {
-      setValidationError(t('errors:invalidAzureDevOpsUrl'));
-      return;
-    }
-    if (mode === 'local' && localPath.trim().length < 2) {
-      setValidationError(t('errors:missingFolderPath'));
+    if (!valid) {
+      setValidationError(
+        {
+          github: t('errors:invalidGithubUrl'),
+          gitlab: 'Please enter a valid GitLab repository URL.',
+          azure: t('errors:invalidAzureDevOpsUrl'),
+          local: t('errors:missingFolderPath'),
+        }[mode],
+      );
       return;
     }
 
@@ -471,7 +801,7 @@ export const RepoAnalyzer = ({
 
     // The request controller owns both the late job ID and its progress stream.
     const controller = renewRequestController();
-    const localKey = mode === 'local' && localPathKey(localPath.trim());
+    const localKey = mode === 'local' && localPathKey(source);
     const target = localKey
       ? knownRepos?.().find((repo) => localPathKey(repo.path) === localKey)?.path
       : undefined;
@@ -484,37 +814,19 @@ export const RepoAnalyzer = ({
       { once: true },
     );
     try {
-      const request =
-        mode === 'github'
-          ? {
-              url: githubUrl.trim(),
-              ...(githubBranch.trim() ? { branch: githubBranch.trim() } : {}),
-              ...(githubToken.trim() ? { token: githubToken.trim() } : {}),
-            }
-          : mode === 'gitlab'
-            ? { url: gitlabUrl.trim() }
-            : mode === 'azure'
-              ? { url: azureUrl.trim() }
-              : { path: localPath.trim() };
-      submitted.current = onSubmit?.(
-        controller,
-        target,
-        'url' in request ? request.url : undefined,
-      );
+      const request: Parameters<typeof startAnalyze>[0] =
+        mode === 'local' ? { path: source } : { url: source };
+      if (mode === 'github') {
+        if (githubBranch.trim()) request.branch = githubBranch.trim();
+        if (githubToken.trim()) request.token = githubToken.trim();
+      }
+      submitted.current = onSubmit?.(controller, target, request.url);
       const { jobId } = await startAnalyze(request);
       // Stale resolution: return without cancelling — URL jobIds may be
       // dedup-aliased to a job another session owns (see cancelStaleUploadJob).
       if (controller.signal.aborted) return;
 
-      const nameSource =
-        mode === 'github'
-          ? githubUrl.trim()
-          : mode === 'gitlab'
-            ? gitlabUrl.trim()
-            : mode === 'azure'
-              ? azureUrl.trim()
-              : localPath.trim();
-      trackJob(jobId, nameSource, mode === 'local' ? nameSource : undefined);
+      trackJob(jobId, source, mode === 'local' ? source : undefined);
     } catch (err) {
       if (controller.signal.aborted) return;
       controller.abort();
@@ -552,9 +864,6 @@ export const RepoAnalyzer = ({
             ? fallbackNameSource.split(/[/\\]/).filter(Boolean).at(-1)
             : undefined) ??
           t('onboarding:repoAnalyzer.defaultRepoName');
-        const repoId = data.repoId;
-        // A cached ID identifies the replaced index immediately. Waiting for a
-        // second listing would leave its old graph usable after publication.
         const publication = receipt?.publication;
         const needsRefresh = (repo: string) =>
           isRefreshTarget?.(repo, publication?.publishedSession);
@@ -568,249 +877,21 @@ export const RepoAnalyzer = ({
             };
           });
         }
-        let confirmDestination: (() => void) | undefined;
-        let stalePath: string | undefined;
-        let identity = publication?.identity;
-        if (!identity) {
-          const repos = knownRepos?.();
-          const localKey = requestedPath && localPathKey(requestedPath);
-          const local = localKey
-            ? repos?.find((repo) => localPathKey(repo.path) === localKey)
-            : undefined;
-          // Windows metadata can use different casing from the selector that
-          // owns this session. Match against the active and pending selectors.
-          const reconnectPath = (path: string) => {
-            if (!path) return path;
-            const key = localPathKey(path);
-            const pending = getAnalysisTarget?.()?.previous;
-            return (
-              [getCurrentRepo?.(), pending?.repoPath ?? pending?.path].find(
-                (candidate) => candidate && localPathKey(candidate) === key,
-              ) ?? path
-            );
-          };
-          const byId = (list?: readonly BackendRepo[]) =>
-            list?.find((repo) => repo.id === repoId)?.path;
-          const download = getAnalysisTarget?.();
-          const same = download?.receipt?.repoId === repoId ? download?.previous : undefined;
-          const cached = repoId && (byId(repos) ?? same?.repoPath ?? same?.path);
-          const path = data.repoPath || cached || (!local?.id && local?.path);
-          const fallback = local?.path ?? requestedPath ?? displayName;
-          const picker =
-            !requestedPath && download?.metadata && !download.receipt ? download : undefined;
-          // An in-flight picker also needs the published version.
-          if (
-            repoId &&
-            (!path || (picker && cached && sameRepoPath(cached, picker.previous?.path)))
-          ) {
-            let confirmListed: ((path: string) => void) | undefined;
-            if (publication) {
-              publication.listedDestination = new Promise((resolve) => {
-                confirmListed = resolve;
-              });
-            }
-            // An explicit local destination remains usable on confirmation
-            // when there is no installed graph at risk.
-            const localConfirmation =
-              requestedPath && !getInstalledRepo?.()
-                ? new Promise<string>((resolve) => {
-                    confirmDestination = () => resolve(requestedPath);
-                  })
-                : undefined;
-            // Both the visible graph and a pending destination can be replaced.
-            // A local alias may change the display name as well as the path.
-            const candidates = () =>
-              [getInstalledRepo?.(), getAnalysisTarget?.()?.previous].filter(
-                (repo): repo is BackendRepo =>
-                  !!repo && (!!requestedPath || !data.repoName || repo.name === displayName),
-              );
-            // A timestamp proves only that the graph is stale. A visible
-            // confirmation must still wait for the exact job identity.
-            const refreshOnly = async (path?: string) => {
-              // Dismissing the sheet releases an already verified decision,
-              // even when the detail or download arrived before dismissal.
-              if (publication?.confirmation) await publication.confirmation;
-              if (path) stalePath = reconnectPath(path);
-              return '';
-            };
-            const identify = async (): Promise<string> => {
-              for (;;) {
-                const list = await (pendingRepos?.(repoId, publication) ??
-                  fetchRepos().catch(() => null));
-                const published = list?.find((repo) => repo.id === repoId);
-                const resolved = published?.path ?? (cached || byId(knownRepos?.()));
-                const listed = (repo: BackendRepo) =>
-                  list?.find((entry) => sameRepoPath(repo.repoPath ?? repo.path, entry.path));
-                // Compare the graph response itself. A row can predate the
-                // publication or use a different spelling of the same path.
-                if (
-                  published &&
-                  download?.metadata &&
-                  download === getAnalysisTarget?.() &&
-                  (picker ||
-                    (!publication?.confirmation && !needsRefresh(reconnectPath(published.path))))
-                ) {
-                  const loaded = await download.metadata;
-                  const installed = getInstalledRepo?.();
-                  if (loaded && loaded !== installed) {
-                    if (
-                      picker &&
-                      sameRepoPath(loaded.repoPath ?? loaded.path, published.path) &&
-                      (!cached ||
-                        Date.parse(published.indexedAt) >
-                          Date.parse(picker.previous?.indexedAt ?? '')) &&
-                      Date.parse(loaded.indexedAt) >= Date.parse(published.indexedAt)
-                    )
-                      return '';
-                    // A third publication can hold both graphs. Release them
-                    // together only if both exact versions are still listed.
-                    if (
-                      installed &&
-                      !needsRefresh(reconnectPath(published.path)) &&
-                      [installed, loaded].every(
-                        (graph) => graph.indexedAt && listed(graph)?.indexedAt === graph.indexedAt,
-                      )
-                    )
-                      return published.path;
-                  }
-                }
-                if (resolved && needsRefresh(reconnectPath(resolved))) return resolved;
-                // A cached ID cannot rule out re-registration under another ID.
-                // Confirm the exact path and a newer version on the server.
-                const incoming = getAnalysisTarget?.();
-                // A new destination may only acquire its first verifiable
-                // path and timestamp when the graph response arrives.
-                if (incoming && !incoming.previous && incoming.metadata) await incoming.metadata;
-                const installed = getInstalledRepo?.();
-                let unavailable = !!incoming && !incoming.previous;
-                let outdated: string | undefined;
-                let version: Promise<string | undefined> | undefined;
-                for (const active of new Set(candidates())) {
-                  const installedPath = active.repoPath ?? active.path;
-                  // A distinct listed selector rules out an alias. If the old
-                  // selector disappeared, verify where it now resolves.
-                  if (resolved && !requestedPath && (active !== installed || listed(active)))
-                    continue;
-                  // Agent setup can keep the picker open after installation.
-                  // Its older list entry cannot date the graph on screen.
-                  if (
-                    installed &&
-                    active !== installed &&
-                    sameRepoPath(installedPath, installed.repoPath ?? installed.path)
-                  )
-                    continue;
-                  if (!installedPath || !Number.isFinite(Date.parse(active.indexedAt))) {
-                    unavailable = true;
-                    continue;
-                  }
-                  const detail = await fetchRepoInfo(installedPath).catch(() => null);
-                  const exact = detail?.repoPath ?? detail?.path;
-                  if (!detail || !exact || !Number.isFinite(Date.parse(detail.indexedAt))) {
-                    unavailable = true;
-                    continue;
-                  }
-                  if (
-                    candidates().includes(active) &&
-                    (!resolved || sameRepoPath(exact, resolved))
-                  ) {
-                    // An exact ID also identifies an already-current index.
-                    if (
-                      !requestedPath &&
-                      detail.id === repoId &&
-                      sameRepoPath(exact, installedPath)
-                    )
-                      return installedPath;
-                    if (Date.parse(detail.indexedAt) <= Date.parse(active.indexedAt)) continue;
-                    if (!requestedPath && resolved) return installedPath;
-                    if (localKey && exact && localPathKey(exact) === localKey) return installedPath;
-                    if (sameRepoPath(exact, installedPath)) {
-                      if (!requestedPath) {
-                        // A download can already contain the newer version,
-                        // even when the picker row predates that publication.
-                        const pending = getAnalysisTarget?.();
-                        if (pending?.previous === active && pending.metadata) {
-                          version = pending.metadata.then((loaded) => {
-                            if (!loaded && !pending.receipt) return refreshOnly(installedPath);
-                            if (
-                              !loaded ||
-                              !sameRepoPath(loaded.repoPath ?? loaded.path, installedPath)
-                            )
-                              return;
-                            const difference =
-                              Date.parse(detail.indexedAt) - Date.parse(loaded.indexedAt);
-                            if (difference > 0) return refreshOnly(installedPath);
-                            if (difference === 0) return refreshOnly();
-                          });
-                          unavailable = true;
-                        } else {
-                          outdated = installedPath;
-                          if (publication && active === installed) publication.stale = active;
-                        }
-                        continue;
-                      }
-                      // A different job can have updated the active index. A
-                      // local alias must resolve to it in the other direction.
-                      const submitted = await fetchRepoInfo(requestedPath).catch(() => null);
-                      const submittedPath = submitted?.repoPath ?? submitted?.path;
-                      if (!submittedPath) unavailable = true;
-                      if (
-                        candidates().includes(active) &&
-                        sameRepoPath(installedPath, submittedPath)
-                      )
-                        return installedPath;
-                    }
-                  }
-                }
-                // An older installed graph does not identify this job. Check
-                // the selected destination first, including its exact ID.
-                if (outdated && !unavailable) {
-                  const refreshed = refreshOnly(outdated);
-                  if (!publication?.confirmation) return refreshed;
-                  version = refreshed;
-                  unavailable = true;
-                }
-                // Even an exact listing can be an alias for the installed
-                // index. Keep it paused until detail can rule that out.
-                if (
-                  !retryIdentity ||
-                  ((requestedPath || resolved) &&
-                    (!unavailable || needsRefresh(reconnectPath(resolved ?? fallback))))
-                )
-                  return resolved ?? fallback;
-                // The listing proves where to navigate, independently of
-                // whether the old graph can safely become interactive again.
-                if (resolved) confirmListed?.(resolved);
-                // A verified unchanged graph can resume. The open sheet still
-                // needs the exact destination, never an ambiguous display name.
-                if (!unavailable && !publication?.confirmation) return '';
-                const retry = retryIdentity(!unavailable);
-                const choices: Promise<string | boolean>[] = [retry];
-                if (version) choices.push(version.then<string | boolean>((path) => path ?? retry));
-                if (localConfirmation && !getInstalledRepo?.()) choices.push(localConfirmation);
-                if (!unavailable && publication?.confirmation)
-                  choices.push(publication.confirmation);
-                const decision = await Promise.race(choices);
-                if (typeof decision === 'string') return decision;
-                if (!decision) return '';
-              }
-            };
-            identity = identify().then((path) => {
-              const target = reconnectPath(path);
-              const stale = publication?.stale;
-              // A retry identified a sibling. Offer it to the open sheet and
-              // keep the stale graph paused until confirmation or dismissal.
-              if (target && stale && stale === getInstalledRepo?.() && !needsRefresh(target)) {
-                confirmListed?.(target);
-                return refreshOnly(stale.repoPath ?? stale.path);
-              }
-              return target;
-            });
-            const retryIdentity = onIdentityPending?.(candidates(), identity, publication);
-          } else {
-            identity = Promise.resolve(path ? reconnectPath(path) : displayName);
-          }
-          if (publication) publication.identity = identity;
-        }
+        const resolution = resolveAnalysisIdentity({
+          data,
+          requestedPath,
+          displayName,
+          publication,
+          needsRefresh,
+          knownRepos,
+          getCurrentRepo,
+          getInstalledRepo,
+          getAnalysisTarget,
+          onIdentityPending,
+          pendingRepos,
+        });
+        const { identity, confirmDestination } = resolution;
+        if (publication) publication.identity = identity;
         setCompletedRepoName(displayName);
         setGithubToken('');
         setPhase('done');
@@ -819,7 +900,8 @@ export const RepoAnalyzer = ({
         const destination = identity.then((id) => {
           // A later acknowledgment may still bring a visible observer.
           if (!id) {
-            if (publication && publication.identity === identity) publication.identity = undefined;
+            if (publication?.identity === identity) publication.identity = undefined;
+            const stalePath = resolution.stalePath;
             if (
               stalePath &&
               receipt &&
@@ -1032,13 +1114,7 @@ export const RepoAnalyzer = ({
             {t('onboarding:repoAnalyzer.githubRepositoryUrl')}
           </label>
           <div
-            className={`flex items-center gap-3 rounded-xl border bg-void px-4 py-3.5 transition-all duration-200 ${
-              validationError && phase === 'error'
-                ? 'border-red-500/50'
-                : isValidGithubUrl(githubUrl)
-                  ? 'border-accent/50 shadow-[0_0_0_3px_rgba(124,58,237,0.08)]'
-                  : 'border-border-default focus-within:border-accent/40'
-            } `}
+            className={`flex items-center gap-3 rounded-xl border bg-void px-4 py-3.5 transition-all duration-200 ${inputBorder} `}
           >
             <Github className="h-4 w-4 shrink-0 text-text-muted" />
             <input
@@ -1063,7 +1139,7 @@ export const RepoAnalyzer = ({
             />
             {githubUrl.length > 10 && (
               <div className="shrink-0">
-                {isValidGithubUrl(githubUrl) ? (
+                {valid ? (
                   <Check className="h-3.5 w-3.5 text-emerald-400" />
                 ) : (
                   <AlertCircle className="h-3.5 w-3.5 text-text-muted" />
@@ -1153,13 +1229,7 @@ export const RepoAnalyzer = ({
             {t('onboarding:repoAnalyzer.gitlabRepositoryUrl')}
           </label>
           <div
-            className={`flex items-center gap-3 rounded-xl border bg-void px-4 py-3.5 transition-all duration-200 ${
-              validationError && phase === 'error'
-                ? 'border-red-500/50'
-                : isValidGitlabUrl(gitlabUrl)
-                  ? 'border-accent/50 shadow-[0_0_0_3px_rgba(124,58,237,0.08)]'
-                  : 'border-border-default focus-within:border-accent/40'
-            } `}
+            className={`flex items-center gap-3 rounded-xl border bg-void px-4 py-3.5 transition-all duration-200 ${inputBorder} `}
           >
             <Gitlab className="h-4 w-4 shrink-0 text-text-muted" />
             <input
@@ -1184,7 +1254,7 @@ export const RepoAnalyzer = ({
             />
             {gitlabUrl.length > 10 && (
               <div className="shrink-0">
-                {isValidGitlabUrl(gitlabUrl) ? (
+                {valid ? (
                   <Check className="h-3.5 w-3.5 text-emerald-400" />
                 ) : (
                   <AlertCircle className="h-3.5 w-3.5 text-text-muted" />
@@ -1206,13 +1276,7 @@ export const RepoAnalyzer = ({
             {t('onboarding:repoAnalyzer.azureDevOpsRepositoryUrl')}
           </label>
           <div
-            className={`flex items-center gap-3 rounded-xl border bg-void px-4 py-3.5 transition-all duration-200 ${
-              validationError && phase === 'error'
-                ? 'border-red-500/50'
-                : isValidAzureUrl(azureUrl)
-                  ? 'border-accent/50 shadow-[0_0_0_3px_rgba(124,58,237,0.08)]'
-                  : 'border-border-default focus-within:border-accent/40'
-            } `}
+            className={`flex items-center gap-3 rounded-xl border bg-void px-4 py-3.5 transition-all duration-200 ${inputBorder} `}
           >
             <AzureDevops className="h-4 w-4 shrink-0 text-text-muted" />
             <input
@@ -1237,7 +1301,7 @@ export const RepoAnalyzer = ({
             />
             {azureUrl.length > 10 && (
               <div className="shrink-0">
-                {isValidAzureUrl(azureUrl) ? (
+                {valid ? (
                   <Check className="h-3.5 w-3.5 text-emerald-400" />
                 ) : (
                   <AlertCircle className="h-3.5 w-3.5 text-text-muted" />
@@ -1271,13 +1335,7 @@ export const RepoAnalyzer = ({
             {t('onboarding:repoAnalyzer.localFolderPath')}
           </label>
           <div
-            className={`flex items-center gap-3 rounded-xl border bg-void px-4 py-3.5 transition-all duration-200 ${
-              validationError && phase === 'error'
-                ? 'border-red-500/50'
-                : localPath.trim().length > 1
-                  ? 'border-accent/50 shadow-[0_0_0_3px_rgba(124,58,237,0.08)]'
-                  : 'border-border-default focus-within:border-accent/40'
-            } `}
+            className={`flex items-center gap-3 rounded-xl border bg-void px-4 py-3.5 transition-all duration-200 ${inputBorder} `}
           >
             <FolderOpen className="h-4 w-4 shrink-0 text-text-muted" />
             <input
@@ -1301,9 +1359,7 @@ export const RepoAnalyzer = ({
               spellCheck={false}
               className="flex-1 border-none bg-transparent font-mono text-sm text-text-primary outline-none placeholder:text-text-muted disabled:opacity-50"
             />
-            {localPath.trim().length > 1 && (
-              <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-            )}
+            {valid && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
           </div>
           {/* Upload a folder from your computer — no server path or mount needed.
               The browser can't expose an absolute path, so we upload the files.

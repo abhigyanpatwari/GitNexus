@@ -12,7 +12,8 @@ export const localPathKey = (path: string) => {
         .replace(/^\/\/\?\/(?=[a-z]:\/)/, '')
     : path;
   // The registry resolves absolute paths lexically before following links.
-  const root = windows ? (normalized.startsWith('//') ? 2 : 1) : 0;
+  let root = 0;
+  if (windows) root = normalized.startsWith('//') ? 2 : 1;
   const parts: string[] = [];
   for (const part of normalized.split('/')) {
     if (part === '..') {

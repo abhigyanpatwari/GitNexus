@@ -106,6 +106,7 @@ type PickerSwitch = GraphOwner & {
   replaced?: boolean;
   throttled?: BackendError;
 };
+type PendingSwitch = { done: Promise<void>; owner: PickerSwitch };
 
 // Keep the requested selector and the path returned for this download.
 // A picker row can predate the request and cannot prove an alias.
@@ -185,7 +186,7 @@ const AppContent = () => {
   // An unrelated download can fail or be deleted without replacing the
   // installed graph. Keep its publication until the graph actually changes.
   const installedAnalysis = useRef<AnalysisDownload | null>(null);
-  const switching = useRef<{ done: Promise<void>; owner: PickerSwitch } | null>(null);
+  const switching = useRef<PendingSwitch | null>(null);
   const lastPickerSession = useRef(0);
   const lastInstalledPicker = useRef(0);
   const [reconnect, setReconnect] = useState<{
@@ -633,6 +634,15 @@ const AppContent = () => {
     setChatOnlyNodeCount(null);
   };
 
+  const updateGraphCheck = (
+    check: GraphCheck['check'],
+    changes: Pick<GraphCheck, 'retry' | 'verified'>,
+  ) => {
+    setVerifying((checks) =>
+      checks.map((item) => (item.check === check ? { ...item, ...changes } : item)),
+    );
+  };
+
   // Several publications can be checking the same graph. Only release the
   // panels when every identity and server-order check for it has settled.
   const verifyGraph = (
@@ -653,7 +663,10 @@ const AppContent = () => {
     // A visible confirmation can outlive the graph it initially checked.
     const entry = { repo, owner, publication, check };
     const register = () => setVerifying((checks) => [...checks, entry]);
-    if (owner) (owner.identities ??= new Set()).add(check);
+    if (owner) {
+      owner.identities ??= new Set();
+      owner.identities.add(check);
+    }
     if (repo) {
       const focus = document.activeElement;
       if (focus instanceof HTMLElement && focus.closest('main, header input'))
@@ -674,104 +687,153 @@ const AppContent = () => {
         void publication?.confirmation?.then(() => {
           if (!activeCheck(entry)) retry(false);
         });
-        setVerifying((checks) =>
-          checks.map((item) => (item.check === check ? { ...item, retry, verified } : item)),
-        );
+        updateGraphCheck(check, { retry, verified });
       });
   };
 
-  // Preserve an explicit picker choice. An earlier automatic download can
-  // finish while a new destination is being analyzed. Only a refresh of the
-  // original index must stay behind if that index is no longer active.
-  const renderedSession = getRepoSession();
-  const handleAnalyzeComplete = async (repo: string, receipt: AnalysisReceipt) => {
-    if (receipt.publication.ignored) return;
-    const publishedSession = receipt.publication.publishedSession ?? Infinity;
-    const picker = pickerFor(repo, publishedSession);
-    // A switch may fail and leave this index active. Recheck the destination
-    // after each status read, including a newer analysis received mid-read.
-    let checked: AnalysisReceipt | undefined;
-    for (;;) {
-      const pending = switching.current;
-      const replacing =
-        pending && pending.owner === picker && receipt.publication.claimed === undefined;
-      if (pending && !replacing) await pending.done;
-      if (
-        !mounted.current ||
-        receipt.publication.ignored ||
-        publishedSession < lastInstalledPicker.current
-      )
-        return;
-      const current =
-        installedAnalysis.current && matchesRepo(installedAnalysis.current, repo)
-          ? installedAnalysis.current
-          : analyzeReconnect.current;
-      const owner = receipt.publication.claimed;
-      if (owner !== undefined && owner !== receipt.order) {
-        if (!current || owner > receipt.order) return;
-        // A later confirmation of the same job owns the destination. Reuse
-        // its download while keeping the latest order for other publications.
-        if (current.receipt.publication === receipt.publication) {
-          if (receipt.order > current.receipt.order) current.receipt = receipt;
-          return;
-        }
-      }
-      // A committed picker read or deletion detached the old target.
-      if (checked && !current) return;
-      // A later picker choice cancels navigation from an old submission,
-      // but it can still refresh the displayed or currently requested index.
-      const requested = current && matchesRepo(current, repo) && !current.controller.signal.aborted;
-      const canNavigate =
-        renderedSession >= lastPickerSession.current && !sameRepoPath(repo, currentRepo);
-      if (!replacing && !isCurrentRepo(repo) && !requested && !canNavigate) return;
-      // Only overlapping jobs for one index can reach the single server slot
-      // or deliver their terminal events in a different order.
-      if (
-        !current ||
-        !matchesRepo(current, repo) ||
-        current.receipt === checked ||
-        current.receipt === receipt ||
-        !receipt.jobId ||
-        !current.receipt.jobId ||
-        receipt.order > (current.receipt.submittedThrough ?? 0)
-      ) {
-        // Only a winning publication can retire the picker's response. A
-        // delayed success may predate the download cancelled by this switch.
-        if (replacing) {
-          pending.owner.replaced = true;
-          await pending.done;
-          continue;
-        }
-        break;
-      }
-      // A job submitted after this terminal frame is newer, even if a
-      // failed picker switch aborted its controller after installation.
-      if (current.receipt.order > (receipt.submittedThrough ?? Infinity)) return;
-      // The backend may already serve a different index. Pause this graph's
-      // panels and pending queries until we know which job published last.
-      const checking = current.checking;
-      if (!checking) {
-        const installed = isCurrentRepo(repo) ? getInstalledRepo() : undefined;
-        current.checking = Promise.all([
-          getAnalyzeStatus(receipt.jobId),
-          getAnalyzeStatus(current.receipt.jobId),
-        ])
-          .then(([candidate, previous]) => candidate.startedAt < previous.startedAt)
-          .catch(() => false); // Read the selected index if the job history expired.
-        if (installed) verifyGraph([installed], current.checking);
-      }
-      if (replacing) pending.owner.checking = current.checking;
-      const older = await current.checking;
-      if (replacing) pending.owner.checking = undefined;
-      if (checking) continue;
-      current.checking = undefined;
-      if (older) {
-        if (replacing) pending.owner.replaced ??= false;
-        receipt.publication.ignored = true;
-        return;
-      }
-      checked = current.receipt;
+  // Multiple submissions may observe one job. A later confirmation can
+  // reuse its download but still owns its place in the publication order.
+  const alreadyClaimed = (receipt: AnalysisReceipt, current: AnalysisDownload | null) => {
+    const owner = receipt.publication.claimed;
+    if (owner === undefined || owner === receipt.order) return false;
+    if (!current || owner > receipt.order) return true;
+    if (current.receipt.publication !== receipt.publication) return false;
+    if (receipt.order > current.receipt.order) current.receipt = receipt;
+    return true;
+  };
+
+  const comparePublications = (
+    repo: string,
+    receipt: AnalysisReceipt,
+    current: AnalysisDownload,
+    replacing: PendingSwitch | null,
+    checked?: AnalysisReceipt,
+  ) => {
+    // Only overlapping jobs for one index can publish in the opposite order.
+    const candidateId = receipt.jobId;
+    const previousId = current.receipt.jobId;
+    if (
+      !candidateId ||
+      !previousId ||
+      current.receipt === checked ||
+      current.receipt === receipt ||
+      receipt.order > (current.receipt.submittedThrough ?? 0)
+    )
+      return 'publish' as const;
+    if (current.receipt.order > (receipt.submittedThrough ?? Infinity)) return;
+    // The backend may already serve a different index. Pause this graph's
+    // panels and pending queries until we know which job published last.
+    const checking = current.checking;
+    if (!checking) {
+      const installed = isCurrentRepo(repo) ? getInstalledRepo() : undefined;
+      current.checking = Promise.all([getAnalyzeStatus(candidateId), getAnalyzeStatus(previousId)])
+        .then(([candidate, previous]) => candidate.startedAt < previous.startedAt)
+        .catch(() => false); // Read the selected index if the job history expired.
+      if (installed) verifyGraph([installed], current.checking);
     }
+    if (replacing) replacing.owner.checking = current.checking;
+    return {
+      wait: current.checking,
+      finish(older: boolean | undefined) {
+        if (replacing) replacing.owner.checking = undefined;
+        // A concurrent observer owns this check. Re-evaluate after it releases the graph.
+        if (checking) return checked;
+        current.checking = undefined;
+        if (older) {
+          if (replacing) replacing.owner.replaced ??= false;
+          receipt.publication.ignored = true;
+        }
+        return current.receipt;
+      },
+    };
+  };
+
+  // Preserve an explicit picker choice. An old job may still refresh the
+  // displayed or requested index, even when it no longer owns navigation.
+  const renderedSession = getRepoSession();
+  const publicationStep = (
+    repo: string,
+    receipt: AnalysisReceipt,
+    publishedSession: number,
+    replacing: PendingSwitch | null,
+    checked?: AnalysisReceipt,
+  ) => {
+    if (
+      !mounted.current ||
+      receipt.publication.ignored ||
+      publishedSession < lastInstalledPicker.current
+    )
+      return;
+    const current =
+      installedAnalysis.current && matchesRepo(installedAnalysis.current, repo)
+        ? installedAnalysis.current
+        : analyzeReconnect.current;
+    if (alreadyClaimed(receipt, current) || (checked && !current)) return;
+    const requested = current && matchesRepo(current, repo) && !current.controller.signal.aborted;
+    const canNavigate =
+      renderedSession >= lastPickerSession.current && !sameRepoPath(repo, currentRepo);
+    if (!replacing && !isCurrentRepo(repo) && !requested && !canNavigate) return;
+
+    if (current && matchesRepo(current, repo)) {
+      const comparison = comparePublications(repo, receipt, current, replacing, checked);
+      if (comparison !== 'publish') return comparison;
+    }
+    if (!replacing) return 'publish' as const;
+    // A delayed success can predate the download cancelled by this switch.
+    // Only a winning publication can retire the picker's response.
+    replacing.owner.replaced = true;
+    return replacing;
+  };
+
+  const downloadPublication = async (
+    request: AnalysisDownload,
+    refreshing: boolean,
+    picker?: PickerSwitch,
+  ) => {
+    const { repo, receipt } = request;
+    // The picker stays usable during the download. Only the latest analysis
+    // in this session may replace the graph or report a failure.
+    const isCurrent = () =>
+      !request.controller.signal.aborted && request.session === getRepoSession();
+    const url = serverBaseUrl ?? getBackendUrl();
+    let result: ConnectResult | undefined;
+    try {
+      if (picker?.throttled) throw picker.throttled;
+      const download = loadAnalyzedGraph(url, repo, request.controller.signal, isCurrent);
+      request.metadata = download.then(
+        (response) => graphMetadata(request, response?.repoInfo),
+        () => undefined,
+      );
+      result = await download;
+      // A completion can arrive during this download. Do not expose the
+      // graph to live queries until its publication order is known.
+      if (request.checking || request.identities?.size) await waitForGraphChecks(request);
+    } catch (err) {
+      if (!isCurrent()) return;
+      console.error('Failed to connect after analyze:', err);
+      const throttled = err instanceof BackendError && err.status === 429 ? err : undefined;
+      if (throttled && !picker?.throttled) recordRepoThrottle(repo, throttled);
+      setReconnect({ repo, receipt, pending: false, throttled });
+      return;
+    } finally {
+      request.pending = false;
+    }
+    if (!result || !isCurrent()) return;
+    setReconnect(null);
+    installedAnalysis.current = request;
+    await handleServerConnect(result, {
+      dropSkipGraph: true,
+      sessionAlreadyReset: refreshing,
+      requestedRepo: repo,
+    });
+  };
+
+  const startPublication = (
+    repo: string,
+    receipt: AnalysisReceipt,
+    picker?: PickerSwitch,
+    checked?: AnalysisReceipt,
+  ) => {
     const prior = analyzeReconnect.current;
     const newer =
       prior &&
@@ -825,41 +887,31 @@ const AppContent = () => {
     };
     analyzeReconnect.current = request;
     setReconnect({ repo, receipt, pending: true });
-    // The picker stays usable during the download. Only the latest analysis
-    // in this session may replace the graph or report a failure.
-    const isCurrent = () =>
-      !request.controller.signal.aborted && request.session === getRepoSession();
-    const url = serverBaseUrl ?? getBackendUrl();
-    let result: ConnectResult | undefined;
-    try {
-      if (picker?.throttled) throw picker.throttled;
-      const download = loadAnalyzedGraph(url, repo, request.controller.signal, isCurrent);
-      request.metadata = download.then(
-        (response) => graphMetadata(request, response?.repoInfo),
-        () => undefined,
-      );
-      result = await download;
-      // A completion can arrive during this download. Do not expose the
-      // graph to live queries until its publication order is known.
-      if (request.checking || request.identities?.size) await waitForGraphChecks(request);
-    } catch (err) {
-      if (!isCurrent()) return;
-      console.error('Failed to connect after analyze:', err);
-      const throttled = err instanceof BackendError && err.status === 429 ? err : undefined;
-      if (throttled && !picker?.throttled) recordRepoThrottle(repo, throttled);
-      setReconnect({ repo, receipt, pending: false, throttled });
-      return;
-    } finally {
-      request.pending = false;
+    return downloadPublication(request, refreshing, picker);
+  };
+
+  const handleAnalyzeComplete = async (repo: string, receipt: AnalysisReceipt) => {
+    const publishedSession = receipt.publication.publishedSession ?? Infinity;
+    const picker = pickerFor(repo, publishedSession);
+    // A switch can fail. Recheck the destination after every asynchronous
+    // decision, without yielding before the first graph retirement.
+    let checked: AnalysisReceipt | undefined;
+    while (!receipt.publication.ignored) {
+      const pending = switching.current;
+      const replacing =
+        pending && pending.owner === picker && receipt.publication.claimed === undefined
+          ? pending
+          : null;
+      if (pending && !replacing) await pending.done;
+      const step = publicationStep(repo, receipt, publishedSession, replacing, checked);
+      if (!step) return;
+      if (step === 'publish') return startPublication(repo, receipt, picker, checked);
+      if ('done' in step) {
+        await step.done;
+        continue;
+      }
+      checked = step.finish(await step.wait);
     }
-    if (!result || !isCurrent()) return;
-    setReconnect(null);
-    installedAnalysis.current = request;
-    await handleServerConnect(result, {
-      dropSkipGraph: true,
-      sessionAlreadyReset: refreshing,
-      requestedRepo: repo,
-    });
   };
 
   // Render based on view mode
@@ -1032,75 +1084,80 @@ const AppContent = () => {
     />
   );
 
-  // A failed download for another repo must not take away the only way
-  // to reload the active index. Chat-only connections have a non-null graph.
-  const retryRepo =
-    graph === null && retiredRepo && isCurrentRepo(retiredRepo.repo) ? retiredRepo : reconnect;
+  const renderRecoveryBanner = () => {
+    // A failed download for another repo must not take away the only way
+    // to reload the active index. Chat-only connections have a non-null graph.
+    const retryRepo =
+      graph === null && retiredRepo && isCurrentRepo(retiredRepo.repo) ? retiredRepo : reconnect;
+    if (!retryCheck && !retryRepo) return null;
 
-  const throttled = retryCheck
-    ? retryCheck.publication?.listError
-    : reconnect?.repo === retryRepo?.repo
-      ? reconnect?.throttled
-      : undefined;
-  const failure = throttled?.retryAfterMs
-    ? formatBackendError(throttled, t)
-    : t('errors:loadGraphFailed') + (throttled ? ' (HTTP 429)' : '');
+    let throttled: BackendError | undefined;
+    if (retryCheck) throttled = retryCheck.publication?.listError;
+    else if (reconnect?.repo === retryRepo?.repo) throttled = reconnect?.throttled;
+    const suffix = throttled ? ' (HTTP 429)' : '';
+    const failure = throttled?.retryAfterMs
+      ? formatBackendError(throttled, t)
+      : t('errors:loadGraphFailed') + suffix;
+    const pending = retryCheck ? retryCheck.retry === null : reconnect?.pending;
+    const progressKey = retryCheck
+      ? 'common:progress.validating'
+      : 'common:progress.downloadingGraph';
 
-  const pending = retryCheck ? retryCheck.retry === null : reconnect?.pending;
-  const banner = (retryCheck || retryRepo) && (
-    <div
-      role={pending ? 'status' : 'alert'}
-      className="flex items-center justify-center gap-3 bg-surface p-3 text-sm text-text-primary"
-    >
-      {pending
-        ? t(retryCheck ? 'common:progress.validating' : 'common:progress.downloadingGraph')
-        : failure}
-      <button
-        type="button"
-        className="cursor-pointer text-accent hover:underline aria-disabled:cursor-progress aria-disabled:opacity-50"
-        aria-disabled={pending}
-        // This action belongs to the open analysis sheet, even though its
-        // recovery banner must also be available when the sheet is closed.
-        onMouseDown={retryCheck ? (event) => event.stopPropagation() : undefined}
-        onClick={() => {
-          if (pending) return;
-          if (retryCheck?.retry) {
-            setVerifying((checks) =>
-              checks.map((item) => (item === retryCheck ? { ...item, retry: null } : item)),
-            );
-            retryCheck.retry(true);
-            return;
-          }
-          // Retry downloads an existing publication. It does not supersede
-          // an analysis submitted while the previous download was failing.
-          if (!retryRepo) return;
-          analyzeReconnect.current?.controller.abort();
-          analyzeReconnect.current = null;
-          void handleAnalyzeComplete(retryRepo.repo, retryRepo.receipt);
-        }}
+    // Keep the button in place when a retry changes the live message.
+    return (
+      <div
+        role={pending ? undefined : 'alert'}
+        className="flex items-center justify-center gap-3 bg-surface p-3 text-sm text-text-primary"
       >
-        {t('common:actions.retry')}
-      </button>
-      {viewMode === 'loading' &&
-        retryCheck?.owner &&
-        switching.current &&
-        !isCurrentRepo(switching.current.owner.repo) && (
-          <button
-            type="button"
-            className="cursor-pointer hover:underline"
-            onClick={() => {
-              switching.current?.owner.controller.abort();
-              switching.current = null;
-              setProgress(null);
-              setViewMode(currentRepo ? 'exploring' : 'onboarding');
-              if (graph && !checkingGraph) void initializeAgent();
-            }}
-          >
-            {t('common:actions.cancel')}
-          </button>
-        )}
-    </div>
-  );
+        {pending ? <output>{t(progressKey)}</output> : failure}
+        <button
+          type="button"
+          className="cursor-pointer text-accent hover:underline aria-disabled:cursor-progress aria-disabled:opacity-50"
+          aria-disabled={pending}
+          // This action belongs to the open analysis sheet, even though its
+          // recovery banner must also be available when the sheet is closed.
+          onMouseDown={retryCheck ? (event) => event.stopPropagation() : undefined}
+          onClick={() => {
+            if (pending) return;
+            if (retryCheck?.retry) {
+              setVerifying((checks) =>
+                checks.map((item) => (item === retryCheck ? { ...item, retry: null } : item)),
+              );
+              retryCheck.retry(true);
+              return;
+            }
+            // Retry downloads an existing publication. It does not supersede
+            // an analysis submitted while the previous download was failing.
+            if (!retryRepo) return;
+            analyzeReconnect.current?.controller.abort();
+            analyzeReconnect.current = null;
+            void handleAnalyzeComplete(retryRepo.repo, retryRepo.receipt);
+          }}
+        >
+          {t('common:actions.retry')}
+        </button>
+        {viewMode === 'loading' &&
+          retryCheck?.owner &&
+          switching.current &&
+          !isCurrentRepo(switching.current.owner.repo) && (
+            <button
+              type="button"
+              className="cursor-pointer hover:underline"
+              onClick={() => {
+                switching.current?.owner.controller.abort();
+                switching.current = null;
+                setProgress(null);
+                setViewMode(currentRepo ? 'exploring' : 'onboarding');
+                if (graph && !checkingGraph) void initializeAgent();
+              }}
+            >
+              {t('common:actions.cancel')}
+            </button>
+          )}
+      </div>
+    );
+  };
+  const banner = renderRecoveryBanner();
 
   if (viewMode === 'loading' && progress) {
     return (
@@ -1117,9 +1174,9 @@ const AppContent = () => {
       {header}
       {banner}
       {checkingGraph && !retryCheck && (
-        <div role="status" className="p-3 text-center text-sm text-text-secondary">
+        <output className="p-3 text-center text-sm text-text-secondary">
           {t('common:progress.validating')}
-        </div>
+        </output>
       )}
 
       {/* The notification may refer to a different index or an older job.

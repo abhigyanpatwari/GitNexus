@@ -58,22 +58,40 @@ function clearRepoBookmark() {
   replaceRepoBookmark(url);
 }
 
-interface HeaderProps {
+interface HeaderProps extends Pick<
+  RepoAnalyzerProps,
+  'pendingRepos' | 'onIdentityPending' | 'getAnalysisTarget' | 'isRefreshTarget'
+> {
   repoSession?: number;
   onFocusNode?: (nodeId: string) => void;
   availableRepos?: BackendRepo[];
-  pendingRepos?: RepoAnalyzerProps['pendingRepos'];
-  onIdentityPending?: RepoAnalyzerProps['onIdentityPending'];
-  getAnalysisTarget?: RepoAnalyzerProps['getAnalysisTarget'];
   isDownloading?: boolean;
   retryTarget?: string;
   throttledPicker?: ReadonlyMap<string, number>;
   onSwitchRepo?: (repoName: string, options?: RepoSwitchOptions) => void;
   /** Called when a newly-analyzed repo is ready; triggers connectToServer. */
   onAnalyzeComplete?: (repoName: string, receipt: AnalysisReceipt) => void;
-  isRefreshTarget?: RepoAnalyzerProps['isRefreshTarget'];
   /** Refresh the picker after a successful deletion. */
   onReposChanged?: (deleted: string) => Promise<BackendRepo[] | null>;
+}
+
+type Reanalysis = {
+  target: string;
+  session: number;
+  installed?: BackendRepo;
+  error?: string;
+};
+
+// Use the current registry name and number duplicates in picker order, independent of search.
+function reanalysisFeedback(repos: BackendRepo[], job: Reanalysis | null, visible: boolean) {
+  if (!visible || !job?.error) return {};
+  const failedRepo = repos.find((repo) => sameRepoPath(repoIdentity(repo), job.target));
+  const matches = failedRepo ? repos.filter((repo) => repo.name === failedRepo.name) : [];
+  const failureMarker =
+    failedRepo && matches.length > 1
+      ? ` (${matches.indexOf(failedRepo) + 1}/${matches.length})`
+      : '';
+  return { failure: job.error, failedRepo, failureMarker };
 }
 
 type Observer = {
@@ -263,12 +281,7 @@ export const Header = ({
   const [isRepoDropdownOpen, setIsRepoDropdownOpen] = useState(false);
   const [showAnalyzer, setShowAnalyzer] = useState(false);
   const [pendingSheet, setPendingSheet] = useState(false);
-  const [reanalysis, setReanalyzing] = useState<{
-    target: string;
-    session: number;
-    installed?: BackendRepo;
-    error?: string;
-  } | null>(null);
+  const [reanalysis, setReanalysis] = useState<Reanalysis | null>(null);
   const reanalyzing = reanalysis?.error ? undefined : reanalysis?.target;
   // A failed switch advances the request session but keeps the original installation.
   const sameInstallation =
@@ -276,18 +289,12 @@ export const Header = ({
     reanalysis?.installed &&
     reanalysis.installed === getInstalledRepo() &&
     isCurrentRepo(reanalysis.target);
-  const failure =
-    reanalysis?.session === repoSession || sameInstallation ? reanalysis?.error : undefined;
+  const { failure, failedRepo, failureMarker } = reanalysisFeedback(
+    availableRepos,
+    reanalysis,
+    reanalysis?.session === repoSession || !!sameInstallation,
+  );
   const reanalysisErrorId = useId();
-  // Number duplicate names in picker order, independent of search and without exposing paths.
-  const failedRepo = failure
-    ? availableRepos.find((repo) => sameRepoPath(repoIdentity(repo), reanalysis?.target))
-    : undefined;
-  const matches = failedRepo ? availableRepos.filter((repo) => repo.name === failedRepo.name) : [];
-  const failureMarker =
-    failedRepo && matches.length > 1
-      ? ` (${matches.indexOf(failedRepo) + 1}/${matches.length})`
-      : '';
   const [deleting, setDeleting] = useState<string[]>([]);
   const [fallback, setFallback] = useState<{ deleted: string; repos: BackendRepo[] } | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null); // surfaced when a delete is rejected (e.g. origin-blocked 403)
@@ -562,7 +569,7 @@ export const Header = ({
                             />
                           </div>
                         </div>
-                        <div className="min-h-0 flex-1 scrollbar-thin overflow-y-auto pb-1">
+                        <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto pb-1">
                           {filteredRepos.length === 0 ? (
                             <div className="px-4 py-3 text-sm text-text-muted">
                               {t('header:noRepositoriesFound', { query: repoSearchQuery })}
@@ -632,7 +639,7 @@ export const Header = ({
                                             ? getInstalledRepo()
                                             : undefined,
                                       };
-                                      setReanalyzing(activeJob);
+                                      setReanalysis(activeJob);
                                       setReanalyzeProgress({
                                         phase: 'queued',
                                         percent: 0,
@@ -651,7 +658,7 @@ export const Header = ({
                                         job.controller.abort();
                                         reanalyzeSseRef.current = null;
                                         setReanalyzeProgress(null);
-                                        setReanalyzing({ ...activeJob, error: message });
+                                        setReanalysis({ ...activeJob, error: message });
                                       };
                                       try {
                                         const { jobId } = await startAnalyze({
@@ -667,7 +674,7 @@ export const Header = ({
                                           },
                                           (_data, receipt) => {
                                             if (job.controller.signal.aborted) return;
-                                            setReanalyzing(null);
+                                            setReanalysis(null);
                                             setReanalyzeProgress(null);
                                             reanalyzeSseRef.current = null;
                                             const selector = latestRepos.current.currentRepo;
@@ -732,7 +739,7 @@ export const Header = ({
                                           reanalyzeSseRef.current = null;
                                           setReanalyzeProgress(null);
                                         }
-                                        setReanalyzing((job) =>
+                                        setReanalysis((job) =>
                                           sameRepoPath(identity, job?.target) ? null : job,
                                         );
                                         const updated = await (onReposChanged?.(identity) ??
