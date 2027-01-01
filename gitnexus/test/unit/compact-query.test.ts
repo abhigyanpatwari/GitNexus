@@ -59,8 +59,10 @@ describe('compact query pointers', () => {
 
   it.each([
     ['session.md', 'docs'],
+    ['session.md', 'README.md'],
     ['testing/session.ts', 'tests'],
-  ])('prefers source to %s unless requested', (filePath, intent) => {
+    ['testing/session.ts', 'session.test.ts'],
+  ])('prefers source to %s unless the query requests %s', (filePath, intent) => {
     const result = {
       compactCandidates: { filePaths: [filePath, 'src/session.ts'], symbols: [], exactSymbols: [] },
     };
@@ -147,6 +149,28 @@ describe('compact query pointers', () => {
     const first = (text: string) => formatCompactQuery(result, root, 1, root, text);
     expect(first('query handler resolve_query')).toBe('worker.ts:4 resolve_query');
     expect(first('resolve_query docs')).toBe('resolve_query.md');
+  });
+
+  it.each([
+    ['runTests', 'run_tests'],
+    ['generate_docs', 'generate_docs'],
+    ['generate.docs', 'generate_docs'],
+    ['run-tests', 'run_tests'],
+    ['loadReadme', 'load_readme'],
+    ['operator()', 'operator'],
+    ['operator[]', 'operator'],
+    ['~Vector', 'vector'],
+    ['%+%', ''],
+  ])('recognizes the explicit spelling of %s inside prose', (name, stem) => {
+    const compactCandidates = {
+      filePaths: [`find_${stem}_implementation.cpp`],
+      symbols: [],
+      exactSymbols: [{ filePath: 'worker.cpp', name, startLine: 2 }],
+    };
+    const query = `find ${name} implementation`;
+    expect(formatCompactQuery({ compactCandidates }, root, 1, root, query)).toBe(
+      'worker.cpp:3 ' + name,
+    );
   });
 
   it('ranks a retrieved declaration even when it exceeds the lookup phrase limit', () => {

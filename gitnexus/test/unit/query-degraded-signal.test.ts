@@ -169,6 +169,44 @@ describe('compact query: supplemental lookups', () => {
     expect(lines.slice(-2)).toEqual(['first.ts:1 helper', 'needle.ts:2 needle']);
   });
 
+  it.each(['disabled-by-flag', 'disabled-by-env', undefined])(
+    'recovers exact declarations after semantic failure only for an FTS opt-out (%s)',
+    async (skipReason) => {
+      const b = makeBackend(false);
+      vi.spyOn(b.backend, 'selectToolRepository').mockResolvedValue(b.repoHandle);
+      const fts = { provider: 'ladybugdb', status: 'unavailable', skipReason };
+      Object.assign(b.backend, {
+        readToolMetadata: vi.fn().mockResolvedValue({ capabilities: { fts } }),
+        bm25Search: vi.fn().mockResolvedValue({ results: [], ftsUsed: false }),
+        semanticSearch: vi.fn().mockImplementation(async (...args) => {
+          args[3].semanticFailed = true;
+          return [];
+        }),
+      });
+      const hit = { id: 'func:needle', name: 'needle', filePath: 'worker.ts', startLine: 0 };
+      executeParameterizedMock.mockImplementation(async (_repo, _cypher, { names }) =>
+        names ? [hit] : [],
+      );
+
+      const params = { search_query: 'needle' };
+      const { result, root } = await b.backend.queryCompact(params);
+      expect(result.partial).toBe(true);
+      expect(result.warning).toContain('Semantic search failed');
+      if (skipReason) {
+        expect(result.warning).toContain('FTS disabled for this index');
+        expect(formatCompactQuery(result, root, 1, root, 'needle')).toContain('worker.ts:1 needle');
+      } else {
+        expect(result).not.toHaveProperty('compactCandidates');
+        expect(executeParameterizedMock.mock.calls.some(([, , args]) => args.names)).toBe(false);
+      }
+
+      executeParameterizedMock.mockClear();
+      const stock = await runQuery(b, params);
+      expect(stock).not.toHaveProperty('compactCandidates');
+      expect(executeParameterizedMock.mock.calls.some(([, , args]) => args.names)).toBe(false);
+    },
+  );
+
   it.each(['succeeds', 'fails'])('keeps each name when recovery %s', async (status) => {
     const b = makeBackend();
     const rows = Array.from({ length: 50 }, (_, i) => ({
