@@ -38,6 +38,13 @@ export interface ResilientFetchOptions {
     sleep?: RetryOptions['sleep'];
     random?: RetryOptions['random'];
   };
+  /**
+   * Absolute expiry of the caller's request signal, on the same millisecond
+   * clock as now(). A signal exposes cancellation but cannot reveal its
+   * deadline. Timed route callers supply it so the original 429 survives
+   * when the advertised wait would run out the request clock.
+   */
+  requestDeadlineMs?: number;
   /** Clock override propagated into Retry-After HTTP-date math and breaker. */
   now?: () => number;
   /**
@@ -297,7 +304,12 @@ export async function resilientFetch(
     retryAfterCapMs: opts.retry?.retryAfterCapMs ?? RETRY_AFTER_CAP_MS,
   };
   const signal = opts.rateLimitBreakerNeutral ? init?.signal : undefined;
-  const retryAfterDeadline = signal ? now() + retryConfig.retryAfterCapMs : undefined;
+  const retryAfterDeadline = signal
+    ? Math.min(
+        opts.requestDeadlineMs ?? Number.POSITIVE_INFINITY,
+        now() + retryConfig.retryAfterCapMs,
+      )
+    : undefined;
   const sleep = opts.retry?.sleep ?? ((ms: number) => defaultSleep(ms, signal));
   const random = opts.retry?.random ?? Math.random;
 

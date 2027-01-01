@@ -10,7 +10,6 @@ import type { GraphNode, GraphRelationship } from 'gitnexus-shared';
 import {
   CircuitOpenError,
   ResilientFetchExhaustedError,
-  RETRY_AFTER_CAP_MS,
   isTerminalNetworkError,
   parseRetryAfter,
   resilientFetch,
@@ -697,14 +696,8 @@ const fetchWithTimeout = async (
         // they must not open this shared per-origin breaker and block
         // unrelated backend requests on a healthy server.
         rateLimitBreakerNeutral: true,
-        retry: {
-          maxAttempts,
-          baseDelayMs: 250,
-          capDelayMs: 1500,
-          // AbortSignal has no public deadline. Pass the time left on our
-          // timer so a short probe keeps a 429 it cannot afford to retry.
-          retryAfterCapMs: Math.min(RETRY_AFTER_CAP_MS, Math.max(0, deadline - Date.now())),
-        },
+        requestDeadlineMs: deadline,
+        retry: { maxAttempts, baseDelayMs: 250, capDelayMs: 1500 },
       },
     );
     return response;

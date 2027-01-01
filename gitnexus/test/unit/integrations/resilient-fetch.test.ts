@@ -260,6 +260,36 @@ describe('resilientFetch', () => {
     expect(breaker.getConsecutiveFailures()).toBe(0);
   });
 
+  it('keeps the original 429 when the caller deadline expires before the retry cap', async () => {
+    const { breaker } = makeBreaker();
+    const signal = new AbortController().signal;
+    const limited = jsonResp(429, { 'Retry-After': '1' });
+    const sleep = vi.fn(async () => {});
+    let now = 750;
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => {
+      now = 1000;
+      return limited;
+    });
+    await expect(
+      resilientFetch(
+        URL_STR,
+        { signal },
+        {
+          fetchImpl,
+          now: () => now,
+          breaker,
+          rateLimitBreakerNeutral: true,
+          requestDeadlineMs: 2000,
+          retry: { sleep, maxAttempts: 2 },
+        },
+      ),
+    ).resolves.toBe(limited);
+    expect(limited.bodyUsed).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(sleep).not.toHaveBeenCalled();
+    expect(breaker.getConsecutiveFailures()).toBe(0);
+  });
+
   it('honors the full server delay on a cancellable route retry', async () => {
     const { breaker } = makeBreaker();
     const signal = new AbortController().signal;
