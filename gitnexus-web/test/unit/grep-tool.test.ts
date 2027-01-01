@@ -34,3 +34,38 @@ describe('grep tool timeout contract', () => {
     expect(output).not.toContain('Showing first');
   });
 });
+
+describe('grep tool result limit', () => {
+  // Same limits as parseGrepQuery on the server: 50 by default, 1 to 200.
+  const serverGrep = vi.fn(async (_pattern: string, limit?: number) => ({
+    results: Array.from(
+      { length: Math.max(1, Math.min(200, Math.trunc(limit || 50))) },
+      (_, i) => ({
+        filePath: 'a.ts',
+        line: i + 1,
+        text: 'signOrder()',
+      }),
+    ),
+    timedOut: false,
+  }));
+
+  it.each([
+    [500, 200],
+    [201, 200],
+    [200, 200],
+    [20, 20],
+    [2.7, 2],
+    [0, 1],
+    [-5, 1],
+    [undefined, 100],
+    [null, 100],
+  ])('says that the list was cut for maxResults %s', async (maxResults, shown) => {
+    const output = await grepTool({ ...noOpBackend, grep: serverGrep }).invoke({
+      pattern: 'signOrder',
+      maxResults,
+    });
+
+    expect(output).toContain(`Found ${shown} matches:`);
+    expect(output).toContain(`(Showing first ${shown} results)`);
+  });
+});
