@@ -696,6 +696,44 @@ describe('a reply in progress when the page goes away (#432 review)', () => {
 describe('migrating chat history with limited storage', () => {
   useStreamingAgent();
 
+  it('preserves the original conversation on a round trip while storage is full', async () => {
+    const alias = '/resolved/app';
+    const history = [
+      ...turn('old question', 'old answer', 1),
+      ...turn('new question', 'new answer', 3),
+    ];
+    save(REPO_A, history);
+    const hook = renderAppState();
+    await startInRepoA(hook);
+    const write = Storage.prototype.setItem;
+    const quota = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key,
+      value,
+    ) {
+      if (value.includes('old question')) throw new DOMException('full', 'QuotaExceededError');
+      write.call(this, key, value);
+    });
+    try {
+      act(() => {
+        hook.result.current.setCurrentRepo(REPO_A, { name: 'app', path: alias, indexedAt: '' });
+        hook.result.current.restoreChatHistory(SERVER, alias);
+      });
+      expect(storedContents(REPO_A)).toEqual(contentsOf(history));
+      act(() => hook.result.current.restoreChatHistory(SERVER, REPO_A));
+      expect(hook.result.current.chatMessages).toEqual(history);
+      expect(storedContents(REPO_A)).toEqual(contentsOf(history));
+      const { sending } = await sendUntilReplyShows(hook, 'follow up');
+      act(() => {
+        window.dispatchEvent(new Event('pagehide'));
+      });
+      await finishReply(sending);
+      expect(storedContents(REPO_A)).toEqual(contentsOf(history));
+    } finally {
+      quota.mockRestore();
+    }
+  });
+
   it.each(['save', 'clear'])(
     'keeps the complete copy after a quota retry until the next %s',
     async (action) => {

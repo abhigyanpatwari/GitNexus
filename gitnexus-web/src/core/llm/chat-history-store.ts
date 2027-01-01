@@ -219,12 +219,16 @@ export const loadChatHistory = (repoKey: string): ChatMessage[] => {
  * Return true only for a clear or a complete write within the retention limit.
  * After a quota retry, an older key may still hold the only complete copy.
  *
- * If the write is refused (usually the storage quota), the oldest whole turns
+ * By default, if the write is refused (usually the quota), the oldest whole turns
  * are dropped one at a time until it fits. If not even the newest turn fits,
  * the entry saved last time is left as it is: a reload then shows the
  * conversation up to that point rather than losing all of it.
  */
-export const saveChatHistory = (repoKey: string, messages: readonly ChatMessage[]): boolean => {
+export const saveChatHistory = (
+  repoKey: string,
+  messages: readonly ChatMessage[],
+  onQuota: 'trim' | 'preserve' = 'trim',
+): boolean => {
   const storage = getStorage();
   if (!storage || !repoKey) return false;
   const key = storageKey(repoKey);
@@ -244,6 +248,8 @@ export const saveChatHistory = (repoKey: string, messages: readonly ChatMessage[
       storage.setItem(key, JSON.stringify(start === 0 ? toStore : toStore.slice(start)));
       return start === 0;
     } catch {
+      // Returning to an old alias can target the only complete copy.
+      if (onQuota === 'preserve') return false;
       // Too big (or storage refused it): try again without the oldest turn.
     }
   }
