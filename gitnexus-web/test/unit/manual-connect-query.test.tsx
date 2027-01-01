@@ -878,11 +878,14 @@ it.each([
     vi.mocked(connectToServer).mockImplementation(actual.connectToServer);
     setBackendUrl('http://interrupted-' + seconds + '-' + replacement + '.test');
     const requests: string[] = [];
+    const selectors: (string | null)[] = [];
     vi.stubGlobal('fetch', async (input: string) => {
-      const path = new URL(input).pathname;
-      requests.push(path);
-      if (path === '/api/repo')
-        return Response.json({ name: 'indexed', path: '/work/indexed', stats: { nodes: 1 } });
+      const { pathname, searchParams } = new URL(input);
+      const repo = searchParams.get('repo');
+      selectors.push(repo);
+      requests.push(pathname);
+      if (pathname === '/api/repo')
+        return Response.json({ name: repo, path: '/work/' + repo, stats: { nodes: 1 } });
       if (requests.length === 2)
         return new Response(null, { status: 429, headers: { 'Retry-After': String(seconds) } });
       return Response.json({ nodes: [], relationships: [] });
@@ -919,7 +922,9 @@ it.each([
       expect(screen.getByText('Try again')).toHaveRole('status');
       await act(async () => fireEvent.click(retry));
       expect(requests).toEqual(['/api/repo', '/api/graph', '/api/repo', '/api/graph']);
-      expect(new URL(location.href).searchParams.get('repo')).toBe('/work/indexed');
+      const target = replacement ? 'candidate' : 'indexed';
+      expect(selectors).toEqual(['indexed', 'indexed', target, target]);
+      expect(new URL(location.href).searchParams.get('repo')).toBe('/work/' + target);
     }
     expect(runQuery).not.toHaveBeenCalled();
   },

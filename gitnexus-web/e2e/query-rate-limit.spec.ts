@@ -13,10 +13,12 @@ test.beforeAll(async () => {
     signal: AbortSignal.timeout(5_000),
   }).catch(() => undefined);
   if (!response?.ok) {
+    // Local runs still need a live backend for repository discovery and heartbeats.
     test.skip(true, 'A running GitNexus backend is required');
     return;
   }
   const repos = await response.json();
+  // An empty local registry never opens the query panel. CI always supplies a fixture.
   test.skip(Array.isArray(repos) && repos.length === 0, 'An indexed repository is required');
 });
 

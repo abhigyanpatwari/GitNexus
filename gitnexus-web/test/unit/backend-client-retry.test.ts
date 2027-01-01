@@ -18,6 +18,7 @@ import {
   deleteRepo,
   fetchGraph,
   getBackendUrl,
+  probeBackendStatus,
   fetchRepos,
   runQuery,
   search,
@@ -37,6 +38,33 @@ describe('backend-client retry budget (method-aware)', () => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
+
+  it.each([
+    [0, 3],
+    [0, 2],
+    [1100, 1],
+  ])(
+    'preserves a health throttle after %i ms if a %i s wait exhausts the probe',
+    async (lag, seconds) => {
+      vi.useFakeTimers();
+      const response = Promise.withResolvers<Response>();
+      const request = vi.fn<typeof fetch>().mockReturnValue(response.promise);
+      vi.stubGlobal('fetch', request);
+      const settled = vi.fn();
+      const result = probeBackendStatus().then(settled);
+      await vi.advanceTimersByTimeAsync(lag);
+      const throttle = new Response('busy', {
+        status: 429,
+        headers: { 'Retry-After': String(seconds) },
+      });
+      response.resolve(throttle);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toHaveBeenCalledWith('unreachable');
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(throttle.bodyUsed).toBe(false);
+      await result;
+    },
+  );
 
   it.each(['repo', 'graph'])(
     'restores the working backend after a failed %s request',
