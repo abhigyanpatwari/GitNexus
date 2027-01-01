@@ -741,7 +741,10 @@ const retireManagedCheckout = async (
         await moveRegisteredCheckout(entry, directory, retired, 'restore');
       } catch (restoreError) {
         throw new Error(`Could not restore the checkout retained at ${retired}.`, {
-          cause: new AggregateError([error, restoreError]),
+          cause: new AggregateError(
+            [error, restoreError],
+            'Checkout removal and restoration both failed.',
+          ),
         });
       }
       throw error;

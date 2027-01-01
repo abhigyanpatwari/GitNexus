@@ -233,8 +233,7 @@ export async function hasIndependentServe(
       await import('../storage/repo-manager.js');
     const entry = findRegistryEntryByRepoPath(await readRegistry(), repoPath);
     if (
-      !entry ||
-      !entry.name?.trim() ||
+      !entry?.name?.trim() ||
       !path.isAbsolute(entry.path) ||
       !path.isAbsolute(entry.storagePath) ||
       !registryPathEquals(canonicalizePath(entry.storagePath), canonicalizePath(storagePath))

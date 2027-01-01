@@ -162,7 +162,8 @@ describe('withLbugDb read freshness', () => {
       });
       try {
         await expect(adapter.acquireInitLock(dbPath)).rejects.toBe(failure);
-        if (mode === 'unreadable') expect(readFile).toHaveBeenCalledWith(lock, 'utf8');
+        if (mode === 'unreadable')
+          expect(readFile).toHaveBeenCalledWith(expect.objectContaining({ fd: -1 }), 'utf8');
         if (mode === 'busy') expect(unlink).toHaveBeenCalledWith(lock);
         if (mode === 'owned') {
           await expect(fs.stat(lock)).rejects.toMatchObject({ code: 'ENOENT' });
@@ -179,6 +180,17 @@ describe('withLbugDb read freshness', () => {
       }
     },
   );
+
+  it('keeps a replacement lock with the same PID and timestamp on release', async () => {
+    const lock = adapter._initLockPathForTest(dbPath);
+    const release = await adapter.acquireInitLock(dbPath);
+    const record = await fs.readFile(lock, 'utf8');
+    await fs.rename(lock, lock + '.retired');
+    await fs.writeFile(lock, record, { flag: 'wx' });
+
+    await release();
+    expect(await fs.readFile(lock, 'utf8')).toBe(record);
+  });
 
   it('leaves an expired init lock for the next acquirer to reclaim', async () => {
     const lock = adapter._initLockPathForTest(dbPath);

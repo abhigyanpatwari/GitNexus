@@ -121,38 +121,72 @@ export const resolveEmbeddingRecovery = (
   }
 };
 
+const missingMetadata = (error: unknown) => {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+};
+
+const openRecoveryMetadata = (lockDir: string) => {
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  const primary = path.join(lockDir, INDEX_METADATA_FILE);
+  try {
+    return { descriptor: openSync(primary, flags), metadataPath: primary, primary: true };
+  } catch (error) {
+    if (!missingMetadata(error)) return null;
+  }
+  // On platforms without O_NOFOLLOW even a dangling primary symlink must
+  // prevent fallback to a stale legacy receipt.
+  try {
+    lstatSync(primary);
+    return null;
+  } catch (error) {
+    if (!missingMetadata(error)) return null;
+  }
+  const legacy = path.join(lockDir, LEGACY_METADATA_FILE);
+  try {
+    return { descriptor: openSync(legacy, flags), metadataPath: legacy, primary: false };
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : null;
+  }
+};
+
+// A receipt can pin the predecessor until publication. Retention alone
+// never authorizes opening a graph.
+const retainSwapFiles = (dirty: unknown, retained: Set<string>) => {
+  if (!isRecord(dirty) || !isRecord(dirty.stagedSwap)) return;
+  const swap = dirty.stagedSwap;
+  if (
+    swap.version !== 1 ||
+    !isNonemptyString(swap.id) ||
+    !STAGING_FILENAME.test('lbug.staging.' + swap.id) ||
+    !isNonemptyString(swap.inputs)
+  )
+    return;
+  const keep =
+    (dirty.writePlan === 'staging' && /^(linked|retained):/.test(swap.inputs)) ||
+    (dirty.writePlan === 'in-place' && swap.inputs.startsWith('retained:'));
+  if (!keep) return;
+  const staging = 'lbug.staging.' + swap.id;
+  const source = resolveSwapSource(swap.id, swap.inputs);
+  // Before rename the receipt needs both inputs. A later sweep reclaims
+  // the entire family once the publication is complete.
+  for (const suffix of FAMILY_SUFFIXES) {
+    retained.add(staging + '.previous' + suffix);
+    if (source?.inputs.startsWith('linked:')) retained.add('lbug.staging.' + source.id + suffix);
+  }
+};
+
 /** Synchronous mirror of loadMeta's primary-first, absent-only fallback rule.
  * A null result means that cleanup could not establish what to retain. */
 const readRecoveryMetadata = (
   lockDir: string,
   retained?: Set<string>,
 ): ResolvedEmbeddingRecovery | undefined | null => {
-  let metadataPath = path.join(lockDir, INDEX_METADATA_FILE);
-  let descriptor: number | undefined;
-  const noFollow = constants.O_NOFOLLOW ?? 0;
-  const flags = constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
+  const file = openRecoveryMetadata(lockDir);
+  if (file === undefined) return;
+  if (file === null) return null;
+  const { descriptor, metadataPath } = file;
   try {
-    try {
-      descriptor = openSync(metadataPath, flags);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') return null;
-      // Windows cannot open with O_NOFOLLOW: an open of a dangling symlink
-      // reports ENOENT, but that existing primary entry must prevent fallback.
-      try {
-        lstatSync(metadataPath);
-        return null;
-      } catch (statError) {
-        const statCode = (statError as NodeJS.ErrnoException).code;
-        if (statCode !== 'ENOENT' && statCode !== 'ENOTDIR') return null;
-      }
-      metadataPath = path.join(lockDir, LEGACY_METADATA_FILE);
-      try {
-        descriptor = openSync(metadataPath, flags);
-      } catch (legacyError) {
-        return (legacyError as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : null;
-      }
-    }
     const opened = fstatSync(descriptor, { bigint: true });
     const entry = lstatSync(metadataPath, { bigint: true });
     // Check the opened file itself and match the current non-symlink entry.
@@ -160,7 +194,7 @@ const readRecoveryMetadata = (
     if (
       !opened.isFile() ||
       !entry.isFile() ||
-      (noFollow === 0 && opened.ino === 0n) ||
+      (!constants.O_NOFOLLOW && opened.ino === 0n) ||
       opened.dev !== entry.dev ||
       opened.ino !== entry.ino
     ) {
@@ -168,50 +202,17 @@ const readRecoveryMetadata = (
     }
     const meta: unknown = JSON.parse(readFileSync(descriptor, 'utf8'));
     if (!isRecord(meta)) return null;
-    // One primary receipt can also pin the previous graph until a successful
-    // publication. Keeping its files does not authorize opening the graph.
-    const dirty = meta.incrementalInProgress;
-    if (
-      retained &&
-      metadataPath === path.join(lockDir, INDEX_METADATA_FILE) &&
-      isRecord(dirty) &&
-      isRecord(dirty.stagedSwap)
-    ) {
-      const swap = dirty.stagedSwap;
-      if (
-        swap.version === 1 &&
-        isNonemptyString(swap.id) &&
-        STAGING_FILENAME.test('lbug.staging.' + swap.id) &&
-        isNonemptyString(swap.inputs)
-      ) {
-        const staging = 'lbug.staging.' + swap.id;
-        if (
-          (dirty.writePlan === 'staging' && /^(linked|retained):/.test(swap.inputs)) ||
-          (dirty.writePlan === 'in-place' && swap.inputs.startsWith('retained:'))
-        ) {
-          const source = resolveSwapSource(swap.id, swap.inputs);
-          // Before rename the receipt needs both inputs. A later sweep
-          // reclaims the entire family once the publication is complete.
-          for (const suffix of FAMILY_SUFFIXES) {
-            retained.add(staging + '.previous' + suffix);
-            if (source?.inputs.startsWith('linked:'))
-              retained.add('lbug.staging.' + source.id + suffix);
-          }
-        }
-      }
-    }
+    if (retained && file.primary) retainSwapFiles(meta.incrementalInProgress, retained);
     // storagePath describes the flat/cache root, including in branch-slot
     // metadata. The current locked directory is the generation boundary.
     return resolveEmbeddingRecovery(lockDir, meta.embeddingCheckpoint);
   } catch {
     return null;
   } finally {
-    if (descriptor !== undefined) {
-      try {
-        closeSync(descriptor);
-      } catch {
-        /* best-effort */
-      }
+    try {
+      closeSync(descriptor);
+    } catch {
+      /* best-effort */
     }
   }
 };

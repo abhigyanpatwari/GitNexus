@@ -1,4 +1,4 @@
-import fs from 'fs/promises';
+import fs from 'node:fs/promises';
 import { constants, type BigIntStats } from 'node:fs';
 
 /** Filesystem identity used to detect an index rebuilt/mutated under a live

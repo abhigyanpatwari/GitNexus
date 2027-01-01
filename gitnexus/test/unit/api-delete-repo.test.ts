@@ -1036,7 +1036,7 @@ describe('DELETE /api/repo (#3374)', () => {
     }
   });
 
-  it('preserves a new empty checkout created after restoration sees an absent path', async () => {
+  it('preserves a new empty checkout created just before the restore claim', async () => {
     const { clone, external, lookup } = await externalCheckout();
     const realRm = fs.rm;
     let restoring = false;
@@ -1048,27 +1048,33 @@ describe('DELETE /api/repo (#3374)', () => {
       }
       return realRm(file, options);
     });
-    const realLstat = fs.lstat;
-    const lstat = vi.spyOn(fs, 'lstat').mockImplementation(async (...args) => {
-      try {
-        return await realLstat(...args);
-      } catch (error) {
-        if (restoring && args[0] === clone && (error as NodeJS.ErrnoException).code === 'ENOENT') {
-          await fs.mkdir(clone);
-          replacement = (await realLstat(clone, { bigint: true })).ino;
-        }
-        throw error;
-      }
-    });
+    const realMkdir = fs.mkdir;
+    const realRename = fs.rename;
+    const installReplacement = async () => {
+      await expect(fs.lstat(clone)).rejects.toMatchObject({ code: 'ENOENT' });
+      await realMkdir(clone);
+      replacement = (await fs.lstat(clone, { bigint: true })).ino;
+    };
+    // Windows claims the name at rename. POSIX reserves it with mkdir.
+    const claim =
+      process.platform === 'win32'
+        ? vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+            if (restoring && to === clone) await installReplacement();
+            return realRename(from, to);
+          })
+        : vi.spyOn(fs, 'mkdir').mockImplementation(async (...args) => {
+            if (restoring && args[0] === clone) await installReplacement();
+            return realMkdir(...args);
+          });
     try {
       expect((await invokeDeleteRepo('local')).statusCode).toBe(500);
       expect(replacement).toBeDefined();
-      expect((await realLstat(clone, { bigint: true })).ino).toBe(replacement);
+      expect((await fs.lstat(clone, { bigint: true })).ino).toBe(replacement);
       expect(await fs.readdir(clone)).toEqual([]);
       expect(await fs.readFile(path.join(external, 'lbug'), 'utf8')).toBe('new graph');
       expect(await readRegistry()).toMatchObject([{ storagePath: external }]);
     } finally {
-      lstat.mockRestore();
+      claim.mockRestore();
       rm.mockRestore();
       lookup.mockRestore();
     }

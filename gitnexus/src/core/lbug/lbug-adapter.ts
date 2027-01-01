@@ -1,3 +1,4 @@
+import type { BigIntStats } from 'node:fs';
 import fs from 'fs/promises';
 import { createReadStream, createWriteStream, existsSync, constants as fsConstants } from 'fs';
 import { createInterface } from 'readline';
@@ -417,6 +418,91 @@ const tryBreakStaleLock = async (lockPath: string): Promise<boolean> => {
   }
 };
 
+type InitHandle = Awaited<ReturnType<typeof fs.open>>;
+
+// Check the identity of the file we created, even if a successor wrote
+// exactly the same PID and timestamp. Never follow a replacement symlink.
+const removeOwnedInitLock = async (lockPath: string, created: BigIntStats, ts?: number) => {
+  const current = await fs.lstat(lockPath, { bigint: true });
+  if (
+    current.isFile() &&
+    current.nlink === 1n &&
+    created.ino > 0n &&
+    created.dev > 0n &&
+    current.ino === created.ino &&
+    current.dev === created.dev &&
+    (ts === undefined || Date.now() - ts < INIT_LOCK_STALE_MS)
+  )
+    await fs.unlink(lockPath);
+};
+
+const discardPartialLock = async (lockPath: string, handle: InitHandle) => {
+  // A partial payload cannot be reclaimed by the stale-lock parser.
+  // Keep the exclusive handle open while checking the directory entry.
+  try {
+    await removeOwnedInitLock(lockPath, await handle.stat({ bigint: true }));
+  } catch {
+    // Leave an uncertain or busy entry alone.
+  } finally {
+    await handle.close().catch(() => {});
+  }
+};
+
+const writeInitLock = async (handle: InitHandle, lockPath: string, payload: string, ts: number) => {
+  let created: BigIntStats;
+  try {
+    await handle.writeFile(payload);
+    created = await handle.stat({ bigint: true });
+  } catch (error) {
+    await discardPartialLock(lockPath, handle);
+    throw error;
+  }
+  try {
+    await handle.close();
+  } catch (error) {
+    // The failed handle is unreliable. Read and stat the same descriptor,
+    // then recheck the entry and lease after the last blocking operation.
+    try {
+      const check = await fs.open(
+        lockPath,
+        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+      );
+      try {
+        const opened = await check.stat({ bigint: true });
+        if (
+          opened.isFile() &&
+          opened.dev === created.dev &&
+          opened.ino === created.ino &&
+          (await fs.readFile(check, 'utf8')) === payload
+        )
+          await removeOwnedInitLock(lockPath, created, ts);
+      } finally {
+        await check.close();
+      }
+    } catch {
+      // Preserve the original close error when cleanup is uncertain.
+    }
+    throw error;
+  }
+
+  const release = async () => {
+    try {
+      await removeOwnedInitLock(lockPath, created, ts);
+    } catch (err) {
+      if (!isMissingFileError(err)) {
+        const code = extractErrnoCode(err);
+        logger.warn(
+          `GitNexus: failed to release init lock (${code ?? 'UNKNOWN'}): ${summarizeError(err)}`,
+        );
+      }
+    }
+  };
+  // Once this owner releases, a new owner may even reuse the same PID
+  // and timestamp. Share the first release across all subsequent calls.
+  let released: Promise<void> | undefined;
+  return () => (released ??= release());
+};
+
 /**
  * Acquire a cross-process init lock for `dbPath`.
  * Uses `O_CREAT | O_EXCL` for atomic create-or-fail semantics.
@@ -432,92 +518,19 @@ export const acquireInitLock = async (dbPath: string): Promise<() => Promise<voi
   const ts = Date.now();
   const payload = JSON.stringify({ pid: process.pid, ts });
 
-  const removeWrittenLock = async (verifyOwner: boolean) => {
-    // On close failure the handle is no longer reliable.
-    if (verifyOwner) {
-      const current = await fs.lstat(lockPath);
-      if (
-        !current.isFile() ||
-        current.nlink !== 1 ||
-        (await fs.readFile(lockPath, 'utf8')) !== payload
-      )
-        return;
-    }
-    // A successor can reclaim the lock while the record is being read.
-    // Check after the last await and leave expired records to stale recovery.
-    if (Date.now() - ts < INIT_LOCK_STALE_MS) await fs.unlink(lockPath);
-  };
-
   // Ensure the parent directory exists before creating the lock file.
   // On a fresh repo the `.gitnexus/` directory may not exist yet, and
   // fs.open with O_CREAT | O_EXCL would fail with ENOENT.
   await fs.mkdir(path.dirname(lockPath), { recursive: true });
 
   for (let attempt = 1; attempt <= INIT_LOCK_MAX_ATTEMPTS; attempt++) {
-    let pendingWrite: Awaited<ReturnType<typeof fs.open>> | undefined;
-    let closing = false;
+    let handle: InitHandle;
     try {
-      const handle = await fs.open(
+      handle = await fs.open(
         lockPath,
         fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
       );
-      pendingWrite = handle;
-      await handle.writeFile(payload);
-      pendingWrite = undefined;
-      closing = true;
-      await handle.close();
-
-      const release = async () => {
-        try {
-          await removeWrittenLock(false);
-        } catch (err) {
-          if (!isMissingFileError(err)) {
-            const code = extractErrnoCode(err);
-            logger.warn(
-              `GitNexus: failed to release init lock (${code ?? 'UNKNOWN'}): ${summarizeError(err)}`,
-            );
-          }
-        }
-      };
-      // Once this owner releases, a new owner may even reuse the same PID
-      // and timestamp. Share the first release across all subsequent calls.
-      let released: Promise<void> | undefined;
-      return () => (released ??= release());
     } catch (err) {
-      if (closing) {
-        try {
-          await removeWrittenLock(true);
-        } catch {
-          // Preserve the original close error when cleanup is uncertain.
-        }
-        throw err;
-      }
-      if (pendingWrite) {
-        // A partial payload cannot be reclaimed by the stale-lock parser.
-        // Hold the exclusive handle while checking for the same directory
-        // entry. Cooperating contenders leave a partial record alone.
-        try {
-          const created = await pendingWrite.stat({ bigint: true });
-          const current = await fs.lstat(lockPath, { bigint: true });
-          if (
-            current.isFile() &&
-            created.ino > 0n &&
-            created.dev > 0n &&
-            created.ino === current.ino &&
-            created.dev === current.dev &&
-            current.nlink === 1n
-          )
-            await fs.unlink(lockPath);
-        } catch {
-          // Leave an uncertain or busy entry alone.
-        }
-        try {
-          await pendingWrite.close();
-        } catch {
-          // A close error must not replace the original write error.
-        }
-        throw err;
-      }
       if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
         throw err; // Unexpected error — propagate immediately
       }
@@ -537,7 +550,9 @@ export const acquireInitLock = async (dbPath: string): Promise<() => Promise<voi
 
       // Live process holds the lock — wait and retry
       await new Promise((resolve) => setTimeout(resolve, INIT_LOCK_RETRY_DELAY_MS));
+      continue;
     }
+    return writeInitLock(handle, lockPath, payload, ts);
   }
 
   // Unreachable — loop always throws or returns
@@ -1031,6 +1046,144 @@ const hasIncompleteWrite = (
   );
 };
 
+type DirtyWrite = NonNullable<RepoMeta['incrementalInProgress']>;
+type SwapReceipt = NonNullable<DirtyWrite['stagedSwap']>;
+
+const validPendingSwap = (meta: RepoMeta, dirty: DirtyWrite, swap: SwapReceipt) =>
+  !(
+    // readPublication already validated any directory aliases against
+    // the exact registration. Still require both ownership fields.
+    (
+      typeof meta.repoPath !== 'string' ||
+      !meta.repoPath ||
+      typeof meta.storagePath !== 'string' ||
+      !meta.storagePath ||
+      meta.graphWriteCollapsed !== undefined ||
+      dirty.attemptId !== undefined ||
+      (dirty.checkpointSucceeded !== undefined &&
+        (dirty.writePlan !== 'in-place' ||
+          typeof dirty.checkpointSucceeded !== 'boolean' ||
+          (dirty.phase !== 'graph-reconciliation' && dirty.phase !== 'fts'))) ||
+      !Number.isSafeInteger(dirty.startedAt) ||
+      dirty.startedAt <= 0 ||
+      !Number.isSafeInteger(dirty.toWriteCount) ||
+      dirty.toWriteCount < 0 ||
+      (dirty.writePlan !== 'in-place' && dirty.phase !== 'pre-write' && dirty.toWriteCount !== 0) ||
+      swap.version !== 1 ||
+      typeof swap.id !== 'string' ||
+      swap.id.length !== 36 ||
+      !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(swap.id) ||
+      typeof swap.inputs !== 'string' ||
+      swap.inputs.length > 256
+    )
+  );
+
+const immutableSwap = (dirty: DirtyWrite, meta: RepoMeta, dbPath: string, directory: string) =>
+  ((dirty.writePlan === 'staging' &&
+    (dirty.phase === 'full-rebuild' || dirty.phase === 'shared-publication')) ||
+    (process.platform === 'win32' &&
+      dirty.writePlan === 'in-place' &&
+      dirty.toWriteCount === 0 &&
+      (dirty.phase === 'full-rebuild' || dirty.phase === 'fts'))) &&
+  meta.graphPath === dbPath &&
+  path.isAbsolute(dbPath) &&
+  path.dirname(dbPath) !== directory;
+
+const verifySharedPredecessor = async (
+  dbPath: string,
+  directory: string,
+  meta: RepoMeta,
+  dirty: DirtyWrite,
+  swap: SwapReceipt,
+  immutable: boolean,
+): Promise<ReadPublicationStamp | undefined> => {
+  const { assertLbugPublicationReady } = await import('./publication.js');
+  if (
+    !storeRootOfCheckoutSlot(directory) ||
+    (!immutable &&
+      (dirty.writePlan !== undefined ||
+        path.dirname(dbPath) !== directory ||
+        (meta.graphPath !== undefined && meta.graphPath !== path.basename(dbPath)))) ||
+    dbPath !== resolveGraphPath(directory, meta)
+  )
+    return;
+  await assertLbugPublicationReady(dbPath);
+  if (swap.inputs === (await capturePrivateGraph(dbPath)))
+    return {
+      stagedSwap: swap.id + swap.inputs,
+      retainedSwap: immutable ? swap : undefined,
+    };
+};
+
+const permitsFlatSwap = (dirty: DirtyWrite, swap: SwapReceipt): boolean => {
+  if (dirty.writePlan === 'in-place') {
+    // Only the independent copy can survive an in-place writer. Neither a
+    // link nor a fingerprint of the mutable filename is sufficient.
+    if (
+      !swap.inputs.startsWith('retained:') ||
+      !dirty.phase ||
+      (dirty.phase === 'full-rebuild' &&
+        (process.platform !== 'win32' || dirty.toWriteCount !== 0)) ||
+      ![
+        'pre-write',
+        'full-rebuild',
+        'importer-bfs',
+        'effective-write-set',
+        'escalated-full-write',
+        'load-graph',
+        'graph-reconciliation',
+        'fts',
+      ].includes(dirty.phase)
+    )
+      return false;
+  } else if (
+    dirty.writePlan !== 'staging' ||
+    (dirty.phase !== 'pre-write' &&
+      dirty.phase !== 'full-rebuild' &&
+      dirty.phase !== 'escalated-full-write')
+  )
+    return false;
+  return true;
+};
+
+const verifyFlatPredecessor = async (
+  dbPath: string,
+  dirty: DirtyWrite,
+  swap: SwapReceipt,
+): Promise<ReadPublicationStamp | undefined> => {
+  const { assertLbugPublicationReady } = await import('./publication.js');
+  const source = resolveSwapSource(swap.id, swap.inputs);
+  if (!source || (source.id !== swap.id && dirty.phase !== 'full-rebuild')) return;
+  const staged = `${dbPath}.staging.${source.id}`;
+  const linked = source.inputs.startsWith('linked:');
+  const retainedPath = `${dbPath}.staging.${swap.id}.previous`;
+  if (linked || swap.inputs.startsWith('retained:')) {
+    await assertLbugPublicationReady(retainedPath);
+    if (!linked) {
+      // A recovery or a filesystem without hard links can pin an
+      // isolated predecessor with an exact single-link identity.
+      const stamp = await capturePrivateGraph(retainedPath);
+      if (stamp && swap.inputs === 'retained:' + stamp)
+        return { stagedSwap: swap.id + stamp, retainedPath, retainedSwap: swap };
+      return;
+    }
+  }
+  // Sample in publication order. If rename consumes the staging name
+  // during the first sample, the predecessor is now at its retained path.
+  const before = await captureSwapInputs(staged, dbPath, linked, undefined, retainedPath);
+  if (before && matchesPendingSwap(source.inputs, before)) {
+    await Promise.all([assertLbugPublicationReady(staged), assertLbugPublicationReady(dbPath)]);
+    return { stagedSwap: swap.id + source.id + before, retainedSwap: linked ? swap : undefined };
+  }
+  if (!linked) return;
+  const after = await captureRetainedSwap(staged, dbPath, source.inputs, retainedPath);
+  if (!after) return;
+  // A later recovery swap will replace the failed live inode again.
+  // Bind the original, now isolated predecessor to its exact stamp.
+  const retainedSwap = { ...swap, inputs: 'retained:' + after.split('/')[1] };
+  return { stagedSwap: swap.id + after, retainedPath, retainedSwap };
+};
+
 /** Open only a verified predecessor, strictly read-only. Neither a dirty
  * in-place file nor the new, uncertified graph can qualify. */
 const verifyPendingSwap = async (
@@ -1039,136 +1192,39 @@ const verifyPendingSwap = async (
   meta: RepoMeta,
 ): Promise<ReadPublicationStamp | undefined> => {
   const dirty = meta.incrementalInProgress;
-  const swap = dirty?.stagedSwap;
-  if (
-    // readPublication already validated any directory aliases against
-    // the exact registration. Still require both ownership fields.
-    typeof meta.repoPath !== 'string' ||
-    !meta.repoPath ||
-    typeof meta.storagePath !== 'string' ||
-    !meta.storagePath ||
-    meta.graphWriteCollapsed !== undefined ||
-    !dirty ||
-    dirty.attemptId !== undefined ||
-    (dirty.checkpointSucceeded !== undefined &&
-      (dirty.writePlan !== 'in-place' ||
-        typeof dirty.checkpointSucceeded !== 'boolean' ||
-        (dirty.phase !== 'graph-reconciliation' && dirty.phase !== 'fts'))) ||
-    !Number.isSafeInteger(dirty.startedAt) ||
-    dirty.startedAt <= 0 ||
-    !Number.isSafeInteger(dirty.toWriteCount) ||
-    dirty.toWriteCount < 0 ||
-    (dirty.writePlan !== 'in-place' && dirty.phase !== 'pre-write' && dirty.toWriteCount !== 0) ||
-    swap?.version !== 1 ||
-    typeof swap.id !== 'string' ||
-    swap.id.length !== 36 ||
-    !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(swap.id) ||
-    typeof swap.inputs !== 'string' ||
-    swap.inputs.length > 256
-  )
-    return;
+  if (!dirty?.stagedSwap) return;
+  const swap = dirty.stagedSwap;
+  if (!validPendingSwap(meta, dirty, swap)) return;
   try {
-    const { assertLbugPublicationReady } = await import('./publication.js');
-    const immutable =
-      ((dirty.writePlan === 'staging' &&
-        (dirty.phase === 'full-rebuild' || dirty.phase === 'shared-publication')) ||
-        (process.platform === 'win32' &&
-          dirty.writePlan === 'in-place' &&
-          dirty.toWriteCount === 0 &&
-          (dirty.phase === 'full-rebuild' || dirty.phase === 'fts'))) &&
-      meta.graphPath === dbPath &&
-      path.isAbsolute(dbPath) &&
-      path.dirname(dbPath) !== directory;
+    const immutable = immutableSwap(dirty, meta, dbPath, directory);
     // Windows cannot rely on renaming an open file. A pinned commit in
     // the store and a separate retained copy are both outside the writer.
     if (process.platform === 'win32' && !immutable && !swap.inputs.startsWith('retained:')) return;
     if (dirty.phase === 'shared-publication' || immutable) {
-      if (
-        !storeRootOfCheckoutSlot(directory) ||
-        (!immutable &&
-          (dirty.writePlan !== undefined ||
-            path.dirname(dbPath) !== directory ||
-            (meta.graphPath !== undefined && meta.graphPath !== path.basename(dbPath)))) ||
-        dbPath !== resolveGraphPath(directory, meta)
-      )
-        return;
-      await assertLbugPublicationReady(dbPath);
-      if (swap.inputs === (await capturePrivateGraph(dbPath)))
-        return {
-          stagedSwap: swap.id + swap.inputs,
-          retainedSwap: immutable ? swap : undefined,
-        };
-      return;
+      return await verifySharedPredecessor(dbPath, directory, meta, dirty, swap, immutable);
     }
     if (
       dbPath !== path.join(directory, LBUG_DIRECTORY) ||
       meta.graphPath !== undefined ||
-      meta.graphGeneration !== undefined
+      meta.graphGeneration !== undefined ||
+      !permitsFlatSwap(dirty, swap)
     )
       return;
-    if (dirty.writePlan === 'in-place') {
-      // Only the independent copy can survive an in-place writer. Neither a
-      // link nor a fingerprint of the mutable filename is sufficient.
-      if (
-        !swap.inputs.startsWith('retained:') ||
-        !dirty.phase ||
-        (dirty.phase === 'full-rebuild' &&
-          (process.platform !== 'win32' || dirty.toWriteCount !== 0)) ||
-        ![
-          'pre-write',
-          'full-rebuild',
-          'importer-bfs',
-          'effective-write-set',
-          'escalated-full-write',
-          'load-graph',
-          'graph-reconciliation',
-          'fts',
-        ].includes(dirty.phase)
-      )
-        return;
-    } else if (
-      dirty.writePlan !== 'staging' ||
-      (dirty.phase !== 'pre-write' &&
-        dirty.phase !== 'full-rebuild' &&
-        dirty.phase !== 'escalated-full-write')
-    )
-      return;
-    const source = resolveSwapSource(swap.id, swap.inputs);
-    if (!source || (source.id !== swap.id && dirty.phase !== 'full-rebuild')) return;
-    const staged = `${dbPath}.staging.${source.id}`;
-    const linked = source.inputs.startsWith('linked:');
-    const retainedPath = `${dbPath}.staging.${swap.id}.previous`;
-    if (linked || swap.inputs.startsWith('retained:')) {
-      await assertLbugPublicationReady(retainedPath);
-      if (!linked) {
-        // A recovery or a filesystem without hard links can pin an
-        // isolated predecessor with an exact single-link identity.
-        const stamp = await capturePrivateGraph(retainedPath);
-        if (stamp && swap.inputs === 'retained:' + stamp)
-          return { stagedSwap: swap.id + stamp, retainedPath, retainedSwap: swap };
-        return;
-      }
-    }
-    // Sample in publication order. If rename consumes the staging name
-    // during the first sample, the predecessor is now at its retained path.
-    const before = await captureSwapInputs(staged, dbPath, linked, undefined, retainedPath);
-    if (before && matchesPendingSwap(source.inputs, before)) {
-      await Promise.all([assertLbugPublicationReady(staged), assertLbugPublicationReady(dbPath)]);
-      return { stagedSwap: swap.id + source.id + before, retainedSwap: linked ? swap : undefined };
-    }
-    if (linked) {
-      const after = await captureRetainedSwap(staged, dbPath, source.inputs, retainedPath);
-      if (after) {
-        // A later recovery swap will replace the failed live inode again.
-        // Bind the original, now isolated predecessor to its exact stamp.
-        const retainedSwap = { ...swap, inputs: 'retained:' + after.split('/')[1] };
-        return { stagedSwap: swap.id + after, retainedPath, retainedSwap };
-      }
-    }
+    return await verifyFlatPredecessor(dbPath, dirty, swap);
   } catch {
     return;
   }
 };
+
+const validIndexDate = (meta: RepoMeta | null) =>
+  typeof meta?.indexedAt === 'string' && Number.isFinite(Date.parse(meta.indexedAt))
+    ? meta.indexedAt
+    : undefined;
+
+const validGenerationId = (receipt: RepoMeta['graphGeneration']) =>
+  receipt?.version === 1 && typeof receipt.id === 'string' && /^[a-f0-9]{32}$/.test(receipt.id)
+    ? receipt.id
+    : undefined;
 
 const readPublication = async (
   dbPath: string,
@@ -1194,15 +1250,9 @@ const readPublication = async (
     (await inspectRegisteredStorage(owner)).state !== 'owned'
   )
     return { incomplete: true };
-  const indexedAt =
-    typeof meta?.indexedAt === 'string' && Number.isFinite(Date.parse(meta.indexedAt))
-      ? meta.indexedAt
-      : undefined;
+  const indexedAt = validIndexDate(meta);
   const receipt = meta?.graphGeneration;
-  const generation =
-    receipt?.version === 1 && typeof receipt.id === 'string' && /^[a-f0-9]{32}$/.test(receipt.id)
-      ? receipt.id
-      : undefined;
+  const generation = validGenerationId(receipt);
   if (receipt !== undefined && !generation) return { incomplete: true };
   if (requirePrimary && owner && indexedAt && meta?.incrementalInProgress?.stagedSwap) {
     const verified = await verifyPendingSwap(dbPath, directory, meta);
@@ -1350,6 +1400,53 @@ const slotPublication = (dbPath: string) => {
     : undefined;
 };
 
+type ReadSlot = Awaited<ReturnType<typeof acquireReadSlot>>;
+
+// A completed swap can retire .previous while the logical path is still
+// lbug. Retry only selection, never the caller's operation.
+const readerSelectionChanged = async (
+  dbPath: string,
+  identity: ReadIdentity | null,
+  owner: ReaderOwner,
+) => {
+  if (primaryInstalledWhileOpening(identity, owner)) return true;
+  if (!identity?.metadata) return false;
+  if (resolveGraphPath(owner.storagePath) !== dbPath) return true;
+  if (identity.retainedPath)
+    return !(await stableUnlockedRead(dbPath, identity, owner.storagePath, true, owner));
+  const publication = await readPublication(dbPath, owner.storagePath, true, owner, true);
+  return !!publication.retainedPath;
+};
+
+const retainAfterFailedProbe = async (
+  error: unknown,
+  dbPath: string,
+  identity: ReadIdentity | null,
+  lock: ReadSlot,
+  owner?: ReaderOwner,
+) => {
+  if (owner && error instanceof PublicationChangedDuringOpen) throw error;
+  // A completed replacement supersedes the old graph. Keep the handle
+  // available for an interruption, but report a failed clean open and
+  // retry on the next request. Unlocked probes must recheck the receipt.
+  if (
+    identity &&
+    !identity.stagedSwap &&
+    (lock?.lockFree || identity.metadata) &&
+    (await stableUnlockedRead(dbPath, identity, owner?.storagePath, !lock?.lockFree, owner))
+  )
+    throw error;
+  // A dirty in-place writer can unlink its file during the probe. A
+  // genuinely missing committed generation must still fail.
+  if ((owner || currentDbPath !== dbPath) && !(await statDbIdentity(dbPath))) {
+    const meta = await loadMeta(owner?.storagePath ?? path.dirname(dbPath));
+    if (!meta?.incrementalInProgress) throw error;
+  }
+  logger.warn(
+    `GitNexus: keeping the previous index after a failed refresh: ${summarizeError(error)}`,
+  );
+};
+
 /** Open a separate reader so a failed refresh leaves the old snapshot usable.
  * Only an unreserved reader for the same slot can overlap its replacement.
  * Explicit analyzer allocations must be released before opening another DB. */
@@ -1358,7 +1455,7 @@ const refreshReader = async (
   skipFts: boolean | undefined,
   reader: lbug.Connection | null,
   identity: ReadIdentity | null,
-  lock: Awaited<ReturnType<typeof acquireReadSlot>>,
+  lock: ReadSlot,
   owner?: ReaderOwner,
   probeOnly = false,
 ): Promise<void> => {
@@ -1380,44 +1477,15 @@ const refreshReader = async (
       },
     );
   } catch (error) {
-    // A completed swap can retire .previous while the logical path is
-    // still lbug. Retry only selection, never the caller's operation.
     if (
       owner &&
       unlocked &&
       (!previous || conn === previous.conn) &&
-      (primaryInstalledWhileOpening(identity, owner) ||
-        (identity?.metadata &&
-          (resolveGraphPath(owner.storagePath) !== dbPath ||
-            (identity.retainedPath
-              ? !(await stableUnlockedRead(dbPath, identity, owner.storagePath, true, owner))
-              : !!(await readPublication(dbPath, owner.storagePath, true, owner, true))
-                  .retainedPath))))
+      (await readerSelectionChanged(dbPath, identity, owner))
     )
       throw new PublicationChangedDuringOpen();
-    if (!previous || conn !== previous.conn) throw error;
-    if (owner && error instanceof PublicationChangedDuringOpen) throw error;
-    // A completed replacement supersedes the old graph. Keep the handle
-    // available for an interruption, but report a failed clean open and
-    // retry on the next request. Unlocked probes must recheck the receipt.
-    if (
-      !unlocked ||
-      (identity &&
-        !identity.stagedSwap &&
-        (lock?.lockFree || identity.metadata) &&
-        (await stableUnlockedRead(dbPath, identity, owner?.storagePath, !lock?.lockFree, owner)))
-    )
-      throw error;
-    // A dirty in-place writer can unlink its file during the probe. A
-    // genuinely missing committed generation must still fail.
-    if ((owner || currentDbPath !== dbPath) && !(await statDbIdentity(dbPath))) {
-      const meta = await loadMeta(owner?.storagePath ?? path.dirname(dbPath));
-      if (!meta?.incrementalInProgress) throw error;
-    }
-    logger.warn(
-      `GitNexus: keeping the previous index after a failed refresh: ${summarizeError(error)}`,
-    );
-    return;
+    if (!unlocked || !previous || conn !== previous.conn) throw error;
+    return retainAfterFailedProbe(error, dbPath, identity, lock, owner);
   }
   // Only a new handle can acquire an identity. A first stat can miss a file
   // that appears during the open under the lock. Retry it before releasing.
@@ -1437,6 +1505,215 @@ const refreshReader = async (
 // consecutive writers keep replacing the receipt during every native open.
 const MAX_PUBLICATION_RETRIES = 6;
 
+interface ReaderRequest {
+  dbPath: string;
+  directory: string;
+  skipFts?: boolean;
+  owner?: ReaderOwner;
+  previous: lbug.Connection | null;
+  recorded?: ReadIdentity | null;
+  probeOnly: boolean;
+}
+
+// Keep the most recent sample even on an interrupted open. Retry detection
+// compares exactly the two selections that failed, including retained files.
+interface ReaderSelection {
+  target: string;
+  identity: ReadIdentity | null;
+}
+type RejectedSelection = ReaderSelection & { retries: number };
+type Publication = Awaited<ReturnType<typeof readPublication>>;
+
+const readerRequest = (
+  dbPath: string,
+  skipFts: boolean | undefined,
+  owner: ReaderOwner | undefined,
+  probeOnly: boolean,
+): ReaderRequest => {
+  const previous =
+    conn &&
+    readIdentities.has(conn) &&
+    currentDbReadOnly &&
+    currentDbPath &&
+    matchesReader(conn, currentDbPath, dbPath, owner) &&
+    !nativeCloseUnverified
+      ? conn
+      : null;
+  const recorded = previous ? readIdentities.get(previous) : undefined;
+  const directory = owner?.storagePath ?? path.dirname(dbPath);
+  return { dbPath, directory, skipFts, owner, previous, recorded, probeOnly };
+};
+
+// A generation or registered legacy date can change even when both stat
+// samples are identical. Undated legacy databases keep their fast path.
+const canReuseReader = async (request: ReaderRequest) => {
+  const { previous, recorded, dbPath, skipFts, directory, owner } = request;
+  if (
+    !previous ||
+    !recorded ||
+    busyReaders.has(previous) ||
+    currentDbPath !== dbPath ||
+    currentDbSkipFts !== (skipFts === true)
+  )
+    return false;
+  const current = await statReadIdentity(dbPath, directory);
+  if (!recorded.generation && !(owner && recorded.indexedAt))
+    return sameReadIdentity(recorded, current);
+  if (
+    !current ||
+    Boolean(current.metadata) !== Boolean(recorded.metadata) ||
+    dbIdentityChanged(recorded.file, current.file)
+  )
+    return false;
+  // A legacy-only registration can reuse the same dated receipt.
+  // Never fall back to its mirror after seeing a primary receipt.
+  const publication = await readPublication(dbPath, directory, false, owner, !!current.metadata);
+  if (publication.incomplete || publication.retainedPath) return false;
+  return recorded.generation
+    ? publication.generation === recorded.generation
+    : !publication.generation && publication.indexedAt === recorded.indexedAt;
+};
+
+const verifySelection = async (
+  request: ReaderRequest,
+  selection: ReaderSelection,
+  publication: Publication,
+  requirePrimary: boolean,
+) => {
+  const { directory, owner } = request;
+  const { target } = selection;
+  if (publication.retainedPath) {
+    selection.identity = await statReadIdentity(publication.retainedPath, directory);
+    if (!selection.identity?.metadata) throw new PublicationChangedDuringOpen();
+  } else if (publication.stagedSwap) {
+    const { identity } = selection;
+    // A writer can install the marker between the first stat and the
+    // receipt read. Discard a mixed sample before opening the graph.
+    if (
+      identity?.metadata &&
+      !sameReadIdentity(identity, await statReadIdentity(target, directory))
+    )
+      throw new PublicationChangedDuringOpen();
+  }
+  const { identity } = selection;
+  // Even a retry can be superseded before its native probe.
+  if (
+    owner &&
+    (publication.incomplete || !identity?.metadata) &&
+    (resolveGraphPath(directory) !== target ||
+      (identity?.metadata
+        ? !sameReadIdentity(identity, await statReadIdentity(target, directory))
+        : requirePrimary && !!(await statReadIdentity(target, directory))?.metadata))
+  ) {
+    // The writer can retire both swap inputs while they are being
+    // verified. A changed selection can then advance past the predecessor,
+    // but the unverified receipt itself can never authorize an open.
+    // A Windows rebuild may also have restored a missing live file.
+    // Discard the empty sample and start over before opening anything.
+    throw new PublicationChangedDuringOpen();
+  }
+};
+
+const keepCurrentReader = (
+  request: ReaderRequest,
+  selection: ReaderSelection,
+  publication: Publication,
+  published: boolean,
+  requirePrimary: boolean,
+) => {
+  const { previous, recorded, skipFts } = request;
+  const { target, identity } = selection;
+  if (published && !identity && path.basename(target) !== LBUG_DIRECTORY) {
+    // An in-place rebuild can unlink the old file while its dirty marker
+    // is set. A clean receipt naming a missing generation still fails.
+    if (previous && publication.incomplete) return true;
+    throw new Error('Published graph generation is unavailable. Retry after analysis.');
+  }
+  if (publication.incomplete || (requirePrimary && !identity?.metadata)) {
+    if (!previous)
+      throw new Error('Index update in progress, interrupted or incomplete. Retry after analysis.');
+    return true;
+  }
+  if (previous && !identity) return true;
+  if (
+    previous &&
+    recorded &&
+    publication.retainedPath &&
+    currentDbPath === publication.retainedPath &&
+    currentDbSkipFts === (skipFts === true) &&
+    !busyReaders.has(previous) &&
+    recorded.stagedSwap === publication.stagedSwap &&
+    sameReadIdentity(recorded, identity)
+  )
+    return true;
+  return false;
+};
+
+const openSelectedReader = async (
+  request: ReaderRequest,
+  selection: ReaderSelection,
+  lock: ReadSlot,
+  hadPrimary: boolean,
+  retrying: boolean,
+) => {
+  const { dbPath, directory, skipFts, previous, recorded, owner, probeOnly } = request;
+  // The route resolves its filename before taking the slot. Even a cold
+  // or same-filename request can be superseded while waiting for it.
+  const published = owner ? resolveGraphPath(directory) : slotPublication(dbPath);
+  const target = published ?? dbPath;
+  selection.target = target;
+  if (!owner && !sameReaderSlot(dbPath, target))
+    throw new Error('Published graph moved to a different slot. Retry after analysis.');
+  selection.identity = await statReadIdentity(target, directory);
+  const original = selection.identity;
+  // A legacy slot can receive its first primary while the lock is
+  // pending. Once observed, never fall back to the compatibility mirror.
+  const requirePrimary =
+    hadPrimary || (!!owner && existsSync(path.join(directory, INDEX_METADATA_FILE)));
+  // The next writer might already own the slot. A change to the same
+  // inode could be an unfinished write, so require a distinct, atomically
+  // published receipt. Both identities are checked again after probing.
+  const requireReceipt =
+    !!previous &&
+    !lock &&
+    (!recorded?.file.ino || !original?.file.ino || recorded.file.ino === original.file.ino);
+  const publication = await readPublication(
+    target,
+    directory,
+    requireReceipt || retrying,
+    owner,
+    requirePrimary,
+  );
+  await verifySelection(request, selection, publication, requirePrimary);
+  if (keepCurrentReader(request, selection, publication, !!published, requirePrimary)) return;
+  const { identity } = selection;
+  if (identity) {
+    identity.generation = publication.generation;
+    identity.indexedAt = publication.indexedAt;
+    identity.stagedSwap = publication.stagedSwap;
+    identity.retainedPath = publication.retainedPath;
+  }
+  if (requireReceipt && !publication.retainedPath && !hasNewReceipt(recorded, identity)) return;
+  await refreshReader(target, skipFts, previous, identity, lock, owner, probeOnly);
+};
+
+const repeatedSelection = (selection: ReaderSelection, rejected?: RejectedSelection) => {
+  const { target, identity } = selection;
+  // Metadata reconciliation, a writer marker and a new generation can
+  // all arrive at the same logical path. Two missing samples can belong
+  // to different retired predecessors. Only compare observed identities.
+  return (
+    rejected?.target === target &&
+    rejected.identity &&
+    identity &&
+    sameReadIdentity(rejected.identity, identity) &&
+    rejected.identity.generation === identity.generation &&
+    rejected.identity.indexedAt === identity.indexedAt &&
+    rejected.identity.stagedSwap === identity.stagedSwap &&
+    rejected.identity.retainedPath === identity.retainedPath
+  );
+};
+
 /**
  * Open `dbPath` for reading, replacing a connection whose file another process
  * has rewritten since (#4874). Call it under the session lock: no query is
@@ -1454,60 +1731,11 @@ const openForReading = async (
   skipFts?: boolean,
   owner?: ReaderOwner,
   probeOnly = false,
-  rejected?: { target: string; identity: ReadIdentity | null; retries: number },
+  rejected?: RejectedSelection,
 ): Promise<void> => {
-  const previous =
-    conn &&
-    readIdentities.has(conn) &&
-    currentDbReadOnly &&
-    currentDbPath &&
-    matchesReader(conn, currentDbPath, dbPath, owner) &&
-    !nativeCloseUnverified
-      ? conn
-      : null;
-  const recorded = previous ? readIdentities.get(previous) : undefined;
-  const directory = owner?.storagePath ?? path.dirname(dbPath);
-  // A generation or registered legacy date can change even when both stat
-  // samples are identical. Undated legacy databases keep their fast path.
-  if (
-    previous &&
-    recorded &&
-    !busyReaders.has(previous) &&
-    currentDbPath === dbPath &&
-    currentDbSkipFts === (skipFts === true)
-  ) {
-    const current = await statReadIdentity(dbPath, directory);
-    if (
-      !recorded.generation &&
-      !(owner && recorded.indexedAt) &&
-      sameReadIdentity(recorded, current)
-    )
-      return;
-    if (
-      (recorded.generation || (owner && recorded.indexedAt)) &&
-      current &&
-      Boolean(current.metadata) === Boolean(recorded.metadata) &&
-      !dbIdentityChanged(recorded.file, current.file)
-    ) {
-      // A legacy-only registration can reuse the same dated receipt.
-      // Never fall back to its mirror after seeing a primary receipt.
-      const publication = await readPublication(
-        dbPath,
-        directory,
-        false,
-        owner,
-        !!current.metadata,
-      );
-      if (
-        !publication.incomplete &&
-        !publication.retainedPath &&
-        (recorded.generation
-          ? publication.generation === recorded.generation
-          : !publication.generation && publication.indexedAt === recorded.indexedAt)
-      )
-        return;
-    }
-  }
+  const request = readerRequest(dbPath, skipFts, owner, probeOnly);
+  const { previous, recorded, directory } = request;
+  if (previous && recorded && (await canReuseReader(request))) return;
 
   // A second writer must not start between checking the marker and opening
   // the new file. Release the slot before running the query.
@@ -1519,110 +1747,12 @@ const openForReading = async (
         existsSync(path.join(directory, INDEX_METADATA_FILE))));
   const lock = await acquireReadSlot(directory, previous !== null);
   if (lock === null) return;
-  let target = dbPath;
-  let identity: ReadIdentity | null = null;
+  const selection: ReaderSelection = { target: dbPath, identity: null };
   try {
-    // The route resolves its filename before taking the slot. Even a cold
-    // or same-filename request can be superseded while waiting for it.
-    const published = owner ? resolveGraphPath(directory) : slotPublication(dbPath);
-    target = published ?? dbPath;
-    if (!owner && !sameReaderSlot(dbPath, target))
-      throw new Error('Published graph moved to a different slot. Retry after analysis.');
-    identity = await statReadIdentity(target, directory);
-    // A legacy slot can receive its first primary while the lock is
-    // pending. Once observed, never fall back to the compatibility mirror.
-    const requirePrimary =
-      hadPrimary || (!!owner && existsSync(path.join(directory, INDEX_METADATA_FILE)));
-    // The next writer might already own the slot. A change to the same
-    // inode could be an unfinished write, so require a distinct, atomically
-    // published receipt. Both identities are checked again after probing.
-    const requireReceipt =
-      !!previous &&
-      !lock &&
-      (!recorded?.file.ino || !identity?.file.ino || recorded.file.ino === identity.file.ino);
-    const publication = await readPublication(
-      target,
-      directory,
-      requireReceipt || !!rejected,
-      owner,
-      requirePrimary,
-    );
-    if (publication.retainedPath) {
-      identity = await statReadIdentity(publication.retainedPath, directory);
-      if (!identity?.metadata) throw new PublicationChangedDuringOpen();
-    } else if (publication.stagedSwap) {
-      // A writer can install the marker between the first stat and the
-      // receipt read. Discard a mixed sample before opening the graph.
-      if (
-        identity?.metadata &&
-        !sameReadIdentity(identity, await statReadIdentity(target, directory))
-      )
-        throw new PublicationChangedDuringOpen();
-    }
-    // Even a retry can be superseded before its native probe.
-    if (
-      owner &&
-      (publication.incomplete || !identity?.metadata) &&
-      (resolveGraphPath(directory) !== target ||
-        (identity?.metadata
-          ? !sameReadIdentity(identity, await statReadIdentity(target, directory))
-          : requirePrimary && !!(await statReadIdentity(target, directory))?.metadata))
-    ) {
-      // The writer can retire both swap inputs while they are being
-      // verified. A changed selection can then advance past the predecessor,
-      // but the unverified receipt itself can never authorize an open.
-      // A Windows rebuild may also have restored a missing live file.
-      // Discard the empty sample and start over before opening anything.
-      throw new PublicationChangedDuringOpen();
-    }
-    if (published && !identity && path.basename(target) !== LBUG_DIRECTORY) {
-      // An in-place rebuild can unlink the old file while its dirty marker
-      // is set. A clean receipt naming a missing generation still fails.
-      if (previous && publication.incomplete) return;
-      throw new Error('Published graph generation is unavailable. Retry after analysis.');
-    }
-    if (publication.incomplete || (requirePrimary && !identity?.metadata)) {
-      if (!previous)
-        throw new Error(
-          'Index update in progress, interrupted or incomplete. Retry after analysis.',
-        );
-      return;
-    }
-    if (previous && !identity) return;
-    if (
-      previous &&
-      recorded &&
-      publication.retainedPath &&
-      currentDbPath === publication.retainedPath &&
-      currentDbSkipFts === (skipFts === true) &&
-      !busyReaders.has(previous) &&
-      recorded.stagedSwap === publication.stagedSwap &&
-      sameReadIdentity(recorded, identity)
-    )
-      return;
-    if (identity) {
-      identity.generation = publication.generation;
-      identity.indexedAt = publication.indexedAt;
-      identity.stagedSwap = publication.stagedSwap;
-      identity.retainedPath = publication.retainedPath;
-    }
-    if (requireReceipt && !publication.retainedPath && !hasNewReceipt(recorded, identity)) return;
-    return await refreshReader(target, skipFts, previous, identity, lock, owner, probeOnly);
+    return await openSelectedReader(request, selection, lock, hadPrimary, !!rejected);
   } catch (error) {
     if (!owner || !(error instanceof PublicationChangedDuringOpen)) throw error;
-    // Metadata reconciliation, a writer marker and a new generation can
-    // all arrive at the same logical path. Two missing samples can belong
-    // to different retired predecessors. Only compare observed identities.
-    const repeated =
-      rejected?.target === target &&
-      rejected.identity &&
-      identity &&
-      sameReadIdentity(rejected.identity, identity) &&
-      rejected.identity.generation === identity.generation &&
-      rejected.identity.indexedAt === identity.indexedAt &&
-      rejected.identity.stagedSwap === identity.stagedSwap &&
-      rejected.identity.retainedPath === identity.retainedPath;
-    if (repeated || rejected?.retries === MAX_PUBLICATION_RETRIES) {
+    if (repeatedSelection(selection, rejected) || rejected?.retries === MAX_PUBLICATION_RETRIES) {
       if (previous) return;
       throw error;
     }
@@ -1631,8 +1761,7 @@ const openForReading = async (
   }
   // The slot is released before reselection. No callback has run.
   await openForReading(dbPath, skipFts, owner, probeOnly, {
-    target,
-    identity,
+    ...selection,
     retries: (rejected?.retries ?? 0) + 1,
   });
 };
@@ -2531,6 +2660,149 @@ const copyNodeCSVs = async (
   }
 };
 
+const mergeManifestRelationships = (
+  csvResult: StreamedCSVResult,
+  pdgEmitManifest?: PdgEmitManifest,
+) => {
+  // Merge the streamed PDG-emit per-pair rel CSVs (#2202) into the COPY plan —
+  // collision-guarded. Done BEFORE node COPY so the serial escape hatch detects a
+  // manifest/structural pair collision before committing any node rows (legacy
+  // parity with the pre-overlap path), and the overlap path detects it as early
+  // as csvResult is available. When a manifest is present, streaming was on and
+  // the in-memory graph held zero BasicBlocks, so a structural collision means a
+  // streaming-invariant violation — fail loudly rather than load corrupt data.
+  if (pdgEmitManifest) {
+    for (const [pairKey, meta] of pdgEmitManifest.relsByPair) {
+      if (csvResult.relsByPair.has(pairKey)) {
+        throw new Error(
+          `Streaming PDG manifest collides with a structural relationship CSV for pair ` +
+            `"${pairKey}" — a PDG edge leaked into the in-memory graph during a streamed emit.`,
+        );
+      }
+      csvResult.relsByPair.set(pairKey, meta);
+      csvResult.totalValidRels += meta.rows;
+    }
+  }
+};
+
+type RelationshipCopyJob = { pairKey: string; csvPath: string; rows: number };
+
+const relationshipCopyJobs = (
+  relsByPair: StreamedCSVResult['relsByPair'],
+  graphEmitManifest?: GraphEmitManifest,
+) => {
+  // One COPY job per CSV FILE, not per label pair. The whole-graph emit writes
+  // at most one file per pair, but the streamed structural manifest (#2680) can
+  // contribute a second file for a pair the whole-graph emit also wrote — both
+  // must load. `relsByPair` stays a one-file-per-pair Map so the PDG merge above
+  // and every other consumer are untouched.
+  const copyJobs: RelationshipCopyJob[] = [];
+  for (const [pairKey, meta] of relsByPair) {
+    copyJobs.push({ pairKey, csvPath: meta.csvPath, rows: meta.rows });
+  }
+  if (graphEmitManifest) {
+    for (const [pairKey, meta] of graphEmitManifest.relsByPair) {
+      copyJobs.push({ pairKey, csvPath: meta.csvPath, rows: meta.rows });
+    }
+  }
+  return copyJobs;
+};
+
+const unlinkLoadCsv = async (csvPath: string) => {
+  try {
+    await fs.unlink(csvPath);
+  } catch {
+    // Cleanup is best effort after COPY. The directory sweep retries leftovers.
+  }
+};
+
+const copyRelationshipCSVs = async (
+  writeConn: lbug.Connection,
+  copyJobs: RelationshipCopyJob[],
+  log: LbugProgressCallback,
+  warnings: string[],
+) => {
+  let pairIdx = 0;
+  let failedPairEdges = 0;
+  const failedPairCsvPaths = new Set<string>();
+
+  for (const { pairKey, csvPath: pairCsvPath, rows } of copyJobs) {
+    pairIdx++;
+    const [fromLabel, toLabel] = pairKey.split('|');
+    // Same guarantee as the node COPY: a pair file only reaches this loop
+    // with rows on it, so an absent file means it vanished mid-run. This is
+    // the `rel_Folder_File.csv` ENOENT the field reports end on.
+    if (!(await stagingCsvExists(pairCsvPath))) {
+      throw missingStagingCsvError(`${fromLabel} -> ${toLabel}`, pairCsvPath, rows);
+    }
+    const normalizedPath = normalizeCopyPath(pairCsvPath);
+    // PARALLEL=false is load-bearing here too — see COPY_CSV_OPTS (#2203 / kuzudb/kuzu#5778).
+    const copyQuery = `COPY ${REL_TABLE_NAME} FROM "${normalizedPath}" (from="${fromLabel}", to="${toLabel}", HEADER=true, ESCAPE='"', DELIM=',', QUOTE='"', PARALLEL=false, auto_detect=false)`;
+
+    if (pairIdx % 5 === 0 || rows > 1000) {
+      log(`Loading edges: ${pairIdx}/${copyJobs.length} files (${fromLabel} -> ${toLabel})`);
+    }
+
+    // Use the captured `writeConn` (not the module-level `conn`) for the rel
+    // COPY, matching the node COPY above — one captured reference for the whole
+    // bulk load (#2264 review P3). Same object during analyze (`conn` is only
+    // reassigned at open/close under the session lock, never mid-load), so the
+    // COPY takes the singleton connection lock.
+    await copyCsvWithRetry(writeConn, copyQuery, (retryErr) => {
+      const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+      warnings.push(`${fromLabel}->${toLabel} (${rows} edges): ${retryMsg.slice(0, 80)}`);
+      failedPairEdges += rows;
+      failedPairCsvPaths.add(pairCsvPath);
+    });
+    // Only delete if not in failedPairCsvPaths (needed for fallback)
+    if (!failedPairCsvPaths.has(pairCsvPath)) {
+      await unlinkLoadCsv(pairCsvPath);
+    }
+  }
+  return { failedPairEdges, failedPairCsvPaths };
+};
+
+const retryFailedRelationships = async (
+  failedPairCsvPaths: Set<string>,
+  relHeader: string,
+  validTables: Set<string>,
+) => {
+  // Read failed pair files and merge for fallback inserts
+  const allLines: string[] = [relHeader];
+  for (const failedPath of failedPairCsvPaths) {
+    try {
+      const content = await fs.readFile(failedPath, 'utf-8');
+      const lines = content.split('\n');
+      // Skip header line (first) and empty lines
+      for (let i = 1; i < lines.length; i++) {
+        if (lines[i].trim()) allLines.push(lines[i]);
+      }
+    } catch {
+      // Keep the other failed pairs eligible for fallback.
+    }
+    await unlinkLoadCsv(failedPath);
+  }
+  if (allLines.length > 1) {
+    await fallbackRelationshipInserts(allLines, validTables, deriveNodeLabel);
+  }
+};
+
+const cleanupLoadCSVs = async (csvDir: string, nodeFiles: StreamedCSVResult['nodeFiles']) => {
+  // Pair files are unlinked as each COPY finishes. Sweep the node files
+  // and any pair files left behind before removing the staging directory.
+  for (const { csvPath } of nodeFiles.values()) await unlinkLoadCsv(csvPath);
+  try {
+    for (const file of await fs.readdir(csvDir)) await unlinkLoadCsv(path.join(csvDir, file));
+  } catch {
+    // Another cleanup may already have removed the directory.
+  }
+  try {
+    await fs.rmdir(csvDir);
+  } catch {
+    // Cleanup must not override the result of a completed load.
+  }
+};
+
 /**
  * Persist a KnowledgeGraph: stream CSVs, then bulk-COPY nodes (overlapped with
  * relationship emit — see the body) and relationships.
@@ -2644,48 +2916,32 @@ export const loadGraphToLbug = async (
     });
   };
 
-  log('Streaming CSVs to disk...');
-  let csvResult: StreamedCSVResult;
-  try {
-    csvResult = SERIAL
-      ? await streamAllCSVsToDisk(graph, repoPath, csvDir, undefined, contentRetention)
-      : await streamAllCSVsToDisk(graph, repoPath, csvDir, beginNodeCopy, contentRetention);
-  } catch (emitErr) {
-    // Relationship emit failed. In overlap mode a node COPY may be in flight —
-    // settle it (the .catch above means this never rejects) before rethrowing so
-    // it cannot leak as an unhandled rejection.
-    if (nodeCopyPromise) await nodeCopyPromise;
-    // If node COPY ALSO failed, emitErr wins the throw — log the swallowed node
-    // error so a half-loaded DB isn't misattributed to the emit failure alone.
-    if (nodeCopyError) {
-      logger.warn(
-        { err: nodeCopyError },
-        '[lbug-load] node COPY also failed while relationship emit was failing',
-      );
-    }
-    throw emitErr;
-  }
-  const tCsv = mark();
-
-  // Merge the streamed PDG-emit per-pair rel CSVs (#2202) into the COPY plan —
-  // collision-guarded. Done BEFORE node COPY so the serial escape hatch detects a
-  // manifest/structural pair collision before committing any node rows (legacy
-  // parity with the pre-overlap path), and the overlap path detects it as early
-  // as csvResult is available. When a manifest is present, streaming was on and
-  // the in-memory graph held zero BasicBlocks, so a structural collision means a
-  // streaming-invariant violation — fail loudly rather than load corrupt data.
-  if (pdgEmitManifest) {
-    for (const [pairKey, meta] of pdgEmitManifest.relsByPair) {
-      if (csvResult.relsByPair.has(pairKey)) {
-        throw new Error(
-          `Streaming PDG manifest collides with a structural relationship CSV for pair ` +
-            `"${pairKey}" — a PDG edge leaked into the in-memory graph during a streamed emit.`,
+  const emitCSVs = async (): Promise<StreamedCSVResult> => {
+    log('Streaming CSVs to disk...');
+    try {
+      return SERIAL
+        ? await streamAllCSVsToDisk(graph, repoPath, csvDir, undefined, contentRetention)
+        : await streamAllCSVsToDisk(graph, repoPath, csvDir, beginNodeCopy, contentRetention);
+    } catch (emitErr) {
+      // Relationship emit failed. In overlap mode a node COPY may be in flight —
+      // settle it (the .catch above means this never rejects) before rethrowing so
+      // it cannot leak as an unhandled rejection.
+      if (nodeCopyPromise) await nodeCopyPromise;
+      // If node COPY ALSO failed, emitErr wins the throw — log the swallowed node
+      // error so a half-loaded DB isn't misattributed to the emit failure alone.
+      if (nodeCopyError) {
+        logger.warn(
+          { err: nodeCopyError },
+          '[lbug-load] node COPY also failed while relationship emit was failing',
         );
       }
-      csvResult.relsByPair.set(pairKey, meta);
-      csvResult.totalValidRels += meta.rows;
+      throw emitErr;
     }
-  }
+  };
+  const csvResult = await emitCSVs();
+  const tCsv = mark();
+
+  mergeManifestRelationships(csvResult, pdgEmitManifest);
 
   // Serial path: all CSVs are on disk and node COPY has not started — start it
   // here so the barrier below blocks on it exactly as the legacy path did.
@@ -2707,109 +2963,28 @@ export const loadGraphToLbug = async (
   let tCopyRels = tCopyNodes;
   let tFallback = tCopyNodes;
 
-  // One COPY job per CSV FILE, not per label pair. The whole-graph emit writes
-  // at most one file per pair, but the streamed structural manifest (#2680) can
-  // contribute a second file for a pair the whole-graph emit also wrote — both
-  // must load. `relsByPair` stays a one-file-per-pair Map so the PDG merge above
-  // and every other consumer are untouched.
-  const copyJobs: Array<{ pairKey: string; csvPath: string; rows: number }> = [];
-  for (const [pairKey, meta] of relsByPair) {
-    copyJobs.push({ pairKey, csvPath: meta.csvPath, rows: meta.rows });
-  }
-  if (graphEmitManifest) {
-    for (const [pairKey, meta] of graphEmitManifest.relsByPair) {
-      copyJobs.push({ pairKey, csvPath: meta.csvPath, rows: meta.rows });
-    }
-  }
-
+  const copyJobs = relationshipCopyJobs(relsByPair, graphEmitManifest);
   const insertedRels = totalValidRels + (graphEmitManifest?.totalRows ?? 0);
   const warnings: string[] = [];
   if (insertedRels > 0) {
     log(`Loading edges: ${insertedRels.toLocaleString()} across ${copyJobs.length} CSV files`);
 
-    let pairIdx = 0;
-    let failedPairEdges = 0;
-    const failedPairCsvPaths = new Set<string>();
-
-    for (const { pairKey, csvPath: pairCsvPath, rows } of copyJobs) {
-      pairIdx++;
-      const [fromLabel, toLabel] = pairKey.split('|');
-      // Same guarantee as the node COPY: a pair file only reaches this loop
-      // with rows on it, so an absent file means it vanished mid-run. This is
-      // the `rel_Folder_File.csv` ENOENT the field reports end on.
-      if (!(await stagingCsvExists(pairCsvPath))) {
-        throw missingStagingCsvError(`${fromLabel} -> ${toLabel}`, pairCsvPath, rows);
-      }
-      const normalizedPath = normalizeCopyPath(pairCsvPath);
-      // PARALLEL=false is load-bearing here too — see COPY_CSV_OPTS (#2203 / kuzudb/kuzu#5778).
-      const copyQuery = `COPY ${REL_TABLE_NAME} FROM "${normalizedPath}" (from="${fromLabel}", to="${toLabel}", HEADER=true, ESCAPE='"', DELIM=',', QUOTE='"', PARALLEL=false, auto_detect=false)`;
-
-      if (pairIdx % 5 === 0 || rows > 1000) {
-        log(`Loading edges: ${pairIdx}/${copyJobs.length} files (${fromLabel} -> ${toLabel})`);
-      }
-
-      // Use the captured `writeConn` (not the module-level `conn`) for the rel
-      // COPY, matching the node COPY above — one captured reference for the whole
-      // bulk load (#2264 review P3). Same object during analyze (`conn` is only
-      // reassigned at open/close under the session lock, never mid-load), so the
-      // COPY takes the singleton connection lock.
-      await copyCsvWithRetry(writeConn, copyQuery, (retryErr) => {
-        const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
-        warnings.push(`${fromLabel}->${toLabel} (${rows} edges): ${retryMsg.slice(0, 80)}`);
-        failedPairEdges += rows;
-        failedPairCsvPaths.add(pairCsvPath);
-      });
-      // Only delete if not in failedPairCsvPaths (needed for fallback)
-      if (!failedPairCsvPaths.has(pairCsvPath)) {
-        try {
-          await fs.unlink(pairCsvPath);
-        } catch {}
-      }
-    }
+    const { failedPairEdges, failedPairCsvPaths } = await copyRelationshipCSVs(
+      writeConn,
+      copyJobs,
+      log,
+      warnings,
+    );
     tCopyRels = mark();
 
     if (failedPairCsvPaths.size > 0) {
       log(`Inserting ${failedPairEdges} edges individually (missing schema pairs)`);
-      // Read failed pair files and merge for fallback inserts
-      const allLines: string[] = [relHeader];
-      for (const failedPath of failedPairCsvPaths) {
-        try {
-          const content = await fs.readFile(failedPath, 'utf-8');
-          const lines = content.split('\n');
-          // Skip header line (first) and empty lines
-          for (let i = 1; i < lines.length; i++) {
-            if (lines[i].trim()) allLines.push(lines[i]);
-          }
-        } catch {}
-        try {
-          await fs.unlink(failedPath);
-        } catch {}
-      }
-      if (allLines.length > 1) {
-        await fallbackRelationshipInserts(allLines, validTables, deriveNodeLabel);
-      }
+      await retryFailedRelationships(failedPairCsvPaths, relHeader, validTables);
     }
     tFallback = mark();
   }
 
-  // Cleanup all CSVs (per-pair rel files are unlinked in the COPY loop above;
-  // the remaining sweep below catches node CSVs + any leftover pair files).
-  for (const [, { csvPath }] of csvResult.nodeFiles) {
-    try {
-      await fs.unlink(csvPath);
-    } catch {}
-  }
-  try {
-    const remaining = await fs.readdir(csvDir);
-    for (const f of remaining) {
-      try {
-        await fs.unlink(path.join(csvDir, f));
-      } catch {}
-    }
-  } catch {}
-  try {
-    await fs.rmdir(csvDir);
-  } catch {}
+  await cleanupLoadCSVs(csvDir, csvResult.nodeFiles);
 
   if (PROF) {
     const tEnd = mark();

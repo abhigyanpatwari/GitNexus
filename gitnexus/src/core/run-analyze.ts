@@ -6965,7 +6965,10 @@ async function runFullAnalysisInner(
           // predecessor without copying it or creating a second link.
           await assertLbugPublicationReady(previous);
           inputs = await captureSwapInputs(buildPath, lbugPath, true, undefined, previous);
-          if (!inputs || inputs.split('/')[1] !== linkedRecovery.inputs.split('/')[1])
+          if (
+            !inputs?.includes('/') ||
+            inputs.split('/')[1] !== linkedRecovery.inputs.split('/')[1]
+          )
             throw new Error('The retained graph changed during recovery.');
           const source = buildPath.slice(lbugPath.length + '.staging.'.length);
           beforeSwap.incrementalInProgress = {

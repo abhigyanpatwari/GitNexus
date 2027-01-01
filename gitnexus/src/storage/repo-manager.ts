@@ -1429,8 +1429,7 @@ export const withRegisteredCheckout = <T>(
   withRegistryLock(async () => {
     const current = findRegistryEntryByRepoPath(await readRegistryStrict(), expected.path);
     if (
-      !current ||
-      current.name !== expected.name ||
+      current?.name !== expected.name ||
       !registryPathEquals(canonicalizePath(current.path), canonicalizePath(directory)) ||
       !registryPathEquals(path.resolve(current.storagePath), path.resolve(expected.storagePath)) ||
       current.indexedAt !== expected.indexedAt ||
@@ -1452,17 +1451,14 @@ export const moveRegisteredCheckout = (
       await operation();
       return fs.rename(directory, retired);
     }
-    // A replacement checkout owns its path even before publishing an index.
-    const existing = await fs.lstat(directory).catch((error: unknown) => {
-      if (!isMissingFilesystemError(error)) throw error;
-      return undefined;
-    });
-    if (existing) throw new Error('A new checkout occupies the original path.');
     // POSIX rename can silently replace an empty directory. Claim the
     // destination exclusively before restoring. Windows already refuses it.
     if (process.platform === 'win32') return fs.rename(retired, directory);
     await fs.mkdir(directory, { mode: 0o700 });
-    const reservation = await fs.open(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    const reservation = await fs.open(
+      directory,
+      fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | (fs.constants.O_NOFOLLOW ?? 0),
+    );
     try {
       await fs.rename(retired, directory);
     } catch (error) {

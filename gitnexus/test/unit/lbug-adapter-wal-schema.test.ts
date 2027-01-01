@@ -31,6 +31,7 @@ const poolRemedyMocks = {
 const makeOpenMock = () =>
   vi.fn(async () => ({
     writeFile: vi.fn(async () => {}),
+    stat: vi.fn(async () => ({ dev: 1n, ino: 1n })),
     close: vi.fn(async () => {}),
   }));
 

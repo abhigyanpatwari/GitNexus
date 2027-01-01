@@ -481,7 +481,7 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
                   () => launchAborted(job.id),
                 );
           settle
-            .then((settled) => {
+            .then(async (settled) => {
               if (launchAborted(job.id)) {
                 jobManager.applyPendingCancel(job.id);
                 if (!childExited) holdLockUntilExit = true;
@@ -505,8 +505,16 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
                 msg.result.isPrimaryBranch !== false;
               // Only eviction is best effort. A failed probe of the new
               // publication must reach the job's reload failure path.
-              const ready = refresh ? closeDbHandle(publication) : closeDbHandle().catch(() => {});
-              return ready.then(() => true);
+              if (refresh) {
+                await closeDbHandle(publication);
+              } else {
+                try {
+                  await closeDbHandle();
+                } catch {
+                  // An unchanged or secondary graph needs no reload.
+                }
+              }
+              return true;
             })
             .then((readyToPublish) => {
               if (!readyToPublish) return;
