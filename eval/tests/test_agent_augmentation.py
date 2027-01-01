@@ -1,3 +1,4 @@
+import shlex
 from unittest.mock import Mock
 
 import pytest
@@ -73,3 +74,50 @@ def test_search_tool_boundaries_in_shell_commands(command, expected):
 )
 def test_grep_variants_match_only_file_search_tools(tool, expected):
     assert GitNexusAgent._extract_search_pattern(f"/usr/bin/{tool} -n needle file") == expected
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rg -g '*.py' needle src",
+        "rg -t python needle src",
+        'rg -n --glob "src dir/*.py" -T rust "needle" .',
+        "rg --type=python -g'*.py' needle",
+        "grep -A 3 needle src",
+        "grep -nC3 needle src",
+        "git grep -n -C 2 needle",
+        "rg -B 1 -A 2 -e needle src",
+        "rg -g '*.py' -eneedle src",
+        "grep -ne'needle' src",
+        "rg -t python --regexp=needle src",
+    ],
+)
+def test_augmentation_uses_pattern_after_option_values(command):
+    env = Mock()
+    env.execute.return_value = {"output": "[GitNexus] context"}
+    agent = GitNexusAgent(Mock(), env, gitnexus_mode="native_augment")
+
+    agent._maybe_augment({"command": command}, {"output": "original"})
+
+    env.execute.assert_called_once()
+    assert env.execute.call_args.args[0]["command"].startswith('gitnexus-augment "needle"')
+
+
+@pytest.mark.parametrize(
+    "command", ["rg -g '*.py'", "rg -t python | cat", "rg -g | cat", "grep -C 100", "rg -g 'unfinished"]
+)
+def test_option_value_alone_is_not_a_search(command):
+    assert GitNexusAgent._extract_search_pattern(command) is None
+
+
+def test_augmentation_keeps_a_quoted_pattern_as_one_literal_argument():
+    env = Mock()
+    env.execute.return_value = {"output": ""}
+    agent = GitNexusAgent(Mock(), env, gitnexus_mode="native_augment")
+    pattern = 'a "quoted" name'
+    agent._maybe_augment({"command": f"rg -t python '{pattern}' src"}, {"output": ""})
+    assert shlex.split(env.execute.call_args.args[0]["command"])[:2] == ["gitnexus-augment", pattern]
+
+
+def test_file_pattern_does_not_augment_the_search_path():
+    assert GitNexusAgent._extract_search_pattern("grep -nf patterns.txt src") is None
