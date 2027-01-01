@@ -43,8 +43,8 @@ export interface AutoSyncRunDeps {
   cloneOrPull: typeof cloneOrPull;
   getCurrentBranch: (repoPath: string, timeoutMs: number) => Promise<string | undefined>;
   getCurrentCommit: (repoPath: string, timeoutMs: number) => Promise<string>;
-  /** Whether the existing index has PDG data, or undefined when there is no index. */
-  getExistingPdgMode: (repoPath: string, branch: string) => Promise<boolean | undefined>;
+  getExistingPdgMode: (repoPath: string, branch: string) => Promise<boolean>;
+  hasGraph: (repoPath: string, branch: string) => Promise<boolean>;
   runAnalysis: AutoSyncAnalysisRunner;
   registerRepo: typeof registerRepo;
   resolveBranchPlacement: typeof resolveBranchPlacement;
@@ -93,12 +93,23 @@ const DEFAULT_DEPS: AutoSyncRunDeps = {
       await fs.stat(paths.lbugPath);
     } catch (error: unknown) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return false;
       throw error;
     }
     throw new Error(
       `Cannot determine whether the existing index at ${paths.lbugPath} contains PDG data because its metadata is missing or unreadable.`,
     );
+  },
+  hasGraph: async (repoPath, branch) => {
+    const placement = await resolveBranchPlacement(repoPath, branch);
+    try {
+      await fs.stat(getStoragePaths(repoPath, placement.branch).lbugPath);
+      return true;
+    } catch (error: unknown) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+      throw error;
+    }
   },
   runAnalysis: runAutoSyncAnalysis,
   registerRepo,
@@ -190,11 +201,10 @@ export async function runAutoSyncOnce(
         const stateKey = buildStateKey(targetDir, currentBranch);
         const previous = state[stateKey];
         let existingPdg: boolean | undefined;
-        let indexMissing = false;
+        let graphMissing = false;
         try {
-          const indexedPdg = await deps.getExistingPdgMode(targetDir, currentBranch);
-          indexMissing = indexedPdg === undefined;
-          existingPdg = indexedPdg ?? false;
+          existingPdg = await deps.getExistingPdgMode(targetDir, currentBranch);
+          graphMissing = !(await deps.hasGraph(targetDir, currentBranch));
         } catch (error: unknown) {
           if (item.project.pdg === undefined) {
             throw new Error(
@@ -241,8 +251,8 @@ export async function runAutoSyncOnce(
             `[auto-sync] Skip analysis for ${targetDir}; analyze consecutive failures ${analyzeConsecutiveFailures}/${config.analyzeFailureThreshold} reached threshold. Fix the repository or clear auto-sync state before retrying.`,
           );
         } else if (
-          // The state can outlive the index (`gitnexus clean`, a deleted clone).
-          indexMissing ||
+          // The state can outlive the graph (`gitnexus clean`, a deleted clone).
+          graphMissing ||
           pdgModeChanged ||
           shouldAnalyzeCommit({
             currentCommit,

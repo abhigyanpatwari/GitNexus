@@ -53,6 +53,7 @@ function withCloneRoot(deps: Partial<AutoSyncRunDeps>): Partial<AutoSyncRunDeps>
   return {
     resolveCloneRoot: vi.fn(async () => cloneRoot),
     getExistingPdgMode: vi.fn(async () => false),
+    hasGraph: vi.fn(async () => true),
     ...deps,
   };
 }
@@ -392,10 +393,21 @@ describe('auto-sync runner', () => {
       expect(runAnalysis).toHaveBeenCalledTimes(1);
     });
 
+    it('analyzes again when only the metadata is left', async () => {
+      const { result, runAnalysis } = await runWithOnDiskPdgState({
+        previous,
+        metadata: { branch: 'main' },
+      });
+
+      expect(result).toEqual({ synced: 1, analyzed: 1, skippedAnalysis: 0, failed: 0 });
+      expect(runAnalysis).toHaveBeenCalledTimes(1);
+    });
+
     it('still skips when the index exists', async () => {
       const { result, runAnalysis } = await runWithOnDiskPdgState({
         previous,
         metadata: { branch: 'main' },
+        createLbug: true,
       });
 
       expect(result).toEqual({ synced: 1, analyzed: 0, skippedAnalysis: 1, failed: 0 });
