@@ -225,3 +225,16 @@ def test_comment_after_a_dynamic_script_ends_at_the_newline():
 )
 def test_comments_and_brace_expansion_do_not_mislead_augmentation(command, expected):
     assert GitNexusAgent._extract_search_pattern(command) == expected
+
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("grep -f 'rg needle src' file", None),
+        ("sh -c 'rg \"$PATTERN\"' && grep needle file", "needle"),
+    ],
+)
+def test_quoted_commands_and_dynamic_scripts_do_not_hide_outer_searches(command, expected):
+    assert GitNexusAgent._extract_search_pattern(command) == expected
+    
