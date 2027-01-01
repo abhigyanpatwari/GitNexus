@@ -1,17 +1,18 @@
 #!/usr/bin/env node
-/** Rebuild only the five audited npm-package Linux ARM64 overlays. */
+/** Rebuild the audited npm-package overlays for the current Linux architecture. */
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { createHash } = require('node:crypto');
 const { createRequire } = require('node:module');
 const { execFileSync } = require('node:child_process');
-const { isArm64NapiSharedObject } = require('./arm64-prebuild.cjs');
+const { isNapiSharedObject } = require('./arm64-prebuild.cjs');
 
 const output = path.resolve(__dirname, '../prebuilds/bundled');
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 const samples = {
+  'tree-sitter': [[null, 'def value():\n  return 1\n']],
   'tree-sitter-cpp': [[null, 'class Box { public: int value; };']],
   'tree-sitter-java': [[null, 'class Box { int value; }']],
   'tree-sitter-ruby': [[null, 'class Box\n def value\n  1\n end\nend']],
@@ -49,16 +50,15 @@ function verifySources(dir, files) {
   }
 }
 
-function inspectBinary(file) {
-  const bytes = fs.readFileSync(file);
-  if (!isArm64NapiSharedObject(bytes)) {
-    throw new Error(`Not an AArch64 N-API shared object: ${file}`);
+function inspectBinary(file, { tuple, elf }) {
+  if (!isNapiSharedObject(fs.readFileSync(file), tuple)) {
+    throw new Error(`Not a ${tuple} N-API shared object: ${file}`);
   }
   const readelf = (...args) => execFileSync('readelf', args.concat(file), { encoding: 'utf8' });
   const versions = [
     ...new Set(readelf('--version-info').match(/(?:GLIBCXX|GLIBC|CXXABI|GCC)_[\d.]+/g)),
   ].sort();
-  const limits = { GLIBC: '2.17', GLIBCXX: '3.4.21', CXXABI: '1.3.9' };
+  const limits = { GLIBC: elf.maxGLIBC, GLIBCXX: elf.maxGLIBCXX, CXXABI: elf.maxCXXABI };
   for (const [family, max] of Object.entries(limits)) {
     for (const version of versions.filter((value) => value.startsWith(`${family}_`))) {
       const parts = version
@@ -77,31 +77,56 @@ function inspectBinary(file) {
     .find((line) => line.includes('GNU_STACK'));
   if (!stack || !/\sRW\s/.test(stack)) throw new Error(`Missing non-executable GNU_STACK: ${file}`);
   return {
-    architecture: 'AArch64',
-    gnuStack: 'RW',
+    ...elf,
     needed: [...readelf('--dynamic').matchAll(/\(NEEDED\).*\[([^\]]+)\]/g)].map(
       (match) => match[1],
     ),
     requiredSymbolVersions: versions,
-    maxGLIBC: limits.GLIBC,
-    maxGLIBCXX: limits.GLIBCXX,
-    maxCXXABI: limits.CXXABI,
   };
+}
+
+function verifyBindings(work, built) {
+  const load = createRequire(path.join(work, 'package.json'));
+  const Parser = load('tree-sitter');
+  for (const { entry, binary } of built) {
+    const isRuntime = entry.name === 'tree-sitter';
+    // PREBUILDS_ONLY can make node-gyp-build bypass build/Release. Check the
+    // parser's identity without loading the expected binary ourselves.
+    if (isRuntime && require.cache[require.resolve(binary)]?.exports.Parser !== Parser) {
+      throw new Error(
+        `tree-sitter did not load the rebuilt runtime: ${binary}. Check PREBUILDS_ONLY and TREE_SITTER_PREBUILD.`,
+      );
+    }
+    // The runtime has no language of its own. Exercise it with an unrepaired grammar.
+    const language = isRuntime ? load('tree-sitter-python') : require(binary);
+    for (const [variant, source] of samples[entry.name]) {
+      const parser = new Parser();
+      parser.setLanguage(variant ? language[variant] : language);
+      const root = parser.parse(source).rootNode;
+      if (root.hasError || root.namedChildCount === 0)
+        throw new Error(`Parse failed: ${entry.name} ${variant ?? ''}`);
+    }
+  }
 }
 
 async function main() {
   if (process.argv.includes('--help')) {
     console.log(
-      'Run on Linux ARM64 with Node, npm, Python, make, GCC/G++, tar and readelf.\nRebuilds the five pinned upstream packages into prebuilds/bundled; see its README.md.',
+      'Usage: rebuild-bundled-grammar-prebuilds.cjs [package...]\nRun on Linux with Node, npm, Python, make, GCC/G++, tar and readelf.\nRebuilds the pinned upstream packages for this architecture into prebuilds/bundled; see its README.md.',
     );
     return;
   }
-  if (process.platform !== 'linux' || process.arch !== 'arm64') {
+  const manifest = readJson(path.join(output, 'manifest.json'));
+  const tuple = `${process.platform}-${process.arch}`;
+  const names = process.argv.slice(2);
+  const selected = manifest.packages.filter(
+    (entry) => entry.tuple === tuple && (names.length === 0 || names.includes(entry.name)),
+  );
+  if (selected.length === 0) {
     throw new Error(
-      'Regeneration requires an actual Linux ARM64 Node process; npm_config_arch is insufficient.',
+      `Nothing to rebuild for ${tuple}; npm_config_arch cannot select another architecture.`,
     );
   }
-  const manifest = readJson(path.join(output, 'manifest.json'));
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-bundled-prebuilds-'));
   const buildEnv = buildEnvironment();
   const run = (command, args, cwd = work, env = process.env) =>
@@ -128,11 +153,10 @@ async function main() {
     await download(header.url, headerArchive, header.sha256);
     run('tar', ['-xzf', headerArchive, '-C', work]);
     const headers = path.join(work, `node-v${header.version}`);
-    const Parser = createRequire(path.join(work, 'package.json'))('tree-sitter');
     const built = [];
     // Build serially: node-gyp writes a shared node-addon-api Makefile whose
     // relative target paths depend on the grammar's position in node_modules.
-    for (const entry of manifest.packages) {
+    for (const entry of selected) {
       const archive = path.join(work, `${entry.name}.tgz`);
       await download(entry.source.url, archive, entry.source.sha256, entry.source.integrity);
       const dir = path.join(work, 'node_modules', entry.name);
@@ -148,9 +172,10 @@ async function main() {
         [
           path.join(work, 'node_modules/node-gyp/bin/node-gyp.js'),
           'rebuild',
-          '--arch=arm64',
+          `--arch=${process.arch}`,
           `--nodedir=${headers}`,
           '--jobs=2',
+          ...(entry.gypArgs ?? []),
         ],
         dir,
         buildEnv,
@@ -160,42 +185,28 @@ async function main() {
       const files = fs.readdirSync(release).filter((name) => name.endsWith('.node'));
       if (files.length !== 1) throw new Error(`Expected one native binding: ${entry.name}`);
       const binary = path.join(release, files[0]);
-      const elf = inspectBinary(binary);
-      const language = require(binary);
-      for (const [variant, source] of samples[entry.name]) {
-        const parser = new Parser();
-        parser.setLanguage(variant ? language[variant] : language);
-        const root = parser.parse(source).rootNode;
-        if (root.hasError || root.namedChildCount === 0)
-          throw new Error(`Parse failed: ${entry.name} ${variant ?? ''}`);
-      }
-      const bytes = fs.readFileSync(binary);
-      built.push({ entry: { ...entry, sha256: sha256(bytes), elf }, bytes });
+      built.push({ entry, binary, elf: inspectBinary(binary, entry) });
     }
+    verifyBindings(work, built);
     const version = (command) =>
       execFileSync(command, ['--version'], { env: buildEnv, encoding: 'utf8' }).split('\n')[0];
-    manifest.build = {
-      ...manifest.build,
+    const toolchain = {
       compiler: `${version(buildEnv.CC)}; ${version(buildEnv.CXX)}`,
       linker: version('ld'),
       sysroot: version('ldd'),
       hostArchitecture: process.arch,
       hostNode: process.versions.node,
-      compilerFlags: [],
-      validation: {
-        execution: 'Linux ARM64 Node process',
-        nodeVersions: [process.versions.node],
-        grammarExports: ['cpp', 'java', 'ruby', 'javascript', 'typescript', 'tsx'],
-        parseFailures: 0,
-      },
     };
-    manifest.packages = built.map(({ entry }) => entry);
     // No committed output changes until every package passes provenance,
     // ABI-baseline, native loading and parsing checks.
-    for (const { entry, bytes } of built) fs.writeFileSync(path.join(output, entry.file), bytes);
+    for (const { entry, binary, elf } of built) {
+      const bytes = fs.readFileSync(binary);
+      Object.assign(entry, { sha256: sha256(bytes), toolchain, elf });
+      fs.writeFileSync(path.join(output, entry.file), bytes);
+    }
     fs.writeFileSync(path.join(output, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
     console.log(
-      `Rebuilt and parsed ${built.length} audited ARM64 bindings; review binary and manifest changes.`,
+      `Rebuilt and parsed ${built.length} audited ${tuple} bindings; review binary and manifest changes.`,
     );
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
@@ -209,4 +220,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { buildEnvironment };
+module.exports = { buildEnvironment, verifyBindings };

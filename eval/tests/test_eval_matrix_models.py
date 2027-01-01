@@ -21,13 +21,41 @@ def test_matrix_uses_selected_models_for_runs_and_summary(tmp_path, monkeypatch,
     run = Mock(return_value=[])
     monkeypatch.setattr(run_eval, "run_configuration", run)
 
-    result = CliRunner().invoke(run_eval.app, ["matrix", *options, "--modes", "native", "-o", str(tmp_path)])
+    modes = ["native", "baseline"]
+    result = CliRunner().invoke(
+        run_eval.app, ["matrix", *options, "--modes", "native", "--modes", "baseline", "-o", str(tmp_path)]
+    )
 
     assert result.exit_code == 0, result.output
-    assert [call.args[:2] for call in run.call_args_list] == [(model, "native") for model in expected]
+    pairs = [(model, mode) for model in expected for mode in modes]
+    assert [call.args[:2] for call in run.call_args_list] == pairs
     summary = json.loads((tmp_path / "matrix_summary.json").read_text())
     assert summary["models"] == expected
-    assert list(summary["runs"]) == [f"{model}_native" for model in expected]
+    assert summary["modes"] == modes
+    assert list(summary["runs"]) == [f"{model}_{mode}" for model, mode in pairs]
+
+
+@pytest.mark.parametrize("redo", [False, True])
+def test_matrix_runs_each_selected_pair_once(tmp_path, monkeypatch, redo):
+    monkeypatch.setattr(run_eval, "load_instances", Mock(return_value=[{"instance_id": "one"}]))
+    run = Mock(side_effect=[[{"cost": 2}], [{"cost": 3}], [], [], [], []])
+    monkeypatch.setattr(run_eval, "run_configuration", run)
+    options = ["-m", "second, first", "-m", "second", "--modes", "native", "--modes", "native"]
+    if redo:
+        options.append("--redo")
+
+    result = CliRunner().invoke(run_eval.app, ["matrix", *options, "-o", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert [call.args[:2] for call in run.call_args_list] == [("second", "native"), ("first", "native")]
+    assert all(call.args[5] is redo for call in run.call_args_list)
+    summary = json.loads((tmp_path / "matrix_summary.json").read_text())
+    assert summary["models"] == ["second", "first"]
+    assert summary["modes"] == ["native"]
+    assert summary["runs"]["second_native"]["total"] == 1
+    assert summary["runs"]["second_native"]["cost"] == 2
+    assert summary["runs"]["first_native"]["total"] == 1
+    assert summary["runs"]["first_native"]["cost"] == 3
 
 
 @pytest.mark.parametrize("models", [",first", "first, ", "first,,second"])

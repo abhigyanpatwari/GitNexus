@@ -3,7 +3,7 @@ import type { KnowledgeGraph } from '../graph/types.js';
 import { NODE_TABLES, type NodeTableName } from '../lbug/schema.js';
 import { sanitizeUTF8 } from '../lbug/csv-generator.js';
 
-// These layers need a different oracle: folders can outlive their last file,
+// These layers need a different oracle: folders in older indexes can outlive their last file,
 // derived nodes may be preserved without recomputation, and PDG can be streamed.
 const EXCLUDED = new Set<NodeTableName>(['Folder', 'Community', 'Process', 'BasicBlock']);
 const WITHOUT_RANGE = new Set<NodeTableName>(['File', 'Route', 'Tool']);

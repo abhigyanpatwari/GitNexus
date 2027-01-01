@@ -382,7 +382,7 @@ program
   .command('serve')
   .description('Start local HTTP server for web UI connection')
   .option('-p, --port <port>', 'Port number', '4747')
-  .option('--host <host>', 'Bind address (default: 127.0.0.1, use 0.0.0.0 for remote access)')
+  .option('--host <host>', 'Bind address (default: localhost, use 0.0.0.0 for remote access)')
   .action(createLbugLazyAction(() => import('./serve.js'), 'serveCommand'));
 
 program
@@ -557,7 +557,7 @@ program
   .option('--branch <name>', 'Scope to a specific branch index (multi-branch repos)')
   .option('-c, --context <text>', 'Task context to improve ranking')
   .option('-g, --goal <text>', 'What you want to find')
-  .option('-l, --limit <n>', 'Max processes to return (default: 5)')
+  .option('-l, --limit <n>', 'Max processes, or files with --compact (1–20 files, default 5)')
   .option(
     '--compact',
     'Show one pointer per file (default 5, --limit 1–20). Groups keep full JSON.',

@@ -363,7 +363,7 @@ export const en = {
   'help.option.index.force': 'Register even if index metadata is missing (stats will be empty)',
   'help.option.index.allowNonGit': 'Allow registering folders that are not Git repositories',
   'help.option.port': 'Port number',
-  'help.option.serve.host': 'Bind address (default: 127.0.0.1, use 0.0.0.0 for remote access)',
+  'help.option.serve.host': 'Bind address (default: localhost, use 0.0.0.0 for remote access)',
   'help.option.mcp.http': 'Serve MCP over HTTP instead of stdio (for remote clients)',
   'help.option.mcp.host':
     'HTTP bind address (only with --http). Default: 127.0.0.1 (loopback). Use 0.0.0.0 to expose to all interfaces.',
@@ -409,7 +409,7 @@ export const en = {
   'help.option.repo.targetOmitOne': 'Target repository (omit if only one indexed)',
   'help.option.query.context': 'Task context to improve ranking',
   'help.option.query.goal': 'What you want to find',
-  'help.option.query.limit': 'Max processes to return (default: 5)',
+  'help.option.query.limit': 'Max processes, or files with --compact (1–20 files, default 5)',
   'help.option.content': 'Include full symbol source code',
   'help.option.repo.target': 'Target repository',
   'help.option.branch': 'Scope to a specific branch index (multi-branch repos)',
