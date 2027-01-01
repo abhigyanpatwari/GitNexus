@@ -720,21 +720,22 @@ describe('backend-client retry budget (method-aware)', () => {
       );
       vi.stubGlobal('fetch', request);
       const result = fetchGraph('repo-a').catch((error: unknown) => error);
-      await vi.advanceTimersByTimeAsync(44_999);
-      expect(request).toHaveBeenCalledTimes(1);
-      expect(request.mock.calls[0][0]).toContain('stream=true');
-      expect(await result).toMatchObject({
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await Promise.race([result, Promise.resolve('still waiting')])).toMatchObject({
         status: 429,
         code: 'rate_limited',
         retryAfterMs: 45_000,
       });
+      await vi.advanceTimersByTimeAsync(44_999);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(request.mock.calls[0][0]).toContain('stream=true');
       expect(getBreaker(`web-backend:${server}`).getConsecutiveFailures()).toBe(0);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('shares short graph backoff across repos without blocking metadata, chat or another server', async () => {
+  it('shares graph backoff across repos without blocking metadata, chat queries or another server', async () => {
     vi.useFakeTimers();
     try {
       const server = 'http://graph.test';
@@ -744,6 +745,7 @@ describe('backend-client retry budget (method-aware)', () => {
         .fn<typeof fetch>()
         .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '2' } }))
         .mockResolvedValueOnce(Response.json({ name: 'large', stats: { nodes: 100_000 } }))
+        .mockResolvedValueOnce(Response.json({ result: [{ answer: 42 }] }))
         .mockResolvedValueOnce(Response.json(graph));
       vi.stubGlobal('fetch', request);
       const controller = new AbortController();
@@ -756,6 +758,8 @@ describe('backend-client retry budget (method-aware)', () => {
       await expect(connectToServer(server, undefined, undefined, 'large')).resolves.toMatchObject({
         graphSkipped: true,
       });
+      await expect(runQuery('RETURN 42 AS answer', 'large')).resolves.toEqual([{ answer: 42 }]);
+      expect(request.mock.calls[2][0]).toBe(server + '/api/query');
       setBackendUrl('http://unlimited.test');
       await expect(fetchGraph('other')).resolves.toEqual(graph);
       setBackendUrl(server);
@@ -763,7 +767,7 @@ describe('backend-client retry budget (method-aware)', () => {
         code: 'rate_limited',
         retryAfterMs: 1_500,
       });
-      expect(request).toHaveBeenCalledTimes(3);
+      expect(request).toHaveBeenCalledTimes(4);
     } finally {
       vi.useRealTimers();
     }

@@ -75,6 +75,7 @@ vi.mock('../../src/components/Header', () => ({
     return (
       <>
         <button onClick={() => complete('indexed')}>Finish analysis</button>
+        <button onClick={() => complete('/work/app')}>Finish current analysis</button>
         <button onClick={() => complete('candidate')}>Finish candidate</button>
         <button onClick={() => onSwitchRepo('/work/chosen')}>Choose repo</button>
       </>
@@ -222,9 +223,14 @@ it.each(['app', 'indexed'])(
       expect(buildCodebaseContext).toHaveBeenCalledOnce();
       expect(startEmbeddings).not.toHaveBeenCalled();
       await act(async () => {
-        fireEvent.click(screen.getByText('Finish analysis'));
+        fireEvent.click(
+          screen.getByText(name === 'app' ? 'Finish current analysis' : 'Finish analysis'),
+        );
         await vi.dynamicImportSettled();
       });
+      expect(vi.mocked(connectToServer).mock.calls.at(-1)?.[3]).toBe(
+        name === 'app' ? '/work/app' : 'indexed',
+      );
       expect(first.superseded).toBe(true);
       await act(async () => {
         context.resolve({});
@@ -387,8 +393,11 @@ it.each(['indexed', 'app'])(
     vi.mocked(runQuery).mockResolvedValueOnce([]);
     fireEvent.click(run);
     await waitFor(() => expect(probeQueryService).toHaveBeenCalledTimes(2));
-    fireEvent.click(screen.getByText('Finish analysis'));
+    fireEvent.click(
+      screen.getByText(name === 'app' ? 'Finish current analysis' : 'Finish analysis'),
+    );
     const result = await connected.promise;
+    expect(vi.mocked(connectToServer).mock.calls[0][3]).toBe(name === 'app' ? path : 'indexed');
     await act(async () => {
       // The probe completes first, then the replacement installs before Run resumes.
       ready.resolve({ status: 'ready' });

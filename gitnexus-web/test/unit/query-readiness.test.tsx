@@ -81,18 +81,19 @@ beforeEach(async () => {
 });
 
 describe('query readiness', () => {
+  const view = (checking: boolean) => (
+    <AppStateProvider>
+      <GraphVerificationContext.Provider value={checking}>
+        <Harness />
+      </GraphVerificationContext.Provider>
+    </AppStateProvider>
+  );
+
   it.each(['during', 'after'])(
     'keeps a query resolving %s verification of a sibling',
     async (when) => {
       const pending = Promise.withResolvers<{ id: string }[]>();
       vi.mocked(runQuery).mockReturnValueOnce(pending.promise);
-      const view = (checking: boolean) => (
-        <AppStateProvider>
-          <GraphVerificationContext.Provider value={checking}>
-            <Harness />
-          </GraphVerificationContext.Provider>
-        </AppStateProvider>
-      );
       const { rerender } = render(view(false));
       fireEvent.click(screen.getByRole('button', { name: 'Load repo' }));
       await screen.findByTestId('status-ready');
@@ -110,6 +111,45 @@ describe('query readiness', () => {
       await waitFor(() =>
         expect(screen.getByTestId('query-highlight-ids')).toHaveTextContent('Function:valid'),
       );
+    },
+  );
+
+  it.each(['resumes', 'is replaced'])(
+    'holds a 429 notification until the graph %s after verification',
+    async (outcome) => {
+      const body = Promise.withResolvers<never>();
+      vi.mocked(runQuery)
+        .mockResolvedValueOnce([{ id: 'Function:previous' }])
+        .mockReturnValueOnce(body.promise);
+      const { rerender } = render(view(false));
+      const load = screen.getByRole('button', { name: 'Load repo' });
+      fireEvent.click(load);
+      await screen.findByTestId('status-ready');
+      const { run } = openQuery();
+      await act(async () => fireEvent.click(run));
+      const highlights = screen.getByTestId('query-highlight-ids');
+      expect(highlights).toHaveTextContent('Function:previous');
+      await act(async () => fireEvent.click(run));
+      rerender(view(true));
+      const notify = vi.mocked(runQuery).mock.calls[1][2];
+      act(() => notify?.(45_000));
+
+      // Start the server cooldown now, but withhold changes to the graph under review.
+      expect(screen.getByTestId('status-query-checking')).toBeInTheDocument();
+      expect(highlights).toHaveTextContent('Function:previous');
+      expect(screen.queryByText(/Query rate limit reached/)).not.toBeInTheDocument();
+      if (outcome === 'is replaced') fireEvent.click(load);
+      await act(async () => rerender(view(false)));
+      if (outcome === 'resumes') {
+        expect(screen.getByRole('alert')).toHaveTextContent('Query rate limit reached');
+        expect(highlights).toBeEmptyDOMElement();
+      } else {
+        expect(screen.queryByText(/Query rate limit reached/)).not.toBeInTheDocument();
+      }
+      await act(async () => body.reject(new BackendError('late throttle', 429, 'rate_limited')));
+      if (outcome === 'is replaced')
+        expect(screen.queryByText('late throttle')).not.toBeInTheDocument();
+      expect(runQuery).toHaveBeenCalledTimes(2);
     },
   );
 
