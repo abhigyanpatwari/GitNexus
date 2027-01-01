@@ -430,6 +430,9 @@ function symbolRowName(row: { name?: unknown; 1?: unknown }): string {
   return typeof name === 'string' ? name : '';
 }
 
+/** Rows per `context` window. Each query asks for one more, to see if it was cut. */
+const CONTEXT_REF_LIMIT = 30;
+
 function assertContextRefs(rows: unknown[]): void {
   for (const row of rows) {
     assertQueryIdentity(row, 'uid', 1, [
@@ -6537,6 +6540,11 @@ export class LocalBackend {
       ? `(n:\`${referenceLabel}\` {id: $symId})`
       : '(n {id: $symId})';
 
+    const truncatedSections = new Set<string>();
+    const cutWindow = (rows: unknown[], section: string): void => {
+      if (rows.splice(CONTEXT_REF_LIMIT).length > 0) truncatedSections.add(section);
+    };
+
     // Categorized incoming refs.
     // Collapse repeated call sites in each query before LIMIT: the response
     // lists symbol references, and duplicates must not crowd out other symbols.
@@ -6547,11 +6555,11 @@ export class LocalBackend {
     // category order, so any category whose alphabetical predecessors already
     // total 30 is dropped in 100% of runs: a symbol with {ACCESSES:3, CALLS:35,
     // USES:1, HAS_METHOD:1} came back as {ACCESSES:3, CALLS:27} — HAS_METHOD
-    // (which names the owning class) and USES simply gone, and categorize()
-    // below emits whatever buckets it is handed with no truncation flag, so the
-    // loss is silent. Leading with `uid` (a node primary key) is still a total
-    // order and still deterministic, but it spreads the window across
-    // categories the way the unordered scan incidentally did.
+    // (which names the owning class) and USES simply gone. `truncated_sections`
+    // says that the list was cut, but not which categories are missing. Leading
+    // with `uid` (a node primary key) is still a total order and still
+    // deterministic, but it spreads the window across categories the way the
+    // unordered scan incidentally did.
     const [incomingRows, incomingAdvisedRows] = await Promise.all([
       executeParameterized(
         repo.lbugPath,
@@ -6561,7 +6569,7 @@ export class LocalBackend {
         AND (r.type <> 'MEMBER_OF' OR labels(n) <> 'Community')
       RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
       ORDER BY uid, relType
-      LIMIT 30
+      LIMIT ${CONTEXT_REF_LIMIT + 1}
     `,
         { symId },
       ),
@@ -6577,13 +6585,15 @@ export class LocalBackend {
       MATCH (caller)-[r:CodeRelation {type: 'ADVISED_BY'}]->${referenceAnchor}
       RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
       ORDER BY uid
-      LIMIT 30
+      LIMIT ${CONTEXT_REF_LIMIT + 1}
     `,
         { symId },
       ),
     ]);
     assertContextRefs(incomingRows);
     assertContextRefs(incomingAdvisedRows);
+    cutWindow(incomingRows, 'incoming');
+    cutWindow(incomingAdvisedRows, 'incoming');
     incomingRows.push(...incomingAdvisedRows);
     let typedPropertyRows: any[] = [];
 
@@ -6633,7 +6643,7 @@ export class LocalBackend {
             WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'USES', 'ACCESSES']
             RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
-            LIMIT 30
+            LIMIT ${CONTEXT_REF_LIMIT + 1}
           `,
               { symId },
             ),
@@ -6646,7 +6656,7 @@ export class LocalBackend {
             WHERE r.type IN ['CALLS', 'IMPORTS']
             RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
-            LIMIT 30
+            LIMIT ${CONTEXT_REF_LIMIT + 1}
           `,
               { symId },
             ),
@@ -6661,7 +6671,7 @@ export class LocalBackend {
             WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'USES', 'ACCESSES']
             RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
-            LIMIT 30
+            LIMIT ${CONTEXT_REF_LIMIT + 1}
           `,
               {
                 name: sym.name,
@@ -6679,7 +6689,7 @@ export class LocalBackend {
             RETURN p.id AS uid, p.name AS name, p.filePath AS filePath, labels(p) AS kind,
                    p.declaredType AS declaredType
             ORDER BY uid
-            LIMIT 30
+            LIMIT ${CONTEXT_REF_LIMIT + 1}
           `,
               {
                 name: sym.name,
@@ -6691,6 +6701,10 @@ export class LocalBackend {
         assertContextRefs(ctorIncoming);
         assertContextRefs(fileIncoming);
         assertContextRefs(typedPropertyIncoming);
+        cutWindow(ctorIncoming, 'incoming');
+        cutWindow(fileIncoming, 'incoming');
+        cutWindow(typedPropertyIncoming, 'incoming');
+        cutWindow(typedProperties, 'typed_properties');
         for (const row of typedProperties) {
           assertQueryIdentity(row, 'uid', 0, [
             ['name', 1],
@@ -6730,7 +6744,7 @@ export class LocalBackend {
         AND (r.type <> 'MEMBER_OF' OR labels(target) <> 'Community')
       RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target) AS kind
       ORDER BY uid, relType
-      LIMIT 30
+      LIMIT ${CONTEXT_REF_LIMIT + 1}
     `,
         { symId },
       ),
@@ -6740,13 +6754,15 @@ export class LocalBackend {
       MATCH ${referenceAnchor}-[r:CodeRelation {type: 'ADVISED_BY'}]->(target)
       RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target) AS kind
       ORDER BY uid
-      LIMIT 30
+      LIMIT ${CONTEXT_REF_LIMIT + 1}
     `,
         { symId },
       ),
     ]);
     assertContextRefs(outgoingRows);
     assertContextRefs(outgoingAdvisedRows);
+    cutWindow(outgoingRows, 'outgoing');
+    cutWindow(outgoingAdvisedRows, 'outgoing');
     outgoingRows.push(...outgoingAdvisedRows);
 
     // Process participation.
@@ -6951,6 +6967,9 @@ export class LocalBackend {
         ...(aopMetadata ? { aop: aopMetadata } : {}),
       },
       ...epistemic,
+      ...(truncatedSections.size > 0
+        ? { truncated: true, truncated_sections: [...truncatedSections] }
+        : {}),
       incoming: categorize(incomingRows),
       outgoing: categorize(outgoingRows),
       ...(chain ? { chain } : {}),

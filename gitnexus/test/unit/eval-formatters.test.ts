@@ -232,6 +232,28 @@ describe('formatContextResult', () => {
     expect(result).toContain('Calls/imports (1)');
   });
 
+  it('says how many refs it leaves out and when the list was already cut', () => {
+    const refs = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        kind: 'Function',
+        name: `f${i}`,
+        filePath: `src/f${i}.ts`,
+      }));
+    const result = formatContextResult({
+      symbol: { kind: 'Function', name: 'foo', filePath: 'src/a.ts' },
+      incoming: { calls: refs(30), imports: refs(2) },
+      outgoing: { calls: refs(12) },
+      processes: [],
+      truncated: true,
+      truncated_sections: ['incoming'],
+    });
+    expect(result).toContain('Called/imported by (at least 32):');
+    expect(result).toContain('  ... and 20 more [calls]\n');
+    expect(result).not.toContain('more [imports]');
+    expect(result).toContain('Calls/imports (12):');
+    expect(result).toContain('  ... and 2 more [calls]');
+  });
+
   it('formats process participation', () => {
     const result = formatContextResult({
       symbol: { kind: 'Function', name: 'foo', filePath: 'src/a.ts' },

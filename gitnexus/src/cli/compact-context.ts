@@ -24,6 +24,8 @@ interface ContextPreview {
   anchorLanguages?: readonly string[];
   warning?: string;
   partial?: boolean;
+  truncated?: boolean;
+  truncated_sections?: string[];
   staleness?: { status: string; branch?: string; lastCommit?: string; hint?: string };
   graph_integrity?: { status: string };
 }
@@ -70,6 +72,8 @@ export function formatCompactContext(result: ContextPreview, limit: number): str
     staleness: result.staleness,
     warning: result.warning,
     partial: result.partial,
+    truncated: result.truncated,
+    truncated_sections: result.truncated_sections,
     hint: t('tool.context.full'),
   });
 }

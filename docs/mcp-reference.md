@@ -164,6 +164,11 @@ data; omission does not mean absence. Remove filters for a broader view. For
 impact, existing `summaryOnly`, `limit` and `offset` already provide focused views.
 Omitting these filters preserves the existing response.
 
+`context` reads at most 30 rows for each kind of reference it looks up. When there are
+more, the result has `truncated: true`, and `truncated_sections` names the lists that
+were cut (`incoming`, `outgoing`, `typed_properties`). Page through
+`impact` with `limit` and `offset`, or use `cypher`, to get all callers.
+
 The `query`, `context`, and `impact` tools accept an optional positive-integer `maxTokens` argument. It bounds the complete formatted MCP response, including hints and error text, using a deterministic four-UTF-8-bytes-per-token estimate.
 
 For `query` and `context`, every list keeps the same number of leading items, the most that fit: query `processes`, `process_symbols`, `definitions` and, for `@group`, `results`, plus each flow's `routes` and `chain`; context `incoming`/`outgoing` categories, `processes`, `chain` layers, `routes`, `typed_properties`, ambiguous `candidates` and, for `@group`, member `results` and each member's lists. Query keeps only the `process_symbols` of flows it still shows, and each shown flow's `symbol_count` counts its rows that remain. Identity, status, warnings, `graph_integrity` and `staleness` are never trimmed. `trimmedForBudget.lists` records `shown` and `total` for each shortened list. If no trimmed view fits, the tool returns a JSON error with MCP `isError: true`, as `impact` does. Plain-text results and backend error text are still cut at the byte limit and end with `…`.
