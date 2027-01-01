@@ -622,7 +622,8 @@ describe('watch filesystem integration', () => {
         cwd: repo,
         stdio: 'pipe',
       });
-    const commit = (message: string) => git('commit', '-q', '--allow-empty', '-m', message);
+    const commit = (message: string) =>
+      git('-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', message);
     const { events, loop } = await observeModuleEvents(repo);
     const expectRefresh = async (change: () => void) => {
       events.length = 0;
@@ -648,8 +649,15 @@ describe('watch filesystem integration', () => {
 
   it('refreshes once Git answers when the first look at HEAD failed', async () => {
     const repo = await makeRepo();
-    const identity = ['-c', 'user.name=t', '-c', 'user.email=t@example.com'];
-    execFileSync('git', [...identity, 'commit', '-q', '--allow-empty', '-m', 'first'], {
+    const config = [
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.com',
+      '-c',
+      'commit.gpgsign=false',
+    ];
+    execFileSync('git', [...config, 'commit', '-q', '--allow-empty', '-m', 'first'], {
       cwd: repo,
     });
     vi.stubEnv('PATH', '');
