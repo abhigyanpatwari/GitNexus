@@ -224,7 +224,7 @@ export async function registerServePresence() {
 // no shared writable subdirectory or listener data is needed.
 const hostPresenceDirectory = () =>
   process.platform === 'win32'
-    ? path.join(process.env.SystemRoot || 'C:\\Windows', 'Temp')
+    ? path.join(process.env.SystemRoot || String.raw`C:\Windows`, 'Temp')
     : '/tmp';
 
 async function fallbackMarkerPrefix() {
