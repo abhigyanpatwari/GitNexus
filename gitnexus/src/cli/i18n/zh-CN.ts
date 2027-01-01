@@ -366,9 +366,14 @@ export const zhCN = {
   'help.option.wiki.lang': '生成文档的输出语言（如 english、chinese、spanish、japanese）',
   'help.option.publish.id': '覆盖注册表 id（默认使用 origin remote）',
   'help.option.repo.targetOmitOne': '目标仓库（仅有一个已索引仓库时可省略）',
+  'help.option.query.expandFiles': '扩展文件候选并排序（默认 5，--limit 1–20）',
+  'tool.query.expandOptions':
+    '--expand-files 仅支持单个仓库，不能与 --content 或 --compact 同用，数量限制为 1 到 20。',
+  'tool.query.expandPartial': '文件扩展不完整，仅显示原始查询候选。',
   'help.option.query.context': '用于提升排序质量的任务上下文',
   'help.option.query.goal': '你想查找的目标',
-  'help.option.query.limit': '最多返回的流程数（默认：5）',
+  'help.option.query.limit':
+    '最多返回的流程数，使用 --compact 或 --expand-files 时为文件数（默认：5）',
   'help.option.content': '包含完整符号源码',
   'help.option.repo.target': '目标仓库',
   'help.option.branch': '将查询限定到指定分支的索引（多分支仓库）',

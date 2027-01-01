@@ -407,9 +407,14 @@ export const en = {
     'Output language for generated documentation (e.g. english, chinese, spanish, japanese)',
   'help.option.publish.id': 'Override the registry id (defaults to the origin remote)',
   'help.option.repo.targetOmitOne': 'Target repository (omit if only one indexed)',
+  'help.option.query.expandFiles': 'Expand and rank file pointers (default 5, --limit 1–20)',
+  'tool.query.expandOptions':
+    '--expand-files requires a single repository, no --content or --compact, and a limit from 1 to 20.',
+  'tool.query.expandPartial': 'File expansion incomplete. Showing original query candidates only.',
   'help.option.query.context': 'Task context to improve ranking',
   'help.option.query.goal': 'What you want to find',
-  'help.option.query.limit': 'Max processes to return (default: 5)',
+  'help.option.query.limit':
+    'Max processes, or file pointers for --compact or --expand-files (default: 5)',
   'help.option.content': 'Include full symbol source code',
   'help.option.repo.target': 'Target repository',
   'help.option.branch': 'Scope to a specific branch index (multi-branch repos)',

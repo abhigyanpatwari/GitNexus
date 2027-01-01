@@ -4,6 +4,7 @@ const initMock = vi.fn();
 const callToolMock = vi.fn();
 const disconnectMock = vi.fn();
 const queryCompactMock = vi.fn();
+const selectToolRepositoryMock = vi.fn();
 const writeSyncMock = vi.fn();
 
 vi.mock('../../src/mcp/local/local-backend.js', () => ({
@@ -12,6 +13,7 @@ vi.mock('../../src/mcp/local/local-backend.js', () => ({
     callTool = callToolMock;
     disconnect = disconnectMock;
     queryCompact = queryCompactMock;
+    selectToolRepository = selectToolRepositoryMock;
   },
 }));
 
@@ -85,6 +87,7 @@ describe('direct CLI tool commands', () => {
     initMock.mockReset();
     callToolMock.mockReset();
     queryCompactMock.mockReset();
+    selectToolRepositoryMock.mockReset();
     disconnectMock.mockReset();
     writeSyncMock.mockReset();
     process.exitCode = undefined;
@@ -124,10 +127,25 @@ describe('direct CLI tool commands', () => {
         expect(queryCompactMock).toHaveBeenCalledWith(
           expect.objectContaining({ repo: '/work/shop' }),
         );
+        selectToolRepositoryMock.mockResolvedValueOnce({ repoPath: '/work/shop' });
+        callToolMock.mockResolvedValueOnce({ partial: true });
+        await tool[command](...args, { repo: '.', expandFiles: true });
+        expect(selectToolRepositoryMock).toHaveBeenCalledWith('/work/shop', undefined, {
+          allowCwdDefault: true,
+        });
       }
     } finally {
       vi.doUnmock('../../src/cli/repo-option.js');
     }
+  });
+
+  it('fails expanded queries with a nonblank error when repository selection throws whitespace', async () => {
+    selectToolRepositoryMock.mockRejectedValue(new Error(' '));
+    const { queryCommand } = await import('../../src/cli/tool.js');
+    await queryCommand('session', { expandFiles: true });
+    expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toEqual({ error: 'query failed' });
+    expect(process.exitCode).toBe(1);
+    expect(disconnectMock).toHaveBeenCalledOnce();
   });
 
   it('dispatches circular-import checks and fails CI when cycles exist', async () => {
