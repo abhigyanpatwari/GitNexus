@@ -4888,7 +4888,10 @@ export class LocalBackend {
       unavailable ||
       vectorDegraded.semanticFailed ||
       vectorDegraded.metadataErrorCategory;
-    const expand = compact && !partial;
+    // With FTS disabled and no semantic hits there is no fallback order to preserve.
+    // The graph can still supply a pointer while the response remains partial.
+    const exactFallback = ftsDisabledReason !== undefined && merged.length === 0;
+    const expand = compact && (!partial || exactFallback);
     const { exactSymbols, exactLookupFailed } = expand
       ? await timer.time('compact_identifiers', this.compactExactSymbols(repo, searchQuery))
       : { exactSymbols: [], exactLookupFailed: false };
