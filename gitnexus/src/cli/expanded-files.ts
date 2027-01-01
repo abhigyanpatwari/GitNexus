@@ -105,8 +105,8 @@ export function rankFiles(
   }
   const results = [...files.values()];
   if (rank) results.sort((a, b) => b.score + b.best - (a.score + a.best));
-  // Stock hits may point inside a semantic chunk. Lookup order is unrelated
-  // to the ranking above; use only unambiguous declarations for navigation.
+  // A stock hit can point inside a semantic chunk. Replace its line only for
+  // a unique declaration; otherwise keep the selected pointer unchanged.
   return results.slice(0, limit).map(({ pointer }) => {
     if (!pointer.name) return pointer;
     const declarations = candidates.exact.filter(

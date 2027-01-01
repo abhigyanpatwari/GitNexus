@@ -76,8 +76,11 @@ describe('expanded file pointers', () => {
     expect(rankFiles(category + ' session', { ...empty, lexical }, 1)).toEqual([lexical[0]]);
   });
   it('selects the best pointer without counting repeated symbols as file votes', () => {
-    const stock = [...Array(50).fill(other), { ...hit, filePath: other.filePath }];
-    expect(rankFiles('open_session', { ...empty, stock }, 5)).toEqual([
+    const stock = [...Array(50).fill(other), { ...hit, filePath: other.filePath }, hit];
+    // Two independent sources should beat many hits from a single source.
+    const lexical = [{ filePath: hit.filePath }];
+    expect(rankFiles('open_session', { ...empty, stock, lexical }, 5)).toEqual([
+      { ...hit, startLine: 1 },
       { ...hit, filePath: other.filePath, startLine: 1 },
     ]);
   });
