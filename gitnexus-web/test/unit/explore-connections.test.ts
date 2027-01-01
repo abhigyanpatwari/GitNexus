@@ -1,0 +1,60 @@
+import { describe, expect, it } from 'vitest';
+import { createGraphRAGTools, type GraphRAGBackend } from '../../src/core/llm/tools';
+
+const edges = (count: number, name: string) =>
+  Array.from({ length: count }, (_, i) => ({
+    id: `Function:${name}${i}.ts:${name}${i}`,
+    name: `${name}${i}`,
+    type: 'CALLS',
+    confidence: 0.85,
+  }));
+
+const connectionsOf = async (outgoing: unknown[], incoming: unknown[]) => {
+  const queries: string[] = [];
+  const backend: GraphRAGBackend = {
+    executeQuery: async (query) => {
+      queries.push(query);
+      if (query.includes('n.filePath = ')) {
+        return [
+          { id: 'Function:hub.ts:hub', name: 'hub', filePath: 'hub.ts', nodeType: 'Function' },
+        ];
+      }
+      return query.includes('AS outgoing') ? [{ outgoing, incoming }] : [];
+    },
+    search: async () => ({ results: [] }),
+    grep: async () => ({ results: [], timedOut: false }),
+    readFile: async () => '',
+  };
+  const tool = createGraphRAGTools(backend).find((candidate) => candidate.name === 'explore');
+  const output = String(await tool!.invoke({ target: 'hub', type: 'symbol' }));
+  return { connections: output.split('CONNECTIONS:\n')[1], queries };
+};
+
+describe('Graph-RAG explore connections', () => {
+  it('says how many connections are not listed', async () => {
+    const unnamed = { id: 'comm_1', name: null, type: 'MEMBER_OF', confidence: 1 };
+
+    const { connections } = await connectionsOf([...edges(6, 'callee'), unnamed], edges(9, 'user'));
+
+    expect(connections.match(/-> callee\d/g)).toHaveLength(5);
+    expect(connections.match(/- user\d/g)).toHaveLength(5);
+    expect(connections).toContain('callee4, and 1 more outgoing, ');
+    expect(connections).toMatch(/user4, and 4 more incoming$/);
+  });
+
+  it('adds nothing when all connections are listed', async () => {
+    const { connections } = await connectionsOf(edges(5, 'callee'), edges(5, 'user'));
+
+    expect(connections).toContain('callee4');
+    expect(connections).toContain('user4');
+    expect(connections).not.toContain('more');
+  });
+
+  it('keeps callers with the same name apart when it counts them', async () => {
+    const { queries } = await connectionsOf([], []);
+
+    const query = queries.find((candidate) => candidate.includes('AS outgoing'));
+    expect(query).toContain('{id: dst.id, name: dst.name');
+    expect(query).toContain('{id: src.id, name: src.name');
+  });
+});

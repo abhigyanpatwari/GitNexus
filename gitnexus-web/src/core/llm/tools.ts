@@ -831,8 +831,8 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           OPTIONAL MATCH (n)-[r1:CodeRelation]->(dst)
           OPTIONAL MATCH (src)-[r2:CodeRelation]->(n)
           RETURN 
-            collect(DISTINCT {name: dst.name, type: r1.type, confidence: r1.confidence}) AS outgoing,
-            collect(DISTINCT {name: src.name, type: r2.type, confidence: r2.confidence}) AS incoming
+            collect(DISTINCT {id: dst.id, name: dst.name, type: r1.type, confidence: r1.confidence}) AS outgoing,
+            collect(DISTINCT {id: src.id, name: src.name, type: r2.type, confidence: r2.confidence}) AS incoming
           LIMIT 1
         `;
 
@@ -854,13 +854,14 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           return `- ${plabel} (step ${step}/${stepCount ?? '?'})`;
         });
 
+        const MAX_CONNECTIONS = 5; // per direction
         let connections = 'None';
         if (connRes.length > 0) {
           const row = connRes[0];
           const rawOutgoing = Array.isArray(row) ? row[0] : row.outgoing || [];
           const rawIncoming = Array.isArray(row) ? row[1] : row.incoming || [];
-          const outgoing = (rawOutgoing || []).filter((c: any) => c && c.name).slice(0, 5);
-          const incoming = (rawIncoming || []).filter((c: any) => c && c.name).slice(0, 5);
+          const outgoing = (rawOutgoing || []).filter((c: any) => c && c.name);
+          const incoming = (rawIncoming || []).filter((c: any) => c && c.name);
 
           const fmt = (c: any, dir: 'out' | 'in') => {
             const conf = c.confidence ? Math.round(c.confidence * 100) : 100;
@@ -868,8 +869,15 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               ? `-[${c.type} ${conf}%]-> ${c.name}`
               : `<-[${c.type} ${conf}%]- ${c.name}`;
           };
-          const outList = outgoing.map((c: any) => fmt(c, 'out'));
-          const inList = incoming.map((c: any) => fmt(c, 'in'));
+          const list = (all: any[], dir: 'out' | 'in') => {
+            const lines = all.slice(0, MAX_CONNECTIONS).map((c) => fmt(c, dir));
+            const hidden = all.length - lines.length;
+            if (hidden > 0)
+              lines.push(`and ${hidden} more ${dir === 'out' ? 'outgoing' : 'incoming'}`);
+            return lines;
+          };
+          const outList = list(outgoing, 'out');
+          const inList = list(incoming, 'in');
           if (outList.length || inList.length) {
             connections = [...outList, ...inList].join(', ');
           }
