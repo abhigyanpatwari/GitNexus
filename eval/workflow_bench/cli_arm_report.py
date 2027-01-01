@@ -20,8 +20,54 @@ from .session_diagnostics import public_cell_diagnostics, render_diagnostics
 ARMS = ("baseline_nomcp", "baseline", "baseline_cli")
 EXPOSURE = {"baseline_nomcp": "none", "baseline": "stdio-only", "baseline_cli": "stdio-only"}
 METRICS = ("cost_usd", "duration_s", "num_turns", "cache_read_input_tokens", "output_tokens")
-# Command position only: `npm --prefix gitnexus test` names this repo's package, not the CLI.
-_CLI_COMMAND = re.compile(r"(?:^|[;&|(`\n]\s*|\$\(\s*)gitnexus\s+([a-z_-]+)")
+_CLI_COMMAND = re.compile(r"(?:![ \t]+)*gitnexus[ \t]+([a-z_-]+)(?=$|[\s;&|()<>`])")
+# Only substitutions and escapes interrupt double-quoted text. Single
+# quotes are opaque. Keep comments separate from embedded '#' in paths.
+_SHELL_TOKEN = re.compile(r"""\\.|'[^']*+'?|\$\(|[ \t\r]+|[^\s\\'"#$`;&|()<>]++|.""", re.S)
+_QUOTED_TOKEN = re.compile(r'\\.|\$\(|[^"$`\\]++|.', re.S)
+_OPENERS = {'"': '"', "(": ")", "$(": ")", "`": "`"}
+
+
+def _command_boundary(raw: str, endings: list[str]) -> bool:
+    """A substitution opens a command even inside double quotes."""
+    if endings and raw == endings[-1]:
+        endings.pop()
+        return False
+    if endings and endings[-1] == '"' and raw not in ("$(", "`"):
+        return False
+    if raw in _OPENERS:
+        endings.append(_OPENERS[raw])
+        return raw != '"'
+    return raw in (";", "&", "|", "\n")
+
+
+def _shell_tokens(command: str):
+    endings = []
+    pos = 0
+    word_start = True
+    while pos < len(command):
+        quoted = bool(endings) and endings[-1] == '"'
+        token = (_QUOTED_TOKEN if quoted else _SHELL_TOKEN).match(command, pos)
+        raw = token[0]
+        if not quoted and word_start and raw == "#":
+            pos = command.find("\n", pos)
+            if pos < 0:
+                return
+            continue
+        separator = _command_boundary(raw, endings)
+        word_start = separator or (not quoted and (raw.isspace() or raw in ("<", ">")))
+        if separator or not raw.isspace():
+            yield token, separator
+        pos = token.end()
+
+
+def _invocations(command: str):
+    """Inspect command positions without executing or expanding the transcript."""
+    at_start = True
+    for token, separator in _shell_tokens(command):
+        if at_start and (call := _CLI_COMMAND.match(command, token.start())):
+            yield call[1]
+        at_start = separator
 
 
 def _rows(path: Path) -> list[dict[str, Any]]:
@@ -63,7 +109,7 @@ def cli_commands(row: dict[str, Any], results_dir: Path) -> Counter:
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "tool_use" and part.get("name") == "Bash":
                     command = str((part.get("input") or {}).get("command", ""))
-                    counts.update(match.group(1) for match in _CLI_COMMAND.finditer(command))
+                    counts.update(_invocations(command))
     return counts
 
 
