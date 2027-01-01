@@ -59,6 +59,110 @@ describe('Graph-RAG impact risk contract', () => {
     },
   );
 
+  it.each(['upstream', 'downstream'] as const)(
+    'follows the symbols of a target file beyond its direct neighbours on a %s walk',
+    async (direction) => {
+      const file = { id: 'File:src/target.ts', nodeType: 'File', filePath: 'src/target.ts' };
+      const executeQuery = vi.fn(async (query: string) =>
+        query.includes("CONTAINS 'src/target.ts'") ? [file] : [],
+      );
+      await impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target: 'src/target.ts',
+        direction,
+        maxDepth: 3,
+      });
+      for (const [depth, others] of [
+        [2, ['a', 'affected']],
+        [3, ['a', 'b', 'affected']],
+      ] as const) {
+        const query = executeQuery.mock.calls
+          .map(([sql]) => sql)
+          .find((sql) => sql.includes(depth + ' AS depth'));
+        expect(query).not.toContain(file.id);
+        expect(query).toContain("target.filePath = 'src/target.ts'");
+        expect(query).toContain('coalesce(affected.name, affected.label) AS name');
+        for (const node of others)
+          expect(query).toContain(
+            `(${node}.filePath IS NULL OR ${node}.filePath <> 'src/target.ts')`,
+          );
+      }
+      const direct = executeQuery.mock.calls
+        .map(([sql]) => sql)
+        .find((sql) => sql.includes('1 AS depth'));
+      expect(direct).toContain('coalesce(affected.name, affected.label) AS name');
+      expect(direct).toContain(
+        "(affected.filePath IS NULL OR affected.filePath <> 'src/target.ts')",
+      );
+    },
+  );
+
+  it('scores processes reached directly from a file even when their labels coincide', async () => {
+    const target = 'src/target.ts';
+    const executeQuery = async (query: string) => {
+      if (query.includes('filePath CONTAINS'))
+        return [{ id: 'file', nodeType: 'File', filePath: target }];
+      if (query.includes('1 AS depth') && query.includes("r.type IN ['STEP_IN_PROCESS']"))
+        return ['p1', 'p2', 'p3'].map((id) => ({
+          id,
+          name: 'Build',
+          nodeType: 'Process',
+          edgeType: 'STEP_IN_PROCESS',
+        }));
+      return [];
+    };
+    const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+      target,
+      direction: 'downstream',
+      relationTypes: ['STEP_IN_PROCESS'],
+      maxDepth: 1,
+    });
+    expect(output).toContain('AFFECTED PROCESSES:\n- Build');
+    expect(output).toContain('- Processes affected: 3');
+    expect(output).toContain('RISK: HIGH');
+    expect(output).toContain('Shared-axes: LOW');
+  });
+
+  it('merges reached processes and communities with symbol memberships by ID', async () => {
+    const target = 'src/target.ts';
+    const executeQuery = vi.fn(async (query: string) => {
+      if (query.includes('filePath CONTAINS'))
+        return [{ id: 'file', nodeType: 'File', filePath: target }];
+      if (query.includes('1 AS depth'))
+        return [
+          { id: 'p1', name: 'Build', nodeType: 'Process', edgeType: 'STEP_IN_PROCESS' },
+          { id: 'c1', name: 'Core', nodeType: 'Community', edgeType: 'MEMBER_OF' },
+          { id: 'c2', name: 'UI', nodeType: 'Community', edgeType: 'MEMBER_OF' },
+          { id: 'fn', name: 'run', nodeType: 'Function', edgeType: 'CALLS' },
+        ];
+      if (query.includes('2 AS depth'))
+        return [{ id: 'fn2', name: 'start', nodeType: 'Function', edgeType: 'CALLS' }];
+      if (query.includes('STEP_IN_PROCESS'))
+        return [{ id: 'p1', label: 'Build', hits: 1, minStep: 2, stepCount: 4 }];
+      if (query.includes('RETURN DISTINCT')) return [];
+      if (query.includes('MEMBER_OF'))
+        return [
+          { id: 'c1', label: 'Core', hits: 1 },
+          { id: 'c3', label: 'Core', hits: 1 },
+        ];
+      return [];
+    });
+    const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+      target,
+      direction: 'downstream',
+      relationTypes: ['STEP_IN_PROCESS', 'MEMBER_OF', 'CALLS'],
+      maxDepth: 2,
+    });
+    expect(executeQuery).toHaveBeenCalledWith(expect.stringContaining('p.id AS id'));
+    expect(executeQuery).toHaveBeenCalledWith(expect.stringContaining('c.id AS id'));
+    expect(output).toContain('- Processes affected: 1');
+    expect(output).toContain('- Build - BROKEN at step 2 (1 symbols, 4 steps)');
+    expect(output).toContain('- Clusters affected: 3');
+    expect(output).toContain('- UI (direct)');
+    expect(output).toContain('- Core (direct, 1 symbols)');
+    expect(output).toContain('- Core (indirect, 1 symbols)');
+    expect(output).toContain('RISK: HIGH');
+  });
+
   it('withholds a low verdict when direct callers are unavailable but depth two succeeds', async () => {
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes("WHERE n.name = 'target'"))
@@ -192,6 +296,7 @@ describe('Graph-RAG impact risk contract', () => {
       }
       if (query.includes('STEP_IN_PROCESS')) {
         return Array.from({ length: 5 }, (_, index) => ({
+          id: `p${index}`,
           label: `process-${index}`,
           hits: 1,
           minStep: index + 1,
@@ -321,7 +426,7 @@ describe('Graph-RAG impact risk contract', () => {
       if (query.includes('MEMBER_OF') && query.includes('RETURN DISTINCT')) {
         throw new Error('classification query failed');
       }
-      if (query.includes('MEMBER_OF')) return [{ label: 'Core', hits: 1 }];
+      if (query.includes('MEMBER_OF')) return [{ id: 'c1', label: 'Core', hits: 1 }];
       return [];
     });
 
@@ -355,12 +460,12 @@ describe('Graph-RAG impact risk contract', () => {
         ];
       }
       if (query.includes('STEP_IN_PROCESS')) {
-        return [{ label: 'Build', hits: 1, minStep: 1, stepCount: 1 }];
+        return [{ id: 'p1', label: 'Build', hits: 1, minStep: 1, stepCount: 1 }];
       }
       if (query.includes('MEMBER_OF') && query.includes('RETURN DISTINCT')) {
-        return [{ label: 'Core' }];
+        return [{ id: 'c1' }];
       }
-      if (query.includes('MEMBER_OF')) return [{ label: 'Core', hits: 1 }];
+      if (query.includes('MEMBER_OF')) return [{ id: 'c1', label: 'Core', hits: 1 }];
       return [];
     });
 

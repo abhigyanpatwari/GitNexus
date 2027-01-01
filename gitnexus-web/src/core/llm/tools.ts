@@ -1088,7 +1088,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1105,7 +1105,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1124,7 +1124,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1141,7 +1141,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1168,7 +1168,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r2')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1188,7 +1188,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r2')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1217,7 +1217,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r3')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1239,7 +1239,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r3')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1272,7 +1272,6 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         reason: string;
       }
       const byDepth: Map<number, NodeInfo[]> = new Map();
-      const allNodeIds: string[] = [];
       const seenIds = new Set<string>();
 
       depthResults.forEach((result, idx) => {
@@ -1318,12 +1317,11 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               reason: reason || '',
             };
             byDepth.get(d)!.push(info);
-            allNodeIds.push(nodeId);
           }
         });
       });
 
-      const totalAffected = allNodeIds.length;
+      const totalAffected = seenIds.size;
 
       const traversalNotes: string[] = [];
       if (omittedNameOnlyCalls)
@@ -1396,17 +1394,30 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         }
       }
 
-      // Affected processes and clusters
+      // A walk can reach a process or community itself. Enrich only the other
+      // nodes and replace a matching entry by ID when we learn its symbol hits.
+      const affectedProcesses = new Map<string, string>();
+      const affectedClusters = new Map<string, string>();
+      const directClusterIds = new Set<string>();
+      const symbolIds: string[] = [];
+      const directSymbolIds: string[] = [];
+      for (const [d, nodes] of byDepth) {
+        for (const n of nodes) {
+          if (n.nodeType === 'Process') {
+            affectedProcesses.set(n.id, `- ${n.name} (d=${d})`);
+          } else if (n.nodeType === 'Community') {
+            affectedClusters.set(n.id, `- ${n.name} (${d === 1 ? 'direct' : 'indirect'})`);
+            if (d === 1) directClusterIds.add(n.id);
+          } else {
+            symbolIds.push(n.id);
+            if (d === 1) directSymbolIds.push(n.id);
+          }
+        }
+      }
+
       const maxIdsForContext = 500;
-      const trimmedIds = allNodeIds.slice(0, maxIdsForContext);
+      const trimmedIds = symbolIds.slice(0, maxIdsForContext);
       const idList = trimmedIds.map((id) => `'${escapeCypherString(id)}'`).join(', ');
-      let affectedProcesses: Array<{
-        label: string;
-        hits: number;
-        minStep: number | null;
-        stepCount: number | null;
-      }> = [];
-      let affectedClusters: Array<{ label: string; hits: number; impact: string }> = [];
       let processQueryFailed = false;
       let clusterQueryFailed = false;
       let clusterClassificationFailed = false;
@@ -1415,24 +1426,25 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const processQuery = `
           MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
           WHERE s.id IN [${idList}]
-          RETURN p.label AS label, COUNT(DISTINCT s.id) AS hits, MIN(r.step) AS minStep, p.stepCount AS stepCount
+          RETURN p.id AS id, p.label AS label, COUNT(DISTINCT s.id) AS hits,
+                 MIN(r.step) AS minStep, p.stepCount AS stepCount
           ORDER BY hits DESC
           LIMIT 20
         `;
         const clusterQuery = `
           MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
           WHERE s.id IN [${idList}]
-          RETURN c.label AS label, COUNT(DISTINCT s.id) AS hits
+          RETURN c.id AS id, c.label AS label, COUNT(DISTINCT s.id) AS hits
           ORDER BY hits DESC
           LIMIT 20
         `;
-        const directIdList = depth1.map((n) => `'${escapeCypherString(n.id)}'`).join(', ');
+        const directIdList = directSymbolIds.map((id) => `'${escapeCypherString(id)}'`).join(', ');
         const directClusterQuery =
-          depth1.length > 0
+          directSymbolIds.length > 0
             ? `
           MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
           WHERE s.id IN [${directIdList}]
-          RETURN DISTINCT c.label AS label
+          RETURN DISTINCT c.id AS id
         `
             : '';
 
@@ -1456,36 +1468,36 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
             : Promise.resolve([]),
         ]);
 
-        const directClusterSet = new Set<string>();
         directClusterRes.forEach((row: any) => {
-          const label = Array.isArray(row) ? row[0] : row.label;
-          if (label) directClusterSet.add(label);
+          directClusterIds.add(Array.isArray(row) ? row[0] : row.id);
         });
 
-        affectedProcesses = processRes.map((row: any) => ({
-          label: Array.isArray(row) ? row[0] : row.label,
-          hits: Array.isArray(row) ? row[1] : row.hits,
-          minStep: Array.isArray(row) ? row[2] : row.minStep,
-          stepCount: Array.isArray(row) ? row[3] : row.stepCount,
-        }));
+        processRes.forEach((row: any) => {
+          const [id, label, hits, minStep, stepCount] = Array.isArray(row)
+            ? row
+            : [row.id, row.label, row.hits, row.minStep, row.stepCount];
+          affectedProcesses.set(
+            id,
+            `- ${label} - BROKEN at step ${minStep ?? '?'} (${hits} symbols, ${stepCount ?? '?'} steps)`,
+          );
+        });
 
-        affectedClusters = clusterRes.map((row: any) => {
-          const label = Array.isArray(row) ? row[0] : row.label;
-          const hits = Array.isArray(row) ? row[1] : row.hits;
-          const impact = clusterClassificationFailed
-            ? 'classification-unavailable'
-            : directClusterSet.has(label)
-              ? 'direct'
+        clusterRes.forEach((row: any) => {
+          const [id, label, hits] = Array.isArray(row) ? row : [row.id, row.label, row.hits];
+          const impact = directClusterIds.has(id)
+            ? 'direct'
+            : clusterClassificationFailed
+              ? 'classification-unavailable'
               : 'indirect';
-          return { label, hits, impact };
+          affectedClusters.set(id, `- ${label} (${impact}, ${hits} symbols)`);
         });
       }
 
       const directCount = depth1.length;
       const observedDirect = cappedDepths.includes(1) ? 'at least ' + directCount : directCount;
-      const processCount = affectedProcesses.length;
-      const clusterCount = affectedClusters.length;
-      const enrichmentCapped = allNodeIds.length > maxIdsForContext;
+      const processCount = affectedProcesses.size;
+      const clusterCount = affectedClusters.size;
+      const enrichmentCapped = symbolIds.length > maxIdsForContext;
       const unusedAxes = unusedAxesForImpactWalk({
         isFileTarget: false,
         skipEnrichment: false,
@@ -1506,26 +1518,22 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       });
 
       // ===== COMPACT TABULAR OUTPUT =====
+      const enrichmentLines = (entries: Map<string, string>, failed: boolean) => {
+        const rows = [...entries.values()];
+        if (failed) rows.push('- Unavailable (enrichment query failed)');
+        return rows.length ? rows : ['- None found'];
+      };
+      const enrichmentCount = (count: number, failed: boolean) =>
+        failed ? (count ? `at least ${count}` : 'unavailable') : count;
       const lines: string[] = [
         `🔴 IMPACT: ${target} | ${direction} | ${incompleteWalk ? 'at least ' : ''}${totalAffected} affected`,
         `Confidence: High ${confidenceBuckets.high} | Medium ${confidenceBuckets.medium} | Low ${confidenceBuckets.low}`,
         ``,
         `AFFECTED PROCESSES:`,
-        ...(processQueryFailed
-          ? ['- Unavailable (enrichment query failed)']
-          : affectedProcesses.length > 0
-            ? affectedProcesses.map(
-                (p) =>
-                  `- ${p.label} - BROKEN at step ${p.minStep ?? '?'} (${p.hits} symbols, ${p.stepCount ?? '?'} steps)`,
-              )
-            : ['- None found']),
+        ...enrichmentLines(affectedProcesses, processQueryFailed),
         ``,
         `AFFECTED CLUSTERS:`,
-        ...(clusterQueryFailed
-          ? ['- Unavailable (enrichment query failed)']
-          : affectedClusters.length > 0
-            ? affectedClusters.map((c) => `- ${c.label} (${c.impact}, ${c.hits} symbols)`)
-            : ['- None found']),
+        ...enrichmentLines(affectedClusters, clusterQueryFailed),
         ``,
         `RISK: ${risk} (edit gate — warn on HIGH/CRITICAL)`,
         `Shared-axes: ${riskSharedAxes} (File vs symbol compare only; do not waive a HIGH risk warning)`,
@@ -1546,8 +1554,8 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           : []),
         ...(incompleteWalk ? [traversalNote] : []),
         `- Direct callers: ${failedDepths.includes(1) ? 'unavailable' : observedDirect}`,
-        `- Processes affected: ${processQueryFailed ? 'unavailable' : processCount}`,
-        `- Clusters affected: ${clusterQueryFailed ? 'unavailable' : clusterCount}`,
+        `- Processes affected: ${enrichmentCount(processCount, processQueryFailed)}`,
+        `- Clusters affected: ${enrichmentCount(clusterCount, clusterQueryFailed)}`,
         ``,
       ];
 
