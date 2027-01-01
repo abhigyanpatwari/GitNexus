@@ -340,14 +340,13 @@ function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
       !(NON_MAPPING_TYPES.has(annotationName(ann)) && bind(ann) !== 'foreign') &&
       !(isController && bind.isNonMapping?.(ann)),
   );
-  const direct = mvc
-    ? annotations.includes(mvc) && bind(mvc) === 'spring'
-    : prefix?.complete === true;
+  const springMapping = !!mvc && bind(mvc) === 'spring';
+  const direct = mvc ? annotations.includes(mvc) && springMapping : prefix?.complete === true;
   // The project pass knows the interface that supplied the route. A plain
   // implementing controller can therefore use that interface's prefix.
   let emptyFoldPrefix: 'resolved' | 'unresolved' | undefined;
-  // A pathless superclass mapping also wins over the interface prefix.
-  if (direct || (mvc && !prefix && bind(mvc) === 'spring')) emptyFoldPrefix = 'resolved';
+  // A known superclass prefix, including an explicitly pathless one, wins over the interface.
+  if (direct || (springMapping && prefix?.complete !== false)) emptyFoldPrefix = 'resolved';
   else if (mayBeComposed || (!mvc && inheritsPrefix)) emptyFoldPrefix = 'unresolved';
   return {
     prefix,

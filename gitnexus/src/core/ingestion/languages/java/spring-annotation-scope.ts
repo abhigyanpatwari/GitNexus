@@ -947,13 +947,17 @@ class AnnotationScope {
    * of the file are read; for a type the file cannot see into, the import is read as one of a type,
    * so that no route comes from a file in which the annotation may be another type's.
    */
-  private staticImportNamesType(imports: Imports, name: string): 'local' | 'unknown' | undefined {
+  private staticImportNamesType(
+    imports: Imports,
+    name: string,
+    seen = new Set<number>(),
+  ): 'local' | 'unknown' | undefined {
     let unknownOwner = false;
     for (const target of imports.staticNames.get(name) ?? []) {
-      const owners = this.typesOfOwnPackage(target.split('.').slice(0, -1), new Set());
+      const owners = this.typesOfOwnPackage(target.split('.').slice(0, -1), seen);
       if (!owners?.length) {
         if (!this.project?.valueOnly(target)) unknownOwner = true;
-      } else if (owners.some((owner) => this.memberTypesNamed(owner, name, new Set()).length > 0))
+      } else if (owners.some((owner) => this.memberTypesNamed(owner, name, seen).length > 0))
         return 'local';
     }
     return unknownOwner ? 'unknown' : undefined;
@@ -1069,10 +1073,15 @@ class AnnotationScope {
     // A type in scope obscures a package of the same name, even when the
     // rest of the qualified name cannot be resolved in this file (JLS 6.5.2).
     const types = this.typesInScope(from, first, seen);
-    if (types.length || this.imports?.single.has(first) || this.imports?.staticNames.has(first)) {
-      return this.memberChain(types, rest, seen);
+    if (
+      types.length ||
+      this.imports?.single.has(first) ||
+      (this.imports?.staticNames.has(first) &&
+        this.staticImportNamesType(this.imports, first, seen))
+    ) {
+      return this.memberChain(types, rest, seen, from);
     }
-    return this.typesOfOwnPackage(path, seen) ?? [];
+    return this.typesOfOwnPackage(path, seen, from) ?? [];
   }
 
   /**
@@ -1116,13 +1125,17 @@ class AnnotationScope {
   }
 
   /** The types of the file that a path through the file's own package names, if it leads there. */
-  private typesOfOwnPackage(path: string[], seen: Set<number>): Parser.SyntaxNode[] | undefined {
+  private typesOfOwnPackage(
+    path: string[],
+    seen: Set<number>,
+    from?: Parser.SyntaxNode,
+  ): Parser.SyntaxNode[] | undefined {
     const [first, ...rest] = this.afterOwnPackage(path) ?? [];
     if (first === undefined) return undefined;
     const tops = (this.declaredTypes().get(first) ?? []).filter(
       (type) => type.parent?.id === this.root.id,
     );
-    return this.memberChain(tops, rest, seen);
+    return this.memberChain(tops, rest, seen, from);
   }
 
   /** The segments of `path` after the package the file declares, if it leads through that package. */
@@ -1164,17 +1177,27 @@ class AnnotationScope {
     types: Parser.SyntaxNode[],
     names: string[],
     seen: Set<number>,
+    from?: Parser.SyntaxNode,
   ): Parser.SyntaxNode[] {
+    if (!names.length) return types;
+    // Private access is shared by the enclosing top-level type and its nest.
+    // Import lookups have no enclosing type.
+    let nest = from;
+    while (nest?.parent && nest.parent.type !== 'program') nest = nest.parent;
     let found = types;
     for (const name of names)
-      found = found.flatMap((type) => this.memberTypesNamed(type, name, seen));
+      found = found.flatMap((type) => {
+        const sameNest =
+          !!nest && nest.startIndex <= type.startIndex && type.endIndex <= nest.endIndex;
+        return this.memberTypesNamed(type, name, seen, sameNest);
+      });
     return found;
   }
 
   /**
    * The member types called `name` that a type declares or inherits from a supertype of the file.
-   * A private one is left out, unless `lexical` says the type encloses the place the name is
-   * written at, where its own private member types are in scope.
+   * A private one is left out unless `lexical` says the reference is within the same nest.
+   * Private types are never inherited.
    */
   private memberTypesNamed(
     type: Parser.SyntaxNode,

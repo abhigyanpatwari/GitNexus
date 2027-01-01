@@ -156,6 +156,42 @@ class Ambiguous implements Left, Other {
     assert.deepEqual(groupPairs(tree), expected);
   });
 
+  it('does not let a static field obscure a package-qualified superclass', () => {
+    const tree = parse(`
+package p;
+import static p.Holder.p;
+import org.springframework.web.bind.annotation.*;
+class Holder { static int p; }
+@RequestMapping(path = "/pkg", method = RequestMethod.POST) class Base {}
+@RestController class Child extends p.Base {
+    @RequestMapping("/item") public void item() {}
+}`);
+    const expected = new Set(['POST /pkg/item']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
+  it('allows qualified private superclasses only within the declaring nest', () => {
+    const tree = parse(`
+package p;
+import org.springframework.web.bind.annotation.*;
+class Outer {
+    @RequestMapping("/base") private static class Base {}
+    @RestController static class Child extends Outer.Base {
+        @GetMapping("/item") public void item() {}
+    }
+    @RestController static class Qualified extends p.Outer.Base {
+        @GetMapping("/qualified") public void item() {}
+    }
+}
+@RestController class Outside extends Outer.Base {
+    @GetMapping("/outside") public void item() {}
+}`);
+    const expected = new Set(['GET /base/item', 'GET /base/qualified', 'GET /outside']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
   it('does not use the package when a static import may supply the qualifier', () => {
     const tree = parse(`
 package p;
