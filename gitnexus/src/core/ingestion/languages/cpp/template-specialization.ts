@@ -116,7 +116,7 @@ type TemplateSpelling = ReadonlySet<string> | 'source';
 // an operator whose result depends on the scope.
 function isStringLiteral(text: string) {
   const prefix = /^(?:u8|[LUu])?R?(?=")/.exec(text)?.[0];
-  return prefix !== undefined && Array.from(syntaxOffsets(text)).length === prefix.length;
+  return Array.from(syntaxOffsets(text)).length === prefix?.length;
 }
 
 /**
