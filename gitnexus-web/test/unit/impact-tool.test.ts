@@ -190,7 +190,13 @@ describe('Graph-RAG impact risk contract', () => {
           return Array.from({ length: 20 }, (_, i) => ({ id: `c${i}`, label: `C${i}`, hits: 2 }));
         }
         if (query.includes('STEP_IN_PROCESS'))
-          return Array.from({ length: 20 }, (_, i) => [`p${i}`, `P${i}`, 1, 1, 3]);
+          return Array.from({ length: 20 }, (_, i) => ({
+            id: `p${i}`,
+            label: `P${i}`,
+            hits: 1,
+            minStep: 1,
+            stepCount: 3,
+          }));
         return [];
       };
       const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
