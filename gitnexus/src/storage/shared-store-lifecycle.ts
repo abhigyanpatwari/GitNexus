@@ -552,23 +552,26 @@ export const removeLegacyLocalIndex = async (
 };
 
 /**
- * Delete an index directory, its metadata last. A file that another program
- * holds open stops the delete halfway. Without metadata the rest is no longer
- * recognized as an index, so `clean` and `remove` could not retry it.
+ * Delete an index directory. A file that another program holds open stops the
+ * delete halfway. Without metadata the rest is no longer recognized as an index,
+ * so put the metadata back: `clean` and `remove` can then retry.
  */
 const removeIndexDirectory = async (storagePath: string): Promise<void> => {
-  const stat = await fs.lstat(storagePath).catch((err: NodeJS.ErrnoException) => {
-    if (err.code === 'ENOENT') return null;
-    throw err;
-  });
-  // The contents of a link's target are not deleted, as `fs.rm` would not.
-  if (stat?.isDirectory()) {
-    for (const name of await fs.readdir(storagePath)) {
-      if (name === INDEX_METADATA_FILE || name === LEGACY_METADATA_FILE) continue;
-      await fs.rm(path.join(storagePath, name), { recursive: true, force: true });
+  const metadata = await Promise.all(
+    [INDEX_METADATA_FILE, LEGACY_METADATA_FILE].map(async (name) => {
+      const file = path.join(storagePath, name);
+      return { file, content: await fs.readFile(file).catch(() => null) };
+    }),
+  );
+  try {
+    await fs.rm(storagePath, { recursive: true, force: true });
+  } catch (err) {
+    for (const { file, content } of metadata) {
+      // `wx` keeps a file that is still there. The delete error is the one to report.
+      if (content) await fs.writeFile(file, content, { flag: 'wx' }).catch(() => {});
     }
+    throw err;
   }
-  await fs.rm(storagePath, { recursive: true, force: true });
 };
 
 /**

@@ -19,8 +19,7 @@ const mockUnregisterRepo = vi.fn();
 vi.mock('fs/promises', () => ({
   default: {
     rm: mockRm,
-    lstat: async () => ({ isDirectory: () => true }),
-    readdir: async () => ['gitnexus.json', 'meta.json'],
+    readFile: async () => Promise.reject(new Error('ENOENT')),
   },
 }));
 
