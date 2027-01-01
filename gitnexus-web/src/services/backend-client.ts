@@ -733,6 +733,19 @@ export type RateLimitObserver = (retryAfterMs: number | undefined) => void;
 const readRetryAfter = (response: Response) =>
   parseRetryAfter(response.headers.get('Retry-After')) ?? undefined;
 
+function backendErrorCode(
+  status: number,
+  bodyCode?: string,
+): ConstructorParameters<typeof BackendError>[2] {
+  if (bodyCode === 'source-unavailable') return 'source_unavailable';
+  if (status === 404) return 'not_found';
+  if (status === 429) return 'rate_limited';
+  if (bodyCode === 'unauthorized') return 'unauthorized';
+  if (bodyCode === 'origin_not_allowed') return 'origin_blocked';
+  if (status >= 400 && status < 500) return 'client';
+  return 'server';
+}
+
 const assertOk = async (response: Response, onRateLimit?: RateLimitObserver): Promise<void> => {
   if (response.ok) return;
 
@@ -757,23 +770,7 @@ const assertOk = async (response: Response, onRateLimit?: RateLimitObserver): Pr
     // Response body was not JSON
   }
 
-  let code: ConstructorParameters<typeof BackendError>[2] = 'server';
-  if (bodyCode === 'source-unavailable') {
-    code = 'source_unavailable';
-  } else if (response.status === 404) {
-    code = 'not_found';
-  } else if (response.status === 429) {
-    code = 'rate_limited';
-  } else if (bodyCode === 'unauthorized') {
-    // Public-edge token gate: HTTP 401 with this discriminator.
-    code = 'unauthorized';
-  } else if (bodyCode === 'origin_not_allowed') {
-    // Write-route Origin guard: HTTP 403 with this discriminator.
-    code = 'origin_blocked';
-  } else if (response.status >= 400 && response.status < 500) {
-    code = 'client';
-  }
-
+  const code = backendErrorCode(response.status, bodyCode);
   // Direct callers only need to wait out the time left after reading the body.
   const remaining = retryAt === undefined ? undefined : Math.max(0, retryAt - Date.now());
   throw new BackendError(message, response.status, code, remaining);
@@ -992,7 +989,8 @@ async function fetchRepoInfoFrom(
   signals?: AbortSignal[],
   onRetryAt?: RetryObserver,
 ): Promise<BackendRepo> {
-  const url = `${base}/api/repo${repo ? `?${repoParam(repo)}` : ''}`;
+  const params = repo ? '?' + repoParam(repo) : '';
+  const url = `${base}/api/repo${params}`;
   const timeout = requestTimeout(
     awaitAnalysis ? HOLD_QUEUE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS,
     signals,
@@ -1065,7 +1063,7 @@ const fetchGraphFrom = async (
   const params = [repoParam(repo), opts?.includeContent ? 'includeContent=true' : '', 'stream=true']
     .filter(Boolean)
     .join('&');
-  const url = `${base}/api/graph${params ? `?${params}` : ''}`;
+  const url = `${base}/api/graph?${params}`;
 
   // fetchWithTimeout's timeout also covers the response body, so a fixed limit
   // cut large downloads off while rows were still arriving (#705). An idle timer

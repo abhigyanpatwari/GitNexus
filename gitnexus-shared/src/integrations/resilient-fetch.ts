@@ -100,9 +100,8 @@ export function parseRetryAfter(value: string | null, now: () => number = Date.n
   const current = now();
   // asctime omits the implicit GMT zone. Reject invalid dates and rollovers
   // such as February 31 or 24:00:00 instead of persisting a bogus deadline.
-  const target = obsolete
-    ? parseRfc850Date(obsolete, current)
-    : new Date(trimmed.endsWith('GMT') ? trimmed : trimmed + ' GMT');
+  const httpDate = trimmed.endsWith('GMT') ? trimmed : trimmed + ' GMT';
+  const target = obsolete ? parseRfc850Date(obsolete, current) : new Date(httpDate);
   if (target.getUTCDate() !== Number(date[1])) return null;
   const delta = target.getTime() - current;
   return delta >= 0 ? delta : 0;
@@ -200,6 +199,62 @@ export class ResilientFetchExhaustedError extends Error {
   }
 }
 
+/** Return a terminal response, throw, or leave the retry budget to the caller. */
+function settleAttempt(
+  outcome: Outcome,
+  breaker: CircuitBreaker,
+  exhausted: boolean,
+  neutralThrottle = false,
+): Response | undefined {
+  switch (outcome.kind) {
+    case 'success':
+      breaker.recordSuccess();
+      return outcome.resp;
+
+    case 'terminal-client':
+      // 4xx: do not count as breaker failure (the server is healthy
+      // and rejecting our request — auth, scope, or routing). But
+      // also do NOT call recordSuccess: a 401 sandwiched between
+      // 5xx responses would otherwise erase the running outage
+      // signal. The breaker's neutral path leaves state untouched.
+      breaker.recordNeutral();
+      return outcome.resp;
+
+    case 'terminal-network':
+      // Either `AbortSignal.timeout()` fired locally OR an external
+      // caller cancelled the request via AbortController. The server
+      // never had a chance to answer; this reflects the user's
+      // network or an explicit cancel, not registry health. Don't
+      // punish the breaker AND don't reset its outage signal.
+      breaker.recordNeutral();
+      throw outcome.err;
+
+    case 'retryable-status':
+      if (!exhausted) {
+        // Discard only an intermediate response. Cleanup must not delay the retry.
+        void outcome.resp.body?.cancel().catch(() => {});
+        return undefined;
+      }
+      if (neutralThrottle && outcome.resp.status === 429) breaker.recordNeutral();
+      else breaker.recordFailure();
+      throw new ResilientFetchExhaustedError(outcome.resp);
+
+    case 'retryable-network':
+      if (!exhausted) return undefined;
+      breaker.recordFailure();
+      throw outcome.err;
+
+    default: {
+      // Exhaustiveness guard. If a sixth `Outcome` kind is added in
+      // future, TypeScript will refuse to assign it to `never` and
+      // this line forces the maintainer to add an explicit arm
+      // rather than silently fall through to retry/no-retry behaviour.
+      const _exhaustive: never = outcome;
+      throw new Error(`resilientFetch: unhandled outcome ${JSON.stringify(_exhaustive)}`);
+    }
+  }
+}
+
 /**
  * Wrap `fetch` with bounded retries and a per-process circuit breaker.
  *
@@ -246,6 +301,13 @@ export async function resilientFetch(
   const sleep = opts.retry?.sleep ?? ((ms: number) => defaultSleep(ms, signal));
   const random = opts.retry?.random ?? Math.random;
 
+  // Reserve time for the request itself. A wait that reaches the deadline
+  // can only produce a timeout, so return the original throttle instead.
+  const retryAfterBudget = () =>
+    retryAfterDeadline === undefined
+      ? Math.min(retryConfig.retryAfterCapMs, retryConfig.capDelayMs)
+      : Math.min(retryConfig.retryAfterCapMs, retryAfterDeadline - now() - 1);
+
   // Fail fast on an open breaker, before invoking fetch.
   breaker.check();
 
@@ -272,84 +334,20 @@ export async function resilientFetch(
       result = { kind: 'error', err };
     }
 
-    // Reserve time for the request itself. A wait that reaches the deadline
-    // can only produce a timeout, so return the original throttle instead.
-    const retryAfterBudget =
-      retryAfterDeadline === undefined
-        ? Math.min(retryConfig.retryAfterCapMs, retryConfig.capDelayMs)
-        : Math.min(retryConfig.retryAfterCapMs, retryAfterDeadline - now() - 1);
-    const outcome = classifyOutcome(result, now, retryAfterBudget, opts.rateLimitBreakerNeutral);
+    const outcome = classifyOutcome(result, now, retryAfterBudget(), opts.rateLimitBreakerNeutral);
 
-    switch (outcome.kind) {
-      case 'success':
-        breaker.recordSuccess();
-        return outcome.resp;
+    const complete = settleAttempt(
+      outcome,
+      breaker,
+      attempt + 1 >= retryConfig.maxAttempts,
+      opts.rateLimitBreakerNeutral,
+    );
+    if (complete) return complete;
 
-      case 'terminal-client':
-        // 4xx: do not count as breaker failure (the server is healthy
-        // and rejecting our request — auth, scope, or routing). But
-        // also do NOT call recordSuccess: a 401 sandwiched between
-        // 5xx responses would otherwise erase the running outage
-        // signal. The breaker's neutral path leaves state untouched.
-        breaker.recordNeutral();
-        return outcome.resp;
-
-      case 'terminal-network':
-        // Either `AbortSignal.timeout()` fired locally OR an external
-        // caller cancelled the request via AbortController. The server
-        // never had a chance to answer; this reflects the user's
-        // network or an explicit cancel, not registry health. Don't
-        // punish the breaker AND don't reset its outage signal.
-        breaker.recordNeutral();
-        throw outcome.err;
-
-      case 'retryable-status':
-        if (attempt + 1 >= retryConfig.maxAttempts) {
-          if (opts.rateLimitBreakerNeutral && outcome.resp.status === 429) breaker.recordNeutral();
-          else breaker.recordFailure();
-          throw new ResilientFetchExhaustedError(outcome.resp);
-        }
-        // Only this intermediate response is discarded. Release it before
-        // backoff without letting slow or failed cleanup delay the retry.
-        void outcome.resp.body?.cancel().catch(() => {});
-        await sleep(
-          computeBackoffMs(
-            attempt,
-            retryConfig.baseDelayMs,
-            signal && outcome.afterMs !== undefined
-              ? retryConfig.retryAfterCapMs
-              : retryConfig.capDelayMs,
-            outcome.afterMs,
-            random,
-          ),
-        );
-        break;
-
-      case 'retryable-network':
-        if (attempt + 1 >= retryConfig.maxAttempts) {
-          breaker.recordFailure();
-          throw outcome.err;
-        }
-        await sleep(
-          computeBackoffMs(
-            attempt,
-            retryConfig.baseDelayMs,
-            retryConfig.capDelayMs,
-            undefined,
-            random,
-          ),
-        );
-        break;
-
-      default: {
-        // Exhaustiveness guard. If a sixth `Outcome` kind is added in
-        // future, TypeScript will refuse to assign it to `never` and
-        // this line forces the maintainer to add an explicit arm
-        // rather than silently fall through to retry/no-retry behaviour.
-        const _exhaustive: never = outcome;
-        throw new Error(`resilientFetch: unhandled outcome ${JSON.stringify(_exhaustive)}`);
-      }
-    }
+    const afterMs = outcome.kind === 'retryable-status' ? outcome.afterMs : undefined;
+    const cap =
+      signal && afterMs !== undefined ? retryConfig.retryAfterCapMs : retryConfig.capDelayMs;
+    await sleep(computeBackoffMs(attempt, retryConfig.baseDelayMs, cap, afterMs, random));
   }
 
   // Unreachable: every iteration of the loop either returns (success

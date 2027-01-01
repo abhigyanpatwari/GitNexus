@@ -329,6 +329,22 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
   // TOOL 2: CYPHER (Raw Cypher, auto-embeds {{QUERY_VECTOR}} if present)
   // ============================================================================
 
+  const runVectorQuery = async (query?: string) => {
+    if (!query) {
+      return "Error: Your Cypher contains {{QUERY_VECTOR}} but you didn't provide a 'query' to embed. Add a natural language query.";
+    }
+    // Route to backend semantic search instead of embedding locally
+    try {
+      const response = await backendSearch(query, { limit: 10, mode: 'semantic' });
+      return formatSemanticResults(query, response);
+    } catch (error) {
+      return (
+        toolRequestError(error, 'Search') ??
+        'Semantic search not available. Embeddings may not be generated. Use a non-vector Cypher query instead.'
+      );
+    }
+  };
+
   /**
    * Execute Cypher queries with optional vector embedding
    */
@@ -338,19 +354,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
       try {
         // If query contains {{QUERY_VECTOR}}, use semantic search via backend instead
         if (cypher.includes('{{QUERY_VECTOR}}')) {
-          if (!query) {
-            return "Error: Your Cypher contains {{QUERY_VECTOR}} but you didn't provide a 'query' to embed. Add a natural language query.";
-          }
-          // Route to backend semantic search instead of embedding locally
-          try {
-            const response = await backendSearch(query, { limit: 10, mode: 'semantic' });
-            return formatSemanticResults(query, response);
-          } catch (error) {
-            return (
-              toolRequestError(error, 'Search') ??
-              'Semantic search not available. Embeddings may not be generated. Use a non-vector Cypher query instead.'
-            );
-          }
+          return runVectorQuery(query);
         }
 
         const results = await executeQuery(cypher);

@@ -592,7 +592,7 @@ it.each(['ready', 'unavailable'] as const)(
       .soft(vi.mocked(runQuery).mock.calls.map(([text]) => text))
       .toEqual(['RETURN 3', 'RETURN 7']);
     await act(async () => old.resolve({ status }));
-    expect(screen.queryByRole('cell', { name: '7' })).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: '7' })).toBeInTheDocument();
     expect(probeQueryService).toHaveBeenCalledTimes(4);
     expect(runQuery).toHaveBeenCalledTimes(2);
   },
@@ -873,7 +873,7 @@ it.each([20, 45])(
       expect(screen.queryByRole('alert')).toBeNull();
     } else {
       expect(retry).toBeEnabled();
-      expect(screen.getByText('Try again')).toHaveAttribute('role', 'status');
+      expect(screen.getByText('Try again')).toHaveRole('status');
       await act(async () => fireEvent.click(retry));
       expect(requests).toEqual(['/api/repo', '/api/graph', '/api/repo', '/api/graph']);
       expect(new URL(location.href).searchParams.get('repo')).toBe('/work/indexed');
@@ -1656,7 +1656,7 @@ it('keeps the graph deadline across analysis completions without announcing ever
     await vi.advanceTimersByTimeAsync(1);
   });
   expect(retry).toBeEnabled();
-  expect(screen.getByText('Try again')).toHaveAttribute('role', 'status');
+  expect(screen.getByText('Try again')).toHaveRole('status');
   expect(downloads).toBe(1);
   await act(async () => fireEvent.click(retry));
   expect(downloads).toBe(2);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AppStateProvider, useAppState } from './hooks/useAppState';
 import { DropZone } from './components/DropZone';
 import { LoadingOverlay } from './components/LoadingOverlay';
@@ -54,6 +54,64 @@ const isOpsView = (): boolean => {
   if (typeof window === 'undefined') return false;
   return new URLSearchParams(window.location.search).get('view') === 'ops';
 };
+
+function watchRetryFocus(restored: HTMLElement | null, signal: AbortSignal) {
+  let editing = false;
+  // A new focus choice during Retry takes precedence, even on returning
+  // to the same control. Disabling a control can blur it without a focusin.
+  const keepEditingFocus = () => {
+    editing = true;
+  };
+  // A collapsed caret can move without input or select. Compare the range
+  // even if the response beats the browser's queued selectionchange event.
+  const editor =
+    restored instanceof HTMLTextAreaElement || restored instanceof HTMLInputElement
+      ? restored
+      : null;
+  const start = editor?.selectionStart;
+  const end = editor?.selectionEnd;
+  const moved = () => editor?.selectionStart !== start || editor?.selectionEnd !== end;
+  editor?.addEventListener(
+    'selectionchange',
+    () => {
+      if (moved()) keepEditingFocus();
+    },
+    { signal },
+  );
+  restored?.addEventListener('input', keepEditingFocus, { once: true, signal });
+  restored?.addEventListener('select', keepEditingFocus, { once: true, signal });
+  if (restored) document.addEventListener('focusin', keepEditingFocus, { once: true, signal });
+
+  return () =>
+    !editing &&
+    restored !== null &&
+    !moved() &&
+    (document.activeElement === restored ||
+      (document.activeElement === document.body && restored.matches(':disabled')));
+}
+
+// A newly indexed repository may take a moment to become available.
+// Only transient backend errors get a second attempt. A 429 requires Retry.
+async function runAnalysisConnection(
+  connect: () => Promise<void>,
+  stale: () => boolean,
+  failed: (error: unknown) => void,
+) {
+  for (let attempt = 0; attempt < 2 && !stale(); attempt++) {
+    try {
+      await connect();
+      return;
+    } catch (error) {
+      if (stale()) return;
+      if (attempt === 0 && error instanceof BackendError && error.code !== 'rate_limited') {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        continue;
+      }
+      failed(error);
+      return;
+    }
+  }
+}
 
 const AppContent = () => {
   const { t } = useTranslation(['common', 'errors']);
@@ -114,6 +172,10 @@ const AppContent = () => {
     seconds: number;
     focusDismiss: boolean;
   } | null>(null);
+  const focusDismiss = analysisRetry?.focusDismiss === true;
+  useLayoutEffect(() => {
+    if (focusDismiss) dismissButton.current?.focus();
+  }, [focusDismiss]);
   const cancelAnalysisConnect = useCallback(() => {
     analysisConnect.current?.cancel();
     analysisConnect.current = null;
@@ -469,37 +531,14 @@ const AppContent = () => {
       }
     }
     cancelAnalysisConnect();
-    let restored = retry ? restoreRetryFocus() : null;
+    const restored = retry ? restoreRetryFocus() : null;
 
     // The selection owns the Retry action and timer. A lost heartbeat
     // interrupts only the current request, even during HTTP backoff.
     const selection = getBackendSelectionSignal();
     const controller = new AbortController();
     const { signal } = controller;
-    // A new focus choice during Retry takes precedence, even on returning
-    // to the same control. Disabling a control can blur it without a focusin.
-    const keepEditingFocus = () => {
-      restored = null;
-    };
-    // A collapsed caret can move without input or select. Compare the range
-    // even if the response beats the browser's queued selectionchange event.
-    const editor =
-      restored instanceof HTMLTextAreaElement || restored instanceof HTMLInputElement
-        ? restored
-        : null;
-    const start = editor?.selectionStart;
-    const end = editor?.selectionEnd;
-    const moved = () => editor?.selectionStart !== start || editor?.selectionEnd !== end;
-    editor?.addEventListener(
-      'selectionchange',
-      () => {
-        if (moved()) keepEditingFocus();
-      },
-      { signal },
-    );
-    restored?.addEventListener('input', keepEditingFocus, { once: true, signal });
-    restored?.addEventListener('select', keepEditingFocus, { once: true, signal });
-    if (restored) document.addEventListener('focusin', keepEditingFocus, { once: true, signal });
+    const shouldFocusDismiss = watchRetryFocus(restored, signal);
     let stage: 'connecting' | 'installed' | 'failed' = 'connecting';
     let downloading = false;
     const key = backendCooldownKey(serverBaseUrl);
@@ -514,11 +553,7 @@ const AppContent = () => {
       setAnalysisRetry({
         repo: repoName,
         seconds: Math.ceil(remaining / 1000),
-        focusDismiss:
-          restored !== null &&
-          !moved() &&
-          (document.activeElement === restored ||
-            (document.activeElement === document.body && restored.matches(':disabled'))),
+        focusDismiss: shouldFocusDismiss(),
       });
       if (remaining) timer = setTimeout(() => showRetry(deadline), Math.min(remaining, 1000));
     };
@@ -552,47 +587,41 @@ const AppContent = () => {
       const repos = await fetchRepos(signal, onRetryAt);
       if (!stale() && version === repoListVersion.current) publishRepos(repos);
     };
-    for (let attempt = 0; attempt < 2 && !stale(); attempt++) {
-      try {
-        downloading = false;
-        await refreshRepos();
-        if (stale()) return;
-        const result = await connectToServer(
-          serverBaseUrl,
-          (phase) => {
-            downloading = phase === 'downloading';
-          },
-          signal,
-          repoName,
-          { onRetryAt },
-        );
-        if (stale()) return;
-        stage = 'installed';
-        if (result.superseded) return;
-        await handleServerConnect(result, { afterAnalysis: true });
-        if (!stale()) setProgress(null);
-        return;
-      } catch (err: unknown) {
-        if (stale()) return;
-        const limited = err instanceof BackendError && err.code === 'rate_limited';
-        // A newly indexed repo can be unavailable while the server reloads.
-        if (!limited && attempt === 0 && err instanceof BackendError) {
-          await new Promise((resolve) => setTimeout(resolve, 1500));
-          continue;
-        }
-        stage = 'failed';
-        // Retry owns the next refresh. A background GET could be throttled
-        // while the button is already available for another attempt.
-        if (limited || retry) {
-          // Reading the error body may have used up part or all of Retry-After.
-          showRetry(limited ? retryDeadline() || Date.now() + (err.retryAfterMs ?? 0) : 0);
-          return;
-        }
-        console.error('Failed to connect after analyze:', err);
-        refreshRepos().catch(() => {});
+    const connect = async () => {
+      downloading = false;
+      await refreshRepos();
+      if (stale()) return;
+      const result = await connectToServer(
+        serverBaseUrl,
+        (phase) => {
+          downloading = phase === 'downloading';
+        },
+        signal,
+        repoName,
+        { onRetryAt },
+      );
+      if (stale()) return;
+      stage = 'installed';
+      if (result.superseded) return;
+      await handleServerConnect(result, { afterAnalysis: true });
+      if (!stale()) setProgress(null);
+    };
+    const onFailure = (err: unknown) => {
+      stage = 'failed';
+      const limited = err instanceof BackendError && err.code === 'rate_limited';
+
+      // Retry owns the next refresh. A background GET could be throttled
+      // while the button is already available for another attempt.
+      if (limited || retry) {
+        // Reading the error body may have used up part or all of Retry-After.
+        showRetry(limited ? retryDeadline() || Date.now() + (err.retryAfterMs ?? 0) : 0);
         return;
       }
-    }
+      console.error('Failed to connect after analyze:', err);
+      refreshRepos().catch(() => {});
+      return;
+    };
+    await runAnalysisConnection(connect, stale, onFailure);
   };
 
   // Exploring view
@@ -620,9 +649,9 @@ const AppContent = () => {
               {t('errors:backend.rateLimited', { seconds: analysisRetry.seconds })}
             </span>
           )}
-          <span role="status" className="sr-only">
+          <output className="sr-only">
             {!analysisRetry.seconds && !serverDisconnected && t('common:actions.tryAgain')}
-          </span>
+          </output>
           <button
             type="button"
             className="underline disabled:opacity-50"
@@ -635,7 +664,6 @@ const AppContent = () => {
           <button
             type="button"
             ref={dismissButton}
-            autoFocus={analysisRetry.focusDismiss}
             onClick={() => {
               cancelAnalysisConnect();
               restoreRetryFocus();

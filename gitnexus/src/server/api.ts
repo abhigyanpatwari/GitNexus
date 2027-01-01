@@ -1130,6 +1130,54 @@ export function validateAnalyzeToken(
   return null;
 }
 
+async function sendGraphStream(
+  req: express.Request,
+  res: express.Response,
+  lbugPath: string,
+  includeContent: boolean,
+  skipFts?: true,
+): Promise<void> {
+  const abortController = new AbortController();
+  let responseFinished = false;
+  const markFinished = () => {
+    responseFinished = true;
+  };
+  const abortStreaming = () => {
+    if (!responseFinished) {
+      abortController.abort();
+    }
+  };
+
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.flushHeaders();
+
+  req.once('aborted', abortStreaming);
+  res.once('finish', markFinished);
+  res.once('close', abortStreaming);
+
+  try {
+    // Read-only open: /api/graph never writes. Write-mode opens engage
+    // LadybugDB's checkpoint machinery (`.shadow` sidecar), which on
+    // Windows races with the OS file handle release and trips
+    // "Cannot open file ... lbug.shadow - Error 2". See pool-adapter.ts
+    // which already opens read-only for the same reason, and the
+    // /api/query precedent in PR #1655.
+    await withLbugDb(
+      lbugPath,
+      async () => streamGraphNdjson(res, includeContent, abortController.signal),
+      readOnlyFtsOptions(skipFts),
+    );
+    if (!abortController.signal.aborted && !res.writableEnded) {
+      res.end();
+    }
+  } finally {
+    req.off('aborted', abortStreaming);
+    res.off('finish', markFinished);
+    res.off('close', abortStreaming);
+  }
+}
+
 export const createServer = async (port: number, host: string = '127.0.0.1') => {
   // Refuse a public-origin config before anything is opened or bound: `serve`
   // has no authentication yet, so the setting that makes a public bind usable
@@ -1583,45 +1631,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       const { skipFts } = await loadFtsSession(entry.storagePath);
 
       if (stream) {
-        const abortController = new AbortController();
-        let responseFinished = false;
-        const markFinished = () => {
-          responseFinished = true;
-        };
-        const abortStreaming = () => {
-          if (!responseFinished) {
-            abortController.abort();
-          }
-        };
-
-        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-cache');
-        res.flushHeaders();
-
-        req.once('aborted', abortStreaming);
-        res.once('finish', markFinished);
-        res.once('close', abortStreaming);
-
-        try {
-          // Read-only open: /api/graph never writes. Write-mode opens engage
-          // LadybugDB's checkpoint machinery (`.shadow` sidecar), which on
-          // Windows races with the OS file handle release and trips
-          // "Cannot open file ... lbug.shadow - Error 2". See pool-adapter.ts
-          // which already opens read-only for the same reason, and the
-          // /api/query precedent in PR #1655.
-          await withLbugDb(
-            lbugPath,
-            async () => streamGraphNdjson(res, includeContent, abortController.signal),
-            readOnlyFtsOptions(skipFts),
-          );
-          if (!abortController.signal.aborted && !res.writableEnded) {
-            res.end();
-          }
-        } finally {
-          req.off('aborted', abortStreaming);
-          res.off('finish', markFinished);
-          res.off('close', abortStreaming);
-        }
+        await sendGraphStream(req, res, lbugPath, includeContent, skipFts);
         return;
       }
 

@@ -266,6 +266,29 @@ interface AppState {
   codeReferenceFocus: CodeReferenceFocus | null;
 }
 
+// Manual runs may retry at the server deadline. Automatic readiness probes
+// need a reset margin, including when Retry-After is explicitly zero.
+function rememberProbeLimit(
+  key: string,
+  retryAfterMs: number | undefined,
+  throttles: number,
+  queryDeadlines: Map<string, number>,
+  probeDeadlines: Map<string, number>,
+): number | undefined {
+  const backoff = QUERY_READINESS_RETRY_DELAYS_MS[throttles];
+  const wait = retryAfterMs ?? backoff ?? QUERY_READINESS_RETRY_DELAYS_MS.at(-1);
+  if (wait === undefined) return undefined;
+  const deadline = Date.now() + wait;
+  queryDeadlines.set(key, Math.max(queryDeadlines.get(key) ?? 0, deadline));
+  if (retryAfterMs !== undefined) {
+    const margin = wait === 0 ? 1_000 : 250;
+    probeDeadlines.set(key, Math.max(probeDeadlines.get(key) ?? 0, deadline + margin));
+    return throttles;
+  }
+  // Headerless throttles back off independently of availability failures.
+  return backoff === undefined ? throttles : throttles + 1;
+}
+
 const AppStateContext = createContext<AppState | null>(null);
 
 const markToolCallStopped = (tc: ToolCallInfo, stoppedLabel: string): ToolCallInfo =>
@@ -665,14 +688,17 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       const remaining =
         Math.max(queryRetryAt.current.get(key) ?? 0, probeRetryAt.current.get(key) ?? 0) -
         Date.now();
-      if (remaining > 0) {
+      const schedule = (nextAttempt: number, delay: number) => {
         // Browsers use signed 32-bit delays. Each wake reads the original deadline.
         queryRetryTimer.current = setTimeout(
           () => {
-            if (!stale()) void probe(attempt, throttles);
+            if (!stale()) void probe(nextAttempt, throttles);
           },
-          Math.min(remaining, 2_147_483_647),
+          Math.min(delay, 2_147_483_647),
         );
+      };
+      if (remaining > 0) {
+        schedule(attempt, remaining);
         return false;
       }
 
@@ -682,35 +708,25 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
         ? await probeQueryService(repo)
         : ({ status: 'unavailable' } as const);
       const delay = QUERY_READINESS_RETRY_DELAYS_MS[attempt];
-      if (result.status === 'rate-limited') {
-        // Headerless throttles back off independently of availability failures.
-        const backoff = QUERY_READINESS_RETRY_DELAYS_MS[throttles];
-        const wait = result.retryAfterMs ?? backoff ?? QUERY_READINESS_RETRY_DELAYS_MS.at(-1);
-        if (wait !== undefined) {
-          const deadline = Date.now() + wait;
-          queryRetryAt.current.set(key, Math.max(queryRetryAt.current.get(key) ?? 0, deadline));
-          // Only automatic probes need the reset margin. A zero delay
-          // allows immediate manual retry but must not spin the probe loop.
-          if (result.retryAfterMs !== undefined) {
-            probeRetryAt.current.set(
-              key,
-              Math.max(probeRetryAt.current.get(key) ?? 0, deadline + (wait === 0 ? 1_000 : 250)),
-            );
-          }
-          // A late 429 may extend the current repo's wait. Never revive an
-          // abandoned check or apply its retry count to another repository.
-          if (queryProbeId.current !== null && key === backendCooldownKey()) {
-            setQueryReadiness('checking');
-            const nextThrottle =
-              result.retryAfterMs === undefined && backoff !== undefined
-                ? throttles + 1
-                : throttles;
-            if (stale()) void probe(0);
-            else void probe(attempt, nextThrottle);
-          }
-          return false;
+      const applyThrottle = (retryAfterMs?: number) => {
+        const next = rememberProbeLimit(
+          key,
+          retryAfterMs,
+          throttles,
+          queryRetryAt.current,
+          probeRetryAt.current,
+        );
+        if (next === undefined) return false;
+        // A late 429 may extend the current repo's wait. Never revive an
+        // abandoned check or apply its retry count to another repository.
+        if (queryProbeId.current !== null && key === backendCooldownKey()) {
+          setQueryReadiness('checking');
+          if (stale()) void probe(0);
+          else void probe(attempt, next);
         }
-      }
+        return true;
+      };
+      if (result.status === 'rate-limited' && applyThrottle(result.retryAfterMs)) return false;
       if (stale()) return false;
       if (result.status === 'ready') {
         setQueryReadiness('ready');
@@ -719,9 +735,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
 
       setQueryReadiness('unavailable');
       if (delay !== undefined) {
-        queryRetryTimer.current = setTimeout(() => {
-          if (!stale()) void probe(attempt + 1, throttles);
-        }, delay);
+        schedule(attempt + 1, delay);
       } else {
         queryProbeId.current = 'exhausted';
       }
@@ -772,20 +786,23 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
           void isDatabaseReady();
         }
       };
+      const throttleError = (error: BackendError) => {
+        // A client can also fail without a response. Never restart a wait
+        // already observed at the headers when the message finally arrives.
+        if (!observed) onRateLimit(error.retryAfterMs);
+        const left = remainingMs();
+        if (error.retryAfterMs !== undefined || left > fallback) {
+          return new BackendError(error.message, 429, 'rate_limited', left);
+        }
+        return error;
+      };
       try {
         const result = await request(onRateLimit);
         if (current()) return result;
       } catch (error) {
         // Throttles belong to the backend. Other errors belong to the initiating connection.
         if (error instanceof BackendError && error.code === 'rate_limited') {
-          // A client can also fail without a response. Never restart a wait
-          // already observed at the headers when the message finally arrives.
-          if (!observed) onRateLimit(error.retryAfterMs);
-          const left = remainingMs();
-          if (error.retryAfterMs !== undefined || left > fallback) {
-            throw new BackendError(error.message, 429, 'rate_limited', left);
-          }
-          throw error;
+          throw throttleError(error);
         }
         if (current()) throw error;
       }
@@ -1029,8 +1046,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
 
         // Agent tools and Run spend the same query allowance. Keep this
         // callback bound to the repository the agent was initialized for.
-        const executeQuery = async (cypher: string) => {
-          if (!currentRepoAndServer()) throw new Error('Repository changed');
+        const executeQuery = (cypher: string) => {
+          if (!currentRepoAndServer()) return Promise.reject(new Error('Repository changed'));
           return runQuery(cypher);
         };
         const codebaseContext = await buildCodebaseContext(async (cypher) => {
