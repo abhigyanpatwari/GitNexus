@@ -260,7 +260,9 @@ export async function resolveWatchOptions(
     skipAgentsMd: true,
     skipSkills: true,
     noStats: true,
-    atomicIncremental: process.platform !== 'win32',
+    // Windows normally updates in place. Let core protect a named generation
+    // when an independent serve process is attached to this exact slot.
+    atomicIncremental: process.platform === 'win32' ? undefined : true,
   };
 }
 

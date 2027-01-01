@@ -65,7 +65,7 @@ async function loadAnalyzedGraph(
   repo: string,
   signal: AbortSignal,
   isCurrent: () => boolean,
-  refreshAnalysisRepos: () => Promise<BackendRepo[] | undefined> | undefined,
+  refreshAnalysisRepos: () => Promise<void> | undefined,
   onRetryAt: (deadline: number) => void,
 ) {
   for (let attempt = 0; attempt < 2 && isCurrent(); attempt++) {
@@ -881,7 +881,7 @@ const AppContent = () => {
     const { retryDeadline, onRetryAt } = repoCooldown(url);
     const interrupted = retry && !!reconnect?.interrupted;
     const focusDismiss = beginRetryFocus(signal, retry, interrupted && !!graph);
-    const showRetry = (throttled?: BackendError) => {
+    const showRetry = (throttled?: BackendError, missingGraph = false) => {
       const deadline =
         retryDeadline() || (throttled?.retryAfterMs ? Date.now() + throttled.retryAfterMs : 0);
       request.pending = false;
@@ -893,7 +893,8 @@ const AppContent = () => {
         throttled,
         deadline,
         focusDismiss: focusDismiss(),
-        interrupted: !!throttled || !!deadline || wasDisconnectedRef.current || interrupted,
+        interrupted:
+          missingGraph || !!throttled || !!deadline || wasDisconnectedRef.current || interrupted,
       });
     };
     request.interrupt = () => {
@@ -915,30 +916,22 @@ const AppContent = () => {
         (repos) => {
           if (!isCurrent() || order !== listOrder.current) return;
           void refreshRepoList(undefined, repos, order);
-          return repos;
         },
         (error) => {
           if (error instanceof BackendError && error.status === 429) throw error;
-          return undefined;
         },
       );
     };
-    // A legacy completion can carry only a display name. A final lookup
-    // can replace Retry only if the picker has one unambiguous destination.
+    // A repository can be listed before its graph becomes readable. Keep
+    // the picker current without treating a successful listing as a download.
     const verifyRegistration = async () => {
-      let listed: BackendRepo[] | undefined;
+      let throttled: BackendError | undefined;
       try {
-        listed = await refreshAnalysisRepos();
+        await refreshAnalysisRepos();
       } catch (error) {
-        if (isCurrent()) showRetry(error instanceof BackendError ? error : undefined);
-        return;
+        if (error instanceof BackendError && error.status === 429) throttled = error;
       }
-      if (!isCurrent()) return;
-      const matches = listed?.filter((entry) =>
-        receipt.repoId ? entry.id === receipt.repoId : entry.name === repo,
-      );
-      if (matches?.length === 1) setReconnect(null);
-      else showRetry();
+      if (isCurrent()) showRetry(throttled, true);
     };
     const handleDownloadFailure = (err: unknown, refreshing: boolean, picker?: PickerSwitch) => {
       console.error('Failed to connect after analyze:', err);

@@ -1098,7 +1098,7 @@ it('keeps a newer Header list when a pending analysis retry is throttled again',
   expect(props().availableRepos).toEqual([app, added]);
 });
 
-it('clears registration recovery when the final refresh lists the completed repo', async () => {
+it('keeps Retry for a listed repository until the graph loads', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const view = vi.spyOn(header, 'Header');
   const { finish } = await connectForAnalysis();
@@ -1107,13 +1107,31 @@ it('clears registration recovery when the final refresh lists the completed repo
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([indexed]);
-  vi.mocked(connectToServer).mockRejectedValue(new BackendError('missing', 404, 'not_found'));
+  const missing = new BackendError('missing', 404, 'not_found');
+  vi.mocked(connectToServer)
+    .mockRejectedValueOnce(missing)
+    .mockRejectedValueOnce(missing)
+    .mockResolvedValueOnce({
+      nodes: [],
+      relationships: [],
+      repoInfo: indexed,
+      graphSkipped: false,
+    });
   await act(async () => fireEvent.click(finish));
   await act(async () => {
     await vi.advanceTimersByTimeAsync(1_500);
   });
   expect(connectToServer).toHaveBeenCalledTimes(2);
   expect(view.mock.calls.at(-1)?.[0].availableRepos).toEqual([indexed]);
+  expect(screen.getByRole('alert')).toHaveTextContent('indexed');
+  expect(new URL(location.href).searchParams.get('repo')).toBe('/work/app');
+  const retry = screen.getByRole('button', { name: 'Retry' });
+  expect(retry).toBeEnabled();
+  await act(async () => fireEvent.click(retry));
+  expect(connectToServer).toHaveBeenCalledTimes(3);
+  expect(vi.mocked(connectToServer).mock.lastCall?.[3]).toBe('indexed');
+  expect(new URL(location.href).searchParams.get('repo')).toBe(indexed.path);
+  expect(screen.queryByRole('alert')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   expect(runQuery).not.toHaveBeenCalled();
 });

@@ -7,8 +7,13 @@ const message = 'Too many requests, please try again later.';
 
 // CI provisions an indexed fixture. Even with query interception the
 // local browser tests require live repo and heartbeat APIs.
-test.beforeAll(async () => {
+test.beforeAll(async ({ baseURL }) => {
   if (process.env.E2E || process.env.CI) return;
+  const frontend = await fetch(baseURL ?? 'http://localhost:5173', {
+    method: 'HEAD',
+    signal: AbortSignal.timeout(5_000),
+  }).catch(() => undefined);
+  test.skip(!frontend?.ok, 'A running GitNexus web frontend is required');
   const response = await fetch(backend + '/api/repos', {
     signal: AbortSignal.timeout(5_000),
   }).catch(() => undefined);
