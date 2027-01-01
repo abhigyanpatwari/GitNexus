@@ -5,7 +5,6 @@
  * This deliberately drives the real clean command, resolver, registry reader,
  * and filesystem. Guard-only tests cannot catch a future bypass in clean.ts.
  */
-import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -264,34 +263,29 @@ describe('cleanCommand after a failed delete', () => {
   });
 
   /** A recursive delete hits a locked file while removing the metadata. */
-  function lock(name: string): () => void {
+  function lock(name: string): () => Promise<void> {
     const rm = fs.rm;
-    const rmSync = fsSync.rmSync;
     const locked = path.join(storagePath, name);
     const busy = Object.assign(new Error(`EBUSY: resource busy or locked, unlink '${locked}'`), {
       code: 'EBUSY',
     });
-    const unlinkMetadata = () => {
-      rmSync(path.join(storagePath, 'gitnexus.json'), { force: true });
-      rmSync(path.join(storagePath, 'meta.json'), { force: true });
+    // Capture the actual names recursive rm would queue. Some sibling
+    // unlinks can finish after its first error has reached the caller.
+    let pending: string[] = [];
+    const finish = async () => {
+      for (const file of pending.splice(0)) {
+        await rm(path.join(storagePath, file), { recursive: true, force: true });
+      }
     };
-    // Node's async rm can reject before sibling unlinks finish. Complete those
-    // unlinks after clean returns to reproduce the race without a timer.
-    let pending = false;
-    const asyncSpy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
       if (target !== storagePath) return rm(target, options);
-      pending = true;
+      pending = (await fs.readdir(storagePath)).filter((file) => file !== name);
+      if (name === 'parse-cache') await finish();
       throw busy;
     });
-    const syncSpy = vi.spyOn(fsSync, 'rmSync').mockImplementation((target, options) => {
-      if (target !== storagePath) return rmSync(target, options);
-      unlinkMetadata();
-      throw busy;
-    });
-    return () => {
-      if (pending) unlinkMetadata();
-      asyncSpy.mockRestore();
-      syncSpy.mockRestore();
+    return async () => {
+      spy.mockRestore();
+      await finish();
     };
   }
 
@@ -305,6 +299,54 @@ describe('cleanCommand after a failed delete', () => {
     expect(unregister).not.toHaveBeenCalled();
     expect(await fs.readFile(path.join(storagePath, 'lbug'), 'utf8')).toBe('graph');
   });
+
+  it('rechecks the slot if it changes while reading recovery metadata', async () => {
+    const { removeCheckoutStorage } = await import('../../src/storage/shared-store-lifecycle.js');
+    const file = path.join(storagePath, 'gitnexus.json');
+    const original = await fs.readFile(file);
+    vi.spyOn(fs, 'readFile').mockImplementationOnce(async () => {
+      await fs.rename(storagePath, storagePath + '-old');
+      await fs.mkdir(storagePath);
+      await fs.writeFile(file, 'replacement');
+      return original;
+    });
+
+    await expect(removeCheckoutStorage(storagePath)).rejects.toThrow('Index storage changed');
+    expect(await fs.readFile(file, 'utf8')).toBe('replacement');
+  });
+
+  it('does not restore old metadata into a replacement slot', async () => {
+    const { removeCheckoutStorage } = await import('../../src/storage/shared-store-lifecycle.js');
+    const rm = fs.rm;
+    const busy = Object.assign(new Error('locked'), { code: 'EBUSY' });
+    vi.spyOn(fs, 'rm').mockImplementationOnce(async () => {
+      await rm(storagePath, { recursive: true });
+      await fs.mkdir(storagePath);
+      throw busy;
+    });
+
+    await expect(removeCheckoutStorage(storagePath)).rejects.toBe(busy);
+    expect(await fs.readdir(storagePath)).toEqual([]);
+  });
+
+  it.each([false, true])(
+    'keeps the original directory entries on an immediate failure (new metadata: %s)',
+    async (replacement) => {
+      const { removeCheckoutStorage } = await import('../../src/storage/shared-store-lifecycle.js');
+      const file = path.join(storagePath, 'gitnexus.json');
+      const original = await fs.readFile(file, 'utf8');
+      const entries = await fs.readdir(storagePath);
+      const busy = Object.assign(new Error('locked'), { code: 'EBUSY' });
+      vi.spyOn(fs, 'rm').mockImplementationOnce(async () => {
+        if (replacement) await fs.writeFile(file, 'replacement');
+        throw busy;
+      });
+
+      await expect(removeCheckoutStorage(storagePath)).rejects.toBe(busy);
+      expect((await fs.readdir(storagePath)).sort()).toEqual(entries.sort());
+      expect(await fs.readFile(file, 'utf8')).toBe(replacement ? 'replacement' : original);
+    },
+  );
 
   it.each([
     { all: false, name: 'lbug', file: 'gitnexus.json' },
@@ -322,7 +364,7 @@ describe('cleanCommand after a failed delete', () => {
     await expect(fs.access(path.join(storagePath, name))).resolves.toBeUndefined();
     expect(log.mock.calls.flat().join('\n')).not.toContain('Deleted');
 
-    unlock();
+    await unlock();
     expect(await fs.readFile(metadata)).toEqual(before);
     process.exitCode = undefined;
     await cleanCommand({ force: true, all });
