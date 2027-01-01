@@ -226,3 +226,79 @@ describe('cleanCommand named branch empty-dir cleanup (#3331)', () => {
     },
   );
 });
+
+describe('cleanCommand after a failed delete', () => {
+  let fixture: TestDBHandle;
+  let repo: string;
+  let storagePath: string;
+  let log: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(async () => {
+    fixture = await createTempDir();
+    const home = path.join(fixture.dbPath, 'home');
+    repo = path.join(fixture.dbPath, 'repo');
+    storagePath = path.join(repo, '.gitnexus');
+    await fs.mkdir(home, { recursive: true });
+    await fs.mkdir(repo, { recursive: true });
+    initGitRepo(repo);
+    vi.stubEnv('GITNEXUS_HOME', home);
+
+    const { registerRepo, saveMeta } = await import('../../src/storage/repo-manager.js');
+    const meta = { repoPath: repo, lastCommit: 'aaa', indexedAt: '2026-09-20T00:00:00.000Z' };
+    await saveMeta(storagePath, meta);
+    await fs.writeFile(path.join(storagePath, 'lbug'), 'graph');
+    await fs.mkdir(path.join(storagePath, 'parse-cache'));
+    await fs.writeFile(path.join(storagePath, 'parse-cache', 'chunk'), 'cache');
+    await registerRepo(repo, meta);
+    vi.spyOn(process, 'cwd').mockReturnValue(repo);
+    log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    process.exitCode = undefined;
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    process.exitCode = undefined;
+    await fixture.cleanup();
+  });
+
+  /** Like a file that another program holds open: a delete removes what it can, then fails. */
+  function lock(name: string): () => void {
+    const rm = fs.rm;
+    const locked = path.join(storagePath, name);
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+      const dir = path.resolve(String(target));
+      if (dir !== locked && !locked.startsWith(dir + path.sep)) return rm(target, options);
+      if (dir === storagePath) {
+        for (const other of await fs.readdir(dir)) {
+          if (other !== name) await rm(path.join(dir, other), options);
+        }
+      }
+      throw Object.assign(new Error(`EBUSY: resource busy or locked, unlink '${locked}'`), {
+        code: 'EBUSY',
+      });
+    });
+    return () => spy.mockRestore();
+  }
+
+  it.each([
+    { all: false, name: 'lbug' },
+    { all: false, name: 'parse-cache' },
+    { all: true, name: 'lbug' },
+    { all: true, name: 'parse-cache' },
+  ])('reports the failure and can retry (all: $all, locked: $name)', async ({ all, name }) => {
+    const unlock = lock(name);
+    await cleanCommand({ force: true, all });
+    expect(process.exitCode).toBe(1);
+    await expect(fs.access(path.join(storagePath, name))).resolves.toBeUndefined();
+    expect(log.mock.calls.flat().join('\n')).not.toContain('Deleted');
+
+    unlock();
+    process.exitCode = undefined;
+    await cleanCommand({ force: true, all });
+    expect(process.exitCode).toBeUndefined();
+    await expect(fs.access(storagePath)).rejects.toMatchObject({ code: 'ENOENT' });
+    const { readRegistry } = await import('../../src/storage/repo-manager.js');
+    expect(await readRegistry()).toEqual([]);
+  });
+});

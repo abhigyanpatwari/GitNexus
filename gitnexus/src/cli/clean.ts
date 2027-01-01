@@ -406,6 +406,7 @@ export const cleanCommand = async (options?: {
           continue;
         }
         logger.error({ err }, `Failed to delete ${entry.name}:`);
+        process.exitCode = 1;
       }
     }
     return;
@@ -448,5 +449,6 @@ export const cleanCommand = async (options?: {
     reportReclaim(await reclaimAfterSlotRemoval(storagePath));
   } catch (err) {
     logger.error({ err }, 'Failed to delete:');
+    process.exitCode = 1;
   }
 };

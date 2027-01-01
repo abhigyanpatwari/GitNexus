@@ -552,6 +552,26 @@ export const removeLegacyLocalIndex = async (
 };
 
 /**
+ * Delete an index directory, its metadata last. A file that another program
+ * holds open stops the delete halfway. Without metadata the rest is no longer
+ * recognized as an index, so `clean` and `remove` could not retry it.
+ */
+const removeIndexDirectory = async (storagePath: string): Promise<void> => {
+  const stat = await fs.lstat(storagePath).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  });
+  // The contents of a link's target are not deleted, as `fs.rm` would not.
+  if (stat?.isDirectory()) {
+    for (const name of await fs.readdir(storagePath)) {
+      if (name === INDEX_METADATA_FILE || name === LEGACY_METADATA_FILE) continue;
+      await fs.rm(path.join(storagePath, name), { recursive: true, force: true });
+    }
+  }
+  await fs.rm(storagePath, { recursive: true, force: true });
+};
+
+/**
  * Delete a checkout's index storage and run `unregister`. For a shared-store
  * checkout slot this happens under the slot's index lock, which an analyze
  * holds until it has registered the checkout and written its pointer, so it
@@ -567,7 +587,7 @@ export const removeCheckoutStorage = async (
   checkoutPath?: string,
 ): Promise<void> => {
   if (!storeRootOfCheckoutSlot(storagePath)) {
-    await fs.rm(storagePath, { recursive: true, force: true });
+    await removeIndexDirectory(storagePath);
     await unregister();
     return;
   }
