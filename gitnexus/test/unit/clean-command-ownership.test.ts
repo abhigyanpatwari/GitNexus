@@ -5,6 +5,7 @@
  * This deliberately drives the real clean command, resolver, registry reader,
  * and filesystem. Guard-only tests cannot catch a future bypass in clean.ts.
  */
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -262,31 +263,59 @@ describe('cleanCommand after a failed delete', () => {
     await fixture.cleanup();
   });
 
-  /** Like a file that another program holds open: a delete removes what it can, then fails. */
+  /** A recursive delete hits a locked file while removing the metadata. */
   function lock(name: string): () => void {
     const rm = fs.rm;
+    const rmSync = fsSync.rmSync;
     const locked = path.join(storagePath, name);
-    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
-      const dir = path.resolve(String(target));
-      if (dir !== locked && !locked.startsWith(dir + path.sep)) return rm(target, options);
-      if (dir === storagePath) {
-        for (const other of await fs.readdir(dir)) {
-          if (other !== name) await rm(path.join(dir, other), options);
-        }
-      }
-      throw Object.assign(new Error(`EBUSY: resource busy or locked, unlink '${locked}'`), {
-        code: 'EBUSY',
-      });
+    const busy = Object.assign(new Error(`EBUSY: resource busy or locked, unlink '${locked}'`), {
+      code: 'EBUSY',
     });
-    return () => spy.mockRestore();
+    const unlinkMetadata = () => {
+      rmSync(path.join(storagePath, 'gitnexus.json'), { force: true });
+      rmSync(path.join(storagePath, 'meta.json'), { force: true });
+    };
+    // Node's async rm can reject before sibling unlinks finish. Complete those
+    // unlinks after clean returns to reproduce the race without a timer.
+    let pending = false;
+    const asyncSpy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+      if (target !== storagePath) return rm(target, options);
+      pending = true;
+      throw busy;
+    });
+    const syncSpy = vi.spyOn(fsSync, 'rmSync').mockImplementation((target, options) => {
+      if (target !== storagePath) return rmSync(target, options);
+      unlinkMetadata();
+      throw busy;
+    });
+    return () => {
+      if (pending) unlinkMetadata();
+      asyncSpy.mockRestore();
+      syncSpy.mockRestore();
+    };
   }
 
+  it('aborts before deletion when the current metadata cannot be read for recovery', async () => {
+    const { removeCheckoutStorage } = await import('../../src/storage/shared-store-lifecycle.js');
+    const error = Object.assign(new Error('metadata read failed'), { code: 'EIO' });
+    const read = vi.spyOn(fs, 'readFile').mockRejectedValueOnce(error);
+    const unregister = vi.fn();
+    await expect(removeCheckoutStorage(storagePath, unregister)).rejects.toBe(error);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(unregister).not.toHaveBeenCalled();
+    expect(await fs.readFile(path.join(storagePath, 'lbug'), 'utf8')).toBe('graph');
+  });
+
   it.each([
-    { all: false, name: 'lbug' },
-    { all: false, name: 'parse-cache' },
-    { all: true, name: 'lbug' },
-    { all: true, name: 'parse-cache' },
-  ])('reports the failure and can retry (all: $all, locked: $name)', async ({ all, name }) => {
+    { all: false, name: 'lbug', file: 'gitnexus.json' },
+    { all: false, name: 'parse-cache', file: 'gitnexus.json' },
+    { all: true, name: 'lbug', file: 'gitnexus.json' },
+    { all: true, name: 'parse-cache', file: 'gitnexus.json' },
+    { all: false, name: 'lbug', file: 'meta.json' },
+  ])('can retry with $file (all: $all, locked: $name)', async ({ all, name, file }) => {
+    if (file === 'meta.json') await fs.unlink(path.join(storagePath, 'gitnexus.json'));
+    const metadata = path.join(storagePath, file);
+    const before = await fs.readFile(metadata);
     const unlock = lock(name);
     await cleanCommand({ force: true, all });
     expect(process.exitCode).toBe(1);
@@ -294,6 +323,7 @@ describe('cleanCommand after a failed delete', () => {
     expect(log.mock.calls.flat().join('\n')).not.toContain('Deleted');
 
     unlock();
+    expect(await fs.readFile(metadata)).toEqual(before);
     process.exitCode = undefined;
     await cleanCommand({ force: true, all });
     expect(process.exitCode).toBeUndefined();
