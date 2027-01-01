@@ -43,7 +43,7 @@ import {
   type JSONPath,
 } from 'jsonc-parser';
 import { composeWin32Command } from '../core/embeddings/runtime-install.js';
-import { getEditorTargets, detectIndentation } from './editor-targets.js';
+import { getEditorTargets, detectIndentation, splitBom } from './editor-targets.js';
 import { isEnoent } from '../lib/utils.js';
 import { LEGACY_SKILL_DIR_NAMES } from './setup.js';
 
@@ -79,9 +79,10 @@ async function removeJsoncKey(
   keyPath: JSONPath,
   dryRun: boolean,
 ): Promise<RemovalStatus> {
+  let bom: string;
   let raw: string;
   try {
-    raw = await fs.readFile(filePath, 'utf-8');
+    ({ bom, text: raw } = splitBom(await fs.readFile(filePath, 'utf-8')));
   } catch (err) {
     // ENOENT = genuinely not configured. Any other read failure (EACCES,
     // locks) must not report 'missing' — the file may hold a real gitnexus
@@ -102,7 +103,7 @@ async function removeJsoncKey(
   if (!dryRun) {
     const formattingOptions = detectIndentation(raw);
     const edits = modify(raw, keyPath, undefined, { formattingOptions });
-    await fs.writeFile(filePath, applyEdits(raw, edits), 'utf-8');
+    await fs.writeFile(filePath, bom + applyEdits(raw, edits), 'utf-8');
   }
   return 'removed';
 }
@@ -128,9 +129,10 @@ async function removeHookEntries(
   commandNeedle: string,
   dryRun: boolean,
 ): Promise<{ status: RemovalStatus; count: number }> {
+  let bom: string;
   let raw: string;
   try {
-    raw = await fs.readFile(filePath, 'utf-8');
+    ({ bom, text: raw } = splitBom(await fs.readFile(filePath, 'utf-8')));
   } catch (err) {
     // Masking a non-ENOENT read failure as 'missing' would also let the
     // caller delete the hook scriptDir while the unreadable settings file
@@ -194,7 +196,7 @@ async function removeHookEntries(
   }
 
   if (total === 0) return { status: 'absent', count: 0 };
-  if (!dryRun) await fs.writeFile(filePath, current, 'utf-8');
+  if (!dryRun) await fs.writeFile(filePath, bom + current, 'utf-8');
   return { status: 'removed', count: total };
 }
 

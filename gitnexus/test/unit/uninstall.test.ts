@@ -70,6 +70,32 @@ describe('uninstallCommand', () => {
     await fs.rm(tempHome, { recursive: true, force: true });
   });
 
+  it('removes entries from files with a byte order mark and keeps it', async () => {
+    const claudeJson = path.join(tempHome, '.claude.json');
+    const settingsJson = path.join(tempHome, '.claude', 'settings.json');
+    const mine = { matcher: 'Write', hooks: [{ type: 'command', command: 'mine' }] };
+    const ours = { matcher: 'Bash', hooks: [{ type: 'command', command: 'gitnexus-hook.cjs' }] };
+    await fs.mkdir(path.dirname(settingsJson), { recursive: true });
+    await fs.writeFile(
+      claudeJson,
+      `\ufeff${JSON.stringify({ mcpServers: { gitnexus: { command: 'g' }, other: { command: 'x' } } })}`,
+    );
+    await fs.writeFile(
+      settingsJson,
+      `\ufeff${JSON.stringify({ hooks: { PreToolUse: [mine, ours] } }, null, 2)}`,
+    );
+
+    const uninstallCommand = await importUninstall();
+    await uninstallCommand({ force: true });
+
+    const mcp = await fs.readFile(claudeJson, 'utf-8');
+    const settings = await fs.readFile(settingsJson, 'utf-8');
+    expect(mcp.startsWith('\ufeff{')).toBe(true);
+    expect(settings.startsWith('\ufeff{')).toBe(true);
+    expect(JSON.parse(mcp.slice(1))).toEqual({ mcpServers: { other: { command: 'x' } } });
+    expect(JSON.parse(settings.slice(1))).toEqual({ hooks: { PreToolUse: [mine] } });
+  });
+
   it('removes the gitnexus MCP entry from ~/.claude.json, preserving others', async () => {
     const claudeJson = path.join(tempHome, '.claude.json');
     await fs.writeFile(
