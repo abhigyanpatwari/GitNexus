@@ -53,7 +53,7 @@ function relaxedName(value: string): string {
   return value.toLowerCase().replace(/[-_.]/g, '');
 }
 
-function isSpringConfigNode(node: GraphNode): boolean {
+export function isSpringConfigNode(node: GraphNode): boolean {
   return (
     node.label === 'Property' &&
     typeof node.properties.description === 'string' &&
