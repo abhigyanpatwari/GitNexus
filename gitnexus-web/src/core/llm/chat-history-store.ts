@@ -255,3 +255,65 @@ export const saveChatHistory = (
   }
   return false;
 };
+
+type PendingChatHistory = {
+  keys: Set<string>;
+  messages: ChatMessage[];
+};
+
+const hasStoredChat = (key: string): boolean => {
+  try {
+    return getStorage()?.getItem(storageKey(key)) !== null;
+  } catch {
+    // If the old value cannot be checked, avoid replacing it with a partial one.
+    return true;
+  }
+};
+
+/** Keep failed migrations local to this provider, keyed by server, repo and
+ * branch. Only a verified path change links two keys. Other conversations
+ * continue to use the ordinary session storage path. */
+export function createChatHistorySession() {
+  const pending = new Map<string, PendingChatHistory>();
+
+  const linkAliases = (from: string, to: string, messages: readonly ChatMessage[]) => {
+    const keys = new Set([
+      from,
+      to,
+      ...(pending.get(from)?.keys ?? []),
+      ...(pending.get(to)?.keys ?? []),
+    ]);
+    const history = { keys, messages: trimChatHistory(messages) };
+    for (const key of keys) pending.set(key, history);
+  };
+
+  const saveSnapshot = (
+    key: string,
+    messages: readonly ChatMessage[],
+    phase: 'streaming' | 'settled',
+  ) => {
+    const history = pending.get(key);
+    if (!history) {
+      saveChatHistory(key, messages);
+      return;
+    }
+    history.messages = trimChatHistory(messages);
+    const complete = saveChatHistory(key, messages, hasStoredChat(key) ? 'preserve' : 'trim');
+    // An incomplete write never retires the other copies. Explicit clears
+    // still try every alias, even when one of the removals was refused.
+    if (phase === 'streaming' || (!complete && messages.length > 0)) return;
+    for (const alias of history.keys) {
+      if (alias !== key && saveChatHistory(alias, [])) {
+        history.keys.delete(alias);
+        pending.delete(alias);
+      }
+    }
+    if (complete && history.keys.size === 1) pending.delete(key);
+  };
+
+  return {
+    linkAliases,
+    load: (key: string) => pending.get(key)?.messages ?? loadChatHistory(key),
+    saveSnapshot,
+  };
+}

@@ -696,6 +696,90 @@ describe('a reply in progress when the page goes away (#432 review)', () => {
 describe('migrating chat history with limited storage', () => {
   useStreamingAgent();
 
+  const rejectFullTranscript = () => {
+    const write = Storage.prototype.setItem;
+    return vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key,
+      value,
+    ) {
+      if (value.includes('old question')) throw new DOMException('full', 'QuotaExceededError');
+      write.call(this, key, value);
+    });
+  };
+
+  it.each(['original', 'alias'])(
+    'recovers and clears both keys from the %s after visiting another repository',
+    (from) => {
+      const alias = '/resolved/app';
+      const latest = turn('new question', 'new answer', 3);
+      const history = [...turn('old question', 'old answer', 1), ...latest];
+      const other = turn('another repository', 'other answer', 9);
+      save(REPO_A, history);
+      save(REPO_B, other);
+      save(alias, other, OTHER_SERVER);
+      const { result } = renderAppState();
+      act(() => result.current.restoreChatHistory(SERVER, REPO_A));
+      const quota = rejectFullTranscript();
+      try {
+        act(() => {
+          result.current.setCurrentRepo(REPO_A, { name: 'app', path: alias, indexedAt: '' });
+          result.current.restoreChatHistory(SERVER, alias);
+        });
+        expect(storedContents(alias)).toEqual(contentsOf(latest));
+        act(() => result.current.restoreChatHistory(SERVER, REPO_B));
+        expect(result.current.chatMessages).toEqual(other);
+        act(() => result.current.restoreChatHistory(OTHER_SERVER, alias));
+        expect(result.current.chatMessages).toEqual(other);
+        act(() => result.current.restoreChatHistory(SERVER, alias, 'release'));
+        expect(result.current.chatMessages).toEqual([]);
+        act(() => result.current.restoreChatHistory(SERVER, from === 'alias' ? alias : REPO_A));
+        expect(result.current.chatMessages).toEqual(history);
+        act(() => result.current.clearChat());
+        expect(storedFor(REPO_A)).toBeNull();
+        expect(storedFor(alias)).toBeNull();
+        expect(storedContents(REPO_B)).toEqual(contentsOf(other));
+        expect(storedFor(alias, OTHER_SERVER)).not.toBeNull();
+        act(() => result.current.restoreChatHistory(SERVER, REPO_B));
+        act(() => result.current.restoreChatHistory(SERVER, from === 'alias' ? REPO_A : alias));
+        expect(result.current.chatMessages).toEqual([]);
+      } finally {
+        quota.mockRestore();
+      }
+    },
+  );
+
+  it('retries a refused removal without bringing back the cleared conversation', () => {
+    const alias = '/resolved/app';
+    const history = turn('question', 'answer', 1);
+    save(REPO_A, history);
+    const { result } = renderAppState();
+    act(() => result.current.restoreChatHistory(SERVER, REPO_A));
+    const remove = Storage.prototype.removeItem;
+    const blocked = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (
+      this: Storage,
+      key,
+    ) {
+      if (key.includes(REPO_A)) throw new Error('temporarily unavailable');
+      remove.call(this, key);
+    });
+    try {
+      act(() => {
+        result.current.setCurrentRepo(REPO_A, { name: 'app', path: alias, indexedAt: '' });
+        result.current.restoreChatHistory(SERVER, alias);
+      });
+      act(() => result.current.clearChat());
+      expect(storedFor(alias)).toBeNull();
+      expect(storedContents(REPO_A)).toEqual(contentsOf(history));
+    } finally {
+      blocked.mockRestore();
+    }
+    act(() => result.current.restoreChatHistory(SERVER, REPO_B));
+    act(() => result.current.restoreChatHistory(SERVER, REPO_A));
+    expect(result.current.chatMessages).toEqual([]);
+    expect(storedFor(REPO_A)).toBeNull();
+  });
+
   it('preserves the original conversation on a round trip while storage is full', async () => {
     const alias = '/resolved/app';
     const history = [
@@ -705,15 +789,7 @@ describe('migrating chat history with limited storage', () => {
     save(REPO_A, history);
     const hook = renderAppState();
     await startInRepoA(hook);
-    const write = Storage.prototype.setItem;
-    const quota = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
-      this: Storage,
-      key,
-      value,
-    ) {
-      if (value.includes('old question')) throw new DOMException('full', 'QuotaExceededError');
-      write.call(this, key, value);
-    });
+    const quota = rejectFullTranscript();
     try {
       act(() => {
         hook.result.current.setCurrentRepo(REPO_A, { name: 'app', path: alias, indexedAt: '' });

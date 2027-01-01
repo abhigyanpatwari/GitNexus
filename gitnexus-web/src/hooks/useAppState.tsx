@@ -29,7 +29,7 @@ import {
   saveSettings,
 } from '../core/llm/settings-service';
 import type { AgentMessage } from '../core/llm/agent';
-import { chatHistoryKey, loadChatHistory, saveChatHistory } from '../core/llm/chat-history-store';
+import { chatHistoryKey, createChatHistorySession } from '../core/llm/chat-history-store';
 import { type EdgeType } from '../lib/constants';
 import {
   connectToServer,
@@ -1401,14 +1401,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     setIsChatLoading(false);
   }, [setChatMessages]);
 
-  // A failed migration can leave a full transcript under a previous key.
-  // When returning to it, even a streaming save must leave that copy intact
-  // if the whole conversation no longer fits.
-  const previousChatKeys = useRef(new Set<string>());
-  const saveCurrentChat = useCallback((key: string, messages: readonly ChatMessage[]) => {
-    const onQuota = previousChatKeys.current.has(key) ? 'preserve' : 'trim';
-    return saveChatHistory(key, messages, onQuota);
-  }, []);
+  const [chatHistory] = useState(createChatHistorySession);
 
   // The current conversation as it stands, saved under its own key, with a
   // reply still streaming saved as stopped. For leaving a conversation while
@@ -1418,8 +1411,13 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     if (chatStateRef.current !== 'streaming') return;
     flushChatFrameRef.current?.();
     const { key, messages } = chatSnapshotRef.current;
-    if (key) saveCurrentChat(key, markReplyStopped(messages, i18n.t('chat:stopped')));
-  }, [saveCurrentChat]);
+    if (key)
+      chatHistory.saveSnapshot(
+        key,
+        markReplyStopped(messages, i18n.t('chat:stopped')),
+        'streaming',
+      );
+  }, [chatHistory]);
 
   // Leaving the current conversation (a repo switch or a new connect) while a
   // reply streams: save its partial turn under its own key, then stop the
@@ -1456,14 +1454,13 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
           sameRepoPath(previous.path, selector)) &&
         chatHistoryKey(serverUrl, previous.path, branch) === previousKey
       ) {
-        previousChatKeys.current.add(previousKey);
+        chatHistory.linkAliases(previousKey, key, chatSnapshotRef.current.messages);
         setChatMessages(chatSnapshotRef.current.messages, key);
         return;
       }
-      previousChatKeys.current.clear();
-      setChatMessages(loadChatHistory(key), key);
+      setChatMessages(chatHistory.load(key), key);
     },
-    [isCurrentRepo, leaveStreamingChat, setChatMessages],
+    [chatHistory, isCurrentRepo, leaveStreamingChat, setChatMessages],
   );
 
   // Save the conversation once each turn settles, so a long answer is
@@ -1471,14 +1468,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   // empty list, which removes the stored copy.
   useEffect(() => {
     if (!chatStorageKey || isChatLoading || chatStorageKey !== chatSnapshotRef.current.key) return;
-    // A quota-truncated save is incomplete. Only a full write or an explicit
-    // clear retires the other spellings of this history.
-    const fullySaved = saveCurrentChat(chatStorageKey, chatMessages);
-    if (!fullySaved) return;
-    for (const key of previousChatKeys.current) {
-      if (key === chatStorageKey || saveChatHistory(key, [])) previousChatKeys.current.delete(key);
-    }
-  }, [chatStorageKey, chatMessages, isChatLoading, saveCurrentChat]);
+    chatHistory.saveSnapshot(chatStorageKey, chatMessages, 'settled');
+  }, [chatHistory, chatStorageKey, chatMessages, isChatLoading]);
 
   // While a reply streams, also save each time a message is added: the
   // question as soon as it is sent, then the reply as it starts. This is what
@@ -1487,11 +1478,12 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   const chatMessageCount = chatMessages.length;
   useEffect(() => {
     if (!chatStorageKey || !isChatLoading || chatStorageKey !== chatSnapshotRef.current.key) return;
-    saveCurrentChat(
+    chatHistory.saveSnapshot(
       chatStorageKey,
       markReplyStopped(chatSnapshotRef.current.messages, i18n.t('chat:stopped')),
+      'streaming',
     );
-  }, [chatStorageKey, chatMessageCount, isChatLoading, saveCurrentChat]);
+  }, [chatHistory, chatStorageKey, chatMessageCount, isChatLoading]);
 
   // A reload or tab close in the middle of a reply: save what it has so far.
   useEffect(() => {
