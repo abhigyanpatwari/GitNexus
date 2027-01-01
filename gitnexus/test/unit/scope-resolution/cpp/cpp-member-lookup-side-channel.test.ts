@@ -42,6 +42,7 @@ it.each([
   { methods: { key: { cv: 'const', isConversionFunction: 'true' } }, receivers: {} },
   { methods: { key: { cv: 'none', conditionalExplicit: 'true' } }, receivers: {} },
   { methods: { key: { cv: 'none', restrictedAccess: 'true' } }, receivers: {} },
+  { methods: { key: { cv: 'none', isConstrained: 'true' } }, receivers: {} },
   { methods: { key: { cv: 'none', isStatic: 'true' } }, receivers: {} },
   { methods: { key: { cv: 'none', isProtected: 1 } }, receivers: {} },
 ])('discards malformed implicit object facts from the parse worker (%#)', (payload) => {
@@ -420,7 +421,9 @@ T make();
 template<class T>
 T* build() { return nullptr; }
 template<class... Ts>
-int many();`;
+int many();
+template<class T>
+auto deduced() { return T{}; }`;
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ factory captures');
     const snapshot = structuredClone(collectCppCaptureSideChannel(file));
@@ -440,6 +443,10 @@ int many();`;
       name: 'many',
       parameterKinds: ['type'],
       parameterSlots: [{ name: 'Ts', pack: true }],
+    });
+    expect(cppTypeNameAt(file, { startLine: 8, startCol: 0 })).toMatchObject({
+      name: 'deduced',
+      deducedReturn: 'T',
     });
   });
 
@@ -634,6 +641,7 @@ struct Any { template<class T> operator T() const; };`;
     [null],
     [{ name: 'X', startLine: 0, startCol: 0 }],
     [{ name: 'X', startLine: 1, startCol: 0, specialization: 'true' }],
+    [{ name: 'X', startLine: 1, startCol: 0, deducedReturn: true }],
     [{ name: 'X', startLine: 1, startCol: 0, specialization: true, specializationArguments: 2 }],
     [{ name: 'X', startLine: 1, startCol: 0, specializationArguments: '<constInt>' }],
     [{ name: 'X', startLine: 1, startCol: -1 }],

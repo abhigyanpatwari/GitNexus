@@ -6,6 +6,7 @@ import {
   ungroupedOffsets,
   withoutTypeComments,
 } from '../../utils/type-parameters.js';
+import { cppMethodQualifiers } from './implicit-object.js';
 import type { CppParameterKind } from './integer-literal.js';
 
 export function isCppMemberTemplate(template: SyntaxNode): boolean {
@@ -216,6 +217,68 @@ export interface CppTemplateFacts {
   readonly parameterSlots?: readonly CppParameterSlot[];
   /** Preserve token boundaries such as `const Int` and `Outer<unsigned int>::X`. */
   readonly specializationArguments?: string;
+  /** What the body of an auto function returns, written like a declared type. */
+  readonly deducedReturn?: string;
+}
+
+const MAKE_FUNCTION = /^(?:::\s*)?std\s*::\s*make_(unique|shared|optional)\s*(<[^]*>)$/;
+
+/** The name that a declarator introduces and the pointers in front of it. */
+function declaredName(declarator: SyntaxNode) {
+  let node: SyntaxNode | null = declarator;
+  let pointers = '';
+  while (node && node.type !== 'identifier') {
+    if (node.type === 'pointer_declarator') pointers += '*';
+    node = node.childForFieldName('declarator') ?? node.namedChild(0);
+  }
+  return { name: node?.text, pointers };
+}
+
+/** The type or the initializer that a local declaration gives the name. */
+function localValue(body: SyntaxNode, name: string): SyntaxNode | string | undefined {
+  for (const declaration of body.descendantsOfType('declaration')) {
+    const declarator = declaration
+      .childrenForFieldName('declarator')
+      .find((candidate) => declaredName(candidate).name === name);
+    if (!declarator) continue;
+    const type = declaration.childForFieldName('type');
+    if (type?.type === 'placeholder_type_specifier')
+      return declarator.childForFieldName('value') ?? undefined;
+    const { pointers } = declaredName(declarator);
+    const { cv } = cppMethodQualifiers(declaration);
+    return (pointers && cv !== 'none' ? cv + ' ' : '') + (type?.text ?? '') + pointers;
+  }
+}
+
+function constructedType(value: SyntaxNode, names: readonly string[]): string | undefined {
+  const type = value.childForFieldName('type')?.text;
+  if (value.type === 'compound_literal_expression') return type;
+  if (value.type === 'new_expression') return type && type + '*';
+  const callee = value.childForFieldName('function')?.text ?? '';
+  const [, made, args] = MAKE_FUNCTION.exec(callee) ?? [];
+  if (made) return `std::${made === 'optional' ? made : made + '_ptr'}${args}`;
+  // The type of build<T>() is unknown. Most factories return what they are given.
+  return names.find((name) => name === callee || mentionsBaseParameter(value.text, name));
+}
+
+/** Read the return type of an auto function template from its first own return. */
+export function cppDeducedReturn(fn: SyntaxNode, names: readonly string[]): string | undefined {
+  const body = fn.childForFieldName('body');
+  if (!body || fn.childForFieldName('type')?.type !== 'placeholder_type_specifier') return;
+  const own = body.descendantsOfType('return_statement').find((statement) => {
+    let scope = statement.parent;
+    while (scope && !/^(?:lambda_expression|function_definition)$/.test(scope.type))
+      scope = scope.parent;
+    return scope?.id === fn.id;
+  });
+  let value: SyntaxNode | string | null | undefined = own?.namedChild(0);
+  const seen = new Set<string>();
+  while (value && typeof value !== 'string' && value.type === 'identifier') {
+    if (seen.has(value.text)) return;
+    seen.add(value.text);
+    value = localValue(body, value.text);
+  }
+  return typeof value === 'string' ? value : value && constructedType(value, names);
 }
 
 // Whitespace removal can turn a qualifier and a name into one identifier.
@@ -366,9 +429,12 @@ export function cppAcceptsTemplateArguments(
   const filled = cppSlotArguments(facts, supplied).length;
   if (filled > slots.length) return false;
   const kinds = facts?.parameterKinds;
-  const fits = (arg: string, i: number) =>
-    argumentFits(arg, kinds?.[Math.min(i, filled - 1)], def, categoryOf);
-  if (!supplied.every(fits)) return false;
+  if (
+    !supplied.every((arg, i) =>
+      argumentFits(arg, kinds?.[Math.min(i, filled - 1)], def, categoryOf),
+    )
+  )
+    return false;
   if (arity === undefined) return true;
   return slots.slice(filled).every(
     ({ name, defaultType, pack }) =>

@@ -150,7 +150,8 @@ function returnSuffixes(templates: readonly TemplateOverload[], types: CppNamesp
     .filter(({ key }) => spelled.has(key))
     .map((template) => {
       const { type, open } = cppReturnIdentity(template, types);
-      return { ...template, key: JSON.stringify([template.key, [...open].sort()]), type };
+      const names = [...open].sort((a, b) => a.localeCompare(b));
+      return { ...template, key: JSON.stringify([template.key, names]), type };
     });
   const returns = sharedSignatures(results, ({ key, type }) => ({ key, value: type }));
   const concrete = sharedSignatures(results, ({ dependent, key, type }) =>

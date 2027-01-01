@@ -49,6 +49,8 @@ interface CppConversion {
   readonly receiver?: CppImplicitObject;
   readonly requiresSelection?: boolean;
   readonly isDeleted?: boolean;
+  /** Its requires-clause may not hold for the class arguments of the call. */
+  readonly isConstrained?: boolean;
   /** Never converts implicitly, but still hides an inherited member. */
   readonly isExplicit?: boolean;
   readonly constructorParameter?: ParameterTypeClass;
@@ -366,6 +368,7 @@ function selectedConversion(
     (candidate) => !viable.some((other) => compareSelection(other, candidate, arg, param) < 0),
   );
   if (best.length <= 1) return usable(best[0]);
+  if (best.some((candidate) => candidate.isConstrained)) return 'unresolved';
   const tied = best.every(({ constructorParameter, targetTypeClass }) =>
     constructorParameter
       ? isScalar(arg) && isScalar(constructorParameter)
@@ -375,7 +378,7 @@ function selectedConversion(
 
   function usable(selected?: CppConversion) {
     if (!selected) return;
-    if (selected.isDeleted) return 'invalid';
+    if (selected.isDeleted) return selected.isConstrained ? 'unresolved' : 'invalid';
     // The path to a base may be private or repeated.
     const undecided =
       inherited.includes(selected) || needsConversionSelection(selected, argType, arg);
@@ -468,6 +471,7 @@ function recordMethodConversions(
   const parameters = [...(classDef.typeParameters ?? []), ...(def.typeParameters ?? [])];
   const object = cppMethodObject(def);
   const { isDeleted, isExplicit } = def;
+  const isConstrained = object?.isConstrained;
   const requiresSelection = isDeleted || object?.conditionalExplicit || object?.restrictedAccess;
   if (
     simpleNameOf(def) === className &&
@@ -484,6 +488,7 @@ function recordMethodConversions(
         deducedPackSource: constraints?.deducedPackSource,
         requiresSelection: requiresSelection || constraints?.emptyPackNeedsSelection,
         isDeleted,
+        isConstrained,
         isExplicit,
       });
     }
@@ -503,6 +508,7 @@ function recordMethodConversions(
       receiver: object,
       requiresSelection,
       isDeleted,
+      isConstrained,
       isExplicit,
     });
   }

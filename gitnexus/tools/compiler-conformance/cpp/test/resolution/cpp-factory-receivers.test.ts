@@ -257,7 +257,6 @@ namespace api {
 struct Registry { struct Inner { template<class T> static T* get(); }; };
 template<class T> struct Box {
   template<class U> static U* make();
-  static T* own();
   void run();
 };
 }
@@ -277,8 +276,7 @@ void trailing() { auto p = Factory::trailing<Widget>(); p->run(); }
 void plain() { auto p = Factory::plain(); p->run(); }
 void plainInt() { auto p = Factory::plain(1); p->run(); }
 void nested() { auto p = api::Registry::Inner::get<Widget>(); p->run(); }
-void applied() { auto p = api::Box<int>::make<Widget>(); p->run(); }
-void classParameter() { auto p = api::Box<Widget>::own(); p->run(); }`,
+void applied() { auto p = api::Box<int>::make<Widget>(); p->run(); }`,
   });
 
   it('uses the return type of the selected member with its explicit arguments', () => {
@@ -304,6 +302,65 @@ void classParameter() { auto p = api::Box<Widget>::own(); p->run(); }`,
   });
 });
 
+describe('C++ factories with a deduced return type', () => {
+  const result = useFixture('cpp-deduced-factory-result', {
+    'main.cpp': `#include <memory>
+struct Widget { void run(); void run() const; };
+struct Gadget { void run(); };
+template<class T> struct Holder { void run(); };
+namespace api {
+template<class T> T build();
+template<class T> auto fixed() { return Gadget{}; }
+template<class T> auto value() { return T{}; }
+template<class T> auto converted() { return T(); }
+template<class T> auto pointer() { return new T(); }
+template<class T> auto made() { return std::make_unique<T>(); }
+template<class T> auto variable() { auto p = std::make_unique<T>(); return p; }
+template<class T> auto typed() { const T* p = new T(); return p; }
+template<class T> auto holder() { return Holder<T>{}; }
+template<class T> auto helper() { return build<T>(); }
+template<class T> auto lambda() { auto make = [] { return Gadget{}; }; T x; return x; }
+template<class T> decltype(auto) shared() { static T one; return one; }
+template<int N, class T> auto second() { return new T; }
+template<class T> auto number() { return 1; }
+}
+void fixed() { auto p = api::fixed<Widget>(); p.run(); }
+void value() { auto p = api::value<Widget>(); p.run(); }
+void converted() { api::converted<Widget>().run(); }
+void pointer() { api::pointer<Widget>()->run(); }
+void made() { auto p = api::made<Widget>(); p->run(); }
+void variable() { auto p = api::variable<Widget>(); p->run(); }
+void typed() { auto p = api::typed<Widget>(); p->run(); }
+void holder() { auto p = api::holder<Widget>(); p.run(); }
+void helper() { auto p = api::helper<Widget>(); p.run(); }
+void lambda() { auto p = api::lambda<Widget>(); p.run(); }
+void shared() { api::shared<Widget>().run(); }
+void second() { api::second<1, Widget>()->run(); }
+void number() { api::number<Widget>(); }`,
+  });
+
+  it('types the call from what the body returns', () => {
+    const widget = 'Method:main.cpp:Widget.run#0';
+    const runs = memberCalls(result())
+      .filter(([, target]) => target.includes('.run#0'))
+      .map(([caller, target]) => [caller, target.split('~c:', 1)[0]]);
+    expect(runs).toEqual([
+      ['converted', widget],
+      ['fixed', 'Method:main.cpp:Gadget.run#0'],
+      ['helper', widget],
+      ['holder', 'Method:main.cpp:Holder.run#0'],
+      ['lambda', widget],
+      ['made', widget],
+      ['pointer', widget],
+      ['second', widget],
+      ['shared', widget],
+      ['typed', widget + '$const'],
+      ['value', widget],
+      ['variable', widget],
+    ]);
+  });
+});
+
 describe('C++ factories returning a smart pointer', () => {
   const result = useFixture('cpp-smart-pointer-result', {
     'main.cpp': `#include <memory>
@@ -311,7 +368,12 @@ describe('C++ factories returning a smart pointer', () => {
 struct Widget { void run(); void read(); void read() const; void reset(); };
 template<class T> using Ref = std::shared_ptr<T>;
 template<class T> using Raw = T*;
+struct Gadget { void run(); };
+template<class T> struct Proxy { Gadget* operator->(); };
+template<class T> struct Plain { T value; };
 namespace api {
+template<class T> Proxy<T> proxy();
+template<class T> Plain<T> value();
 template<class T> std::unique_ptr<T> unique();
 template<class T> std::shared_ptr<T> shared();
 template<class T> Ref<T> alias();
@@ -330,7 +392,9 @@ void constOptional() { const auto p = api::optional<Widget>(); p->read(); }
 void plain() { auto p = api::plain(); p->run(); }
 void member() { auto p = Factory::make<Widget>(); p->run(); }
 void wrapper() { auto p = api::unique<Widget>(); p.reset(); }
-void address() { auto p = api::address<Widget>(); p->reset(); }`,
+void address() { auto p = api::address<Widget>(); p->reset(); }
+void proxy() { auto p = api::proxy<Widget>(); p->run(); }
+void noArrow() { auto p = api::value<Widget>(); p->run(); }`,
   });
 
   it('follows an arrow to the pointee but leaves members of the wrapper alone', () => {

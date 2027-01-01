@@ -600,22 +600,14 @@ function factoryResult(
   lookup: QualifiedLookup,
   scopes: ScopeResolutionIndexes,
 ): QualifiedCallee | undefined {
-  if (!producer.returnType) return producer;
-  if (CPP_PLACEHOLDER_TYPES.has(producer.returnType)) {
-    // The body decides. A factory usually returns the type it was given.
-    const [given] = explicit ?? [];
-    if (!given) return producer;
-    const returnAnnotation: TypeRef = {
-      rawName: normalizeCppTypeName(given, { preserveGlobal: true }),
-      declaredAtScope: site.inScope,
-      lookupPosition: site.atRange,
-      source: 'return-annotation',
-    };
-    return { ...producer, returnAnnotation };
-  }
+  const facts = templateFacts(producer, lookup);
+  const returnType = CPP_PLACEHOLDER_TYPES.has(producer.returnType ?? '')
+    ? facts?.deducedReturn
+    : producer.returnType;
+  if (!returnType) return producer;
   const declared: TypeRef = {
-    rawName: normalizeCppTypeName(producer.returnType, { preserveGlobal: true }),
-    declaredSpelling: producer.returnType,
+    rawName: normalizeCppTypeName(returnType, { preserveGlobal: true }),
+    declaredSpelling: returnType,
     declaredAtScope: owner,
     bindingRange: producer.declarationRange,
     lookupPosition: producer.declarationRange,
@@ -624,7 +616,7 @@ function factoryResult(
   };
   const returnAnnotation = lookup.factoryTypeArgument(
     producer,
-    cppSlotArguments(templateFacts(producer, lookup), explicit ?? []),
+    cppSlotArguments(facts, explicit ?? []),
     declared,
     site,
     (a, b) => lookup.sameFactoryArgument(a, b, site, scopes),

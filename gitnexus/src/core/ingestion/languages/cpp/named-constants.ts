@@ -25,11 +25,35 @@ function literalText(node: SyntaxNode | null | undefined): string | undefined {
   return /^-?\d+$/.test(integerId(text, false)) ? text : undefined;
 }
 
+const SIGNED_BITS: Partial<Record<string, number>> = { 'signed char': 8, short: 16, value: 32 };
+const UNSIGNED_BITS: Partial<Record<string, number>> = {
+  'unsigned char': 8,
+  char8_t: 8,
+  'unsigned short': 16,
+  char16_t: 16,
+  unsigned: 32,
+  char32_t: 32,
+};
+
+/** Initialization converts the value, so an unsigned char holds 255 for -1. */
+function convertedValue(value: string, kind: string): string | undefined {
+  const signed = SIGNED_BITS[kind];
+  if (signed) return String(BigInt.asIntN(signed, BigInt(value)));
+  const unsigned = UNSIGNED_BITS[kind];
+  if (unsigned) return String(BigInt.asUintN(unsigned, BigInt(value)));
+  // The target decides the sign of char and the size of wchar_t.
+  const portable = kind !== 'char' && kind !== 'wchar_t';
+  return portable || /^(?:\d\d?|1[01]\d|12[0-7])$/.test(value) ? value : undefined;
+}
+
 function typedValue(text: string, type: string): string | undefined {
   const kind = valueParameterKind(type);
   if (kind === 'auto') return integerId(text, true);
   const value = integerId(text, false);
-  if (typeof kind === 'string') return boundIntegerId(value, kind);
+  if (typeof kind === 'string') {
+    const converted = convertedValue(value, kind);
+    return converted && boundIntegerId(converted, kind);
+  }
   // An alias of an unsigned type would wrap a negative value.
   return value.startsWith('-') ? undefined : value + '\0?';
 }
@@ -60,6 +84,11 @@ function captureVariables(node: SyntaxNode, output: CapturedConstant[]): void {
   }
 }
 
+/** The enumerators of one list, also inside #if, but not of an enum in an initializer. */
+function enumeratorsOf(list: SyntaxNode): SyntaxNode[] {
+  return list.namedChildren.flatMap((c) => (c.type === 'enumerator' ? [c] : enumeratorsOf(c)));
+}
+
 function captureEnumerators(node: SyntaxNode, output: CapturedConstant[]): void {
   const body = node.childForFieldName('body');
   if (!body) return;
@@ -68,7 +97,7 @@ function captureEnumerators(node: SyntaxNode, output: CapturedConstant[]): void 
   // An enumerator counts on from the previous one, unless an #if can remove that.
   const counted = body.namedChildren.every((c) => c.type === 'enumerator' || c.type === 'comment');
   let next = counted ? 0n : undefined;
-  for (const item of body.descendantsOfType('enumerator')) {
+  for (const item of enumeratorsOf(body)) {
     const name = item.childForFieldName('name');
     if (!name) continue;
     const written = item.childForFieldName('value');

@@ -544,7 +544,10 @@ struct Strict : Base { using Base::Base; explicit Strict(int); };
 struct ToInt { operator int() const; };
 struct Closed : private ToInt {};
 struct Hidden : ToInt { explicit operator int() const; };
+template<bool B> struct Either { operator int() requires B; operator short() requires (!B); };
+template<bool B> struct Sized { Sized(int) requires B; Sized(long) requires (!B); };
 namespace p {
+  void large(long); void sized(Sized<true>);
   void two(Two); void two(...);
   void classes(Two); void classes(Text);
   void strict(Strict); void strict(...);
@@ -560,6 +563,8 @@ void toTwo() { p::classes(1); }
 void toText() { p::classes("x"); }
 void explicitDots() { p::strict(1); }
 void hiddenOperator(Hidden h) { p::number(h); }
+void constrainedOperator(Either<true> e) { p::large(e); }
+void constrainedConstructor(short s) { p::sized(s); }
 void blockedTie() { p::wide(1); }
 void blockedBase(Closed c) { p::number(c); }
 void aliasTie() { q::lone(1); }
@@ -574,6 +579,8 @@ void fixedTie(S& s) { s.take<Wide>(1); }`,
     ['toText', 'classes#1~Text'],
     ['explicitDots', 'strict'],
     ['hiddenOperator', 'number'],
+    ['constrainedOperator', 'large#1~long~shape:int:none:value:0:long'],
+    ['constrainedConstructor', 'sized#1~Sized'],
   ])('%s selects the best overload', (caller, callee) => {
     expect(targets(result(), caller)).toEqual(['Function:main.cpp:' + callee]);
   });

@@ -317,14 +317,14 @@ function templateReturnTypeKey(
 ) {
   if (!def.returnType || (!def.templateConstraints && !slots.size)) return;
   const type = normalizeCppTemplateArgType(def.returnType);
+  const lookup = callableDefinitionScopes.get(scopes.scopeTree)?.returnName;
   if (!cppDependentReturnType(type, slots.keys())) {
     if (type.length > MAX_CPP_TEMPLATE_ARG_LENGTH || CPP_FUNDAMENTAL_POINTEE.test(type))
       return type;
-    const lookup = callableDefinitionScopes.get(scopes.scopeTree)?.returnName;
     return lookup?.(def.returnType, def, scopes) ?? type;
   }
   return Array.from(cppTemplateTokens(type), ([token, bindable]) =>
-    bindable ? (slots.get(token) ?? token) : token,
+    bindable ? (slots.get(token) ?? lookup?.(token, def, scopes) ?? token) : token,
   );
 }
 

@@ -1056,7 +1056,11 @@ export function declaredCppMethodObject(node: SyntaxNode): CppMethodObject | und
     ? cppFindDescendantOfType(cast, 'abstract_function_declarator')
     : findFunctionDeclarator(node);
   if (!declarator) return undefined;
-  const qualifiers = cppMethodQualifiers(declarator);
+  const isConstrained = declarator.namedChildren.some((c) => c.type === 'requires_clause');
+  const qualifiers = {
+    ...cppMethodQualifiers(declarator),
+    ...(isConstrained && { isConstrained: true as const }),
+  };
   if (cast) return { ...qualifiers, isConversionFunction: true };
   // An unqualified out-of-class definition may implement a static declaration.
   let owner = node.parent;

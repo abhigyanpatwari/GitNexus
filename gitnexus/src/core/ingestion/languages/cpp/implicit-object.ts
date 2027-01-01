@@ -20,6 +20,8 @@ export interface CppMethodObject extends CppImplicitObject {
   readonly isConversionFunction?: true;
   readonly conditionalExplicit?: true;
   readonly restrictedAccess?: true;
+  /** A trailing requires-clause can remove the member for some arguments. */
+  readonly isConstrained?: true;
   readonly isProtected?: true;
   /** Static members can still have an access record, but no implicit object. */
   readonly isStatic?: true;
@@ -58,6 +60,7 @@ function isObjectTable(value: unknown): boolean {
       (object.isConversionFunction === undefined || object.isConversionFunction === true) &&
       (object.conditionalExplicit === undefined || object.conditionalExplicit === true) &&
       (object.restrictedAccess === undefined || object.restrictedAccess === true) &&
+      (object.isConstrained === undefined || object.isConstrained === true) &&
       (object.isProtected === undefined || object.isProtected === true) &&
       (object.isStatic === undefined || object.isStatic === true),
   );

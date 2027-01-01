@@ -152,6 +152,23 @@ void test(n::S* p) { take(p); a(); b(); }`,
   });
 });
 
+describe('C++ template redeclaration with renamed parameters', () => {
+  const result = useFixture('cpp-renamed-template-redeclaration', {
+    'main.cpp': `template<class A, class B> struct Pair { void run() {} };
+using Int = int;
+template<class T = int> Pair<T, Int> make();
+template<class U> Pair<U, int> make() { return {}; }
+void use() { make().run(); }`,
+  });
+
+  it('pairs them through an alias beside the parameter in the return type', () => {
+    const { graph } = result();
+    const calls = getRelationships(result(), 'CALLS').map(({ rel }) => graph.getNode(rel.targetId));
+    const made = calls.filter((node) => node?.properties.name === 'make');
+    expect(made.map((node) => node?.properties.startLine)).toEqual([3]);
+  });
+});
+
 describe('C++ template redeclaration with an equivalent return type', () => {
   const result = useFixture('cpp-template-return-identity', {
     'types.hpp': `struct Far { void run() {} };

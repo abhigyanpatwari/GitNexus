@@ -3338,8 +3338,9 @@ export function cppReturnTypeAlias(ref: TypeRef, scopes?: ScopeResolutionIndexes
   return { scope, spelling: args ? `${name}<${args.join(', ')}>` : name };
 }
 
-/** Only a class with operator-> can follow an arrow as a value, such as
- * std::unique_ptr<T> or a project's Ref<T>. It points to its first argument. */
+/** A standard wrapper such as std::unique_ptr<T>, or a class outside the index,
+ * can follow an arrow as a value. It points to its first argument. An indexed
+ * class can return anything from operator->, which is not captured. */
 function returnedPointee(ref: TypeRef, index: AliasIndex, site?: ReferenceSite) {
   if (ref.source !== 'return-annotation' || site?.callForm !== 'member') return;
   const spelling = ref.declaredSpelling ?? ref.rawName;
@@ -3347,8 +3348,9 @@ function returnedPointee(ref: TypeRef, index: AliasIndex, site?: ReferenceSite) 
   if (!element || spelling.lastIndexOf('*') > spelling.lastIndexOf('>')) return;
   const file = index.scopes.scopeTree.getScope(site.inScope)?.filePath;
   if (!file || !cppReceiverUsesArrow(file, site)) return;
-  if (receiverAlias(ref, index, site, true)?.indirection) return;
-  const isConst = cppArrowObjectIsConst(file, site) && cppStandardFactory(spelling)?.optional;
+  const standard = cppStandardFactory(spelling);
+  if (!standard && receiverAlias(ref, index, site, true)) return;
+  const isConst = standard?.optional && cppArrowObjectIsConst(file, site);
   return {
     ...(ref.typeArgs?.[0] ?? ref),
     rawName: normalizeCppTypeName(element, { preserveGlobal: true }),

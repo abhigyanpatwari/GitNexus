@@ -5407,6 +5407,8 @@ constexpr Size size = 4;
 constexpr bool on = true;
 constexpr char letter = 'x';
 constexpr int minus = -4;
+constexpr unsigned char wrapped = -1;
+constexpr signed char folded = 255;
 template<auto V> struct Auto { struct In {}; };
 template<Size V> struct Sized { struct In {}; };
 template<bool V> struct Flag { struct In {}; };
@@ -5428,18 +5430,24 @@ void fromSize(Sized<size>::In x) { sized(x); }
 void fromBool(Flag<on>::In x) { flag(x); }
 void fromChar(Letter<letter>::In x) { letters(x); }
 void fromMinus(Int<minus>::In x) { negative(x); }
-void fromPlus(Int<four>::In x) { negative(x); }`,
+void fromPlus(Int<four>::In x) { negative(x); }
+Nested byte(Int<255>::In);
+Fallback byte(...);
+void fromWrapped(Int<wrapped>::In x) { byte(x); }
+void fromFolded(Int<folded>::In x) { byte(x); }`,
   });
 
   it('keeps the declared type only where the parameter deduces it', () => {
     expect(selectedOverloads(result())).toEqual([
       ['fromBool', 'Nested'],
       ['fromChar', 'Nested'],
+      ['fromFolded', 'Fallback'],
       ['fromInt', 'Nested'],
       ['fromLong', 'Fallback'],
       ['fromMinus', 'Nested'],
       ['fromPlus', 'Fallback'],
       ['fromSize', 'Nested'],
+      ['fromWrapped', 'Nested'],
     ]);
   });
 });
@@ -5642,6 +5650,7 @@ struct Fallback {};
 enum class Tone { Dark, Light, Grey = 7, Blue };
 enum class Mode { Light, Dark };
 enum Plain { First = 1, Second, Copy = Second };
+enum Computed { Start = [] { enum Other { Ten = 10 }; return 0; }(), After };
 using Alias = Tone;
 constexpr int Grey = 1;
 struct Host { enum Kind { Left, Right }; };
@@ -5677,7 +5686,15 @@ void unscoped(Box<First>::In x) { number(x); }
 void besideScoped(Box<Grey>::In x) { number(x); }
 void sameEnum(Auto<Tone::Dark>::In x) { deduced(x); }
 void otherEnum(Auto<Mode::Light>::In x) { deduced(x); }
-void enumIsNoInt(Auto<First>::In x) { integer(x); }`,
+void enumIsNoInt(Auto<First>::In x) { integer(x); }
+Nested eleven(Box<11>::In);
+Fallback eleven(...);
+void afterInitializer(Box<After>::In x) { eleven(x); }`,
+  });
+
+  it('does not count on from an enum inside an initializer', () => {
+    const selected = selectedOverloads(result()).filter(([name]) => name === 'afterInitializer');
+    expect(selected).toEqual([]);
   });
 
   it('compares the value and, if it is deduced, the enum', () => {

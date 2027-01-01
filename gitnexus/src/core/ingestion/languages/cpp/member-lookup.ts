@@ -49,6 +49,7 @@ import { conditionalFriends } from './friend-conditions.js';
 import {
   CPP_INVENTED_SLOT,
   cppAcceptsTemplateArguments,
+  cppDeducedReturn,
   cppParameterSlots,
   cppSlotArguments,
   cppTemplateParameterName,
@@ -1630,7 +1631,11 @@ function captureMemberDeclarations(
 
 // Unlike a class, a function can have parameters after a pack. They keep
 // their slots. Each placeholder function parameter invents one more.
-function functionTemplateFacts(template: SyntaxNode, fn: SyntaxNode): CppTemplateFacts | undefined {
+function functionTemplateFacts(
+  template: SyntaxNode,
+  node: SyntaxNode,
+  fn: SyntaxNode,
+): CppTemplateFacts | undefined {
   const list = template.childForFieldName('parameters');
   const recovered = list && recoverTemplateParameters(list, true);
   // Positions are unknown if anything else in the list did not parse.
@@ -1639,7 +1644,10 @@ function functionTemplateFacts(template: SyntaxNode, fn: SyntaxNode): CppTemplat
   const invented = (fn.childForFieldName('parameters')?.namedChildren ?? []).filter(
     (p) => p.childForFieldName('type')?.type === 'placeholder_type_specifier',
   );
+  const names = recovered.parameterSlots.flatMap(({ name }) => name ?? []);
+  const deducedReturn = cppDeducedReturn(node, names);
   return {
+    ...(deducedReturn && { deducedReturn }),
     parameterKinds: [...params.map(parameterKind), ...invented.map(() => 'type' as const)],
     parameterSlots: [
       ...recovered.parameterSlots,
@@ -1801,7 +1809,7 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string) 
       return record(node, classNameOf(owner), { conversionTemplate: true });
     if (!fn) return;
     const name = fn.childForFieldName('declarator');
-    const facts = name && functionTemplateFacts(template, fn);
+    const facts = name && functionTemplateFacts(template, node, fn);
     if (facts) record(node, name.text, facts);
   }
 
@@ -2035,6 +2043,7 @@ export function applyCppMemberLookupSideChannel(
             Number.isSafeInteger(name.forwardDeclaration.startCol) &&
             name.forwardDeclaration.startCol >= 0)) &&
         (name.conversionTemplate === undefined || name.conversionTemplate === true) &&
+        (name.deducedReturn === undefined || typeof name.deducedReturn === 'string') &&
         (name.specializationArguments === undefined ||
           (name.specialization && typeof name.specializationArguments === 'string')) &&
         (name.specializedMember === undefined ||
@@ -2329,7 +2338,7 @@ function explicitParameter(
   const actual = bindDeducedType(argumentsOf, site, scopes, { type: spelling, index })?.[0];
   const shape = shapes.get(value.id);
   const wanted = shape?.name === '*' ? shape.args[0] : value;
-  if (actual && actual.id === wanted?.id)
+  if (actual?.id === wanted.id)
     return {
       type: site.argumentTypes?.[index] ?? arg.base,
       typeClass: { ...type, base: arg.base, typeIdentity, templateArguments },
