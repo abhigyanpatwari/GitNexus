@@ -172,6 +172,17 @@ describe('BM25 search', () => {
       ).toBe(true);
     });
 
+    it('checks File identities beyond the ordinary result limit for compact queries', async () => {
+      const { queryFTS } = await import('../../src/core/lbug/lbug-adapter.js');
+      vi.mocked(queryFTS).mockResolvedValueOnce([
+        { nodeId: 'File:one.ts', filePath: 'one.ts', name: 'one.ts', score: 5 },
+        { nodeId: 'File:two.ts', filePath: 'other.ts', name: 'two.ts', score: 4 },
+      ]);
+      await expect(searchFTSFromLbug('two', 1, undefined, undefined, 2)).rejects.toThrow(
+        /invalid symbol identity/i,
+      );
+    });
+
     it('sums only top-3 scoring nodes per file when more than 3 match', async () => {
       const { queryFTS } = await import('../../src/core/lbug/lbug-adapter.js');
       // File table: empty; Function table: 5 hits for the same file; rest: empty

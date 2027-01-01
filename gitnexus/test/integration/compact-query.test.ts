@@ -124,6 +124,11 @@ describe('compact query against indexed repositories', () => {
 
     await write(sibling, siblingPolicy, policy);
     await write(sibling, 'src/sibling.ts', 'export function flushBuffer() { return 2; }\n');
+    // A File-only match whose strongest BM25 hit sorts last by node ID.
+    await write(sibling, 'config/z.json', '{"value":"needle needle needle needle needle"}');
+    for (const name of ['a', 'b', 'c', 'd']) {
+      await write(sibling, `config/${name}.json`, '{"value":"needle in a longer field of text"}');
+    }
     initGitRepo(sibling);
     execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: sibling });
     commitAll(sibling, 'sibling fixture');
@@ -205,11 +210,27 @@ describe('compact query against indexed repositories', () => {
       [...stock.process_symbols, ...stock.definitions].map((hit) => hit.filePath),
     ).not.toContain(mainPolicy);
     const { result, pointers } = await compact(policyQuery);
+    expect(result.partial).toBeUndefined();
     expect(result.definitions).toEqual(stock.definitions);
     expect(result.process_symbols).toEqual(stock.process_symbols);
     expect(result.compactCandidates?.filePaths).toContain(mainPolicy);
     expect(pointers(1)).toEqual([path.normalize(mainPolicy)]);
     expect(pointers(5)[0]).toBe(pointers(1)[0]);
+  });
+
+  it('preserves lexical order when all native hits are File nodes', async (ctx) => {
+    if (!ftsLoaded) ctx.skip('FTS unavailable');
+    const query = 'needle';
+    const { root, result } = await backend.queryCompact({ repo: sibling, search_query: query });
+    const paths = result.compactCandidates?.filePaths ?? [];
+    expect(paths).toHaveLength(5);
+    expect(paths[0]).toBe('config/z.json');
+    expect(result.compactCandidates?.symbols).toEqual([]);
+    const pointers = formatCompactQuery(result, root, 5, sibling, query)
+      .split('\n')
+      .filter((line) => line.startsWith('config' + path.sep))
+      .map((line) => line.split(' ')[0]);
+    expect(pointers).toEqual(paths.map((file) => path.normalize(file)));
   });
 
   it('ranks an exact definition ahead of a matching filename that only mentions it', async (ctx) => {
@@ -257,11 +278,20 @@ describe('compact query against indexed repositories', () => {
     if (!ftsLoaded) ctx.skip('FTS unavailable');
     const control = await backend.queryCompact({ repo: sibling, search_query: policyQuery });
     expect(control.result.compactCandidates?.filePaths).toContain(siblingPolicy);
-    const { result } = await compact(policyQuery, 'pinned-release');
-    expect(result.staleness).toMatchObject({ branch: 'pinned-release' });
+    const branch = 'pinned-release';
+    const stock = await backend.callTool('query', { repo, branch, search_query: policyQuery });
+    expect(stock.error).toBeUndefined();
+    expect(stock.staleness).toMatchObject({ branch });
+    const stockPaths = [...stock.process_symbols, ...stock.definitions].map((hit) => hit.filePath);
+    expect(stockPaths).toContainEqual(expect.stringMatching(/^src\/carriers\//));
+    expect(stockPaths).not.toContain(releasePolicy);
+    const { result, pointers } = await compact(policyQuery, branch);
+    expect(result.staleness).toMatchObject({ branch });
+    expect(result.partial).toBeUndefined();
     expect(result.compactCandidates?.filePaths).toContain(releasePolicy);
     expect(result.compactCandidates?.filePaths).not.toContain(mainPolicy);
     expect(result.compactCandidates?.filePaths).not.toContain(siblingPolicy);
+    expect(pointers(1)).toEqual([path.normalize(releasePolicy)]);
   });
 
   it('labels a release-only exact hit while the checkout is on the original branch', async () => {

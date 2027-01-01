@@ -57,6 +57,61 @@ describe('compact query pointers', () => {
     expect(formatCompactQuery(result, root, 1, root)).toBe('first.ts');
   });
 
+  it.each([
+    ['session.md', 'docs'],
+    ['session.md', 'DOCS'],
+    ['session.md', 'README.md'],
+    ['testing/session.ts', 'tests'],
+    ['testing/session.ts', 'Tests'],
+    ['testing/session.ts', 'session.test.ts'],
+    ['__tests__/session.ts', '__tests__/session.ts'],
+    ['__mocks__/session.ts', '__mocks__\\session.ts'],
+    ['MyAppUITests/session', 'MyAppUITests/session'],
+    ['docs/session.ts', 'docs/session.ts'],
+  ])('prefers source to %s unless the query requests %s', (filePath, intent) => {
+    const result = {
+      compactCandidates: { filePaths: [filePath, 'src/session.ts'], symbols: [], exactSymbols: [] },
+    };
+    expect(formatCompactQuery(result, root, 1, root, 'session')).toBe(
+      path.normalize('src/session.ts'),
+    );
+    expect(formatCompactQuery(result, root, 1, root, 'session ' + intent)).toBe(
+      path.normalize(filePath),
+    );
+  });
+
+  it.each(['OrderTest.swift', 'OrderTests.cs', 'OrderTest.php', 'OrderSpec.php'])(
+    'preserves the case of an explicit test filename such as %s',
+    (filePath) => {
+      const compactCandidates = {
+        filePaths: [filePath],
+        symbols: [],
+        exactSymbols: [{ filePath: 'worker.ts', name: 'placeOrder', startLine: 0 }],
+      };
+      const first = (file: string) =>
+        formatCompactQuery({ compactCandidates }, root, 1, root, 'placeOrder ' + file);
+      expect(first(filePath)).toBe(filePath);
+      expect(first(filePath.toLowerCase())).toBe('worker.ts:1 placeOrder');
+    },
+  );
+
+  it('does not give unlocated rows another symbol vote or multiply repeated symbols', () => {
+    const hit = { filePath: 'a.ts', name: 'needle' };
+    const result = {
+      compactCandidates: {
+        filePaths: ['z.ts', 'a.ts'],
+        symbols: Array(50).fill(hit),
+        exactSymbols: [],
+      },
+    };
+    expect(formatCompactQuery(result, root, 1, root, 'needle')).toBe('z.ts');
+    result.compactCandidates.symbols = [
+      { ...hit, filePath: 'z.ts', startLine: 0 },
+      ...Array(50).fill({ ...hit, startLine: 0 }),
+    ];
+    expect(formatCompactQuery(result, root, 1, root, 'needle')).toBe('z.ts:1 needle');
+  });
+
   it('merges graph and display coordinates to break a tie between same-name declarations', () => {
     const result = {
       process_symbols: [
@@ -101,6 +156,87 @@ describe('compact query pointers', () => {
     };
     for (const query of ['resolveInvoice', '`resolveInvoice`']) {
       expect(formatCompactQuery(result, root, 1, root, query)).toBe('payments.ts:3 resolveInvoice');
+    }
+  });
+
+  it('keeps an explicit compound name in a longer query without overriding docs intent', () => {
+    const result = {
+      compactCandidates: {
+        filePaths: ['query.ts', 'resolve_query.md'],
+        symbols: [{ filePath: 'query.ts', name: 'query', startLine: 1 }],
+        exactSymbols: [{ filePath: 'worker.ts', name: 'resolve_query', startLine: 3 }],
+      },
+    };
+    const first = (text: string) => formatCompactQuery(result, root, 1, root, text);
+    expect(first('query handler resolve_query')).toBe('worker.ts:4 resolve_query');
+    expect(first('resolve_query docs')).toBe('resolve_query.md');
+  });
+
+  it.each([
+    ['runTests', 'run_tests'],
+    ['generate_docs', 'generate_docs'],
+    ['generate.docs', 'generate_docs'],
+    ['run-tests', 'run_tests'],
+    ['loadReadme', 'load_readme'],
+    ['operator()', 'operator'],
+    ['operator[]', 'operator'],
+    ['~Vector', 'vector'],
+    ['%+%', ''],
+  ])('recognizes the explicit spelling of %s inside prose', (name, stem) => {
+    const compactCandidates = {
+      filePaths: [`find_${stem}_implementation.cpp`],
+      symbols: [],
+      exactSymbols: [{ filePath: 'worker.cpp', name, startLine: 2 }],
+    };
+    const query = `find ${name} implementation`;
+    expect(formatCompactQuery({ compactCandidates }, root, 1, root, query)).toBe(
+      'worker.cpp:3 ' + name,
+    );
+  });
+
+  it('ranks a retrieved declaration even when it exceeds the lookup phrase limit', () => {
+    const name = 'operator unsigned long int() const';
+    const filename = 'find_operator_unsigned_long_int_const_now.cpp';
+    const result = {
+      compactCandidates: {
+        filePaths: [filename],
+        symbols: [{ filePath: 'vector.cpp', name, startLine: 3 }],
+        exactSymbols: [],
+      },
+    };
+    const first = (text: string) => formatCompactQuery(result, root, 1, root, text);
+    for (const text of [
+      `find ${name} now`,
+      `find ${name}, now`,
+      `find\t${name}\nnow`,
+      `find (${name}).`,
+      `find "${name}" now`,
+      `find ${name}ant then Vector::${name}?`,
+    ]) {
+      expect(first(text)).toBe('vector.cpp:4 ' + name);
+    }
+    expect(first(`find my${name} now`)).toBe(filename);
+    expect(first(`find ${name}ant now`)).toBe(filename);
+    expect(first(`find ${name}_suffix now`)).toBe(filename);
+    expect(first(`find ${name} docs`)).toBe(filename);
+    expect(first(`find ${name} tests`)).toBe(filename);
+  });
+
+  it('prefers a complete declaration over a compound name within it or a matching heading', () => {
+    const query = 'operator CustomValue';
+    const compactCandidates = {
+      filePaths: ['operator_custom_value.md', 'operator_custom_value.cpp'],
+      symbols: [],
+      exactSymbols: [
+        { filePath: 'operator_custom_value.md', name: query, startLine: 0 },
+        { filePath: 'operator_custom_value.cpp', name: 'CustomValue', startLine: 1 },
+        { filePath: 'vector.cpp', name: query, startLine: 3 },
+      ],
+    };
+    for (const text of [query, 'find ' + query]) {
+      expect(formatCompactQuery({ compactCandidates }, root, 1, root, text)).toBe(
+        'vector.cpp:4 ' + query,
+      );
     }
   });
 

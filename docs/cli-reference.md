@@ -53,7 +53,10 @@ the named index and may differ from files in your checkout.
 
 Use `--compact -l 2` for two files (default 5, range 1–20). This controls the
 display only. Warnings, partial results and unverified graph information remain
-visible even when there are no pointers. Omit `--compact` for full JSON or to
+visible even when there are no pointers. If keyword search fails or an index
+is missing, the preview keeps the default file order and exits nonzero.
+An index intentionally built without keyword search can still return exact
+symbol matches with a warning. Omit `--compact` for full JSON or to
 use `--content`. Group targets keep their full response.
 
 `gitnexus impact <symbol> --max-tokens 1000` budgets compact JSON at four UTF-8 bytes per token. Single-repo callgraph results retain the nearest dependants first. Counts and risk remain complete; `pagination.trimmedForBudget` describes omitted symbols. Group and PDG results must fit intact. If required content cannot fit, the command returns a JSON error and exits nonzero. Extremely small budgets return JSON `null` with the same failure status. Budgeted output is compact even on a terminal; other direct tool output is compact when piped and indented on a terminal.
