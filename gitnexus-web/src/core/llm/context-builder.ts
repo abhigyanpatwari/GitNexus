@@ -266,8 +266,12 @@ function formatAsHybridAscii(paths: string[], maxDepth: number): string {
     if (tree.length <= MAX_FOLDER_TREE_LENGTH) return tree;
   }
 
-  // Even the entries of the root folder do not fit.
-  const shown = lines.join('\n').slice(0, MAX_FOLDER_TREE_LENGTH).split('\n').slice(0, -1);
+  // Even the entries of the root folder do not fit. The last 40 characters are for the note.
+  const shown = lines
+    .join('\n')
+    .slice(0, MAX_FOLDER_TREE_LENGTH - 40)
+    .split('\n')
+    .slice(0, -1);
   return [...shown, `... (${lines.length - shown.length} more)`].join('\n');
 }
 

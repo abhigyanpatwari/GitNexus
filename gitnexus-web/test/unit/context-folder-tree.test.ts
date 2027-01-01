@@ -33,8 +33,14 @@ describe('folder tree of the system prompt', () => {
     const tree = await treeOf(files('', 5_000));
     const lines = tree.split('\n');
 
-    expect(tree.length).toBeLessThan(30_100);
+    expect(tree.length).toBeLessThanOrEqual(30_000);
     expect(lines.at(-2)).toMatch(/^some-module-\d+\.ts$/);
     expect(lines.at(-1)).toBe(`... (${5_000 - (lines.length - 1)} more)`);
+  });
+
+  it.each([1, 2, 3, 5, 8, 13])('counts the last line as well with names of +%i', async (extra) => {
+    const paths = files('', 5_000).map((path) => path + 'x'.repeat(extra));
+
+    expect((await treeOf(paths)).length).toBeLessThanOrEqual(30_000);
   });
 });
