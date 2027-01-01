@@ -119,6 +119,56 @@ describe('uninstallCommand', () => {
     expect(await fs.readFile(settingsJson, 'utf-8')).toBe(settings(after));
   });
 
+  it.each([
+    [
+      'duplicate event with a non-array first value',
+      `{"hooks":{
+        "PreToolUse":{"matcher":"Read","hooks":[{"command":"mine"}]},
+        "PreToolUse":[{"hooks":[{"command":"other"}]},{"hooks":[{"command":"gitnexus-hook.cjs"}]}]
+      }}`,
+    ],
+    [
+      'duplicate root hooks',
+      `{
+        "hooks":{"PreToolUse":[{"hooks":[{"command":"mine"}]}]},
+        "hooks":{"PreToolUse":[{"hooks":[{"command":"gitnexus-hook.cjs"}]}]}
+      }`,
+    ],
+    [
+      'duplicate hooks on a whole entry',
+      `{"hooks":{"PreToolUse":[{
+        "hooks":[{"command":"mine"}],
+        "hooks":[{"command":"gitnexus-hook.cjs"}]
+      }]}}`,
+    ],
+    [
+      'duplicate hooks on a shared entry',
+      `{"hooks":{"PreToolUse":[{
+        "hooks":[{"command":"mine"},{"command":"other"}],
+        "hooks":[{"command":"keep"},{"command":"gitnexus-hook.cjs"}]
+      }]}}`,
+    ],
+    [
+      'duplicate command',
+      '{"hooks":{"PreToolUse":[{"hooks":[{"command":"mine","command":"gitnexus-hook.cjs"}]}]}}',
+    ],
+    ['non-array event', '{"hooks":{"PreToolUse":{"hooks":[{"command":"gitnexus-hook.cjs"}]}}}'],
+    ['non-array hooks', '{"hooks":{"PreToolUse":[{"hooks":{"command":"gitnexus-hook.cjs"}}]}}'],
+  ])('leaves settings and the hook script intact for %s', async (_label, raw) => {
+    const settings = path.join(tempHome, '.claude', 'settings.json');
+    const script = path.join(tempHome, '.claude', 'hooks', 'gitnexus', 'gitnexus-hook.cjs');
+    await fs.mkdir(path.dirname(script), { recursive: true });
+    await fs.writeFile(settings, raw);
+    await fs.writeFile(script, '// hook');
+
+    const uninstallCommand = await importUninstall();
+    await uninstallCommand({ force: true });
+
+    expect(await fs.readFile(settings)).toEqual(Buffer.from(raw));
+    expect(await fs.readFile(script, 'utf-8')).toBe('// hook');
+    expect(process.exitCode).toBe(1);
+  });
+
   it('removes the gitnexus MCP entry from ~/.claude.json, preserving others', async () => {
     const claudeJson = path.join(tempHome, '.claude.json');
     await fs.writeFile(

@@ -39,7 +39,7 @@ import {
   modify,
   applyEdits,
   findNodeAtLocation,
-  parse as parseJsonc,
+  type Node as JsonNode,
   type ParseError,
   type JSONPath,
 } from 'jsonc-parser';
@@ -121,7 +121,11 @@ function removeArrayElement(
   formattingOptions: ReturnType<typeof detectIndentation>,
 ): string {
   const tree = parseTree(raw);
-  const elements = (tree && findNodeAtLocation(tree, arrayPath)?.children) ?? [];
+  const array = tree && findNodeAtLocation(tree, arrayPath);
+  if (array?.type !== 'array' || !array.children?.[index]) {
+    throw new Error(`Missing hook element at ${arrayPath.join('.')}[${index}] — left untouched`);
+  }
+  const elements = array.children;
   if (index > 0 && index === elements.length - 1) {
     const previous = elements[index - 1];
     const last = elements[index];
@@ -189,34 +193,47 @@ async function removeHookEntries(
     return { status: 'corrupt', count: 0 };
   }
 
-  const parsed = parseJsonc(raw);
+  // parse() takes the last duplicate key, but findNodeAtLocation and modify()
+  // take the first. Require a unique path down to each command, even when
+  // removing the whole matcher entry. A failure also keeps the script in place.
+  const hookField = (parent: JsonNode, key: string, type: JsonNode['type']) => {
+    if (parent.type !== 'object') return undefined;
+    const matches = parent.children?.filter((p) => p.children?.[0].value === key) ?? [];
+    const value = matches[0]?.children?.[1];
+    if (matches.length > 1 || (value && value.type !== type)) {
+      throw new Error(
+        `${path.basename(filePath)} has duplicate or invalid "${key}" — left untouched`,
+      );
+    }
+    return value;
+  };
+
+  const hooks = hookField(tree, 'hooks', 'object');
+  if (!hooks) return { status: 'absent', count: 0 };
   const formattingOptions = detectIndentation(raw);
   let current = raw;
   let total = 0;
 
-  const isGitnexusHook = (hh: any): boolean =>
-    typeof hh?.command === 'string' && hh.command.includes(commandNeedle);
-
   for (const eventName of eventNames) {
-    const entries = parsed?.hooks?.[eventName];
-    if (!Array.isArray(entries)) continue;
+    const entries = hookField(hooks, eventName, 'array')?.children;
+    if (!entries) continue;
 
     // Walk entries high → low so removing a later one never shifts the
     // index of an earlier one.
     for (let entryIdx = entries.length - 1; entryIdx >= 0; entryIdx--) {
-      const entry = entries[entryIdx];
-      if (!Array.isArray(entry?.hooks)) continue;
+      const commands = hookField(entries[entryIdx], 'hooks', 'array')?.children;
+      if (!commands) continue;
 
       const hookIdxs: number[] = [];
-      entry.hooks.forEach((hh: any, hi: number) => {
-        if (isGitnexusHook(hh)) hookIdxs.push(hi);
+      commands.forEach((hook, hi) => {
+        if (hookField(hook, 'command', 'string')?.value.includes(commandNeedle)) hookIdxs.push(hi);
       });
       if (hookIdxs.length === 0) continue;
 
       total += 1;
       if (dryRun) continue;
 
-      if (hookIdxs.length === entry.hooks.length) {
+      if (hookIdxs.length === commands.length) {
         // The entry held only gitnexus command(s) — drop the whole entry.
         current = removeArrayElement(current, ['hooks', eventName], entryIdx, formattingOptions);
       } else {
