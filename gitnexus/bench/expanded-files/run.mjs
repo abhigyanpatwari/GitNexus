@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { formatCompactQuery } from '../../dist/cli/compact-query.js';
@@ -29,7 +29,8 @@ async function acquire(query) {
         startLine: toDisplayLine(hit.startLine),
       })),
     ];
-    process.stdout.write(formatCompactQuery({ ...stock, definitions }, root, 5) + '\n');
+    // As in the CLI, write to fd 1 because the native backend can capture process.stdout.
+    writeFileSync(1, formatCompactQuery({ ...stock, definitions }, root, 5) + '\n');
   } finally {
     await backend.disconnect();
   }
