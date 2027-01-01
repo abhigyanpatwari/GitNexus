@@ -59,8 +59,10 @@ describe('compact query pointers', () => {
 
   it.each([
     ['session.md', 'docs'],
+    ['session.md', 'DOCS'],
     ['session.md', 'README.md'],
     ['testing/session.ts', 'tests'],
+    ['testing/session.ts', 'Tests'],
     ['testing/session.ts', 'session.test.ts'],
   ])('prefers source to %s unless the query requests %s', (filePath, intent) => {
     const result = {
@@ -73,6 +75,21 @@ describe('compact query pointers', () => {
       path.normalize(filePath),
     );
   });
+
+  it.each(['OrderTest.swift', 'OrderTests.cs', 'OrderTest.php', 'OrderSpec.php'])(
+    'preserves the case of an explicit test filename such as %s',
+    (filePath) => {
+      const compactCandidates = {
+        filePaths: [filePath],
+        symbols: [],
+        exactSymbols: [{ filePath: 'worker.ts', name: 'placeOrder', startLine: 0 }],
+      };
+      const first = (file: string) =>
+        formatCompactQuery({ compactCandidates }, root, 1, root, 'placeOrder ' + file);
+      expect(first(filePath)).toBe(filePath);
+      expect(first(filePath.toLowerCase())).toBe('worker.ts:1 placeOrder');
+    },
+  );
 
   it('does not give unlocated rows another symbol vote or multiply repeated symbols', () => {
     const hit = { filePath: 'a.ts', name: 'needle' };
@@ -212,9 +229,11 @@ describe('compact query pointers', () => {
         { filePath: 'vector.cpp', name: query, startLine: 3 },
       ],
     };
-    expect(formatCompactQuery({ compactCandidates }, root, 1, root, query)).toBe(
-      'vector.cpp:4 ' + query,
-    );
+    for (const text of [query, 'find ' + query]) {
+      expect(formatCompactQuery({ compactCandidates }, root, 1, root, text)).toBe(
+        'vector.cpp:4 ' + query,
+      );
+    }
   });
 
   it('keeps the identifiers and bare fallbacks ahead of alternate spellings', () => {
