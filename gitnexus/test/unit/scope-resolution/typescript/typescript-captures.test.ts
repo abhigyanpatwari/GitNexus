@@ -1123,6 +1123,21 @@ it('canonicalizes escaped names only in template type substitutions', () => {
   }
 });
 
+it.each([
+  ['Foo[] | undefined', '', '[0]', 'index-loose'],
+  ['(Foo[] | undefined)', '', '[0]', 'index-loose'],
+  ['((Foo[] | null))', '', '?.[0]', 'index-access-loose'],
+  ['Foo[] | (undefined)', '', '[0]', 'index-loose'],
+  ['(Foo[] | (null | undefined))', 'if (xs === null) return;', '[0]', 'index-loose'],
+  ['(/* list */ Foo[] | null)', 'if (xs === null) return;', '[0]', 'index'],
+  ['(Foo[] | undefined)', 'if (!xs) return;', '?.[0]', 'index-access'],
+  ['(Foo | undefined)[]', '', '[0]', 'index'],
+])('classifies a saved read on %s after "%s" via %s as %s', (type, guard, access, route) => {
+  const source = `function read(xs: ${type}) { ${guard} const item = xs.slice()${access}; }`;
+  const assignment = findMatch(source, (tags) => tags.includes('@call-result-assignment.element'));
+  expect(assignment?.['@call-result-assignment.element'].text).toBe(route);
+});
+
 describe('TypeScript index keys captured from module declarations', () => {
   const declarations = `
     class Box {}

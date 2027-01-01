@@ -16,10 +16,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { isArrayElementIndex, decodeStringLiteral } from '../../utils/ecmascript-literals.js';
-import {
-  splitTopLevelArguments,
-  typeApplicationArguments,
-} from '../../utils/template-arguments.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { MAX_CHAIN_DEPTH, unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { indexBindingDigest } from '../../utils/receiver-chain-codec.js';
 import {
@@ -43,6 +40,7 @@ import {
   literalMethodName,
   patternDeclaresName,
   unwrapLiteral,
+  unwrappedType,
 } from './identifiers.js';
 import {
   INDEX_PREDICATE,
@@ -1395,9 +1393,10 @@ function uncheckedParameterRead(
     canonicalTypeScriptName(receiver.text),
   );
   if (!parameter) return false;
-  const type = parameter.childForFieldName('type')?.lastNamedChild;
+  const type = unwrappedType(parameter.childForFieldName('type')?.lastNamedChild);
   if (parameter.type !== 'optional_parameter' && type?.type !== 'union_type') return false;
-  const arms = type?.type === 'union_type' ? splitTopLevelArguments(type.text, '|') : [];
+  const arms =
+    type?.type === 'union_type' ? Array.from(indexTypeParts(type), (arm) => arm.text) : [];
   const prior = condition ?? priorIndexGuard(statement);
   const guard =
     prior && nullishGuard(prior.test.childForFieldName('condition'), receiver, prior.positive);
