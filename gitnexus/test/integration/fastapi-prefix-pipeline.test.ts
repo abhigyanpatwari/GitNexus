@@ -62,6 +62,36 @@ describe('FastAPI include_router(prefix=…) — ingestion pipeline', () => {
     result = await runPipelineFromRepo(FIXTURE, () => {}, {});
   }, 60_000);
 
+  it('indexes each api_route method, including unpacked and formatted options', () => {
+    const routes: string[] = [];
+    const paths = [
+      '/local/multi',
+      '/local/default',
+      '/local/write',
+      '/local/dynamic',
+      '/local/unpacked',
+      '/local/formatted',
+      '/local/keyword',
+    ];
+    result.graph.forEachNode((n) => {
+      if (n.label !== 'Route') return;
+      if (paths.includes(String(n.properties.name))) {
+        routes.push(`${n.properties.method} ${n.properties.name}`);
+      }
+    });
+    expect(routes.sort()).toEqual([
+      '* /local/dynamic',
+      'GET /local/default',
+      'GET /local/multi',
+      'PATCH /local/keyword',
+      'PATCH /local/write',
+      'POST /local/formatted',
+      'POST /local/multi',
+      'POST /local/unpacked',
+      'PUT /local/formatted',
+    ]);
+  });
+
   function routeNames(): string[] {
     const out: string[] = [];
     result.graph.forEachNode((n) => {

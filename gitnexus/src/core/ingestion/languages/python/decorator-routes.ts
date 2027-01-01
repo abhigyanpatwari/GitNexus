@@ -13,6 +13,24 @@ export function pythonRouteOperands(node: SyntaxNode | null): Operand[] | null {
   return parseConstOperands(node, 0, pythonRouteStringLiteral, unwrapped);
 }
 
+type PythonRouteDecoratorName = 'route' | 'api_route';
+
+function asPythonRouteDecoratorName(
+  name: string | undefined,
+): PythonRouteDecoratorName | undefined {
+  return name === 'route' || name === 'api_route' ? name : undefined;
+}
+
+/** The decorator attribute for route methods, normalized for fullwidth spelling. */
+function pythonRouteDecoratorName(
+  decoratorNode: SyntaxNode,
+): PythonRouteDecoratorName | undefined {
+  const call = decoratorNode.namedChildren.find((child) => child.type === 'call');
+  return asPythonRouteDecoratorName(
+    call?.childForFieldName('function')?.childForFieldName('attribute')?.text.normalize('NFKC'),
+  );
+}
+
 /** The worker already handles ASCII spellings. Only recover Python identifiers
  * whose source spelling differs from the attribute used at runtime. */
 export function normalizedPythonRoutes(
@@ -25,7 +43,9 @@ export function normalizedPythonRoutes(
   for (const node of tree.rootNode.descendantsOfType('decorator')) {
     const target = node.firstNamedChild?.childForFieldName('function');
     const name = target?.childForFieldName('attribute')?.text;
-    if (!name || name === 'route' || name.normalize('NFKC') !== 'route') continue;
+    const normalized = asPythonRouteDecoratorName(name?.normalize('NFKC'));
+    // The generic query handles ASCII spellings; only recover non-ASCII ones.
+    if (!name || !normalized || name === normalized) continue;
     const receiver = target?.childForFieldName('object');
     if (receiver?.type !== 'identifier') continue;
     const path = pythonDecoratorRoutePath(node, undefined);
@@ -35,7 +55,7 @@ export function normalizedPythonRoutes(
       routes.push({
         filePath,
         httpMethod,
-        decoratorName: 'route',
+        decoratorName: normalized,
         decoratorReceiver: receiver.text,
         lineNumber: node.startPosition.row + lineOffset,
         ...(handlerName ? { handlerName } : {}),
@@ -73,18 +93,14 @@ export function pythonDecoratorRoutePath(
   captured: SyntaxNode | undefined,
 ): { routePath: string; routePathExpr?: string; routePathOperands?: Operand[] } | undefined {
   if (!captured) {
+    const name = pythonRouteDecoratorName(decoratorNode);
+    if (!name) return;
     const call = decoratorNode.namedChildren.find((child) => child.type === 'call');
-    if (
-      call
-        ?.childForFieldName('function')
-        ?.childForFieldName('attribute')
-        ?.text.normalize('NFKC') !== 'route'
-    )
-      return;
-    const args = call.childForFieldName('arguments');
+    const args = call?.childForFieldName('arguments');
     if (!args) return;
-    // An explicit rule can follow a positional expansion that supplies no arguments.
-    captured = optionValue(args, 'rule') ?? undefined;
+    // Flask declares the path as `rule`; FastAPI's api_route declares it as `path`.
+    // An explicit path keyword can follow a positional expansion that supplies no arguments.
+    captured = optionValue(args, name === 'api_route' ? 'path' : 'rule') ?? undefined;
     if (!captured) {
       const { values, complete } = positionalArguments(args);
       if (!complete || values.length !== 1) return;
@@ -103,7 +119,8 @@ export function pythonDecoratorRoutePath(
 }
 
 /**
- * HTTP methods of an `@<app>.route(path, methods=[...])` decorator (#4873), or
+ * HTTP methods of an `@<app>.route(path, methods=[...])` (Flask, #4873) or
+ * `@<router>.api_route(path, methods=[...])` (FastAPI, #4875) decorator, or
  * `undefined` for a decorator whose name is the verb (`@app.post`).
  *
  * Without `methods` (or with `None`) the route answers GET, the framework's own
@@ -115,14 +132,19 @@ export function pythonDecoratorRoutePath(
 export function pythonDecoratorRouteMethods(
   decoratorNode: SyntaxNode,
 ): readonly string[] | undefined {
+  const name = pythonRouteDecoratorName(decoratorNode);
+  if (!name) return undefined;
   const call = decoratorNode.namedChildren.find((child) => child.type === 'call');
   const target = call?.childForFieldName('function');
-  if (target?.childForFieldName('attribute')?.text.normalize('NFKC') !== 'route') return undefined;
-  // Suppress the candidate for both positional and keyword paths. Returning
-  // undefined would invoke the worker's fallback instead.
-  if (isLocalRouteDecorator(decoratorNode, target.childForFieldName('object'))) return [];
+  // Suppress a locally shadowed Flask route for both positional and keyword
+  // paths. Returning undefined would invoke the worker's fallback instead.
+  if (
+    name === 'route' &&
+    isLocalRouteDecorator(decoratorNode, target?.childForFieldName('object') ?? null)
+  )
+    return [];
 
-  const args = call.childForFieldName('arguments');
+  const args = call?.childForFieldName('arguments');
   if (!args) return ['*'];
 
   const value = optionValue(args, 'methods');
