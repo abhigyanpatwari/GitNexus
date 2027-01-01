@@ -180,3 +180,34 @@ def test_search_operand_respects_tool_and_shell_boundaries(command, expected):
 )
 def test_search_escapes_follow_shell_quoting(command, expected):
     assert GitNexusAgent._extract_search_pattern(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ('bash -c "$SCRIPT"; rg needle src', "needle"),
+        ('sh -c "$SCRIPT; rg decoy src" wrapper && grep needle file', "needle"),
+        ('bash -c "$SCRIPT; rg decoy src"', None),
+        ('sh -c "$SCRIPT; rg decoy src; rg needle', None),
+    ],
+)
+def test_dynamic_script_does_not_hide_a_later_search(command, expected):
+    assert GitNexusAgent._extract_search_pattern(command) == expected
+
+
+@pytest.mark.parametrize("command", ["rg -e$'needle' src", "grep $'needle' file", "bash -c \"rg -e$'needle' src\""])
+def test_ansi_c_quoting_is_not_a_literal_dollar(command):
+    assert GitNexusAgent._extract_search_pattern(command) is None
+
+
+def test_escape_does_not_join_a_literal_dollar_to_a_variable_name():
+    assert GitNexusAgent._extract_search_pattern(r'grep "foo$\|bar" file') == r"foo$\|bar"
+
+
+def test_escaped_dollar_before_a_quote_stays_literal():
+    assert GitNexusAgent._extract_search_pattern(r"rg \$'needle' src") == "$needle"
+
+
+def test_comment_after_a_dynamic_script_ends_at_the_newline():
+    command = 'bash -c "$SCRIPT" # ; rg decoy src\nrg needle src'
+    assert GitNexusAgent._extract_search_pattern(command) == "needle"

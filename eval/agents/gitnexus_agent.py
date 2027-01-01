@@ -91,12 +91,15 @@ _FRAGMENT = re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*+"|[^\s'"\\;&|()<>`]+''')
 _EXPANSION = re.compile(r"\$[\w{(@*#?$!\[\-]|`")
 
 
-def _literal_fragment(raw: str) -> str:
+def _literal_fragment(raw: str, *, before_single_quote: bool) -> str:
     if raw.startswith("'"):
         return raw[1:-1]
     if raw.startswith("\\"):
         return raw[1:]
-    if _EXPANSION.search(re.sub(r"\\.", "", raw)):
+    if before_single_quote and raw.endswith("$"):
+        raise ValueError("ANSI-C quoting requires shell decoding")
+    # Mask escapes rather than deleting them: a literal $ before \| must not join the next word.
+    if _EXPANSION.search(re.sub(r"\\.", " ", raw)):
         raise ValueError("Search depends on shell expansion")
     if raw.startswith('"'):
         return re.sub(r'\\(["\\$`])', r"\1", raw[1:-1])
@@ -114,8 +117,8 @@ def _search_words(arguments: str):
             return
         parts = []
         while match := _FRAGMENT.match(arguments, pos):
-            parts.append(_literal_fragment(match[0]))
             pos = match.end()
+            parts.append(_literal_fragment(match[0], before_single_quote=arguments.startswith("'", pos)))
         if arguments.startswith("(", pos):
             raise ValueError("Command substitution")
         if not parts or arguments[pos:pos + 1] in ("'", '"', "\\", "`"):
@@ -123,12 +126,34 @@ def _search_words(arguments: str):
         yield "".join(parts)
 
 
+def _after_shell_command(arguments: str) -> str:
+    """Skip an opaque script and its positional arguments up to an unquoted separator."""
+    pos = 0
+    while pos < len(arguments):
+        if arguments[pos] in ";&|\n":
+            return arguments[pos + 1:]
+        if arguments[pos] in " \t\r":
+            pos += 1
+            continue
+        if arguments[pos] == "#":
+            return arguments[pos:].partition("\n")[2]
+        fragment = _FRAGMENT.match(arguments, pos)
+        if not fragment:
+            raise ValueError("Cannot identify the end of the shell command")
+        pos = fragment.end()
+    return ""
+
+
 def _unwrap_shell(command: str) -> str:
     """A shell's first argument after -c is the script. Later ones supply $0, $1, etc."""
     shell = re.match(r"\s*(?:/\S*/)?(?:ba)?sh\s+-[a-z]*c\s+", command)
     if not shell:
         return command
-    script = next(_search_words(command[shell.end():]), "")
+    arguments = command[shell.end():]
+    try:
+        script = next(_search_words(arguments), "")
+    except ValueError:
+        return _after_shell_command(arguments)
     # Keep searching the outer command when the script is not itself a search.
     return script if re.search(r"(?:grep|rg|ag)[ \t]", script) else command
 
