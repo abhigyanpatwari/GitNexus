@@ -1,6 +1,6 @@
 import { execFileSync } from 'child_process';
 import assert from 'node:assert/strict';
-import { existsSync } from 'fs';
+import { existsSync, readdirSync } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import { pathToFileURL } from 'url';
@@ -38,7 +38,7 @@ import {
   resolveSharedStore,
   type SharedStoreLayout,
 } from '../../src/storage/shared-store.js';
-import { createTempDir } from '../helpers/test-db.js';
+import { createTempDir, supportsHardLinks } from '../helpers/test-db.js';
 
 // These suites exercise sharing; an inherited opt-out would silently disable it.
 const savedSharedStoreSwitch = process.env.GITNEXUS_SHARED_STORE;
@@ -109,6 +109,569 @@ describe('shared sibling store analyze (#3352)', () => {
     await tmpRepo.cleanup();
     await tmpHome.cleanup();
   });
+
+  it('keeps the shared graph pointed at the prior commit if a no-copy rebuild stops during parsing', async () => {
+    const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+    const options = { skipSkills: true, skipAgentsMd: true };
+    const callbacks = { onProgress: () => {} };
+    await runFullAnalysis(main, options, callbacks);
+    const slot = layoutOf(main).checkoutSlot;
+    const before = await loadMeta(slot);
+    expect(before?.graphPath).toBeTruthy();
+    await fs.writeFile(path.join(main, 'a.ts'), 'export function changed() { return 2; }\n');
+    await expect(
+      runFullAnalysis(
+        main,
+        { ...options, force: true },
+        {
+          onProgress(phase) {
+            if (phase === 'parsing') throw new Error('interrupted during parsing');
+          },
+        },
+      ),
+    ).rejects.toThrow('interrupted during parsing');
+    expect(await loadMeta(slot)).toEqual(before);
+    expect(resolveGraphPath(slot)).toBe(before?.graphPath);
+    expect(existsSync(path.join(slot, 'lbug'))).toBe(false);
+    await runFullAnalysis(main, { ...options, force: true }, callbacks);
+    expect(resolveGraphPath(slot)).toBe(path.join(slot, 'lbug'));
+    expect((await loadMeta(slot))?.incrementalInProgress).toBeUndefined();
+  });
+
+  it.skipIf(process.platform === 'win32').each(['coordinated edit', 'failed clone'])(
+    'keeps the commit readable during interrupted shared preparation (%s)',
+    async (mode) => {
+      const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+      const { resolveAnalysisResourceBudget } =
+        await import('../../src/core/analysis-resource-budget.js');
+      const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+      const coordinated = mode === 'coordinated edit';
+      const options = {
+        skipAgentsMd: true,
+        skipSkills: true,
+        skipFts: true,
+        resources: resolveAnalysisResourceBudget({
+          effectiveMemoryBytes: 4 * 1024 ** 3,
+          availableCpus: 2,
+          totalMb: 2048,
+          workers: 1,
+          graphPoolBytes: 256 * 1024 ** 2,
+          modelMemoryMb: 0,
+        }),
+      };
+      const callbacks = { onProgress() {} };
+      const update = { ...options, graphPublication: 'auto' as const };
+      const slot = layoutOf(main).checkoutSlot;
+      const own = path.join(slot, 'lbug');
+      const read = (query: string) =>
+        adapter.withLbugDb(
+          resolveGraphPath(slot),
+          () => adapter.executeQuery(query),
+          { readOnly: true, skipFts: true },
+          { name: 'main', path: main, storagePath: slot },
+        );
+      try {
+        vi.stubEnv('GITNEXUS_ATOMIC_INCREMENTAL', undefined);
+        await runFullAnalysis(
+          main,
+          { ...options, graphPublication: coordinated ? 'inline' : undefined },
+          callbacks,
+        );
+        const before = await loadMeta(slot);
+        const shared = resolveGraphPath(slot);
+        expect(shared).not.toBe(own);
+        expect(before?.graphPath).toBe(shared);
+        expect(!!before?.graphGeneration).toBe(coordinated);
+        await fs.writeFile(path.join(main, 'a.ts'), 'export function replacement() {}\n');
+        const interrupted = new Error('stopped before updating the graph');
+        const stop = coordinated
+          ? vi.spyOn(adapter, 'deleteNodesForFiles').mockRejectedValueOnce(interrupted)
+          : vi.spyOn(adapter, 'loadGraphToLbug').mockRejectedValueOnce(interrupted);
+        const realRename = fs.rename;
+        let installs = 0;
+        const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+          if (to === own && String(from).startsWith(own + '.new.')) {
+            installs++;
+            if (!coordinated) throw Object.assign(new Error('blocked clone'), { code: 'EBUSY' });
+          }
+          await realRename(from, to);
+        });
+        const copy = vi.spyOn(fs, 'copyFile');
+        try {
+          await expect(runFullAnalysis(main, update, callbacks)).rejects.toBe(interrupted);
+          expect(installs).toBe(1);
+          expect(copy.mock.calls.filter(([from]) => from === own)).toEqual([]);
+        } finally {
+          stop.mockRestore();
+          copy.mockRestore();
+          rename.mockRestore();
+        }
+        expect(await loadMeta(slot)).toEqual(before);
+        expect(resolveGraphPath(slot)).toBe(shared);
+        expect(existsSync(own)).toBe(false);
+        expect(readdirSync(slot).filter((name) => /^lbug\.(staging|new)\./.test(name))).toEqual([]);
+        expect(
+          await read(
+            "MATCH (f:Function)-[r:CodeRelation]->(g:Function) WHERE r.type='CALLS' RETURN f.name AS source, g.name AS target",
+          ),
+        ).toEqual([{ source: 'a', target: 'b' }]);
+        await adapter.closeLbug();
+        await runFullAnalysis(main, update, callbacks);
+        expect(await read('MATCH (f:Function) RETURN f.name AS n')).toEqual([{ n: 'replacement' }]);
+      } finally {
+        vi.unstubAllEnvs();
+        await adapter.closeLbug();
+      }
+    },
+    120_000,
+  );
+
+  it.skipIf(process.platform === 'win32').each(['publish', 'restore', 'low space'])(
+    'opens the complete private graph while a shared promotion is waiting to install (%s)',
+    async (outcome) => {
+      const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+      const { withLbugDb, executeQuery, closeLbug } =
+        await import('../../src/core/lbug/lbug-adapter.js');
+      const slot = layoutOf(main).checkoutSlot;
+      const own = path.join(slot, 'lbug');
+      const owner = { name: 'main', path: main, storagePath: slot };
+      const read = async (file: string) => {
+        const rows = await withLbugDb(
+          file,
+          () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+          { readOnly: true, skipFts: true },
+          owner,
+        );
+        return rows.map((row) => row.n).sort();
+      };
+      const realRename = fs.rename;
+      const realCopy = fs.copyFile;
+      const observed: unknown[] = [];
+      const inspect = async () => {
+        observed.push(await read(resolveGraphPath(slot)).catch((error) => error));
+        observed.push(await read(resolveGraphPath(slot)).catch((error) => error));
+        await closeLbug();
+        observed.push(await read(resolveGraphPath(slot)).catch((error) => error));
+        await closeLbug();
+      };
+      const copy = vi.spyOn(fs, 'copyFile').mockImplementation(async (from, to, flags) => {
+        if (from === own && String(to).includes('.publish-') && outcome === 'low space') {
+          await inspect();
+          throw Object.assign(new Error('shared snapshot full'), { code: 'ENOSPC' });
+        }
+        await realCopy(from, to, flags);
+      });
+      const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (path.basename(String(from)).startsWith('.publish-')) {
+          await inspect();
+          if (outcome === 'restore') throw new Error('failed shared promotion');
+        }
+        await realRename(from, to);
+      });
+      try {
+        await runFullAnalysis(main, { skipAgentsMd: true, skipSkills: true }, { onProgress() {} });
+        expect(resolveGraphPath(slot) === own).toBe(outcome !== 'publish');
+        expect((await loadMeta(slot))?.incrementalInProgress).toBeUndefined();
+        expect(observed).toEqual([
+          ['a', 'b'],
+          ['a', 'b'],
+          ['a', 'b'],
+        ]);
+        expect(
+          readdirSync(layoutOf(main).commitsDir).filter((name) => name.startsWith('.publish-')),
+        ).toEqual([]);
+        expect(await read(resolveGraphPath(slot))).toEqual(['a', 'b']);
+      } finally {
+        copy.mockRestore();
+        rename.mockRestore();
+        await closeLbug();
+      }
+    },
+    90_000,
+  );
+
+  const interruptWindowsRebuild = async (blockRetirement: boolean) => {
+    const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+    const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+    const { withLbugDb, executeQuery, closeLbug } = adapter;
+    const manager = await import('../../src/storage/repo-manager.js');
+    const save = manager.saveMeta;
+    const platform = process.platform;
+    const options = { skipAgentsMd: true, skipSkills: true };
+    const callbacks = { onProgress() {} };
+    try {
+      vi.stubEnv('GITNEXUS_ATOMIC_WINDOWS_SWAP', undefined);
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      const slot = layoutOf(main).checkoutSlot;
+      const own = path.join(slot, 'lbug');
+      const remove = adapter.wipeLbugDbFiles;
+      const wipe = vi.spyOn(adapter, 'wipeLbugDbFiles').mockImplementation(async (file) => {
+        if (blockRetirement && file === own && resolveGraphPath(slot) !== own)
+          throw Object.assign(new Error('reader still active'), { code: 'EBUSY' });
+        await remove(file);
+      });
+      try {
+        await runFullAnalysis(main, options, callbacks);
+      } finally {
+        wipe.mockRestore();
+      }
+      const graph = resolveGraphPath(slot);
+      expect(graph).not.toBe(own);
+      const prior = await fs.readFile(graph);
+      if (blockRetirement) expect((await fs.readFile(own)).equals(prior)).toBe(true);
+      const owner = { name: 'main', path: main, storagePath: slot };
+      const read = () =>
+        withLbugDb(
+          resolveGraphPath(slot),
+          () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+          { readOnly: true, skipFts: true },
+          owner,
+        );
+      await fs.writeFile(path.join(main, 'a.ts'), 'export function replacement() {}\n');
+      for (const phase of ['full-rebuild', 'fts']) {
+        const interrupted = new Error('interrupted ' + phase);
+        const cache = vi.spyOn(adapter, 'loadCachedEmbeddings');
+        const stop = vi.spyOn(manager, 'saveMeta').mockImplementation(async (dir, meta) => {
+          await save(dir, meta);
+          if (dir === slot && meta.incrementalInProgress?.phase === phase) throw interrupted;
+        });
+        try {
+          await expect(runFullAnalysis(main, { ...options, force: true }, callbacks)).rejects.toBe(
+            interrupted,
+          );
+          if (phase === 'full-rebuild') expect(cache).not.toHaveBeenCalled();
+        } finally {
+          stop.mockRestore();
+          cache.mockRestore();
+        }
+        expect(resolveGraphPath(slot)).toBe(graph);
+        if (phase === 'full-rebuild') {
+          expect(existsSync(own)).toBe(blockRetirement);
+          if (blockRetirement) expect((await fs.readFile(own)).equals(prior)).toBe(true);
+        }
+        expect(await fs.readFile(graph)).toEqual(prior);
+        expect((await read()).map((row) => row.n).sort()).toEqual(['a', 'b']);
+        await closeLbug();
+      }
+      await runFullAnalysis(main, options, callbacks);
+      expect(resolveGraphPath(slot)).toBe(own);
+      expect((await loadMeta(slot))?.incrementalInProgress).toBeUndefined();
+      expect(await read()).toEqual([{ n: 'replacement' }]);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+      vi.unstubAllEnvs();
+      await closeLbug();
+    }
+  };
+
+  it(
+    'pins the Windows shared commit across interrupted private rebuilds',
+    () => interruptWindowsRebuild(false),
+    120_000,
+  );
+  it(
+    'pins the Windows shared commit after a blocked private retirement',
+    () => interruptWindowsRebuild(true),
+    120_000,
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'keeps the immutable graph when interrupted before a private swap',
+    async () => {
+      const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+      const { withLbugDb, executeQuery, closeLbug } =
+        await import('../../src/core/lbug/lbug-adapter.js');
+      const options = { skipAgentsMd: true, skipSkills: true };
+      const callbacks = { onProgress() {} };
+      await runFullAnalysis(main, options, callbacks);
+      const slot = layoutOf(main).checkoutSlot;
+      const graph = resolveGraphPath(slot);
+      const own = path.join(slot, 'lbug');
+      expect(graph).not.toBe(own);
+      await fs.writeFile(path.join(main, 'a.ts'), 'export function replacement() {}\n');
+      const interrupted = new Error('interrupted before the private rename');
+      const realRename = fs.rename;
+      const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to === own && String(from).startsWith(own + '.staging.')) throw interrupted;
+        await realRename(from, to);
+      });
+      try {
+        for (const attempt of [{ ...options, force: true }, options]) {
+          await expect(runFullAnalysis(main, attempt, callbacks)).rejects.toBe(interrupted);
+          expect(await loadMeta(slot)).toMatchObject({
+            graphPath: graph,
+            incrementalInProgress: { phase: 'full-rebuild' },
+          });
+          const rows = await withLbugDb(
+            graph,
+            () =>
+              executeQuery(
+                "MATCH (f:Function)-[r:CodeRelation]->(g:Function) WHERE r.type='CALLS' RETURN f.name AS source, g.name AS target",
+              ),
+            { readOnly: true, skipFts: true },
+            { name: 'main', path: main, storagePath: slot },
+          );
+          expect(rows).toEqual([{ source: 'a', target: 'b' }]);
+          await closeLbug();
+        }
+      } finally {
+        rename.mockRestore();
+        await closeLbug();
+      }
+      await runFullAnalysis(main, options, callbacks);
+      expect(resolveGraphPath(slot)).toBe(own);
+      expect((await loadMeta(slot))?.incrementalInProgress).toBeUndefined();
+      try {
+        expect(
+          await withLbugDb(
+            own,
+            () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+            { readOnly: true, skipFts: true },
+            { name: 'main', path: main, storagePath: slot },
+          ),
+        ).toEqual([{ n: 'replacement' }]);
+      } finally {
+        await closeLbug();
+      }
+    },
+  );
+
+  it
+    .skipIf(process.platform === 'win32')
+    .for(['private swap', 'private retry', 'new target', 'reuse target'])(
+    'serves the completed graph after a failed final metadata save (%s)',
+    async (mode, context) => {
+      if (mode === 'private retry' && !(await supportsHardLinks(tmpHome.dbPath)))
+        context.skip('Fixture filesystem cannot create hard links');
+      const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+      const { withLbugDb, closeLbug, executeQuery } =
+        await import('../../src/core/lbug/lbug-adapter.js');
+      const { acquireAnalysisSlotLock } = await import('../../src/storage/analysis-slot-lock.js');
+      const layout = layoutOf(main);
+      const slot = layout.checkoutSlot;
+      const own = path.join(slot, 'lbug');
+      const analyze = () =>
+        runFullAnalysis(
+          main,
+          { force: true, skipAgentsMd: true, skipSkills: true },
+          { onProgress() {} },
+        );
+      const change = (name: string) =>
+        fs.writeFile(
+          path.join(main, 'a.ts'),
+          `export function ${name}() { return b(); }\nexport function b() { return 1; }\n`,
+        );
+      const privateGraph = mode.startsWith('private');
+      const prepareInitialGraph = async () => {
+        let interrupted: RepoMeta | undefined;
+        if (privateGraph) {
+          await change('first');
+          await analyze();
+          const stalled = path.join(tmpHome.dbPath, 'stalled');
+          if (mode === 'private retry') await fs.copyFile(own, stalled);
+          await change('completed');
+          await analyze();
+          expect((await loadMeta(slot))?.graphPath).toBeUndefined();
+          if (mode === 'private retry') {
+            // An interrupted writer left both its stage and the preceding
+            // graph in place. The following rebuild will replace the live name.
+            const { randomUUID } = await import('node:crypto');
+            const { captureSwapInputs } = await import('../../src/core/lbug/db-identity.js');
+            const prior = await loadMeta(slot);
+            if (!prior) throw new Error('Missing published graph');
+            const id = randomUUID();
+            const stage = own + '.staging.' + id;
+            await fs.rename(stalled, stage);
+            await fs.link(own, stage + '.previous');
+            const inputs = await captureSwapInputs(stage, own, true);
+            if (!inputs) throw new Error('Missing swap inputs');
+            interrupted = {
+              ...prior,
+              incrementalInProgress: {
+                phase: 'full-rebuild',
+                startedAt: Date.now(),
+                toWriteCount: 0,
+                writePlan: 'staging',
+                stagedSwap: { version: 1, id, inputs },
+              },
+            };
+            await saveMeta(slot, interrupted);
+          }
+          await change('unpublished');
+        } else if (mode === 'reuse target') {
+          await analyze();
+          expect(resolveGraphPath(slot)).not.toBe(own);
+          expect(await ensurePrivateSharedGraph(slot, () => {})).toBe(true);
+          expect(resolveGraphPath(slot)).toBe(own);
+        }
+        return interrupted;
+      };
+      const interrupted = await prepareInitialGraph();
+
+      const failure = new Error('failed final metadata save');
+      const realRename = fs.rename;
+      let installed = false;
+      const read = async () => {
+        const owner = (await listRegisteredRepos({ validate: true })).find(
+          (row) => row.path === main,
+        );
+        if (!owner) throw new Error('Missing registered graph after interrupted publication');
+        return withLbugDb(
+          resolveGraphPath(slot),
+          () =>
+            executeQuery(
+              "MATCH (f:Function)-[r:CodeRelation]->(g:Function) WHERE r.type='CALLS' RETURN f.name AS source, g.name AS target",
+            ),
+          { readOnly: true, skipFts: true },
+          owner,
+        );
+      };
+      const observed: unknown[] = [];
+      const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to === path.join(slot, 'gitnexus.json')) {
+          const next = JSON.parse(await fs.readFile(from, 'utf8')) as RepoMeta;
+          if (!next.incrementalInProgress && (privateGraph ? installed : next.graphPath))
+            throw failure;
+        }
+        const swapping = to === own && String(from).startsWith(own + '.staging.');
+        if (swapping && privateGraph) observed.push(await read().catch((error) => error));
+        await realRename(from, to);
+        if (swapping) installed = true;
+        if (swapping && privateGraph) observed.push(await read().catch((error) => error));
+      });
+      try {
+        if (mode === 'reuse target') {
+          const lock = await acquireAnalysisSlotLock(slot);
+          try {
+            await expect(
+              publishSharedGraph(layout, main, git(main, 'rev-parse', 'HEAD'), () => {}),
+            ).rejects.toBe(failure);
+          } finally {
+            lock.release();
+          }
+        } else await expect(analyze()).rejects.toBe(failure);
+      } finally {
+        rename.mockRestore();
+        await closeLbug();
+      }
+      expect((await loadMeta(slot))?.incrementalInProgress).toBeDefined();
+      expect(existsSync(own)).toBe(privateGraph);
+      if (!privateGraph) expect(await listCommitDirs(layout)).toHaveLength(1);
+      try {
+        const rows = [{ source: privateGraph ? 'completed' : 'a', target: 'b' }];
+        observed.push(await read().catch((error) => error));
+        expect(observed).toEqual(privateGraph ? [rows, rows, rows] : [rows]);
+        if (mode === 'new target') {
+          // Retry the failed promotion through the coordinated publisher.
+          // A second interruption must leave the same certified commit.
+          const { resolveAnalysisResourceBudget } =
+            await import('../../src/core/analysis-resource-budget.js');
+          const options = {
+            graphPublication: 'inline' as const,
+            skipAgentsMd: true,
+            skipSkills: true,
+            resources: resolveAnalysisResourceBudget({
+              effectiveMemoryBytes: 4 * 1024 ** 3,
+              availableCpus: 2,
+              totalMb: 2048,
+              workers: 1,
+              graphPoolBytes: 256 * 1024 ** 2,
+              modelMemoryMb: 0,
+            }),
+          };
+          const before = await loadMeta(slot);
+          expect(before?.incrementalInProgress?.phase).toBe('shared-publication');
+          await closeLbug();
+          await change('resumed');
+          const stop = new Error('interrupted inline recovery');
+          const interruptedRun = await runFullAnalysis(main, options, {
+            onProgress(phase) {
+              if (phase === 'parsing') throw stop;
+            },
+          }).catch((error: unknown) => error);
+          // The pipeline adds phase context and preserves the original error.
+          expect(interruptedRun).toBeInstanceOf(Error);
+          expect((interruptedRun as Error).cause).toBe(stop);
+          expect(resolveGraphPath(slot)).toBe(before?.graphPath);
+          expect((await loadMeta(slot))?.incrementalInProgress).toEqual(
+            before?.incrementalInProgress,
+          );
+          expect(await read()).toEqual(rows);
+          await closeLbug();
+          await runFullAnalysis(main, options, { onProgress() {} });
+          expect(await read()).toEqual([{ source: 'resumed', target: 'b' }]);
+        }
+        if (interrupted) {
+          const current = await loadMeta(slot);
+          if (!current) throw new Error('Missing recovery marker');
+          await closeLbug();
+          await saveMeta(slot, interrupted);
+          await expect(read()).rejects.toThrow(/interrupted|incomplete/);
+          await saveMeta(slot, current);
+          (await acquireAnalysisSlotLock(slot)).release();
+          expect(await read()).toEqual(rows);
+          await closeLbug();
+          await analyze();
+          expect(await read()).toEqual([{ source: 'unpublished', target: 'b' }]);
+          expect(readdirSync(slot).filter((file) => file.startsWith('lbug.staging.'))).toEqual([]);
+        }
+      } finally {
+        await closeLbug();
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32').each(['immutable', 'private'])(
+    'keeps a cold reader on the published %s graph when staged COPY fails',
+    async (kind) => {
+      const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+      const { withLbugDb, executeQuery, closeLbug } =
+        await import('../../src/core/lbug/lbug-adapter.js');
+      const file = path.join(main, 'a.ts');
+      if (kind === 'private') await fs.appendFile(file, '// local edit\n');
+      const options = { skipAgentsMd: true, skipSkills: true };
+      await runFullAnalysis(main, options, { onProgress: () => {} });
+      const slot = layoutOf(main).checkoutSlot;
+      const graph = resolveGraphPath(slot);
+      const meta = await loadMeta(slot);
+      expect(Boolean(meta?.graphPath)).toBe(kind === 'immutable');
+      await fs.writeFile(file, 'export function changed() { return 2; }\n');
+      const interrupted = new Error('interrupted staged COPY');
+      await expect(
+        runFullAnalysis(
+          main,
+          { ...options, force: true },
+          {
+            onProgress(phase, percent) {
+              if (
+                phase === 'lbug' &&
+                percent >= 65 &&
+                readdirSync(slot).some((name) => name.startsWith('lbug.staging.'))
+              )
+                throw interrupted;
+            },
+          },
+        ),
+      ).rejects.toBe(interrupted);
+      expect(resolveGraphPath(slot)).toBe(graph);
+      expect(await loadMeta(slot)).toEqual(meta);
+      const owner = (await listRegisteredRepos({ validate: true })).find(
+        (row) => row.path === main,
+      );
+      if (!owner) throw new Error('Missing checkout registration after staged COPY');
+      try {
+        const result = await withLbugDb(
+          graph,
+          () => executeQuery('MATCH (f:Function) RETURN f.name AS n'),
+          { readOnly: true, skipFts: true },
+          owner,
+        );
+        expect(result.map((row) => row.n).sort()).toEqual(['a', 'b']);
+      } finally {
+        await closeLbug();
+      }
+    },
+  );
 
   it('Covers AE1: three clean worktrees at one commit share one commit graph', async () => {
     const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
@@ -426,6 +989,134 @@ describe('publishSharedGraph race (#3352)', () => {
     return { checkouts: [main, wt], head };
   };
 
+  it.each(['new target', 'reuse target', 'failed install'])(
+    'protects the owned graph at a shared handoff (%s)',
+    async (mode) => {
+      const {
+        checkouts: [main, other],
+        head,
+      } = await setup();
+      const layout = layoutOf(main),
+        slot = layout.checkoutSlot;
+      const own = path.join(slot, 'lbug');
+      if (mode === 'reuse target') await publishSharedGraph(layoutOf(other), other, head, () => {});
+      const realRename = fs.rename,
+        realRemove = fs.rm;
+      const gaps: (RepoMeta | null)[] = [];
+      const inspect = async () => {
+        gaps.push(await loadMeta(slot));
+      };
+      const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (mode === 'failed install' && path.basename(String(from)).startsWith('.publish-'))
+          throw Error('controlled promotion failure');
+        await realRename(from, to);
+        if (from === own) await inspect();
+      });
+      const remove = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+        await realRemove(file, options);
+        if (file === own) await inspect();
+      });
+      try {
+        await publishSharedGraph(layout, main, head, () => {});
+      } finally {
+        rename.mockRestore();
+        remove.mockRestore();
+      }
+      const after = await loadMeta(slot);
+      if (mode === 'failed install') {
+        expect(gaps).toEqual([]);
+        expect(after?.incrementalInProgress).toBeUndefined();
+        expect(after?.graphPath).toBeUndefined();
+        expect(await fs.readFile(own, 'utf8')).toBe(`graph from ${main}`);
+        return;
+      }
+      expect(gaps).toHaveLength(1);
+      const [during] = gaps;
+      expect(during?.repoPath).toBe(main);
+      if (process.platform === 'win32') {
+        expect(during?.graphPath).toBe(after?.graphPath);
+        expect(during?.graphPath).toBeTruthy();
+        expect(during?.incrementalInProgress).toBeUndefined();
+        expect(existsSync(own)).toBe(false);
+        return;
+      }
+      expect(during?.incrementalInProgress).toBeDefined();
+      expect(after?.incrementalInProgress).toBeUndefined();
+      expect(existsSync(own)).toBe(false);
+      expect(after?.graphPath).toBeTruthy();
+    },
+  );
+
+  it('retains the staging copy when installation fails after the private name disappears', async () => {
+    const {
+      checkouts: [main],
+      head,
+    } = await setup();
+    const layout = layoutOf(main);
+    const slot = layout.checkoutSlot;
+    const own = path.join(slot, 'lbug');
+    const meta = (await loadMeta(slot)) as RepoMeta;
+    const target = commitGraphDir(layout, head, featureKeyOf(meta));
+    const realRename = fs.rename;
+    const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === target) {
+        // Model losing the private name after staging has captured its contents.
+        await fs.unlink(own);
+        throw new Error('controlled installation failure');
+      }
+      return realRename(from, to);
+    });
+    try {
+      await publishSharedGraph(layout, main, head, () => {});
+    } finally {
+      rename.mockRestore();
+    }
+    expect(existsSync(own)).toBe(false);
+    expect(existsSync(target)).toBe(false);
+    const stages = (await fs.readdir(layout.commitsDir)).filter((name) =>
+      name.startsWith('.publish-'),
+    );
+    expect(stages).toHaveLength(1);
+    const retained = path.join(layout.commitsDir, stages[0], 'lbug');
+    expect(await fs.readFile(retained, 'utf8')).toBe(`graph from ${main}`);
+  });
+
+  it.skipIf(process.platform === 'win32').each(['new', 'reused'])(
+    'keeps the private publication when the %s commit cannot be verified',
+    async (mode) => {
+      const {
+        checkouts: [main, other],
+        head,
+      } = await setup();
+      const layout = layoutOf(main);
+      const slot = layout.checkoutSlot;
+      const own = path.join(slot, 'lbug');
+      if (mode === 'reused') await publishSharedGraph(layoutOf(other), other, head, () => {});
+      const identities = await import('../../src/core/lbug/db-identity.js');
+      const inspect = identities.capturePrivateGraph;
+      const stat = vi
+        .spyOn(identities, 'capturePrivateGraph')
+        .mockImplementation(async (file) =>
+          file.startsWith(layout.commitsDir + path.sep) ? undefined : inspect(file),
+        );
+      try {
+        await publishSharedGraph(layout, main, head, () => {});
+        expect(
+          stat.mock.calls.some(([file]) => file.startsWith(layout.commitsDir + path.sep)),
+        ).toBe(true);
+      } finally {
+        stat.mockRestore();
+      }
+      const after = await loadMeta(slot);
+      expect(after?.incrementalInProgress).toBeUndefined();
+      expect(after?.graphPath).toBeUndefined();
+      expect(await fs.readFile(own, 'utf8')).toBe(`graph from ${main}`);
+      await publishSharedGraph(layout, main, head, () => {});
+      expect((await loadMeta(slot))?.graphPath).toBeTruthy();
+      expect(existsSync(own)).toBe(false);
+    },
+  );
+
   it.each(['main', 'custom-alias'])(
     'preserves explicit registry name %s after shared-store registration',
     async (registryName) => {
@@ -530,26 +1221,26 @@ describe('publishSharedGraph race (#3352)', () => {
       );
   };
 
-  // #3374: the staging dir holds the checkout's only graph once putting it
-  // back fails; deleting it would leave metadata at HEAD with no graph.
-  it('keeps the staged graph when putting it back fails', async () => {
+  // #3374: the snapshot stays in the private slot during installation.
+  it('needs no restore rename after a blocked installation', async () => {
     const { checkouts, head } = await setup();
     const [main] = checkouts;
     const layout = layoutOf(main);
     const slot = layout.checkoutSlot;
     const meta = (await loadMeta(slot)) as RepoMeta;
     const target = commitGraphDir(layout, head, featureKeyOf(meta));
-    const spy = blockRenamesOnto(new Set([target, path.join(slot, 'lbug')]));
+    const own = path.join(slot, 'lbug');
+    const spy = blockRenamesOnto(new Set([target, own]));
     try {
       await publishSharedGraph(layout, main, head, () => {});
+      expect(spy).toHaveBeenCalledWith(expect.any(String), target);
+      expect(spy).not.toHaveBeenCalledWith(expect.any(String), own);
     } finally {
       spy.mockRestore();
     }
     const staging = (await fs.readdir(layout.commitsDir)).filter((n) => n.startsWith('.publish-'));
-    expect(staging).toHaveLength(1);
-    expect(await fs.readFile(path.join(layout.commitsDir, staging[0], 'lbug'), 'utf-8')).toBe(
-      `graph from ${main}`,
-    );
+    expect(staging).toEqual([]);
+    expect(await fs.readFile(path.join(slot, 'lbug'), 'utf-8')).toBe(`graph from ${main}`);
     expect(await listCommitDirs(layout)).toEqual([]);
     expect((await loadMeta(slot))?.graphPath).toBeUndefined();
   });
@@ -577,6 +1268,241 @@ describe('publishSharedGraph race (#3352)', () => {
     await seedSharedSlot(layout, checkout, () => {});
     return loadMeta(layout.checkoutSlot);
   };
+
+  it.skipIf(process.platform === 'win32').for(['pointer', 'metadata', 'replaced', 'foreign link'])(
+    'recovers only the named graph installed by an interrupted publication (%s)',
+    async (phase, context) => {
+      const {
+        checkouts: [main, other],
+        head,
+      } = await setup();
+      const layout = layoutOf(main);
+      // Keep copy fallback coverage on mounts without hard links.
+      if (!(await supportsHardLinks(layout.checkoutSlot)))
+        context.skip('Fixture filesystem cannot create hard links');
+      const slot = layout.checkoutSlot;
+      const meta = await loadMeta(slot);
+      if (!meta) throw new Error('Missing private generation');
+      const generation = 'lbug.generation.' + 'a'.repeat(32);
+      const own = path.join(slot, generation);
+      await fs.rename(path.join(slot, 'lbug'), own);
+      await saveMeta(slot, { ...meta, graphPath: generation });
+      const target = commitGraphDir(layout, head, featureKeyOf(meta));
+      const shared = path.join(target, 'lbug');
+      const original = fs.rename;
+      const afterPointer = phase !== 'metadata';
+      const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (!afterPointer && to === path.join(target, 'gitnexus.json'))
+          throw new Error('interrupted publication');
+        await original(from, to);
+        if (afterPointer && to === path.join(slot, 'gitnexus.json') && existsSync(shared))
+          throw new Error('interrupted publication');
+      });
+      const publish = () => publishSharedGraph(layout, main, head, () => {});
+      try {
+        await expect(publish()).rejects.toThrow('interrupted publication');
+      } finally {
+        rename.mockRestore();
+      }
+      expect(resolveGraphPath(slot)).toBe(shared);
+      expect(await loadMeta(target)).toBeNull();
+      expect(existsSync(own)).toBe(afterPointer);
+      expect((await seedFreshSlot(other))?.graphPath).toBeUndefined();
+      if (phase === 'replaced') {
+        await fs.rename(shared, shared + '.old');
+        await fs.writeFile(shared, 'replacement');
+      }
+      if (phase === 'foreign link') await fs.link(shared, own + '.extra');
+      await publish();
+      if (phase === 'replaced' || phase === 'foreign link') {
+        expect(await loadMeta(target)).toBeNull();
+        expect(await fs.readFile(own, 'utf8')).toBe('graph from ' + main);
+        return;
+      }
+      expect(await loadMeta(target)).toMatchObject({ lastCommit: head });
+      expect(existsSync(own)).toBe(false);
+      expect((await fs.stat(shared)).nlink).toBe(1);
+      expect((await seedFreshSlot(other))?.graphPath).toBe(shared);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32').for(['publish', 'interrupted', 'no links'])(
+    'keeps a named private generation available until commit installation (%s)',
+    async (mode, context) => {
+      const {
+        checkouts: [main, other],
+        head,
+      } = await setup();
+      const layout = layoutOf(main);
+      // Keep copy fallback coverage on mounts without hard links.
+      if (mode !== 'no links' && !(await supportsHardLinks(layout.checkoutSlot)))
+        context.skip('Fixture filesystem cannot create hard links');
+      const slot = layout.checkoutSlot;
+      const meta = await loadMeta(slot);
+      if (!meta) throw new Error('Missing private graph metadata');
+      const generation = 'lbug.generation.' + 'b'.repeat(32);
+      const own = path.join(slot, generation);
+      await fs.rename(path.join(slot, 'lbug'), own);
+      await saveMeta(slot, { ...meta, graphPath: generation });
+      const before = await fs.stat(own);
+      const target = commitGraphDir(layout, head, featureKeyOf(meta));
+      const shared = path.join(target, 'lbug');
+      const original = fs.rename;
+      const observed: string[] = [];
+      const link = vi.spyOn(fs, 'link');
+      if (mode === 'no links')
+        link.mockRejectedValue(Object.assign(new Error('no links'), { code: 'ENOTSUP' }));
+      const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to === target) observed.push(await fs.readFile(resolveGraphPath(slot), 'utf8'));
+        if (to === path.join(slot, 'gitnexus.json') && existsSync(shared)) {
+          observed.push(await fs.readFile(resolveGraphPath(slot), 'utf8'));
+          if (mode === 'interrupted') throw new Error('interrupted generation pointer');
+        }
+        await original(from, to);
+      });
+      try {
+        const publish = publishSharedGraph(layout, main, head, () => {});
+        if (mode === 'interrupted')
+          await expect(publish).rejects.toThrow('interrupted generation pointer');
+        else await publish;
+      } finally {
+        rename.mockRestore();
+        link.mockRestore();
+      }
+      expect(observed).toEqual(Array(mode === 'no links' ? 3 : 2).fill(`graph from ${main}`));
+      expect(await fs.readFile(resolveGraphPath(slot), 'utf8')).toBe(`graph from ${main}`);
+      if (mode === 'interrupted') {
+        expect(resolveGraphPath(slot)).toBe(own);
+        expect(await loadMeta(target)).toBeNull();
+        expect((await seedFreshSlot(other))?.graphPath).toBeUndefined();
+        expect(await ensurePrivateSharedGraph(slot, () => {})).toBe(true);
+        await fs.writeFile(own, 'next writer');
+        expect(await fs.readFile(shared, 'utf8')).toBe(`graph from ${main}`);
+      } else {
+        expect(resolveGraphPath(slot)).toBe(shared);
+        expect(existsSync(own)).toBe(false);
+        expect((await fs.stat(shared)).ino === before.ino).toBe(mode === 'publish');
+        expect((await seedFreshSlot(other))?.graphPath).toBe(shared);
+      }
+    },
+  );
+
+  it('publishes a named generation on Windows even when a reader blocks private cleanup', async () => {
+    const {
+      checkouts: [main, other],
+      head,
+    } = await setup();
+    const layout = layoutOf(main);
+    const slot = layout.checkoutSlot;
+    const meta = await loadMeta(slot);
+    if (!meta) throw new Error('Missing private graph metadata');
+    const generation = 'lbug.generation.' + 'b'.repeat(32);
+    const own = path.join(slot, generation);
+    await fs.rename(path.join(slot, 'lbug'), own);
+    await saveMeta(slot, { ...meta, graphPath: generation });
+    const shared = path.join(commitGraphDir(layout, head, featureKeyOf(meta)), 'lbug');
+    const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+    const wipe = vi
+      .spyOn(adapter, 'wipeLbugDbFiles')
+      .mockRejectedValueOnce(
+        Object.assign(new Error('private reader still active'), { code: 'EBUSY' }),
+      );
+    const platform = process.platform;
+    try {
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      await publishSharedGraph(layout, main, head, () => {});
+      expect(wipe).toHaveBeenCalledWith(own);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+      wipe.mockRestore();
+    }
+    expect(resolveGraphPath(slot)).toBe(shared);
+    expect(await fs.readFile(own, 'utf8')).toBe(`graph from ${main}`);
+    expect((await fs.stat(shared)).ino).not.toBe((await fs.stat(own)).ino);
+    expect((await seedFreshSlot(other))?.graphPath).toBe(shared);
+  });
+
+  it.each(['released', 'still busy'])(
+    'does not restore a discarded private graph after Windows retirement fails (%s)',
+    async (mode) => {
+      const {
+        checkouts: [main, other],
+        head,
+      } = await setup();
+      const layout = layoutOf(main);
+      const slot = layout.checkoutSlot;
+      const own = path.join(slot, 'lbug');
+      await publishSharedGraph(layoutOf(other), other, head, () => {});
+      const shared = resolveGraphPath(layoutOf(other).checkoutSlot);
+      const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+      const busy = Object.assign(new Error('reader still active'), { code: 'EBUSY' });
+      const wipe = vi.spyOn(adapter, 'wipeLbugDbFiles').mockRejectedValueOnce(busy);
+      const platform = process.platform;
+      try {
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        await publishSharedGraph(layout, main, head, () => {});
+        expect(wipe).toHaveBeenCalledWith(own);
+        expect(resolveGraphPath(slot)).toBe(shared);
+        expect(await fs.readFile(own, 'utf8')).toBe(`graph from ${main}`);
+        if (mode === 'still busy') {
+          const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(busy);
+          try {
+            expect(await ensurePrivateSharedGraph(slot, () => {})).toBe(false);
+            expect(resolveGraphPath(slot)).toBe(shared);
+          } finally {
+            rename.mockRestore();
+          }
+        }
+        expect(await ensurePrivateSharedGraph(slot, () => {})).toBe(true);
+        expect(resolveGraphPath(slot)).toBe(own);
+        expect(await fs.readFile(own, 'utf8')).toBe(`graph from ${other}`);
+        expect(await fs.readFile(shared, 'utf8')).toBe(`graph from ${other}`);
+      } finally {
+        Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+        wipe.mockRestore();
+      }
+    },
+  );
+
+  it.runIf(process.platform === 'win32').each(['new', 'reused'])(
+    'keeps the private graph if saving a %s commit pointer fails on Windows',
+    async (mode) => {
+      const {
+        checkouts: [main, other],
+        head,
+      } = await setup();
+      const layout = layoutOf(main);
+      const slot = layout.checkoutSlot;
+      if (mode === 'reused') await publishSharedGraph(layoutOf(other), other, head, () => {});
+      const prior = await loadMeta(slot);
+      if (!prior) throw new Error('Missing private graph metadata');
+      const shared = path.join(commitGraphDir(layout, head, featureKeyOf(prior)), 'lbug');
+      const original = fs.rename;
+      const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to === path.join(slot, 'gitnexus.json')) {
+          const next = JSON.parse(await fs.readFile(from, 'utf8')) as RepoMeta;
+          if (next.graphPath === shared && !next.incrementalInProgress)
+            throw new Error('failed commit pointer');
+        }
+        await original(from, to);
+      });
+      try {
+        await expect(publishSharedGraph(layout, main, head, () => {})).rejects.toThrow(
+          'failed commit pointer',
+        );
+      } finally {
+        rename.mockRestore();
+      }
+      expect((await loadMeta(slot))?.incrementalInProgress).toBeUndefined();
+      expect(await fs.readFile(resolveGraphPath(slot), 'utf8')).toBe(`graph from ${main}`);
+      expect(await fs.readFile(shared, 'utf8')).toBe(
+        `graph from ${mode === 'reused' ? other : main}`,
+      );
+      await publishSharedGraph(layout, main, head, () => {});
+      expect(resolveGraphPath(slot)).toBe(shared);
+      expect(existsSync(path.join(slot, 'lbug'))).toBe(false);
+    },
+  );
 
   it('seeds a pristine checkout at the graph commit as up to date', async () => {
     const { checkouts, head } = await setup();

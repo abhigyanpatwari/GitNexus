@@ -7,7 +7,9 @@
  * rm-succeeded/unregister-failed orphan) — the registry must never be
  * unregistered while index files may still remain on disk.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 
 const mockRm = vi.fn();
@@ -15,12 +17,6 @@ const mockReadRegistry = vi.fn();
 const mockResolveRegistryEntry = vi.fn();
 const mockRequireDeletableStoragePath = vi.fn();
 const mockUnregisterRepo = vi.fn();
-
-vi.mock('fs/promises', () => ({
-  default: {
-    rm: mockRm,
-  },
-}));
 
 vi.mock('../../src/storage/repo-manager.js', () => ({
   readRegistry: mockReadRegistry,
@@ -36,23 +32,32 @@ vi.mock('../../src/storage/storage-resolver.js', () => ({
 }));
 
 describe('removeCommand', () => {
-  const repoPath = path.resolve('/repo');
   const entry = {
     name: 'repo',
-    path: repoPath,
-    storagePath: path.join(repoPath, '.gitnexus'),
+    path: '',
+    storagePath: '',
   };
 
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
     vi.restoreAllMocks();
     process.exitCode = undefined;
 
+    // Exercise the real slot reservation. Stub only the final removal.
+    entry.path = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-test-remove-'));
+    entry.storagePath = path.join(entry.path, '.gitnexus');
+    await fs.mkdir(entry.storagePath);
+    vi.spyOn(fs, 'rm').mockImplementation(mockRm);
     mockReadRegistry.mockResolvedValue([entry]);
     mockResolveRegistryEntry.mockReturnValue(entry);
     mockRequireDeletableStoragePath.mockResolvedValue(entry.storagePath);
     mockRm.mockResolvedValue(undefined);
     mockUnregisterRepo.mockResolvedValue(undefined);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fs.rm(entry.path, { recursive: true, force: true });
   });
 
   it('removes the whole .gitnexus/ directory recursively, then unregisters', async () => {
@@ -62,7 +67,7 @@ describe('removeCommand', () => {
     await removeCommand('repo', { force: true });
 
     expect(mockRm).toHaveBeenCalledWith(entry.storagePath, { recursive: true, force: true });
-    expect(mockUnregisterRepo).toHaveBeenCalledWith(entry.path);
+    expect(mockUnregisterRepo).toHaveBeenCalledWith(entry.path, entry.storagePath);
     // rm strictly precedes unregister (retryable partial-failure contract).
     expect(mockRm.mock.invocationCallOrder[0]).toBeLessThan(
       mockUnregisterRepo.mock.invocationCallOrder[0],
