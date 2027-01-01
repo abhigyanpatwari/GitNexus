@@ -81,14 +81,35 @@ function addHits(
   }
 }
 
+function declarationPriority(text: string, allowEmbedded: boolean) {
+  const compounds = new Set<string>();
+  if (allowEmbedded) {
+    for (const name of compactQueryIdentifiers(text)) {
+      if (/\s/u.test(name) || terms(name).length > 1) compounds.add(name);
+    }
+  }
+  const padded = (value: string) => ' ' + value.replace(/\s+/gu, ' ') + ' ';
+  const query = padded(text);
+
+  return (name: string): number => {
+    if (!text) return 0;
+    if (name === text || name === '`' + text + '`' || text === '`' + name + '`') return 2;
+    if (!allowEmbedded) return 0;
+    if (compounds.has(name)) return 1;
+    // A retrieved declaration can exceed the graph lookup's phrase budget.
+    // Match complete words so a prefix of a longer name does not get a boost.
+    return Number(/\s/u.test(name) && query.includes(padded(name)));
+  };
+}
+
 function bestPointer(
   file: RankedFile,
   queryTerms: readonly string[],
-  exactNames?: ReadonlyMap<string, number>,
+  priority?: (name: string) => number,
 ) {
   let best = { hit: file.fileHit, score: 0, exact: 0 };
   for (const { hit, rankScore } of file.symbols.values()) {
-    const exact = exactNames?.get(hit.name) ?? 0;
+    const exact = priority?.(hit.name) ?? 0;
     const score = termCoverage(queryTerms, terms(hit.name)) + rankScore;
     if (exact > best.exact || (exact === best.exact && score > best.score)) {
       best = { hit, score, exact };
@@ -123,20 +144,7 @@ function rankCandidates(
     /^(?:docs?|documentation|readme|guides?|markdown|mdx?)$/.test(term),
   );
 
-  // A complete declaration name takes precedence over a compound name within it.
-  const exactNames = new Map<string, number>();
-  if (!wantsDocs && !wantsTests) {
-    for (const name of compactQueryIdentifiers(text)) {
-      if (/\s/u.test(name) || terms(name).length > 1) exactNames.set(name, 1);
-    }
-  }
-  if (text) {
-    exactNames.set(text, 2);
-    exactNames.set('`' + text + '`', 2);
-    if (text.length > 2 && text.startsWith('`') && text.endsWith('`')) {
-      exactNames.set(text.slice(1, -1), 2);
-    }
-  }
+  const priority = declarationPriority(text, !wantsDocs && !wantsTests);
 
   return [...files]
     .map(([filePath, file]) => {
@@ -146,7 +154,7 @@ function rankCandidates(
         termCoverage(queryTerms, terms(filePath)) * 0.5 + termCoverage(queryTerms, stemTerms);
       // An indexed heading can match an entire phrase without being a declaration.
       const indexedDoc = isIndexedDocumentationPath(filePath);
-      const best = bestPointer(file, queryTerms, indexedDoc ? undefined : exactNames);
+      const best = bestPointer(file, queryTerms, indexedDoc ? undefined : priority);
       const isDoc = indexedDoc || /(?:^|\/)docs?\//i.test(filePath) || /^readme$/i.test(stem);
       const isTest = isTestFilePath(filePath);
       const penalty = (!wantsTests && isTest) || (!wantsDocs && isDoc) ? 0.5 : 1;
