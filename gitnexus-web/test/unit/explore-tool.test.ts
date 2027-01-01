@@ -63,12 +63,28 @@ describe('Graph-RAG explore tool', () => {
     expect(output).not.toContain('other match');
   });
 
+  it.each(['Macro', 'Union'])(
+    'quotes the label %s, a Cypher keyword, for a suggested id',
+    async (label) => {
+      const other = { ...functionIn('src/b.ts'), id: `${label}:src/b.ts:save`, nodeType: label };
+      const { output } = await explore('save', [functionIn('src/a.ts'), other]);
+      const suggested = new RegExp(`^- ${label} save: (.+)$`, 'm').exec(output)![1];
+
+      const { queries } = await explore(suggested, [{ ...other, rank: 0 }]);
+
+      const details = queries.filter((query) => query.includes(`{id: '${suggested}'}`));
+      expect(details).toHaveLength(3);
+      for (const query of details) expect(query).toContain(`(n:\`${label}\` {id:`);
+    },
+  );
+
   it('ranks an exact id and the file itself before other matches', async () => {
     const { queries } = await explore("src/it's.ts", []);
 
     const query = queries.find((candidate) => candidate.includes('n.filePath = '));
     expect(query).toContain("WHEN n.id = 'src/it\\'s.ts' THEN 0");
     expect(query).toContain("WHEN n.id = 'File:src/it\\'s.ts' THEN 1");
+    expect(query).toContain('ELSE 2 END AS rank');
     expect(query).toContain('ORDER BY rank, id');
   });
 });
