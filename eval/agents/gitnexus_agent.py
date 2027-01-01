@@ -100,7 +100,7 @@ def _literal_fragment(raw: str, *, before_single_quote: bool) -> str:
     if before_single_quote and raw.endswith("$"):
         raise ValueError("ANSI-C quoting requires shell decoding")
     # Mask escapes rather than deleting them: a literal $ before \| must not join the next word.
-    if _BRACE_EXPANSION.search(raw):
+    if not raw.startswith('"') and _BRACE_EXPANSION.search(raw):
         raise ValueError("Search depends on shell brace expansion")
     if _EXPANSION.search(re.sub(r"\\.", " ", raw)):
         raise ValueError("Search depends on shell expansion")
