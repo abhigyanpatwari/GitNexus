@@ -9,7 +9,7 @@
  * publishing or pointing at a graph is never raced.
  */
 
-import { existsSync } from 'fs';
+import fsSync, { existsSync } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import { acquireIndexLock, requireExclusiveIndexLock, type IndexLockHandle } from './index-lock.js';
@@ -559,15 +559,21 @@ export const removeLegacyLocalIndex = async (
 const removeIndexDirectory = async (storagePath: string): Promise<void> => {
   const read = async (name: string) => {
     const file = path.join(storagePath, name);
-    return { file, content: await fs.readFile(file).catch(() => null) };
+    try {
+      return { file, content: await fs.readFile(file) };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw err;
+    }
   };
   // The legacy file identifies an index only when there is no current one.
-  let metadata = await read(INDEX_METADATA_FILE);
-  if (!metadata.content) metadata = await read(LEGACY_METADATA_FILE);
+  const metadata = (await read(INDEX_METADATA_FILE)) ?? (await read(LEGACY_METADATA_FILE));
   try {
-    await fs.rm(storagePath, { recursive: true, force: true });
+    // Async recursive rm can reject while a sibling unlink is still pending.
+    // Finish all deletion work before restoring metadata for a CLI retry.
+    fsSync.rmSync(storagePath, { recursive: true, force: true });
   } catch (err) {
-    if (metadata.content) {
+    if (metadata) {
       // `wx` keeps a file that is still there. The delete error is the one to report.
       await fs.writeFile(metadata.file, metadata.content, { flag: 'wx' }).catch(() => {});
     }
