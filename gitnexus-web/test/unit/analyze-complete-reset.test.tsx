@@ -138,7 +138,7 @@ vi.mock('../../src/services/backend-client', async (importOriginal) => {
     fetchServerInfo: vi.fn().mockResolvedValue({ version: '1.6.12', latestVersion: '1.6.12' }),
     connectHeartbeat: vi.fn(() => () => {}),
     probeBackendStatus: vi.fn().mockResolvedValue('ok'),
-    probeQueryService: vi.fn().mockResolvedValue(true),
+    probeQueryService: vi.fn().mockResolvedValue({ status: 'ready' }),
     runQuery: vi.fn(),
     readFile: vi.fn(),
     startAnalyze: vi.fn(),
@@ -327,6 +327,15 @@ async function renderLandingPage() {
   }
 }
 
+async function waitForGraphRetry(delay = 45_000) {
+  const retry = screen.getByRole('button', { name: 'Retry' });
+  const attempts = vi.mocked(connectToServer).mock.calls.length;
+  expect(retry).toBeDisabled();
+  await act(async () => vi.advanceTimersByTimeAsync(delay));
+  expect(retry).toBeEnabled();
+  expect(connectToServer).toHaveBeenCalledTimes(attempts);
+}
+
 describe('App onAnalyzeComplete state reset (#4585)', () => {
   const scrollIntoView = Element.prototype.scrollIntoView;
 
@@ -354,6 +363,7 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     Element.prototype.scrollIntoView = scrollIntoView;
     window.history.replaceState(null, '', '/');
   });
@@ -756,13 +766,15 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
         await act(async () => currentState().sendChatMessage('Explain alpha.ts'));
         const history = currentState().chatMessages;
         expect(history).toHaveLength(2);
+        vi.useFakeTimers();
         read.mockRejectedValueOnce(new BackendError('Busy', 429, 'rate_limited', 45000));
         await act(async () => {
           fireEvent.click(screen.getByTitle('Re-analyze repo-a'));
         });
-        expect(screen.getByRole('alert')).toHaveTextContent('45s');
+        expect(screen.getByRole('timer')).toHaveTextContent('45s');
         expect(screen.queryByTestId('graph-canvas')).toBeNull();
         read.mockResolvedValueOnce({ ...updatedB, repoInfo: row });
+        await waitForGraphRetry();
         await act(async () => {
           fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
         });
@@ -1345,7 +1357,7 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
           );
         });
         if (first === 'analysis') {
-          expect(screen.getByRole('alert')).toHaveTextContent('45');
+          expect(screen.getByRole('timer')).toHaveTextContent('45s');
           fireEvent.mouseDown(document.body);
         }
         await act(async () => vi.advanceTimersByTimeAsync(ERROR_RESET_DELAY_MS + 1));
@@ -1477,8 +1489,13 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
         if (throttled) {
           expect(list).toHaveBeenCalledTimes(2);
           expect(connectToServer).toHaveBeenCalledTimes(1);
-          expect(screen.getByRole('alert')).toHaveTextContent('45');
+          expect(screen.getByRole('timer')).toHaveTextContent('44s');
           const retry = screen.getByRole('button', { name: 'Retry' });
+          expect(retry).toBeDisabled();
+          fireEvent.click(retry);
+          await act(async () => vi.advanceTimersByTimeAsync(43_800));
+          expect(retry).toBeEnabled();
+          expect(list).toHaveBeenCalledTimes(2);
           fireEvent.mouseDown(retry);
           await act(async () => {
             fireEvent.click(retry);
@@ -1852,7 +1869,7 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
       else
         vi.mocked(probeQueryService).mockImplementationOnce(async () => {
           await probe.promise;
-          return true;
+          return { status: 'ready' } as const;
         });
       await act(async () => {
         fireEvent.click(run);
@@ -1870,7 +1887,11 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
       await act(async () => probe.resolve());
       expect(screen.queryByRole('cell', { name: '42' })).not.toBeInTheDocument();
       expect(currentState().queryResult).toBeNull();
-      expect(query).toHaveBeenCalledExactlyOnceWith('RETURN 42 AS answer', repoA.path);
+      expect(query).toHaveBeenCalledExactlyOnceWith(
+        'RETURN 42 AS answer',
+        repoA.path,
+        expect.any(Function),
+      );
       expect(currentState().queryReadiness).toBe('ready');
       expect(currentState().currentRepo).toBe(repoB.path);
     },
@@ -2624,7 +2645,8 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
           await act(async () => vi.advanceTimersByTimeAsync(1200));
         }
         if (version === 'throttled') {
-          expect(screen.getByRole('alert')).toHaveTextContent('45');
+          expect(screen.getByRole('timer')).toHaveTextContent('45s');
+          await waitForGraphRetry();
           await act(async () => {
             fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
           });
@@ -2789,7 +2811,7 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
         await act(async () => {
           fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
         });
-        expect(screen.getByRole('alert')).toHaveTextContent('45');
+        expect(screen.getByRole('timer')).toHaveTextContent('45s');
         expect(read.mock.calls.map((call) => call[3])).toEqual([
           repoA.path,
           ...(version === 'refreshed' ? [repoA.path] : []),
@@ -2801,6 +2823,7 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
           expect(currentState().graph?.nodes).toEqual(updatedB.nodes);
         } else expect(canvas).toBeVisible();
         read.mockResolvedValue({ ...updatedB, repoInfo: { ...repoA, path, repoPath: path } });
+        await waitForGraphRetry();
         await act(async () => {
           fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
         });
@@ -3396,7 +3419,10 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
       });
       await act(async () => vi.advanceTimersByTimeAsync(1500));
       expect(connectToServer).toHaveBeenCalledTimes(2);
-      expect(screen.getByRole('alert')).toHaveTextContent('Too many requests. Try again in 45s.');
+      expect(screen.getByRole('alert')).toHaveTextContent('HTTP 429');
+      expect(screen.getByRole('timer')).toHaveTextContent('Too many requests. Try again in 44s.');
+      expect(screen.getAllByText(/Too many requests/)).toHaveLength(1);
+      await waitForGraphRetry(43_500);
       await act(async () => {
         fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
       });
@@ -4443,17 +4469,18 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
             stream.mock.calls[0][2]({ repoName: target.name, repoId: target.id }),
           );
           await act(async () => vi.advanceTimersByTimeAsync(1200));
+          expect(reload).not.toHaveBeenCalled();
+          expect(read).toHaveBeenCalledTimes(2);
+          if (outcome === 'is throttled') {
+            expect(screen.getByRole('timer')).toHaveTextContent('45s');
+            await waitForGraphRetry();
+            await act(async () => {
+              fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+            });
+            expect(read).toHaveBeenCalledTimes(3);
+          }
         } finally {
           vi.useRealTimers();
-        }
-        expect(reload).not.toHaveBeenCalled();
-        expect(read).toHaveBeenCalledTimes(2);
-        if (outcome === 'is throttled') {
-          expect(screen.getByRole('alert')).toHaveTextContent('45s');
-          await act(async () => {
-            fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-          });
-          expect(read).toHaveBeenCalledTimes(3);
         }
         expect(startAnalyze).toHaveBeenCalledTimes(1);
         expect(currentState().currentRepo).toBe(target.path);
@@ -4529,7 +4556,10 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
     vi.mocked(connectToServer).mockReturnValueOnce(download.promise);
     const early = outcome === 'is throttled before deletion';
     const throttle = () =>
-      act(async () => download.reject(new BackendError('Busy', 429, 'rate_limited', 45000)));
+      act(async () => {
+        vi.useFakeTimers();
+        download.reject(new BackendError('Busy', 429, 'rate_limited', 45000));
+      });
     fireEvent.click(screen.getByTestId('repo-switcher-trigger'));
     if (!early) fireEvent.click(screen.getByTitle('Delete repo-a'));
     await act(async () => {
@@ -4555,8 +4585,9 @@ describe('App onAnalyzeComplete state reset (#4585)', () => {
     if (outcome === 'is throttled' || early) {
       if (!early) await throttle();
       expect(connectToServer).toHaveBeenCalledTimes(2);
-      expect(screen.getByRole('alert')).toHaveTextContent('45');
+      expect(screen.getByRole('timer')).toHaveTextContent('45s');
       vi.mocked(connectToServer).mockResolvedValueOnce({ ...connectResultB, repoInfo: repoC });
+      await waitForGraphRetry();
       await act(async () => {
         fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
       });

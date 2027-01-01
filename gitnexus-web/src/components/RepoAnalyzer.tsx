@@ -256,6 +256,7 @@ export type AnalysisReceipt = {
     confirmation?: Promise<false>;
     pickerRefreshed?: boolean;
     listError?: BackendError;
+    listRetryAt?: number;
   };
 };
 export type WatchAnalysis = (

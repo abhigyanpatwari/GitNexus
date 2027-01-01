@@ -132,8 +132,14 @@ export function useBackend(): UseBackendResult {
   }, [isPolling, probe, stopPolling]);
 
   // ── Mount: sync service URL + auto-probe ─────────────────────────────────
+  const syncedUrl = useRef<string | null>(null);
   useEffect(() => {
-    setServiceUrl(backendUrl);
+    // Selecting even the same URL cancels App's pending bookmark connection.
+    // StrictMode replays the probe, but each mount only needs to select the URL once.
+    if (syncedUrl.current !== backendUrl) {
+      setServiceUrl(backendUrl);
+      syncedUrl.current = backendUrl;
+    }
     void probe();
     // Ignore an outstanding response from this mount (including effect replay).
     return invalidateProbe;
