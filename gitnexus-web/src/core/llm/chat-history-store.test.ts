@@ -49,7 +49,7 @@ describe('chat-history-store', () => {
   });
 
   it('stores only the newest messages, starting at a user message', () => {
-    saveChatHistory(REPO, conversation(MAX_STORED_CHAT_MESSAGES + 11));
+    expect(saveChatHistory(REPO, conversation(MAX_STORED_CHAT_MESSAGES + 11))).toBe(true);
 
     const stored = loadChatHistory(REPO);
     expect(stored.length).toBeLessThanOrEqual(MAX_STORED_CHAT_MESSAGES);
@@ -59,7 +59,7 @@ describe('chat-history-store', () => {
 
   it('removes the entry when the conversation is cleared', () => {
     saveChatHistory(REPO, [msg(0), msg(1)]);
-    saveChatHistory(REPO, []);
+    expect(saveChatHistory(REPO, [])).toBe(true);
 
     expect(sessionStorage.getItem(KEY)).toBeNull();
   });
@@ -77,7 +77,7 @@ describe('chat-history-store', () => {
       realSetItem.call(this, key, value);
     });
 
-    saveChatHistory(REPO, conversation(40));
+    expect(saveChatHistory(REPO, conversation(40))).toBe(false);
 
     const stored = loadChatHistory(REPO);
     expect(stored.length).toBeGreaterThan(0);

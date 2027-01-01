@@ -693,6 +693,51 @@ describe('a reply in progress when the page goes away (#432 review)', () => {
   });
 });
 
+describe('migrating chat history with limited storage', () => {
+  useStreamingAgent();
+
+  it.each(['save', 'clear'])(
+    'keeps the complete copy after a quota retry until the next %s',
+    async (action) => {
+      const alias = '/resolved/app';
+      const latest = turn('new question', 'new answer', 3);
+      const history = [...turn('old question', 'old answer', 1), ...latest];
+      save(REPO_A, history);
+      const hook = renderAppState();
+      await startInRepoA(hook);
+
+      // The full transcript does not fit alongside the original, but one turn does.
+      const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+        throw new DOMException('full', 'QuotaExceededError');
+      });
+      try {
+        act(() => {
+          hook.result.current.setCurrentRepo(REPO_A, { name: 'app', path: alias, indexedAt: '' });
+          hook.result.current.restoreChatHistory(SERVER, alias);
+        });
+      } finally {
+        write.mockRestore();
+      }
+      expect(hook.result.current.chatMessages).toEqual(history);
+      expect(storedContents(alias)).toEqual(contentsOf(latest));
+      expect(storedContents(REPO_A)).toEqual(contentsOf(history));
+
+      if (action === 'save') {
+        await finishReply((await sendUntilReplyShows(hook, 'follow up')).sending);
+        expect(storedContents(alias)).toEqual([
+          ...contentsOf(history),
+          'follow up',
+          'answer for a (late part for a, see [[src/late.ts:1-2]])',
+        ]);
+      } else {
+        act(() => hook.result.current.clearChat());
+        expect(storedFor(alias)).toBeNull();
+      }
+      expect(storedFor(REPO_A)).toBeNull();
+    },
+  );
+});
+
 describe('two indexes of one repo path (#3199)', () => {
   useStreamingAgent();
 

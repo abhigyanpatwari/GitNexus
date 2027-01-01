@@ -216,7 +216,8 @@ export const loadChatHistory = (repoKey: string): ChatMessage[] => {
 
 /**
  * Store the newest messages for `repoKey`. An empty list removes the entry.
- * Return whether storage accepted the change, so callers can safely move keys.
+ * Return true only for a clear or a complete write within the retention limit.
+ * After a quota retry, an older key may still hold the only complete copy.
  *
  * If the write is refused (usually the storage quota), the oldest whole turns
  * are dropped one at a time until it fits. If not even the newest turn fits,
@@ -241,7 +242,7 @@ export const saveChatHistory = (repoKey: string, messages: readonly ChatMessage[
   for (const start of turnStarts) {
     try {
       storage.setItem(key, JSON.stringify(start === 0 ? toStore : toStore.slice(start)));
-      return true;
+      return start === 0;
     } catch {
       // Too big (or storage refused it): try again without the oldest turn.
     }
