@@ -476,9 +476,9 @@ async function getClustersResource(backend: LocalBackend, repoName?: string): Pr
       }
     }
 
-    if (result.clusters.length > displayLimit) {
+    if (result.total > displayLimit) {
       lines.push(
-        `\n# Showing top ${displayLimit} of ${result.clusters.length} modules. Use the query tool for deeper search.`,
+        `\n# Showing top ${displayLimit} of ${result.total} modules. Use the query tool for deeper search.`,
       );
     }
 
@@ -510,9 +510,9 @@ async function getProcessesResource(backend: LocalBackend, repoName?: string): P
       lines.push(`    steps: ${proc.stepCount || 0}`);
     }
 
-    if (result.processes.length > displayLimit) {
+    if (result.total > displayLimit) {
       lines.push(
-        `\n# Showing top ${displayLimit} of ${result.processes.length} processes. Use the query tool for deeper search.`,
+        `\n# Showing top ${displayLimit} of ${result.total} processes. Use the query tool for deeper search.`,
       );
     }
 
@@ -633,7 +633,9 @@ async function getClusterDetailResource(
         lines.push(`    file: ${member.filePath}`);
       }
       if (members.length > 20) {
-        lines.push(`  # ... and ${members.length - 20} more`);
+        lines.push(
+          `\n# Showing 20 of ${cluster.symbolCount || members.length} symbols. Use the query tool for deeper search.`,
+        );
       }
     }
 

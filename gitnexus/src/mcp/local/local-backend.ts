@@ -12259,20 +12259,20 @@ export class LocalBackend {
   /**
    * Query clusters (communities) directly from graph.
    * Used by getClustersResource — avoids legacy overview() dispatch.
+   * Reads every community: one cluster can consist of many small ones, and the
+   * sums and the total must include them.
    */
-  async queryClusters(repoName?: string, limit = 100): Promise<{ clusters: any[] }> {
+  async queryClusters(repoName?: string, limit = 100): Promise<{ clusters: any[]; total: number }> {
     const repo = await this.resolveRepo(repoName);
     await this.ensureInitialized(repo);
 
     try {
-      const rawLimit = Math.max(limit * 5, 200);
       const clusters = await executeQuery(
         repo.lbugPath,
         `
         MATCH (c:Community)
         RETURN c.id AS id, c.label AS label, c.heuristicLabel AS heuristicLabel, c.cohesion AS cohesion, c.symbolCount AS symbolCount
         ORDER BY c.symbolCount DESC, c.id
-        LIMIT ${rawLimit}
       `,
       );
       const rawClusters = clusters.map((c: any) => ({
@@ -12282,9 +12282,10 @@ export class LocalBackend {
         cohesion: c.cohesion || c[3],
         symbolCount: c.symbolCount || c[4],
       }));
-      return { clusters: this.aggregateClusters(rawClusters).slice(0, limit) };
+      const aggregated = this.aggregateClusters(rawClusters);
+      return { clusters: aggregated.slice(0, limit), total: aggregated.length };
     } catch {
-      return { clusters: [] };
+      return { clusters: [], total: 0 };
     }
   }
 
@@ -12292,7 +12293,10 @@ export class LocalBackend {
    * Query processes directly from graph.
    * Used by getProcessesResource — avoids legacy overview() dispatch.
    */
-  async queryProcesses(repoName?: string, limit = 50): Promise<{ processes: any[] }> {
+  async queryProcesses(
+    repoName?: string,
+    limit = 50,
+  ): Promise<{ processes: any[]; total: number }> {
     const repo = await this.resolveRepo(repoName);
     await this.ensureInitialized(repo);
 
@@ -12306,6 +12310,10 @@ export class LocalBackend {
         LIMIT ${limit}
       `,
       );
+      const [count] = await executeQuery(
+        repo.lbugPath,
+        'MATCH (p:Process) RETURN count(p) AS total',
+      );
       return {
         processes: processes.map((p: any) => ({
           id: p.id || p[0],
@@ -12314,9 +12322,10 @@ export class LocalBackend {
           processType: p.processType || p[3],
           stepCount: p.stepCount || p[4],
         })),
+        total: Number(count?.total ?? processes.length),
       };
     } catch {
-      return { processes: [] };
+      return { processes: [], total: 0 };
     }
   }
 
