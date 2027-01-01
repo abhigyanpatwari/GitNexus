@@ -1,8 +1,11 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { syncGroup, stableRepoPoolId } from '../../../src/core/group/sync.js';
+import { GroupService } from '../../../src/core/group/service.js';
+import { HttpRouteExtractor } from '../../../src/core/group/extractors/http-route-extractor.js';
+import { makeGroupToolPort } from './fixtures.js';
 import { cleanupTempDir } from '../../helpers/test-db.js';
 import { _captureLogger } from '../../../src/core/logger.js';
 import type {
@@ -715,6 +718,99 @@ service OrderService {
       // (EBUSY/EPERM/EACCES/ENOTEMPTY) with bounded retries.
       await cleanupTempDir(tmpDir);
     }
+  });
+
+  describe('unmatched contracts after a registry round trip', () => {
+    let home: string;
+    let groupDir: string;
+
+    beforeEach(() => {
+      home = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-unmatched-'));
+      groupDir = path.join(home, 'groups', 'test');
+      fs.mkdirSync(groupDir, { recursive: true });
+      vi.stubEnv('GITNEXUS_HOME', home);
+    });
+
+    afterEach(async () => {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+      await cleanupTempDir(home);
+    });
+
+    async function listed() {
+      const svc = new GroupService(makeGroupToolPort(home));
+      const result = (await svc.groupContracts({ name: 'test', unmatchedOnly: true })) as {
+        contracts: StoredContract[];
+      };
+      return result.contracts;
+    }
+
+    const resolveRepoHandle = async (id: string, repo: string) => ({
+      id,
+      path: repo,
+      repoPath: path.join(home, repo),
+      storagePath: path.join(home, repo, '.gitnexus'),
+    });
+
+    it('keeps a manifest consumer whose case-distinct topic targets an unreadable repo', async () => {
+      const config = makeConfig({ web: 'web', api: 'api', down: 'down' });
+      config.detect.http = false;
+      config.links = [
+        { from: 'web', to: 'api', type: 'topic', contract: 'orders', role: 'consumer' },
+        { from: 'web', to: 'down', type: 'topic', contract: 'Orders', role: 'consumer' },
+      ];
+      const pool = await import('../../../src/core/lbug/pool-adapter.js');
+      vi.spyOn(pool, 'initLbug').mockImplementation(async (id) => {
+        if (id === 'down') throw new Error('unreadable index');
+        return true;
+      });
+      vi.spyOn(pool, 'executeParameterized').mockResolvedValue([]);
+
+      const result = await syncGroup(config, { groupDir, resolveRepoHandle });
+      expect(result.unreadableRepos).toEqual(['down']);
+      expect(result.unmatched.map((c) => c.contractId)).toEqual(['topic::Orders']);
+      expect(await listed()).toEqual(result.unmatched);
+    });
+
+    it('prefers the exact Thrift id over a qualified id on the same symbol', async () => {
+      const config = makeConfig({ web: 'web', api: 'api' });
+      const id = 'thrift::OrderService/Place';
+      const consumer = { ...makeContract(id, 'consumer', 'web'), type: 'thrift' as const };
+      const bare = { ...makeContract(id, 'provider', 'api'), type: 'thrift' as const };
+      const qualified = { ...bare, contractId: 'thrift::shop.OrderService/Place' };
+      const result = await syncGroup(config, {
+        groupDir,
+        extractorOverride: async () => [consumer, qualified, bare],
+      });
+      expect(result.unmatched).toEqual([qualified]);
+      expect(await listed()).toEqual(result.unmatched);
+    });
+
+    it('remembers an automatic match folded into a manifest link on the same symbol', async () => {
+      const config = makeConfig({ web: 'web', api: 'api' });
+      config.links = [
+        { from: 'web', to: 'api', type: 'http', contract: 'GET::/users', role: 'consumer' },
+        { from: 'web', to: 'api', type: 'http', contract: 'GET::/health', role: 'consumer' },
+      ];
+      config.matching.exclude_links_paths = ['/health'];
+      const users = makeContract('http::*::/users', 'provider', 'api');
+      const post = { ...users, contractId: 'http::POST::/users' };
+      const health = { ...users, contractId: 'http::*::/health' };
+      const pool = await import('../../../src/core/lbug/pool-adapter.js');
+      vi.spyOn(pool, 'initLbug').mockResolvedValue(true);
+      vi.spyOn(pool, 'executeParameterized').mockResolvedValue([
+        { uid: users.symbolUid, ...users.symbolRef },
+      ]);
+      vi.spyOn(HttpRouteExtractor.prototype, 'extract').mockImplementation(async (_, __, repo) =>
+        repo.path === 'api' ? [users, post, health] : [],
+      );
+
+      const result = await syncGroup(config, { groupDir, resolveRepoHandle });
+      expect(result.crossLinks.map((l) => l.matchType)).toEqual(['manifest', 'manifest']);
+      expect(result.unmatched).toEqual([post]);
+      // Sync omits excluded routes from its count, but they have no automatic link.
+      expect(await listed()).toEqual([post, health]);
+    });
   });
 
   describe('workspace_deps integration', () => {
