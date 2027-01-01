@@ -12305,19 +12305,22 @@ export class LocalBackend {
         repo.lbugPath,
         `
         MATCH (p:Process)
-        RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount
+        WITH count(p) AS total
+        MATCH (p:Process)
+        RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount, total
         ORDER BY p.stepCount DESC, p.id
+        LIMIT ${limit}
       `,
       );
       return {
-        processes: processes.slice(0, limit).map((p: any) => ({
+        processes: processes.map((p: any) => ({
           id: p.id || p[0],
           label: p.label || p[1],
           heuristicLabel: p.heuristicLabel || p[2],
           processType: p.processType || p[3],
           stepCount: p.stepCount || p[4],
         })),
-        total: processes.length,
+        total: Number(processes[0]?.total ?? 0),
       };
     } catch {
       return { processes: [], total: 0 };
