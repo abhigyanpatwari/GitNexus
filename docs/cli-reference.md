@@ -127,6 +127,7 @@ The token may be set in the shell, `.env.local`, or `.env` in the working direct
 
 ```bash
 gitnexus analyze --force         # Full graph + FTS rebuild (reuses unchanged parser output)
+gitnexus analyze --all           # Re-index every repository in the registry, one after another
 gitnexus analyze --no-parse-cache # Full rebuild that re-parses every source file
 gitnexus analyze --repair-fts    # Fast path: rebuild/verify only FTS indexes on existing index data
 gitnexus analyze --skip-fts      # Index graph/embeddings without loading FTS or building keyword indexes
@@ -152,6 +153,8 @@ gitnexus analyze --memory-budget 3000  # Main-thread V8 heap in MB (>= 200); ove
 gitnexus analyze --wal-checkpoint-threshold 67108864  # LadybugDB WAL auto-checkpoint threshold in bytes
                                  # (default 67108864 = 64 MiB; -1 keeps Ladybug stock ~16 MiB)
 ```
+
+`gitnexus analyze --all` reads the registry entries `gitnexus list` shows, skips paths that no longer exist, and runs `gitnexus analyze <path>` for each remaining repository with the other flags you pass (`--force`, `--embeddings`, `--index-only`, …). It prints one line per repository and a final `N succeeded, M skipped, K failed` summary; the command exits non-zero when any repository fails. `--all` cannot be combined with a path argument or `--watch`.
 
 Pass `--max-file-size` as a positive whole number of KiB: use `1024`, not `1MB`. An invalid flag value stops analysis; `0` does not disable the limit. Above 32768 KiB, one-shot analysis clamps the threshold but `--watch` rejects the flag value. When using `GITNEXUS_MAX_FILE_SIZE` instead, an invalid value such as `1MB` produces a warning and falls back to 512 KiB.
 
