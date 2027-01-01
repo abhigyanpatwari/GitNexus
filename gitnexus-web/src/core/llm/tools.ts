@@ -122,6 +122,13 @@ export interface GraphRAGBackend {
   readFile: (filePath: string) => Promise<string>;
 }
 
+/** Synthetic graph nodes can use -1 for an unknown source line. */
+const isGraphLine = (line: unknown): line is number =>
+  typeof line === 'number' && Number.isSafeInteger(line) && line >= 0;
+
+/** Graph rows count lines from 0. Chat output and its [[file:line]] references count from 1. */
+const toDisplayLine = (graphLine: number): number => graphLine + 1;
+
 /**
  * Tool factory - creates tools bound to backend HTTP query functions
  */
@@ -192,7 +199,12 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         const name = r.name || r.filePath?.split('/').pop() || 'Unknown';
         const label = r.label || 'File';
         const filePath = r.filePath || '';
-        const location = r.startLine ? ` (lines ${r.startLine}-${r.endLine})` : '';
+        let location = '';
+        if (isGraphLine(r.startLine)) {
+          const endLine =
+            isGraphLine(r.endLine) && r.endLine >= r.startLine ? r.endLine : r.startLine;
+          location = ` (lines ${toDisplayLine(r.startLine)}-${toDisplayLine(endLine)})`;
+        }
         const sources = r.sources?.join('+') || 'hybrid';
         const score = r.score ? ` [score: ${r.score.toFixed(2)}]` : '';
 
@@ -1102,6 +1114,20 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       const edgeEvidence = (edge: 'r1' | 'r2') =>
         `${impactEdgePredicate(edge)} AND ${edgeConfidence(edge)}`;
 
+      // Deeper walks start at every symbol in a target file, as the first hop does.
+      // The other nodes stay outside the file: its direct neighbours are depth 1.
+      const targetPattern = isFileTarget
+        ? '(target)'
+        : `(target {id: '${escapeCypherString(targetId)}'})`;
+      const targetFile = `'${escapeCypherString(targetFilePath || target)}'`;
+      // Communities and processes have no filePath, and NULL <> 'x' is not true.
+      const outsideTargetFile = (node: string) =>
+        `(${node}.filePath IS NULL OR ${node}.filePath <> ${targetFile})`;
+      const targetScope = (others: string[]) =>
+        isFileTarget
+          ? [`target.filePath = ${targetFile}`, ...others.map(outsideTargetFile)].join(' AND ')
+          : 'affected.id <> target.id';
+
       // Depth 1 query - direct connections with edge metadata
       // For File targets: find callers of any code element with matching filePath
       const d1Query =
@@ -1109,13 +1135,13 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           ? isFileTarget
             ? `
             MATCH (affected)-[r:CodeRelation]->(callee)
-            WHERE callee.filePath = '${escapeCypherString(targetFilePath || target)}'
+            WHERE callee.filePath = ${targetFile}
               AND r.type IN [${relTypeFilter}]
-              AND affected.filePath <> callee.filePath
+              AND ${outsideTargetFile('affected')}
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1132,7 +1158,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1145,13 +1171,13 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           : isFileTarget
             ? `
             MATCH (caller)-[r:CodeRelation]->(affected)
-            WHERE caller.filePath = '${escapeCypherString(targetFilePath || target)}'
+            WHERE caller.filePath = ${targetFile}
               AND r.type IN [${relTypeFilter}]
-              AND caller.filePath <> affected.filePath
+              AND ${outsideTargetFile('affected')}
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1168,7 +1194,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1186,16 +1212,16 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const d2Query =
           direction === 'upstream'
             ? `
-            MATCH (target {id: '${escapeCypherString(targetId)}'})
+            MATCH ${targetPattern}
             MATCH (a)-[r1:CodeRelation]->(target)
             MATCH (affected)-[r2:CodeRelation]->(a)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}]
-              AND affected.id <> target.id
+              AND ${targetScope(['a', 'affected'])}
               AND ${edgeEvidence('r1')}
               AND ${edgeConfidence('r2')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1206,16 +1232,16 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
             LIMIT ${depthRowLimits[1] + 1}
           `
             : `
-            MATCH (target {id: '${escapeCypherString(targetId)}'})
+            MATCH ${targetPattern}
             MATCH (target)-[r1:CodeRelation]->(a)
             MATCH (a)-[r2:CodeRelation]->(affected)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}]
-              AND affected.id <> target.id
+              AND ${targetScope(['a', 'affected'])}
               AND ${edgeEvidence('r1')}
               AND ${edgeConfidence('r2')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1233,18 +1259,18 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const d3Query =
           direction === 'upstream'
             ? `
-            MATCH (target {id: '${escapeCypherString(targetId)}'})
+            MATCH ${targetPattern}
             MATCH (a)-[r1:CodeRelation]->(target)
             MATCH (b)-[r2:CodeRelation]->(a)
             MATCH (affected)-[r3:CodeRelation]->(b)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}] AND r3.type IN [${relTypeFilter}]
-              AND affected.id <> target.id AND affected.id <> a.id
+              AND ${targetScope(['a', 'b', 'affected'])} AND affected.id <> a.id
               AND ${edgeEvidence('r1')}
               AND ${edgeEvidence('r2')}
               AND ${edgeConfidence('r3')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1255,18 +1281,18 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
             LIMIT ${depthRowLimits[2] + 1}
           `
             : `
-            MATCH (target {id: '${escapeCypherString(targetId)}'})
+            MATCH ${targetPattern}
             MATCH (target)-[r1:CodeRelation]->(a)
             MATCH (a)-[r2:CodeRelation]->(b)
             MATCH (b)-[r3:CodeRelation]->(affected)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}] AND r3.type IN [${relTypeFilter}]
-              AND affected.id <> target.id AND affected.id <> a.id
+              AND ${targetScope(['a', 'b', 'affected'])} AND affected.id <> a.id
               AND ${edgeEvidence('r1')}
               AND ${edgeEvidence('r2')}
               AND ${edgeConfidence('r3')}
             RETURN DISTINCT 
               affected.id AS id, 
-              affected.name AS name, 
+              coalesce(affected.name, affected.label) AS name,
               label(affected) AS nodeType, 
               affected.filePath AS filePath,
               affected.startLine AS startLine,
@@ -1297,7 +1323,6 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         reason: string;
       }
       const byDepth: Map<number, NodeInfo[]> = new Map();
-      const allNodeIds: string[] = [];
       const seenIds = new Set<string>();
 
       depthResults.forEach((result, idx) => {
@@ -1342,12 +1367,11 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               reason: reason || '',
             };
             byDepth.get(d)!.push(info);
-            allNodeIds.push(nodeId);
           }
         });
       });
 
-      const totalAffected = allNodeIds.length;
+      const totalAffected = seenIds.size;
 
       const traversalNotes: string[] = [];
       if (omittedNameOnlyCalls)
@@ -1416,17 +1440,33 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         }
       }
 
-      // Affected processes and clusters
+      // A walk can reach a process or community itself. Enrich only the other
+      // nodes and replace a matching entry by ID when we learn its symbol hits.
+      const affectedProcesses = new Map<string, string>();
+      const affectedClusters = new Map<string, { label: string; hits?: number }>();
+      const directClusterIds = new Set<string>();
+      const symbolIds: string[] = [];
+      const directSymbolIds: string[] = [];
+      for (const [d, nodes] of byDepth) {
+        for (const n of nodes) {
+          if (n.nodeType === 'Process') {
+            affectedProcesses.set(n.id, `- ${n.name} (d=${d})`);
+          } else if (n.nodeType === 'Community') {
+            affectedClusters.set(n.id, { label: n.name });
+            if (d === 1) directClusterIds.add(n.id);
+          } else {
+            symbolIds.push(n.id);
+            if (d === 1) directSymbolIds.push(n.id);
+          }
+        }
+      }
+
       const maxIdsForContext = 500;
-      const trimmedIds = allNodeIds.slice(0, maxIdsForContext);
+      const trimmedIds = symbolIds.slice(0, maxIdsForContext);
       const idList = trimmedIds.map((id) => `'${escapeCypherString(id)}'`).join(', ');
-      let affectedProcesses: Array<{
-        label: string;
-        hits: number;
-        minStep: number | null;
-        stepCount: number | null;
-      }> = [];
-      let affectedClusters: Array<{ label: string; hits: number; impact: string }> = [];
+      const maxMembershipRows = 20;
+      let processesAtLimit = false;
+      let clustersAtLimit = false;
       let processQueryFailed = false;
       let clusterQueryFailed = false;
       let clusterClassificationFailed = false;
@@ -1435,24 +1475,25 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const processQuery = `
           MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
           WHERE s.id IN [${idList}]
-          RETURN p.label AS label, COUNT(DISTINCT s.id) AS hits, MIN(r.step) AS minStep, p.stepCount AS stepCount
+          RETURN p.id AS id, p.label AS label, COUNT(DISTINCT s.id) AS hits,
+                 MIN(r.step) AS minStep, p.stepCount AS stepCount
           ORDER BY hits DESC
-          LIMIT 20
+          LIMIT ${maxMembershipRows}
         `;
         const clusterQuery = `
           MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
           WHERE s.id IN [${idList}]
-          RETURN c.label AS label, COUNT(DISTINCT s.id) AS hits
+          RETURN c.id AS id, c.label AS label, COUNT(DISTINCT s.id) AS hits
           ORDER BY hits DESC
-          LIMIT 20
+          LIMIT ${maxMembershipRows}
         `;
-        const directIdList = depth1.map((n) => `'${escapeCypherString(n.id)}'`).join(', ');
+        const directIdList = directSymbolIds.map((id) => `'${escapeCypherString(id)}'`).join(', ');
         const directClusterQuery =
-          depth1.length > 0
+          directSymbolIds.length > 0
             ? `
           MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
           WHERE s.id IN [${directIdList}]
-          RETURN DISTINCT c.label AS label
+          RETURN DISTINCT c.id AS id
         `
             : '';
 
@@ -1476,36 +1517,35 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
             : Promise.resolve([]),
         ]);
 
-        const directClusterSet = new Set<string>();
         directClusterRes.forEach((row: any) => {
-          const label = Array.isArray(row) ? row[0] : row.label;
-          if (label) directClusterSet.add(label);
+          directClusterIds.add(Array.isArray(row) ? row[0] : row.id);
         });
 
-        affectedProcesses = processRes.map((row: any) => ({
-          label: Array.isArray(row) ? row[0] : row.label,
-          hits: Array.isArray(row) ? row[1] : row.hits,
-          minStep: Array.isArray(row) ? row[2] : row.minStep,
-          stepCount: Array.isArray(row) ? row[3] : row.stepCount,
-        }));
+        // At the query limit we can only report a lower bound, even after
+        // deduplicating memberships against nodes reached by the walk.
+        processesAtLimit = processRes.length >= maxMembershipRows;
+        clustersAtLimit = clusterRes.length >= maxMembershipRows;
+        processRes.forEach((row: any) => {
+          const [id, label, hits, minStep, stepCount] = Array.isArray(row)
+            ? row
+            : [row.id, row.label, row.hits, row.minStep, row.stepCount];
+          affectedProcesses.set(
+            id,
+            `- ${label} - BROKEN at step ${minStep ?? '?'} (${hits} symbols, ${stepCount ?? '?'} steps)`,
+          );
+        });
 
-        affectedClusters = clusterRes.map((row: any) => {
-          const label = Array.isArray(row) ? row[0] : row.label;
-          const hits = Array.isArray(row) ? row[1] : row.hits;
-          const impact = clusterClassificationFailed
-            ? 'classification-unavailable'
-            : directClusterSet.has(label)
-              ? 'direct'
-              : 'indirect';
-          return { label, hits, impact };
+        clusterRes.forEach((row: any) => {
+          const [id, label, hits] = Array.isArray(row) ? row : [row.id, row.label, row.hits];
+          affectedClusters.set(id, { label: affectedClusters.get(id)?.label ?? label, hits });
         });
       }
 
       const directCount = depth1.length;
       const observedDirect = cappedDepths.includes(1) ? 'at least ' + directCount : directCount;
-      const processCount = affectedProcesses.length;
-      const clusterCount = affectedClusters.length;
-      const enrichmentCapped = allNodeIds.length > maxIdsForContext;
+      const processCount = affectedProcesses.size;
+      const clusterCount = affectedClusters.size;
+      const enrichmentCapped = symbolIds.length > maxIdsForContext;
       const unusedAxes = unusedAxesForImpactWalk({
         isFileTarget: false,
         skipEnrichment: false,
@@ -1526,26 +1566,34 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       });
 
       // ===== COMPACT TABULAR OUTPUT =====
+      // The direct membership lookup can cover clusters missing from the top 20.
+      const fallbackImpact = clusterClassificationFailed
+        ? 'classification-unavailable'
+        : 'indirect';
+      const clusterLines = Array.from(affectedClusters, ([id, { label, hits }]) => {
+        const impact = directClusterIds.has(id) ? 'direct' : fallbackImpact;
+        const hitSummary = hits === undefined ? '' : `, ${hits} symbols`;
+        return `- ${label} (${impact}${hitSummary})`;
+      });
+      const enrichmentLines = (rows: string[], failed: boolean) => {
+        if (failed) return [...rows, '- Unavailable (enrichment query failed)'];
+        return rows.length ? rows : ['- None found'];
+      };
+      const enrichmentCount = (count: number, failed: boolean, atLimit: boolean) => {
+        if (failed && !count) return 'unavailable';
+        return failed || atLimit || enrichmentCapped || incompleteWalk
+          ? `at least ${count}`
+          : count;
+      };
       const lines: string[] = [
         `🔴 IMPACT: ${target} | ${direction} | ${incompleteWalk ? 'at least ' : ''}${totalAffected} affected`,
         `Confidence: High ${confidenceBuckets.high} | Medium ${confidenceBuckets.medium} | Low ${confidenceBuckets.low}`,
         ``,
         `AFFECTED PROCESSES:`,
-        ...(processQueryFailed
-          ? ['- Unavailable (enrichment query failed)']
-          : affectedProcesses.length > 0
-            ? affectedProcesses.map(
-                (p) =>
-                  `- ${p.label} - BROKEN at step ${p.minStep ?? '?'} (${p.hits} symbols, ${p.stepCount ?? '?'} steps)`,
-              )
-            : ['- None found']),
+        ...enrichmentLines([...affectedProcesses.values()], processQueryFailed),
         ``,
         `AFFECTED CLUSTERS:`,
-        ...(clusterQueryFailed
-          ? ['- Unavailable (enrichment query failed)']
-          : affectedClusters.length > 0
-            ? affectedClusters.map((c) => `- ${c.label} (${c.impact}, ${c.hits} symbols)`)
-            : ['- None found']),
+        ...enrichmentLines(clusterLines, clusterQueryFailed),
         ``,
         `RISK: ${risk} (edit gate — warn on HIGH/CRITICAL)`,
         `Shared-axes: ${riskSharedAxes} (File vs symbol compare only; do not waive a HIGH risk warning)`,
@@ -1566,15 +1614,17 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           : []),
         ...(incompleteWalk ? [traversalNote] : []),
         `- Direct callers: ${failedDepths.includes(1) ? 'unavailable' : observedDirect}`,
-        `- Processes affected: ${processQueryFailed ? 'unavailable' : processCount}`,
-        `- Clusters affected: ${clusterQueryFailed ? 'unavailable' : clusterCount}`,
+        `- Processes affected: ${enrichmentCount(processCount, processQueryFailed, processesAtLimit)}`,
+        `- Clusters affected: ${enrichmentCount(clusterCount, clusterQueryFailed, clustersAtLimit)}`,
         ``,
       ];
 
       // Format helper: Type|Name|File:Line|EdgeType|Confidence
       const formatNode = (n: NodeInfo): string => {
         const fileName = n.filePath?.split('/').pop() || '';
-        const loc = n.startLine ? `${fileName}:${n.startLine}` : fileName;
+        const loc = isGraphLine(n.startLine)
+          ? `${fileName}:${toDisplayLine(n.startLine)}`
+          : fileName;
         const confPct = Math.round((n.confidence ?? 1) * 100);
         const fuzzyMarker = confPct < 80 ? '[fuzzy]' : '';
         return `  ${n.nodeType}|${n.name}|${loc}|${n.edgeType}|${confPct}%${fuzzyMarker}`;
@@ -1582,15 +1632,14 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
 
       // Helper to get code snippet for a node (call site context)
       const getCallSiteSnippet = async (n: NodeInfo): Promise<string | null> => {
-        if (!n.filePath || !n.startLine) return null;
+        if (!n.filePath || !isGraphLine(n.startLine)) return null;
 
         try {
           const content = await readFile(n.filePath);
           const lines = content.split('\n');
-          const lineIdx = n.startLine - 1;
-          if (lineIdx < 0 || lineIdx >= lines.length) return null;
+          if (n.startLine >= lines.length) return null;
 
-          let snippet = lines[lineIdx].trim();
+          let snippet = lines[n.startLine].trim();
           if (snippet.length > 80) snippet = snippet.slice(0, 77) + '...';
           return snippet;
         } catch {
