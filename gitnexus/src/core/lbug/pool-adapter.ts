@@ -18,6 +18,7 @@
 import fs from 'fs/promises';
 import lbug from '@ladybugdb/core';
 import { isReadOnlyDbError, loadFTSExtension, loadVectorExtension } from './lbug-adapter.js';
+import { type DbIdentity, dbIdentityChanged, statDbIdentity } from './db-identity.js';
 import { closeQueryResults } from './query-result-utils.js';
 import { warnIfQueryTextUnbounded } from './query-batch.js';
 import { queryMemoryGuard } from './query-memory-guard.js';
@@ -51,6 +52,8 @@ import {
   statIfExists,
 } from './sidecar-recovery.js';
 import { getActiveStdoutWrite, realStderrWrite } from '../../lib/stdio-capture.js';
+
+export { dbIdentityChanged, statDbIdentity } from './db-identity.js';
 
 /** Per-repo pool: one Database, many Connections */
 interface PoolEntry {
@@ -91,34 +94,6 @@ export interface VectorPoolOptions {
   /** For adaptive readers only. The requested size applies on a fresh open;
    * a live handle keeps its original reservation until its last link closes. */
   aggregateBudgetBytes?: number;
-}
-
-/** Filesystem identity used to detect an index rebuilt/mutated under a live
- *  read pool. `ino` catches a full-rebuild unlink+recreate or an atomic-rename
- *  swap; `mtimeMs`+`size` catch an in-place incremental writeback. */
-interface DbIdentity {
-  ino: number;
-  mtimeMs: number;
-  size: number;
-}
-
-export async function statDbIdentity(dbPath: string): Promise<DbIdentity | null> {
-  try {
-    const s = await fs.stat(dbPath);
-    return { ino: s.ino, mtimeMs: s.mtimeMs, size: s.size };
-  } catch {
-    return null;
-  }
-}
-
-/** True only when both identities are known AND differ. A stat failure
- *  (ENOENT during the brief unlink window of a full rebuild) yields false, so
- *  the reader keeps serving its still-valid open inode until the NEW file
- *  appears with a different identity — avoiding a churn into a failed reopen
- *  mid-rebuild. */
-export function dbIdentityChanged(prev: DbIdentity | null, next: DbIdentity | null): boolean {
-  if (!prev || !next) return false;
-  return prev.ino !== next.ino || prev.mtimeMs !== next.mtimeMs || prev.size !== next.size;
 }
 
 const pool = new Map<string, PoolEntry>();

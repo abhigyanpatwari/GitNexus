@@ -11,10 +11,19 @@ const poolRemedyMocks = {
 const makeErrnoError = <TCode extends string>(code: TCode, message: string) =>
   Object.assign(new Error(message), { code });
 
+const lockIdentity = { dev: 1n, ino: 1n, nlink: 1n, isFile: () => true };
+
+const makeInitLstat = (dbPath: string, missing: Error) =>
+  vi.fn(async (file: string) => {
+    if (file === dbPath + '.init.lock') return lockIdentity;
+    throw missing;
+  });
+
 /** Stub file handle returned by mocked `fs.open` for the init lock. */
 const makeOpenMock = () =>
   vi.fn(async () => ({
     writeFile: vi.fn(async () => {}),
+    stat: vi.fn(async () => lockIdentity),
     close: vi.fn(async () => {}),
   }));
 
@@ -44,9 +53,7 @@ const mockFsForInit = (dbPath: string) => {
   );
   vi.doMock('fs/promises', () => ({
     default: {
-      lstat: vi.fn(async () => {
-        throw ENOENT_ERROR;
-      }),
+      lstat: makeInitLstat(dbPath, ENOENT_ERROR),
       access: vi.fn(async () => {
         throw ENOENT_ERROR;
       }),
@@ -87,9 +94,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
 
     vi.doMock('fs/promises', () => ({
       default: {
-        lstat: vi.fn(async () => {
-          throw ENOENT_ERROR;
-        }),
+        lstat: makeInitLstat(dbPath, ENOENT_ERROR),
         access: accessMock,
         unlink: unlinkMock,
         mkdir: vi.fn(async () => {}),
@@ -163,9 +168,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
 
     vi.doMock('fs/promises', () => ({
       default: {
-        lstat: vi.fn(async () => {
-          throw ENOENT_ERROR;
-        }),
+        lstat: makeInitLstat(dbPath, ENOENT_ERROR),
         access: accessMock,
         unlink: unlinkMock,
         mkdir: vi.fn(async () => {}),
@@ -232,9 +235,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
 
     vi.doMock('fs/promises', () => ({
       default: {
-        lstat: vi.fn(async () => {
-          throw ENOENT_ERROR;
-        }),
+        lstat: makeInitLstat(dbPath, ENOENT_ERROR),
         access: accessMock,
         unlink: unlinkMock,
         mkdir: vi.fn(async () => {}),
@@ -367,9 +368,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
 
     vi.doMock('fs/promises', () => ({
       default: {
-        lstat: vi.fn(async () => {
-          throw ENOENT_ERROR;
-        }),
+        lstat: makeInitLstat(dbPath, ENOENT_ERROR),
         access: accessMock,
         unlink: unlinkMock,
         mkdir: vi.fn(async () => {}),
@@ -442,9 +441,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
 
     vi.doMock('fs/promises', () => ({
       default: {
-        lstat: vi.fn(async () => {
-          throw ENOENT_ERROR;
-        }),
+        lstat: makeInitLstat(dbPath, ENOENT_ERROR),
         access: accessMock,
         unlink: unlinkMock,
         mkdir: vi.fn(async () => {}),

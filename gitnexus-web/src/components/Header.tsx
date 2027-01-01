@@ -11,7 +11,8 @@ import {
   RefreshCw,
   Loader2,
 } from '@/lib/lucide-icons';
-import { useAppState } from '../hooks/useAppState';
+import { useAppState, type RepoSwitchOptions } from '../hooks/useAppState';
+import { replaceRepoBookmark, repoPathKey, sameRepoPath } from '../lib/repo-bookmark';
 import {
   deleteRepo,
   fetchRepos,
@@ -21,11 +22,17 @@ import {
   type BackendRepo,
   type JobProgress,
 } from '../services/backend-client';
-import { useState, useMemo, useRef, useEffect } from 'react';
+import { useState, useMemo, useRef, useEffect, useLayoutEffect, useCallback, useId } from 'react';
 import { useTranslation } from 'react-i18next';
 import { GraphNode } from 'gitnexus-shared';
 import { EmbeddingStatus } from './EmbeddingStatus';
-import { RepoAnalyzer } from './RepoAnalyzer';
+import {
+  RepoAnalyzer,
+  type AnalysisReceipt,
+  type AnalysisResult,
+  type RepoAnalyzerProps,
+  type WatchAnalysis,
+} from './RepoAnalyzer';
 import { LanguageSwitcher } from './LanguageSwitcher';
 import { translateProgressMessage } from '../i18n/progress';
 import { formatBackendError } from '../i18n/error-messages';
@@ -43,27 +50,224 @@ const NODE_TYPE_COLORS: Record<string, string> = {
   Type: '#a78bfa',
 };
 
-interface HeaderProps {
+function clearRepoBookmark() {
+  const url = new URL(window.location.href);
+  url.searchParams.delete('repo');
+  url.searchParams.delete('project');
+  url.searchParams.delete('skipGraph');
+  replaceRepoBookmark(url);
+}
+
+interface HeaderProps extends Pick<
+  RepoAnalyzerProps,
+  'pendingRepos' | 'onIdentityPending' | 'getAnalysisTarget' | 'isRefreshTarget'
+> {
+  repoSession?: number;
   onFocusNode?: (nodeId: string) => void;
   availableRepos?: BackendRepo[];
-  onSwitchRepo?: (repoName: string) => void;
+  isDownloading?: boolean;
+  retryTarget?: string;
+  throttledPicker?: ReadonlyMap<string, number>;
+  onSwitchRepo?: (repoName: string, options?: RepoSwitchOptions) => void;
   /** Called when a newly-analyzed repo is ready; triggers connectToServer. */
-  onAnalyzeComplete?: (repoName: string) => void;
-  /** Called after a repo is deleted or list needs refresh. */
-  onReposChanged?: (repos: BackendRepo[]) => void;
+  onAnalyzeComplete?: (repoName: string, receipt: AnalysisReceipt) => void;
+  /** Refresh the picker after a successful deletion. */
+  onReposChanged?: (deleted: string) => Promise<BackendRepo[] | null>;
+}
+
+type Reanalysis = {
+  target: string;
+  session: number;
+  installed?: BackendRepo;
+  error?: string;
+};
+
+// Use the current registry name and number duplicates in picker order, independent of search.
+function reanalysisFeedback(repos: BackendRepo[], job: Reanalysis | null, visible: boolean) {
+  if (!visible || !job?.error) return {};
+  const failedRepo = repos.find((repo) => sameRepoPath(repoIdentity(repo), job.target));
+  const matches = failedRepo ? repos.filter((repo) => repo.name === failedRepo.name) : [];
+  const failureMarker =
+    failedRepo && matches.length > 1
+      ? ` (${matches.indexOf(failedRepo) + 1}/${matches.length})`
+      : '';
+  return { failure: job.error, failedRepo, failureMarker };
+}
+
+type Observer = {
+  progress: (value: JobProgress) => void;
+  complete: (result: AnalysisResult) => void;
+  error: (message: string) => void;
+};
+
+type AnalysisJob = {
+  receipt: Omit<AnalysisReceipt, 'order'>;
+  observers: Set<Observer>;
+  stream?: AbortController;
+  result?: AnalysisResult;
+};
+
+// A server can return the same job ID to overlapping submissions. Keep one
+// subscription and one publication per job, including a POST that returns
+// after its sibling has already received the terminal frame.
+function useAnalysisJobs(
+  onComplete: HeaderProps['onAnalyzeComplete'],
+  getRepoSession: () => number,
+) {
+  const sequence = useRef(0);
+  const pending = useRef(
+    new Map<
+      AbortController,
+      {
+        target?: string;
+        result: Promise<string | undefined>;
+        url?: string;
+        awaiting?: Map<string, AnalysisJob>;
+      }
+    >(),
+  );
+  const jobs = useRef(new Map<string, AnalysisJob>());
+  useLayoutEffect(() => {
+    const requests = pending.current;
+    return () => {
+      for (const request of requests.keys()) request.abort();
+    };
+  }, []);
+
+  const publishAnalysis = (repo: string, receipt?: AnalysisReceipt) => {
+    onComplete?.(repo, receipt ?? { order: ++sequence.current, publication: {} });
+  };
+
+  // A picker read can finish before the analysis of that index. Only the
+  // refreshed graph should start embeddings. Ignore known unrelated jobs.
+  const analysisFor = useCallback((repo: string): RepoSwitchOptions['analysis'] => {
+    const candidates = [...pending.current.values()].filter(
+      (job) => !job.target || sameRepoPath(job.target, repo),
+    );
+    if (!candidates.length) return;
+    return Promise.all(candidates.map((job) => job.result)).then((paths) =>
+      paths.some((path) => path && sameRepoPath(path, repo)) ? 'complete' : 'failed',
+    );
+  }, []);
+
+  const submitAnalysis = (
+    request: AbortController,
+    target?: string,
+    url?: string,
+  ): WatchAnalysis => {
+    const order = ++sequence.current;
+    let finish!: (path?: string | Promise<string>) => void;
+    const result = new Promise<string | undefined>((resolve) => {
+      finish = resolve;
+    });
+    pending.current.set(request, { target, result, url, awaiting: new Map() });
+    // Existing picker reads retain their promise. A picker opened after the
+    // terminal frame already reads the published graph.
+    request.signal.addEventListener(
+      'abort',
+      () => {
+        finish();
+        pending.current.delete(request);
+      },
+      { once: true },
+    );
+
+    return (id, progress, complete, error) => {
+      const posted = pending.current.get(request);
+      const known = jobs.current.get(id) ?? posted?.awaiting?.get(id);
+      if (posted) posted.awaiting = undefined;
+      const job: AnalysisJob = known ?? {
+        receipt: { jobId: id, publication: {} },
+        observers: new Set(),
+      };
+      const observer: Observer = {
+        progress,
+        complete: (result) => {
+          if (request.signal.aborted) return;
+          const { claimed, publishedSession } = job.receipt.publication;
+          const completed =
+            claimed !== undefined ||
+            (publishedSession !== undefined && publishedSession < getRepoSession());
+          complete(result, { ...job.receipt, order, repoId: result.repoId });
+          // A duplicate acknowledgment cannot replace the picker graph or
+          // take responsibility for starting its embeddings.
+          finish(completed ? undefined : (job.receipt.publication.identity ?? target));
+          request.abort();
+        },
+        error: (message) => {
+          if (!request.signal.aborted) error(message);
+          request.abort();
+        },
+      };
+      const result = job.result;
+      if (result) {
+        queueMicrotask(() => observer.complete(result));
+        return request;
+      }
+      job.observers.add(observer);
+      request.signal.addEventListener(
+        'abort',
+        () => {
+          job.observers.delete(observer);
+          if (!job.observers.size && !job.result) {
+            job.stream?.abort();
+            jobs.current.delete(id);
+          }
+        },
+        { once: true },
+      );
+      if (!known) {
+        jobs.current.set(id, job);
+        job.stream = streamAnalyzeProgress(
+          id,
+          (value) => job.observers.forEach((listener) => listener.progress(value)),
+          (data) => {
+            // Jobs submitted after this success cannot have published before it.
+            job.receipt.submittedThrough = sequence.current;
+            job.receipt.publication.publishedSession = getRepoSession?.();
+            job.result = data;
+            jobs.current.delete(id);
+            job.stream = undefined;
+            // Only earlier unacknowledged POSTs can share this terminal job.
+            // Distinct URLs never deduplicate. A local path can match a clone.
+            for (const post of pending.current.values()) {
+              if (!url || !post.url || post.url === url) post.awaiting?.set(id, job);
+            }
+            job.observers.forEach((listener) => listener.complete(data));
+          },
+          (message) => job.observers.forEach((listener) => listener.error(message)),
+        );
+      }
+      return request;
+    };
+  };
+  return { submitAnalysis, publishAnalysis, analysisFor };
 }
 
 export const Header = ({
+  repoSession = 0,
   onFocusNode,
   availableRepos = [],
+  pendingRepos,
+  onIdentityPending,
+  getAnalysisTarget,
+  isDownloading,
+  retryTarget,
+  throttledPicker,
   onSwitchRepo,
   onAnalyzeComplete,
+  isRefreshTarget,
   onReposChanged,
 }: HeaderProps) => {
   const { t } = useTranslation(['common', 'header', 'errors']);
   const {
     projectName,
+    viewMode,
+    setViewMode,
     currentRepo,
+    getRepoSession,
+    getInstalledRepo,
+    isCurrentRepo,
     graph,
     graphMode,
     openChatPanel,
@@ -76,15 +280,41 @@ export const Header = ({
   const [repoSearchQuery, setRepoSearchQuery] = useState('');
   const [isRepoDropdownOpen, setIsRepoDropdownOpen] = useState(false);
   const [showAnalyzer, setShowAnalyzer] = useState(false);
-  const [reanalyzing, setReanalyzing] = useState<string | null>(null); // repo identity being re-analyzed
+  const [pendingSheet, setPendingSheet] = useState(false);
+  const [reanalysis, setReanalysis] = useState<Reanalysis | null>(null);
+  const reanalyzing = reanalysis?.error ? undefined : reanalysis?.target;
+  // A failed switch advances the request session but keeps the original installation.
+  const sameInstallation =
+    graph &&
+    reanalysis?.installed &&
+    reanalysis.installed === getInstalledRepo() &&
+    isCurrentRepo(reanalysis.target);
+  const { failure, failedRepo, failureMarker } = reanalysisFeedback(
+    availableRepos,
+    reanalysis,
+    reanalysis?.session === repoSession || !!sameInstallation,
+  );
+  const reanalysisErrorId = useId();
+  const [deleting, setDeleting] = useState<string[]>([]);
+  const [fallback, setFallback] = useState<{ deleted: string; repos: BackendRepo[] } | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null); // surfaced when a delete is rejected (e.g. origin-blocked 403)
   const [reanalyzeProgress, setReanalyzeProgress] = useState<JobProgress | null>(null);
-  const reanalyzeSseRef = useRef<AbortController | null>(null);
+  const reanalyzeSseRef = useRef<{
+    target: string;
+    controller: AbortController;
+  } | null>(null);
   const repoDropdownRef = useRef<HTMLDivElement>(null);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const searchRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // Clear the old search and highlighted row before the new graph is visible.
+  useLayoutEffect(() => {
+    setSearchQuery('');
+    setIsSearchOpen(false);
+    setSelectedIndex(0);
+  }, [graph]);
 
   const nodeCount = graph?.nodes.length ?? 0;
   const edgeCount = graph?.relationships.length ?? 0;
@@ -106,7 +336,80 @@ export const Header = ({
     return availableRepos.filter((repo) => repo.name.toLowerCase().includes(query));
   }, [availableRepos, repoSearchQuery]);
 
-  const activeRepoIdentity = currentRepo ?? projectName;
+  // A submitted job can outlive the sheet that started it.
+  const latestRepos = useRef({ availableRepos, currentRepo });
+  useLayoutEffect(() => {
+    latestRepos.current = { availableRepos, currentRepo };
+  }, [availableRepos, currentRepo]);
+  const { submitAnalysis, publishAnalysis, analysisFor } = useAnalysisJobs(
+    onAnalyzeComplete,
+    getRepoSession,
+  );
+
+  // Once the active index is gone, every picker choice is a fallback. A
+  // failed switch must not resume the deleted graph or start another download.
+  const deletedActive = fallback && !graph && isCurrentRepo(fallback.deleted);
+  const selectRepo = useCallback(
+    (identity: string) => {
+      const options = deletedActive ? { afterDeletion: true } : undefined;
+      const analysis = analysisFor(identity);
+      if (analysis) {
+        onSwitchRepo?.(identity, { ...options, analysis });
+      } else if (options) {
+        onSwitchRepo?.(identity, options);
+      } else {
+        onSwitchRepo?.(identity);
+      }
+    },
+    [analysisFor, deletedActive, onSwitchRepo],
+  );
+
+  // Automatic fallback must not supersede an explicit analysis while it
+  // awaits a job ID, publication, confirmation or graph download.
+  useLayoutEffect(() => {
+    if (
+      !fallback ||
+      deleting.length ||
+      reanalyzing ||
+      pendingSheet ||
+      isDownloading ||
+      viewMode === 'loading'
+    )
+      return;
+    // The app can publish a newer list while this fallback is waiting.
+    const remaining = onReposChanged ? availableRepos : fallback.repos;
+    const next = remaining.length ? repoIdentity(remaining[0]) : undefined;
+    // Retry is manual. Keep the fallback until the user switches, retries
+    // successfully or removes this row as well.
+    if (deletedActive && next && sameRepoPath(next, retryTarget)) return;
+    setFallback(null);
+    if (!deletedActive) return;
+
+    if (next && (throttledPicker?.get(repoPathKey(next, throttledPicker)) ?? 0) > Date.now()) {
+      // A manual selection already hit the server's limit while deletion
+      // was pending. Let the user choose again from the landing page.
+      setViewMode('onboarding');
+    } else if (next) {
+      selectRepo(next);
+    } else {
+      clearRepoBookmark();
+      window.location.reload();
+    }
+  }, [
+    availableRepos,
+    deletedActive,
+    deleting,
+    fallback,
+    isDownloading,
+    onReposChanged,
+    pendingSheet,
+    reanalyzing,
+    retryTarget,
+    selectRepo,
+    setViewMode,
+    throttledPicker,
+    viewMode,
+  ]);
 
   // Handle clicking outside search or repo dropdown to close them
   useEffect(() => {
@@ -124,18 +427,23 @@ export const Header = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Cleanup re-analyze SSE on unmount
-  useEffect(() => {
+  // The header stays mounted while a picker switch hides its controls.
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
     return () => {
-      reanalyzeSseRef.current?.abort();
+      mounted.current = false;
+      reanalyzeSseRef.current?.controller.abort();
     };
   }, []);
 
   // Keyboard shortcut (Cmd+K / Ctrl+K)
   useEffect(() => {
+    if (viewMode === 'loading') return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
         e.preventDefault();
+        if (inputRef.current?.disabled) return;
         inputRef.current?.focus();
         setIsSearchOpen(true);
       }
@@ -146,7 +454,7 @@ export const Header = ({
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [viewMode]);
 
   // Handle keyboard navigation in results
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -174,6 +482,8 @@ export const Header = ({
     setIsSearchOpen(false);
     setSelectedIndex(0);
   };
+
+  if (viewMode === 'loading') return null;
 
   return (
     <header className="flex items-center justify-between border-b border-dashed border-border-subtle bg-deep px-5 py-3">
@@ -217,11 +527,23 @@ export const Header = ({
                   <div className="scrollbar-thin overflow-y-auto p-4">
                     <RepoAnalyzer
                       variant="sheet"
-                      onComplete={(repoName) => {
-                        setShowAnalyzer(false);
-                        setIsRepoDropdownOpen(false);
-                        setRepoSearchQuery('');
-                        onAnalyzeComplete?.(repoName);
+                      knownRepos={() => latestRepos.current.availableRepos}
+                      getCurrentRepo={() => latestRepos.current.currentRepo}
+                      getInstalledRepo={getInstalledRepo}
+                      getAnalysisTarget={getAnalysisTarget}
+                      pendingRepos={pendingRepos}
+                      onIdentityPending={onIdentityPending}
+                      isRefreshTarget={isRefreshTarget ?? isCurrentRepo}
+                      onSubmit={submitAnalysis}
+                      onPendingChange={setPendingSheet}
+                      onComplete={(repoName, sheetClosed, receipt) => {
+                        if (!mounted.current) return;
+                        if (!sheetClosed) {
+                          setShowAnalyzer(false);
+                          setIsRepoDropdownOpen(false);
+                          setRepoSearchQuery('');
+                        }
+                        publishAnalysis(repoName, receipt);
                       }}
                       onCancel={() => setShowAnalyzer(false)}
                     />
@@ -255,7 +577,12 @@ export const Header = ({
                           ) : (
                             filteredRepos.map((repo) => {
                               const identity = repoIdentity(repo);
-                              const isActive = identity === activeRepoIdentity;
+                              const isActive = isCurrentRepo(identity);
+                              const isDeleting = deleting.some((path) =>
+                                sameRepoPath(identity, path),
+                              );
+                              const isReanalyzing = sameRepoPath(identity, reanalyzing);
+                              const isFailed = repo === failedRepo;
 
                               return (
                                 <div
@@ -269,17 +596,28 @@ export const Header = ({
                                   }`}
                                 >
                                   <button
+                                    // The starting session opens this result automatically.
+                                    // A user who left can still return while the job is running.
+                                    disabled={
+                                      isDeleting ||
+                                      (isReanalyzing && reanalysis?.session === repoSession)
+                                    }
                                     onClick={() => {
-                                      if (!isActive) onSwitchRepo?.(identity);
+                                      if (!isActive) selectRepo(identity);
                                       setIsRepoDropdownOpen(false);
                                       setRepoSearchQuery('');
                                     }}
-                                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left"
+                                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left disabled:cursor-progress"
                                   >
                                     <FolderOpen className="h-3.5 w-3.5 shrink-0 text-node-folder" />
                                     <span className="flex-1 truncate font-mono text-sm text-text-primary">
                                       {repo.name}
                                     </span>
+                                    {isFailed && failureMarker && (
+                                      <span className="shrink-0 text-xs text-red-400">
+                                        {failureMarker}
+                                      </span>
+                                    )}
                                     {isActive && (
                                       <span className="shrink-0 font-mono text-[10px] text-accent">
                                         {t('header:active')}
@@ -289,107 +627,136 @@ export const Header = ({
                                   {/* Re-analyze */}
                                   <button
                                     data-testid="repo-switcher-reanalyze"
+                                    aria-describedby={isFailed ? reanalysisErrorId : undefined}
                                     onClick={async (e) => {
                                       e.stopPropagation();
                                       if (reanalyzing) return; // already running
-                                      setReanalyzing(identity);
+                                      const activeJob = {
+                                        target: identity,
+                                        session: repoSession,
+                                        installed:
+                                          graph && isCurrentRepo(identity)
+                                            ? getInstalledRepo()
+                                            : undefined,
+                                      };
+                                      setReanalysis(activeJob);
                                       setReanalyzeProgress({
                                         phase: 'queued',
                                         percent: 0,
                                         message: t('common:progress.starting'),
                                       });
+                                      // The header may unmount or the repo may be deleted
+                                      // before the server returns a job ID.
+                                      const job = {
+                                        target: identity,
+                                        controller: new AbortController(),
+                                      };
+                                      reanalyzeSseRef.current = job;
+                                      const watch = submitAnalysis(job.controller, identity);
+                                      const failReanalysis = (message: string) => {
+                                        if (job.controller.signal.aborted) return;
+                                        job.controller.abort();
+                                        reanalyzeSseRef.current = null;
+                                        setReanalyzeProgress(null);
+                                        setReanalysis({ ...activeJob, error: message });
+                                      };
                                       try {
                                         const { jobId } = await startAnalyze({
                                           path: repo.path,
                                           force: true,
                                         });
-                                        reanalyzeSseRef.current = streamAnalyzeProgress(
+                                        if (job.controller.signal.aborted) return;
+                                        watch(
                                           jobId,
-                                          (p) => setReanalyzeProgress(p),
-                                          () => {
-                                            setReanalyzing(null);
+                                          (p) => {
+                                            if (!job.controller.signal.aborted)
+                                              setReanalyzeProgress(p);
+                                          },
+                                          (_data, receipt) => {
+                                            if (job.controller.signal.aborted) return;
+                                            setReanalysis(null);
                                             setReanalyzeProgress(null);
                                             reanalyzeSseRef.current = null;
-                                            onAnalyzeComplete?.(identity);
+                                            const selector = latestRepos.current.currentRepo;
+                                            publishAnalysis(
+                                              selector && sameRepoPath(identity, selector)
+                                                ? selector
+                                                : identity,
+                                              receipt,
+                                            );
                                           },
-                                          (errMsg) => {
-                                            console.error('Re-analyze failed:', errMsg);
-                                            setReanalyzing(null);
-                                            setReanalyzeProgress(null);
-                                            reanalyzeSseRef.current = null;
-                                          },
+                                          (errMsg) =>
+                                            failReanalysis(
+                                              `${t('errors:analysisFailed')} ${errMsg}`,
+                                            ),
                                         );
                                       } catch (err) {
-                                        console.error('Failed to start re-analysis:', err);
-                                        setReanalyzing(null);
-                                        setReanalyzeProgress(null);
+                                        failReanalysis(
+                                          `${t('errors:startAnalysisFailed')} — ${formatBackendError(err, t)}`,
+                                        );
                                       }
                                     }}
-                                    disabled={!!reanalyzing}
+                                    disabled={isDeleting || !!reanalyzing}
                                     className={`cursor-pointer rounded p-1 transition-all ${
-                                      reanalyzing === identity
+                                      isReanalyzing
                                         ? 'text-accent'
-                                        : 'text-text-muted/0 group-hover:text-text-muted hover:!text-accent'
+                                        : 'text-text-muted/0 group-hover:text-text-muted hover:!text-accent focus-visible:!text-accent'
                                     }`}
                                     title={
-                                      reanalyzing === identity
+                                      isReanalyzing
                                         ? t('header:reanalyzing')
                                         : t('header:reanalyzeRepo', { repoName: repo.name })
                                     }
                                   >
                                     <RefreshCw
-                                      className={`h-3.5 w-3.5 ${reanalyzing === identity ? 'animate-spin' : ''}`}
+                                      className={`h-3.5 w-3.5 ${isReanalyzing ? 'animate-spin' : ''}`}
                                     />
                                   </button>
                                   {/* Delete */}
                                   <button
                                     data-testid="repo-switcher-delete"
+                                    disabled={isDeleting}
                                     onClick={async (e) => {
                                       e.stopPropagation();
-                                      // Abort any running re-analysis for this repo
-                                      if (reanalyzing === identity) {
-                                        reanalyzeSseRef.current?.abort();
-                                        setReanalyzing(null);
-                                        setReanalyzeProgress(null);
-                                        reanalyzeSseRef.current = null;
-                                      }
+                                      setDeleting((repos) => [...repos, identity]);
                                       setDeleteError(null);
                                       try {
                                         await deleteRepo(identity);
-                                        const updated = await fetchRepos();
-                                        onReposChanged?.(updated);
-                                        // If we deleted the active repo, switch to first available
-                                        if (isActive && updated.length > 0) {
-                                          // Strip the deleted repo's identity from the URL before
-                                          // the fallback switch: the switch success path rewrites
-                                          // them, and if it fails nothing stale must remain that
-                                          // would restore the deleted repo on refresh (#2419).
-                                          const urlObj = new URL(window.location.href);
-                                          urlObj.searchParams.delete('repo');
-                                          urlObj.searchParams.delete('project');
-                                          window.history.replaceState(null, '', urlObj.toString());
-                                          onSwitchRepo?.(repoIdentity(updated[0]));
-                                        } else if (updated.length === 0) {
-                                          // No repos left — go back to onboarding. Strip the
-                                          // restore params first so the reload lands on
-                                          // onboarding instead of deterministically 404-flashing
-                                          // on the just-deleted repo (#2419).
-                                          const urlObj = new URL(window.location.href);
-                                          urlObj.searchParams.delete('repo');
-                                          urlObj.searchParams.delete('project');
-                                          urlObj.searchParams.delete('skipGraph');
-                                          window.history.replaceState(null, '', urlObj.toString());
-                                          window.location.reload();
+                                        if (!mounted.current) return;
+                                        // Do not let F5 restore a deleted graph while a list or
+                                        // another deletion is still pending (#2419).
+                                        if (isCurrentRepo(identity)) {
+                                          clearRepoBookmark();
+                                          setFallback({ deleted: identity, repos: [] });
                                         }
+                                        // A rejected deletion must leave the job attached. A later
+                                        // job for another repo may already own the stream.
+                                        if (
+                                          reanalyzeSseRef.current &&
+                                          sameRepoPath(identity, reanalyzeSseRef.current.target)
+                                        ) {
+                                          reanalyzeSseRef.current.controller.abort();
+                                          reanalyzeSseRef.current = null;
+                                          setReanalyzeProgress(null);
+                                        }
+                                        setReanalysis((job) =>
+                                          sameRepoPath(identity, job?.target) ? null : job,
+                                        );
+                                        const updated = await (onReposChanged?.(identity) ??
+                                          fetchRepos());
+                                        if (!updated) return;
+                                        setFallback((prev) => prev && { ...prev, repos: updated });
                                       } catch (err) {
                                         // Surface the failure instead of silently no-opping —
                                         // e.g. an origin-blocked 403 when driving a local
                                         // backend from the hosted UI.
                                         console.error('Failed to delete repo:', err);
                                         setDeleteError(formatBackendError(err, t));
+                                      } finally {
+                                        setDeleting((repos) => repos.filter((r) => r !== identity));
                                       }
                                     }}
-                                    className="cursor-pointer rounded p-1 text-text-muted/0 transition-all group-hover:text-text-muted hover:!text-red-400"
+                                    className="cursor-pointer rounded p-1 text-text-muted/0 transition-all group-hover:text-text-muted hover:!text-red-400 focus-visible:!text-red-400"
                                     title={t('header:deleteRepo', { repoName: repo.name })}
                                   >
                                     <Trash2 className="h-3.5 w-3.5" />
@@ -399,6 +766,22 @@ export const Header = ({
                             })
                           )}
                         </div>
+                      </div>
+                    )}
+
+                    {failure && (
+                      <div
+                        id={reanalysisErrorId}
+                        role="alert"
+                        className="px-3 py-2 text-xs [overflow-wrap:anywhere] text-red-400"
+                      >
+                        {failedRepo && (
+                          <strong className="block">
+                            {failedRepo.name}
+                            {failureMarker}
+                          </strong>
+                        )}
+                        {failure}
                       </div>
                     )}
 
@@ -472,6 +855,7 @@ export const Header = ({
           <Search className="h-4 w-4 flex-shrink-0 text-text-muted" />
           <input
             ref={inputRef}
+            disabled={!graph || !onFocusNode}
             type="text"
             placeholder={t('header:searchNodes')}
             value={searchQuery}
@@ -490,7 +874,7 @@ export const Header = ({
         </div>
 
         {/* Search Results Dropdown */}
-        {isSearchOpen && searchQuery.trim() && (
+        {graph && onFocusNode && isSearchOpen && searchQuery.trim() && (
           <div className="absolute top-full right-0 left-0 z-50 mt-1 overflow-hidden rounded-xl border border-border-subtle bg-surface shadow-xl">
             {searchResults.length === 0 ? (
               <div className="px-4 py-3 text-sm text-text-muted">
