@@ -165,3 +165,48 @@ def test_compare_modes_uses_actual_baseline_averages(tmp_path, monkeypatch, base
 
     assert result.exit_code == 0, result.output
     assert f"native vs baseline: {expected}" in result.stdout
+
+
+def test_custom_modes_keep_their_recorded_identity_in_summary_and_comparison(tmp_path, monkeypatch):
+    monkeypatch.setattr(analyze_results, "console", Console(width=120, color_system=None))
+    for mode in ("baseline", "custom", "custom_native"):
+        run = tmp_path / f"demo_{mode}"
+        run.mkdir()
+        (run / "summary.json").write_text(json.dumps({"model": "demo", "mode": mode, "results": []}))
+
+    runner = CliRunner()
+    summary = runner.invoke(analyze_results.app, ["summary", str(tmp_path), "--format", "json"])
+    assert summary.exit_code == 0, summary.output
+    rows = json.loads(summary.stdout)
+    for mode in ("baseline", "custom", "custom_native"):
+        assert rows[f"demo_{mode}"]["model"] == "demo"
+        assert rows[f"demo_{mode}"]["mode"] == mode
+
+    comparison = runner.invoke(analyze_results.app, ["compare-modes", str(tmp_path), "-m", "demo"])
+    assert comparison.exit_code == 0, comparison.output
+    assert "custom vs baseline:" in comparison.stdout
+    assert "custom_native vs baseline:" in comparison.stdout
+
+
+@pytest.mark.parametrize("metadata", [{"model": "other"}, {"mode": "extra"}, {"model": "  ", "mode": "extra"}])
+def test_incomplete_identity_uses_directory_for_both_fields(tmp_path, metadata):
+    run = tmp_path / "demo_native_augment"
+    run.mkdir()
+    (run / "summary.json").write_text(json.dumps(metadata))
+
+    result = CliRunner().invoke(analyze_results.app, ["summary", str(tmp_path), "--format", "json"])
+    assert result.exit_code == 0, result.output
+    row = json.loads(result.stdout)[run.name]
+    assert (row["model"], row["mode"]) == ("demo", "native_augment")
+
+
+def test_usage_does_not_drop_a_custom_mode_ending_in_baseline(tmp_path, monkeypatch):
+    monkeypatch.setattr(analyze_results, "console", Console(width=160, color_system=None))
+    run = tmp_path / "demo_new_baseline"
+    run.mkdir()
+    results = [{"instance_id": "one", "gitnexus_metrics": {"tool_calls": {"query": 1}}}]
+    (run / "summary.json").write_text(json.dumps({"model": "demo", "mode": "new_baseline", "results": results}))
+
+    result = CliRunner().invoke(analyze_results.app, ["gitnexus-usage", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert run.name in result.stdout
