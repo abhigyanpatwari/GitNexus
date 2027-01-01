@@ -165,8 +165,8 @@ describe('Graph-RAG impact risk contract', () => {
 
   it.each([
     { aggregate: 'failed', classification: 'direct', count: 'at least 2' },
-    { aggregate: 'limited', classification: 'direct', count: '22' },
-    { aggregate: 'limited', classification: 'classification-unavailable', count: '22' },
+    { aggregate: 'limited', classification: 'direct', count: 'at least 22' },
+    { aggregate: 'limited', classification: 'classification-unavailable', count: 'at least 22' },
   ])(
     'labels a reached community $classification when the aggregate query is $aggregate',
     async ({ aggregate, classification, count }) => {
@@ -189,6 +189,8 @@ describe('Graph-RAG impact risk contract', () => {
           if (aggregate === 'failed') throw new Error('aggregate failed');
           return Array.from({ length: 20 }, (_, i) => ({ id: `c${i}`, label: `C${i}`, hits: 2 }));
         }
+        if (query.includes('STEP_IN_PROCESS'))
+          return Array.from({ length: 20 }, (_, i) => [`p${i}`, `P${i}`, 1, 1, 3]);
         return [];
       };
       const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
@@ -200,6 +202,7 @@ describe('Graph-RAG impact risk contract', () => {
       expect(output).toContain('- UI (direct)');
       expect(output).toContain(`- Core (${classification})`);
       expect(output).toContain(`- Clusters affected: ${count}`);
+      expect(output).toContain('- Processes affected: at least 20');
     },
   );
 
@@ -361,7 +364,7 @@ describe('Graph-RAG impact risk contract', () => {
     expect(output).toContain('Direct callers: at least 300');
     expect(output).toContain('Row limit exceeded at d=1');
     expect(output).toContain('AFFECTED CLUSTERS:\n- Unavailable (enrichment query failed)');
-    expect(output).toContain('- Processes affected: 5');
+    expect(output).toContain('- Processes affected: at least 5');
     expect(output).toContain('- Clusters affected: unavailable');
   });
 

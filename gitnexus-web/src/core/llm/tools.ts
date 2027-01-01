@@ -1408,6 +1408,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       const maxIdsForContext = 500;
       const trimmedIds = symbolIds.slice(0, maxIdsForContext);
       const idList = trimmedIds.map((id) => `'${escapeCypherString(id)}'`).join(', ');
+      const maxMembershipRows = 20;
+      let processesAtLimit = false;
+      let clustersAtLimit = false;
       let processQueryFailed = false;
       let clusterQueryFailed = false;
       let clusterClassificationFailed = false;
@@ -1419,14 +1422,14 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           RETURN p.id AS id, p.label AS label, COUNT(DISTINCT s.id) AS hits,
                  MIN(r.step) AS minStep, p.stepCount AS stepCount
           ORDER BY hits DESC
-          LIMIT 20
+          LIMIT ${maxMembershipRows}
         `;
         const clusterQuery = `
           MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
           WHERE s.id IN [${idList}]
           RETURN c.id AS id, c.label AS label, COUNT(DISTINCT s.id) AS hits
           ORDER BY hits DESC
-          LIMIT 20
+          LIMIT ${maxMembershipRows}
         `;
         const directIdList = directSymbolIds.map((id) => `'${escapeCypherString(id)}'`).join(', ');
         const directClusterQuery =
@@ -1462,6 +1465,10 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           directClusterIds.add(Array.isArray(row) ? row[0] : row.id);
         });
 
+        // At the query limit we can only report a lower bound, even after
+        // deduplicating memberships against nodes reached by the walk.
+        processesAtLimit = processRes.length >= maxMembershipRows;
+        clustersAtLimit = clusterRes.length >= maxMembershipRows;
         processRes.forEach((row: any) => {
           const [id, label, hits, minStep, stepCount] = Array.isArray(row)
             ? row
@@ -1516,8 +1523,12 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         if (failed) return [...rows, '- Unavailable (enrichment query failed)'];
         return rows.length ? rows : ['- None found'];
       };
-      const enrichmentCount = (count: number, failed: boolean) =>
-        failed ? (count ? `at least ${count}` : 'unavailable') : count;
+      const enrichmentCount = (count: number, failed: boolean, atLimit: boolean) => {
+        if (failed && !count) return 'unavailable';
+        return failed || atLimit || enrichmentCapped || incompleteWalk
+          ? `at least ${count}`
+          : count;
+      };
       const lines: string[] = [
         `🔴 IMPACT: ${target} | ${direction} | ${incompleteWalk ? 'at least ' : ''}${totalAffected} affected`,
         `Confidence: High ${confidenceBuckets.high} | Medium ${confidenceBuckets.medium} | Low ${confidenceBuckets.low}`,
@@ -1547,8 +1558,8 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           : []),
         ...(incompleteWalk ? [traversalNote] : []),
         `- Direct callers: ${failedDepths.includes(1) ? 'unavailable' : observedDirect}`,
-        `- Processes affected: ${enrichmentCount(processCount, processQueryFailed)}`,
-        `- Clusters affected: ${enrichmentCount(clusterCount, clusterQueryFailed)}`,
+        `- Processes affected: ${enrichmentCount(processCount, processQueryFailed, processesAtLimit)}`,
+        `- Clusters affected: ${enrichmentCount(clusterCount, clusterQueryFailed, clustersAtLimit)}`,
         ``,
       ];
 
