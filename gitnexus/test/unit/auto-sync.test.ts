@@ -200,6 +200,29 @@ describe('auto-sync', () => {
     expect(config.projects[0].groupName).toBe(groupName);
   });
 
+  it('accepts explicit YAML tags on other settings', async () => {
+    const configPath = path.join(tempDir, 'watch_config.yml');
+    await fs.writeFile(
+      configPath,
+      configWithProjectLines(
+        'branch: 1.10',
+        'group_name: !!str 2024',
+        'pdg: !!bool false',
+        'overwrite_local_changes: !!bool true',
+      ).replace('minutes: 10', 'minutes: !!int 10'),
+    );
+
+    await expect(loadAutoSyncConfig(configPath)).resolves.toMatchObject({
+      ok: true,
+      config: {
+        syncIntervalMinutes: 10,
+        projects: [
+          { branches: ['1.10'], groupName: '2024', pdg: false, overwriteLocalChanges: true },
+        ],
+      },
+    });
+  });
+
   it('checks a numeric group_name like any other name', () => {
     expect(() =>
       parseAutoSyncConfig(

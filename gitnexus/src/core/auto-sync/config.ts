@@ -7,6 +7,14 @@ import { normalizeConfiguredCloneRoot } from './path-security.js';
 const _require = createRequire(import.meta.url);
 const yaml = _require('js-yaml') as typeof import('js-yaml');
 
+/** JSON_SCHEMA without type detection: `1.10` stays text, an explicit `!!bool false` still works. */
+const TEXT_SCHEMA = yaml.FAILSAFE_SCHEMA.withTags(
+  [yaml.nullJsonTag, yaml.boolJsonTag, yaml.intJsonTag, yaml.floatJsonTag].map((tag) => ({
+    ...tag,
+    implicit: false,
+  })),
+);
+
 export const AUTO_SYNC_CONFIG_FILE = 'watch_config.yml';
 const GROUP_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const MIN_SYNC_INTERVAL_MINUTES = 5;
@@ -181,10 +189,10 @@ export function parseAutoSyncConfig(content: string, configPath: string): AutoSy
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('expected a YAML object');
   }
-  // Names come from a second parse that keeps every scalar as text: JSON_SCHEMA
+  // Names come from a second parse that keeps untagged scalars as text: JSON_SCHEMA
   // reads an unquoted branch 1.10 as the number 1.1.
   const { projects: writtenProjects } = yaml.load(content, {
-    schema: yaml.FAILSAFE_SCHEMA,
+    schema: TEXT_SCHEMA,
   }) as { projects?: Record<string, unknown>[] };
 
   const errors: string[] = [];
