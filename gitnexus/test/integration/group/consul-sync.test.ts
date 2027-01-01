@@ -488,3 +488,46 @@ it.each([
     }
   },
 );
+
+it('isolates discovery registrations across two projects using the same client name', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'consul-projects-'));
+  try {
+    fs.mkdirSync(path.join(home, 'payments'));
+    for (const project of ['A', 'B']) {
+      const dir = path.join(home, 'orders', project);
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(dir, project + '.csproj'), '<Project />');
+      fs.writeFileSync(
+        path.join(dir, 'src/Use.cs'),
+        'class Use { void Pay(IHttpClientFactory factory) { factory.CreateClient("payments"); } }',
+      );
+    }
+    fs.writeFileSync(
+      path.join(home, 'orders/A/Startup.cs'),
+      `class Startup {
+        void Configure(IServiceCollection services) {
+          services.AddHttpClient("payments").AddServiceDiscovery();
+        }
+      }`,
+    );
+    const result = await syncGroup(
+      { ...config(true), consul_services: { payments: 'payments' } },
+      {
+        skipWrite: true,
+        resolveRepoHandle: async (id, member) => ({
+          id,
+          path: member,
+          repoPath: path.join(home, member),
+          storagePath: path.join(home, member, '.gitnexus'),
+        }),
+      },
+    );
+    expect(result.failedRepos).toEqual([]);
+    const links = result.crossLinks.filter((link) => link.type === 'consul');
+    expect(
+      links.map((link) => [link.from.symbolRef.filePath, link.to.repo, link.contractId]),
+    ).toEqual([['A/src/Use.cs', 'payments', 'consul::payments']]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

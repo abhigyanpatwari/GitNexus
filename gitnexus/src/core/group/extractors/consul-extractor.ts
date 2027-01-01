@@ -46,7 +46,7 @@ export class ConsulExtractor {
     repo: RepoHandle,
   ): Promise<ExtractedContract[]> {
     const registered = new Set<string>();
-    const registrations = new Set<string>();
+    const registrationsByProject = new Map<string, Set<string>>();
     const patterns = Object.values(providers).flatMap((provider) =>
       provider.consulEndpoints ? provider.extensions.map((ext) => `**/*${ext}`) : [],
     );
@@ -120,6 +120,11 @@ export class ConsulExtractor {
         if (dir === '.') break;
       }
       const project = provider.id + ':' + (projectDir ?? '.');
+      let registrations = registrationsByProject.get(project);
+      if (!registrations) {
+        registrations = new Set<string>();
+        registrationsByProject.set(project, registrations);
+      }
       const lookups = new Set<string>();
       const imports = { global: false, pending: [] as ConsulEndpoint[] };
       const endpoints = provider.consulEndpoints(tree, {
@@ -134,7 +139,7 @@ export class ConsulExtractor {
       }
     }
 
-    // Resolve project imports after all files were visited, retaining no syntax trees.
+    // Registrations and global imports may appear after their uses in the same project.
     for (const { filePath, project, endpoints, pending, lookups } of candidates) {
       const providersInFile = new Set<string>();
       const consumersInFile = new Set<string>();
@@ -156,8 +161,9 @@ export class ConsulExtractor {
         contracts.push(fileContract(filePath, name, 'consumer'));
         lookups.delete(name);
       }
+      const registrations = registrationsByProject.get(project);
       for (const name of lookups) {
-        if (registrations.has(name)) contracts.push(fileContract(filePath, name, 'consumer'));
+        if (registrations?.has(name)) contracts.push(fileContract(filePath, name, 'consumer'));
       }
     }
 
