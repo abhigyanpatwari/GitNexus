@@ -477,6 +477,53 @@ var r = kafka.NewReader(kafka.ReaderConfig{GroupID: "billing", GroupTopics: []st
         'topic::order.paid',
       ]);
     });
+
+    it.each([
+      [
+        'sarama consumer group',
+        'internal/consumer.go',
+        `package consumer
+func run() { _ = group.Consume(/* run */ ctx, /* topics */ []string{"order.placed", "order.paid"}, handler) }`,
+      ],
+      [
+        'confluent-kafka-go SubscribeTopics',
+        'internal/consumer.go',
+        `package consumer
+func run() {
+	_ = c.SubscribeTopics(
+		// every order topic
+		[]string{"order.placed", "order.paid"}, nil)
+}`,
+      ],
+      [
+        'Python subscribe',
+        'app/consumer.py',
+        `consumer.subscribe(
+    # every order topic
+    ['order.placed', 'order.paid'])`,
+      ],
+    ])('finds a topic list behind a comment for %s', async (_api, file, source) => {
+      writeFile(file, source);
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+      expect(contracts.map((c) => c.contractId)).toEqual([
+        'topic::order.placed',
+        'topic::order.paid',
+      ]);
+    });
+
+    it('does not take a comment for the first argument of Consume', async () => {
+      writeFile(
+        'internal/consumer.go',
+        `package consumer
+func run() { _ = queue.Consume(/* labels */ []string{"billing"}, handler) }`,
+      );
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+      expect(contracts).toEqual([]);
+    });
   });
 
   describe('edge cases', () => {

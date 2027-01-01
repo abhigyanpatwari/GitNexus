@@ -49,7 +49,7 @@ const PYTHON_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
           function: (attribute
             object: (identifier) @obj (#eq? @obj "consumer")
             attribute: (identifier) @method (#eq? @method "subscribe"))
-          arguments: (argument_list . (list ${STATIC_STRING} @value)))
+          arguments: (argument_list . (comment)* . (list ${STATIC_STRING} @value)))
       `,
     },
     {

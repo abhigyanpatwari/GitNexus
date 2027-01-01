@@ -18,6 +18,7 @@ import type { TopicMeta } from './types.js';
  *   - `nc.Publish("topic", ...)` / `js.Publish("topic", ...)`
  *
  * Every query MUST bind `@value` to the topic literal node.
+ * A comment is a node in the argument list too, so the list queries skip it.
  */
 const GO_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
   name: 'go-topic',
@@ -48,7 +49,8 @@ const GO_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
         (call_expression
           function: (selector_expression
             field: (field_identifier) @method (#eq? @method "Consume"))
-          arguments: (argument_list . (_) .
+          arguments: (argument_list
+            . (comment)* . (_) @first (#not-match? @first "^/[/*]") . (comment)* .
             (composite_literal
               type: (slice_type element: (type_identifier) @ty (#eq? @ty "string"))
               body: (literal_value
@@ -66,7 +68,7 @@ const GO_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
         (call_expression
           function: (selector_expression
             field: (field_identifier) @method (#eq? @method "SubscribeTopics"))
-          arguments: (argument_list .
+          arguments: (argument_list . (comment)* .
             (composite_literal
               body: (literal_value
                 (literal_element (interpreted_string_literal) @value)))))
