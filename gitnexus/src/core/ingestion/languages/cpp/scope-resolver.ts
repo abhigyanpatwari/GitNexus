@@ -298,8 +298,10 @@ export const cppScopeResolver: ScopeResolver = {
     // simpleKey fallback. Does NOT change qualifiedName (resolution unaffected).
     tagNamespacePrefixes(parsed, {
       namespaceName: (scope) => cppNamespaceName(scope, 'graph'),
-      transparentNamespaceVisible: (scopes, { filePath, range }, file) =>
-        filePath === file || cppHeaderVisibleBefore(scopes, filePath, range.endLine, file),
+      transparentNamespaceVisible: (scopes, { filePath, range }, def) =>
+        filePath === def.filePath
+          ? (def.declarationRange?.startLine ?? 0) <= range.endLine
+          : cppHeaderVisibleBefore(scopes, filePath, range.endLine, def.filePath),
       lookupPrefix: (prefix) =>
         prefix.includes('@anon')
           ? prefix

@@ -49,7 +49,8 @@ interface CppConversion {
   readonly receiver?: CppImplicitObject;
   readonly requiresSelection?: boolean;
   readonly isDeleted?: boolean;
-  /** Its requires-clause may not hold for the class arguments of the call. */
+  /** Its requires-clause or explicit(condition) may rule it out for the class
+   * arguments of the call. */
   readonly isConstrained?: boolean;
   /** Never converts implicitly, but still hides an inherited member. */
   readonly isExplicit?: boolean;
@@ -471,7 +472,7 @@ function recordMethodConversions(
   const parameters = [...(classDef.typeParameters ?? []), ...(def.typeParameters ?? [])];
   const object = cppMethodObject(def);
   const { isDeleted, isExplicit } = def;
-  const isConstrained = object?.isConstrained;
+  const isConstrained = object?.isConstrained || object?.conditionalExplicit;
   const requiresSelection = isDeleted || object?.conditionalExplicit || object?.restrictedAccess;
   if (
     simpleNameOf(def) === className &&

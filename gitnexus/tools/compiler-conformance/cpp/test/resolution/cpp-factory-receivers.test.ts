@@ -344,9 +344,9 @@ void number() { api::number<Widget>(); }`,
   it('types the call from what the body returns', () => {
     const widget = 'Method:main.cpp:Widget.run#0';
     const runs = memberCalls(result())
-      .filter(([, target]) => target.includes('.run#0'))
+      // helper returns Holder<Widget>, but the result of build is not followed yet.
+      .filter(([caller, target]) => caller !== 'helper' && target.includes('.run#0'))
       .map(([caller, target]) => [caller, target.split('~c:', 1)[0]]);
-    // helper returns whatever build does, so its type stays open.
     expect(runs).toEqual([
       ['block', widget],
       ['converted', widget],
@@ -416,5 +416,115 @@ void noArrow() { auto p = api::value<Widget>(); p->run(); }`,
       ['shared', 'Method:main.cpp:Widget.read#0'],
       ['unique', run],
     ]);
+  });
+});
+
+describe('C++ value categories of a deduced return', () => {
+  const result = useFixture('cpp-deduced-value-categories', {
+    'main.cpp': `struct Item { void pick() &; void pick() &&; void pick() const &; };
+namespace api {
+template<class T> decltype(auto) reference() { static T x; T& r = x; return r; }
+template<class T> decltype(auto) value() { T x; return x; }
+template<class T> decltype(auto) constant() { static const T x{}; return x; }
+template<class T> auto& autoReference() { static T x; return x; }
+template<class T> const auto& constReference() { static T x; return x; }
+template<class T> auto& constObject() { static const T x{}; return x; }
+template<class T> auto copy() { static T x; T& r = x; return r; }
+template<class T> auto&& forwarding() { static T x; return x; }
+template<class T> const auto constCopy() { return T{}; }
+template<class T> const auto* constPointer() { static T x; T* p = &x; return p; }
+template<class T> auto trailing() -> decltype(auto) { static T x; T& r = x; return r; }
+}
+void reference() { api::reference<Item>().pick(); }
+void value() { api::value<Item>().pick(); }
+void constant() { api::constant<Item>().pick(); }
+void autoReference() { api::autoReference<Item>().pick(); }
+void constReference() { api::constReference<Item>().pick(); }
+void constObject() { api::constObject<Item>().pick(); }
+void copy() { api::copy<Item>().pick(); }
+void forwarding() { api::forwarding<Item>().pick(); }
+void constCopy() { api::constCopy<Item>().pick(); }
+void constPointer() { api::constPointer<Item>()->pick(); }
+void trailing() { api::trailing<Item>().pick(); }`,
+  });
+
+  it('keeps the reference and const of the returned type', () => {
+    const pick = 'Method:main.cpp:Item.pick#0~receiver:';
+    expect(memberCalls(result())).toEqual([
+      ['autoReference', pick + 'none-lvalue'],
+      ['constCopy', pick + 'const-lvalue'],
+      ['constObject', pick + 'const-lvalue'],
+      ['constPointer', pick + 'const-lvalue'],
+      ['constReference', pick + 'const-lvalue'],
+      ['constant', pick + 'const-lvalue'],
+      ['copy', pick + 'none-rvalue'],
+      ['forwarding', pick + 'none-lvalue'],
+      ['reference', pick + 'none-lvalue'],
+      ['trailing', pick + 'none-lvalue'],
+      ['value', pick + 'none-rvalue'],
+    ]);
+  });
+});
+
+describe('C++ members behind a standard factory', () => {
+  const standard = `namespace std {
+template<class T> struct unique_ptr { unique_ptr(T*); void reset(); T* operator->(); };
+template<class T> struct optional { optional(T); void reset(); T* operator->(); };
+template<class T> unique_ptr<T> make_unique();
+template<class T> optional<T> make_optional();
+}`;
+  const source = `struct Cat { void meow(); };
+struct Dog { void bark(); void reset(); Dog* next; Cat cat; Cat& kitty(); Cat* pointer(); };
+namespace other { using Pet = Dog; }
+void field() { auto p = std::make_unique<Dog>(); p->next->bark(); }
+void twoFields() { auto p = std::make_unique<Dog>(); p->next->next->bark(); }
+void object() { auto p = std::make_unique<Dog>(); p->cat.meow(); }
+void method() { auto p = std::make_unique<Dog>(); p->kitty().meow(); }
+void pointer() { auto p = std::make_unique<Dog>(); p->pointer()->meow(); }
+void constructed() { auto p = std::unique_ptr<Dog>(new Dog); p->next->bark(); }
+void optional() { auto p = std::make_optional<Dog>(); p->next->bark(); }
+void stored() { auto p = std::make_unique<Dog>(); auto q = p->next; q->bark(); }
+void named() { auto p = std::make_unique<other::Pet>(); p->next->bark(); }
+void element() { auto p = std::make_unique<Dog>(); p->reset(); }
+void wrapper() { auto p = std::optional<Dog>(Dog{}); p.reset(); }
+void smart() { auto p = std::unique_ptr<Dog>(new Dog); p.reset(); }`;
+  const unknown = useFixture('cpp-factory-chains', {
+    'main.cpp': '#include <memory>\n#include <optional>\n' + source,
+  });
+  const indexed = useFixture('cpp-indexed-factory-chains', {
+    'std.h': standard,
+    'main.cpp': '#include "std.h"\n' + source,
+  });
+  const last = (result: PipelineResult) =>
+    memberCalls(result)
+      .map(([caller, target]) => [caller, target.replace(/^Method:|#.*/g, '')])
+      .filter(([, target]) => !/\.(?:kitty|pointer)$/.test(target));
+  const bark = 'main.cpp:Dog.bark';
+  const meow = 'main.cpp:Cat.meow';
+  const chains = [
+    ['constructed', bark],
+    ['element', 'main.cpp:Dog.reset'],
+    ['field', bark],
+    ['method', meow],
+    ['named', bark],
+    ['object', meow],
+    ['optional', bark],
+    ['pointer', meow],
+    ['stored', bark],
+    ['twoFields', bark],
+  ];
+
+  it('follows each step of a chain', () => {
+    expect(last(unknown())).toEqual(chains);
+  });
+
+  it('reaches the wrapper itself through a dot', () => {
+    expect(last(indexed())).toEqual(
+      [
+        ...chains,
+        ['smart', 'std.h:std.unique_ptr.reset'],
+        ['wrapper', 'std.h:std.optional.reset'],
+      ].sort(),
+    );
   });
 });

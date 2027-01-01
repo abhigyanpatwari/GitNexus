@@ -49,7 +49,7 @@ export const CPP_STANDARD_INDEX_CONTAINER =
 
 // Keep the entire qualifier, including any leading ::, for namespace lookup.
 const STANDARD_FACTORY =
-  /^([^<]+)::\s*(?:((?:make_)?optional)|shared_ptr|unique_ptr|(?:make_shared|make_unique|allocate_shared)(?:_for_overwrite)?)\s*</;
+  /^([^<]+)::\s*((?:make_)?optional|shared_ptr|unique_ptr|(?:make_shared|make_unique|allocate_shared)(?:_for_overwrite)?)\s*</;
 
 // Use the same spelling for detection, namespace lookup and argument parsing.
 // Comments may contain angle brackets of their own.
@@ -57,7 +57,18 @@ export function cppStandardFactory(spelling: string) {
   if (!spelling.includes('<')) return;
   const text = withoutTypeComments(spelling);
   const match = STANDARD_FACTORY.exec(text);
-  if (match) return { namespace: match[1].replace(/\s/g, ''), optional: !!match[2], text };
+  if (match) return { namespace: match[1].replace(/\s/g, ''), name: match[2], text };
+}
+
+/** The class of the object that a standard factory or constructor returns. */
+export function cppStandardWrapper(
+  factory: NonNullable<ReturnType<typeof cppStandardFactory>>,
+  element: string,
+) {
+  const made = /^(?:make|allocate)_([a-z]+)/.exec(factory.name)?.[1];
+  if (!made) return factory.text.trimEnd();
+  const wrapper = made === 'optional' ? made : `${made}_ptr`;
+  return `${factory.namespace}::${wrapper}<${element}>`;
 }
 
 // The delimiter scanner skips grouped expressions such as (2 > 1).

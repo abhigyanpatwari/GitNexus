@@ -65,7 +65,9 @@ interface Argument {
 export type ArgumentList = readonly (Argument | undefined)[];
 export type ArgumentShapes = Map<string, { name: string; args: ArgumentList; member?: string }>;
 type Term = CppTypeTerm | { readonly kind: 'constant'; readonly text: string };
-const VALUE_ARGUMENT = /^(?:[+-]?\d|(?:u8|[LUu])?'|(?:true|false|nullptr)$|sizeof\()/;
+/** Starts the identity of a constant whose value is not known. No name of a type does. */
+export const CPP_UNKNOWN_VALUE = '?=';
+const VALUE_ARGUMENT = /^(?:[+-]?\d|(?:u8|[LUu])?'|(?:true|false|nullptr)$|sizeof\(|\?=)/;
 // One lookup can alternate between defaults and aliases in incomplete code.
 const MAX_DECLARATION_EXPANSIONS = 128;
 
@@ -156,6 +158,11 @@ function validAliasArguments(owner: SymbolDefinition, args: ArgumentList, info?:
     if (!arg || !kind) return false;
     return !!arg.isValue === (kind !== 'type');
   });
+}
+
+/** How the value of an enumerator names its enum. */
+function enumIdentity({ filePath, declarationRange: at }: SymbolDefinition) {
+  return `enum:${filePath}:${at?.startLine}:${at?.startCol}`;
 }
 
 /** Compare only explicit template qualifiers. Intern compound arguments for
@@ -322,8 +329,10 @@ export function templateArgumentKeys(
       // was declared. A missing type cannot justify an int conversion.
       const type = substitute('<' + kind.typeName + '>', owner, args)?.[0];
       // Only an enumerator converts to an enum parameter, and only to its own enum.
-      if (type && arg.id.includes('\0enum:') && scopes.defs.get(type.id)?.type === 'Enum')
-        return arg;
+      const target = type && scopes.defs.get(type.id);
+      if (target?.type === 'Enum')
+        return arg.id.endsWith('\0' + enumIdentity(target)) ? arg : undefined;
+      if (arg.id.startsWith(CPP_UNKNOWN_VALUE)) return arg;
       if (!type || !CPP_FUNDAMENTAL_POINTEE.test(type.id)) return;
       kind = valueParameterKind(type.id);
       if (typeof kind === 'object') return;

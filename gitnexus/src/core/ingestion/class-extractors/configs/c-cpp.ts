@@ -167,18 +167,77 @@ export function cppEnclosingTypeSegment(
   return `${name}<${written.join(',')}>`;
 }
 
-// A lambda can shadow a global. A subscript followed by a braced
-// initializer has no statement, and cannot introduce a local binding.
-function lambdaBodyScanner(written: string) {
-  const lastStatement = written.lastIndexOf(';');
-  if (lastStatement < 0) return;
-  let capture = false;
-  let bodyDepth = 0;
+interface Bracket {
+  /** The end of the lambda introducer or subscript that precedes this text. */
+  introducer?: number;
+  /** For a brace, where it starts and the introducer it can belong to. */
+  readonly body?: { readonly start: number; readonly introducer: number };
+  /** Whether this is the template parameter list of a lambda. */
+  readonly template?: boolean;
+  /** Open template lists inside that one. */
+  angles: number;
+}
+
+// A lambda can shadow a global in its parameter lists and its body. A subscript
+// followed by a braced initializer has no statement, and cannot introduce a
+// local binding.
+class LambdaScanner {
+  /** From each introducer to the end of its body, without nested lambdas. */
+  readonly ranges: (readonly [start: number, end: number])[] = [];
+  private readonly outer: Bracket[] = [];
+  private bracket: Bracket = { angles: 0 };
+  private statement = -1;
+
+  scan(ch: string, at: number) {
+    const { introducer, template, angles } = this.bracket;
+    if ('([{'.includes(ch) || (ch === '<' && introducer !== undefined)) this.open(ch, at);
+    else if (')]}'.includes(ch)) this.close(ch, at);
+    else if (ch === '>' && template && !angles) this.leave();
+    else if (ch === ';') this.statement = at;
+    else this.scanHeader(ch);
+  }
+
+  private open(ch: string, start: number) {
+    const { introducer } = this.bracket;
+    const body = ch === '{' && introducer !== undefined ? { start, introducer } : undefined;
+    this.outer.push(this.bracket);
+    this.bracket = { angles: 0, body, template: ch === '<' };
+  }
+
+  private leave() {
+    const { body } = this.bracket;
+    this.bracket = this.outer.pop() ?? { angles: 0 };
+    return body;
+  }
+
+  private close(ch: string, at: number) {
+    // A < that is still open was a comparison.
+    while (this.bracket.template) this.leave();
+    const body = this.leave();
+    if (ch !== ')') this.bracket.introducer = ch === ']' ? at : undefined;
+    if (!body || this.statement < body.start) return;
+    // An enclosing lambda ends after the ones inside it, and replaces them.
+    while ((this.ranges.at(-1)?.[0] ?? -1) > body.introducer) this.ranges.pop();
+    this.ranges.push([body.introducer, at]);
+  }
+
+  /** Between an introducer and its body there are only parameters, specifiers and types. */
+  private scanHeader(ch: string) {
+    if (ch === '<') this.bracket.angles++;
+    else if (ch === '>' && this.bracket.angles) this.bracket.angles--;
+    else if (!/[\s\p{XID_Continue}:*&|!-]/u.test(ch)) this.bracket.introducer = undefined;
+  }
+}
+
+/** Whether an offset is in a lambda. Ask for the offsets in ascending order. */
+function insideLambda(written: string) {
+  const scanner = new LambdaScanner();
+  if (written.includes(';')) for (const i of syntaxOffsets(written)) scanner.scan(written[i], i);
+  const { ranges } = scanner;
+  let next = 0;
   return (i: number) => {
-    if (written[i] === ']') capture = i < lastStatement;
-    if (written[i] === '{' && (capture || bodyDepth)) bodyDepth++;
-    if (written[i] === '}' && bodyDepth) bodyDepth--;
-    return bodyDepth > 0;
+    while (next < ranges.length && ranges[next][1] < i) next++;
+    return next < ranges.length && ranges[next][0] < i;
   };
 }
 
@@ -186,10 +245,10 @@ function enclosingArgument(written: string, atGlobalScope: boolean) {
   if (!written.includes('::') && !written.includes('.')) return written;
   let segment = '';
   let end = 0;
-  const scanLambda = lambdaBodyScanner(written);
+  const isInLambda = insideLambda(written);
   for (const i of syntaxOffsets(written)) {
     if (i < end) continue;
-    const inLambda = scanLambda?.(i);
+    const inLambda = isInLambda(i);
     const [separator] = /^(?:::|\.(?=[_\p{XID_Start}]))/u.exec(written.slice(i, i + 3)) ?? [];
     if (!separator) continue;
     const before = written.slice(end, i);

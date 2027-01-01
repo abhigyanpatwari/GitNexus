@@ -41,6 +41,7 @@ import {
   unifyCppTypePattern,
   type CppTypeTerm,
 } from './template-specialization.js';
+import { extractTemplateArguments } from '../../utils/template-arguments.js';
 import { classifyType, type TypeClass } from './type-classifier.js';
 import { conceptSizeTest, type ConceptCondition } from './concept-conditions.js';
 import type {
@@ -259,23 +260,86 @@ function shapeForTemplateParam(
   return { ...argShape, indirection: 'value', cv: 'none' };
 }
 
+/** The requirement in enable_if_t<P, R>, and what the workspace knows about names. */
+export interface CppReturnGuard {
+  readonly expr: ConstraintExpr;
+  readonly isClass: (name: string) => boolean;
+  readonly aliasedType: (name: string) => string | undefined;
+}
+
+// These aliases are integers on every platform.
+const STANDARD_INTEGER = /^(?:std::)?(?:s?size|ptrdiff|u?int(?:(?:_fast|_least)?\d+|ptr|max))_t$/;
+
+function certainTypeClass(
+  { base, templateArguments }: ParameterTypeClass,
+  isClass: CppReturnGuard['isClass'],
+): TypeClass {
+  if (base.startsWith('enum:')) return 'enum';
+  if (base === 'string' || templateArguments?.length || isClass(base)) return 'class';
+  if (STANDARD_INTEGER.test(base)) return 'integral';
+  if (base !== 'null' && !CPP_FUNDAMENTAL_POINTEE.test(base)) return 'unknown';
+  if (/float|double/.test(base)) return 'floating';
+  const named = classifyType(base);
+  return named === 'class' ? 'integral' : named;
+}
+
+/** Constraints that differ give their overloads different graph nodes, and
+ * an unknown name then counts as a class. A guard picks one of two overloads
+ * that are otherwise equal. A name that may be an alias must not decide it. */
+function certainArgument(arg: ConstraintArgClass, guard: CppReturnGuard): ConstraintArgClass {
+  const written = arg.shape;
+  if (written?.indirection === 'pointer') return arg;
+  const type = written && written.indirection !== 'unknown' && guard.aliasedType(written.base);
+  if (!type) return { typeClass: 'unknown' };
+  const shape = type === written.base ? written : classifyCppParameterType(type, undefined, type);
+  // Deduction drops the reference of an argument. A fixed T may be a reference.
+  if (shape.indirection.endsWith('ref') && !written.valueCategory) return { typeClass: 'unknown' };
+  const indirection = shape.pointerDepth ? 'pointer' : 'value';
+  // The argument's own cv does not show whether T keeps it.
+  return {
+    ...arg,
+    typeClass: certainTypeClass(shape, guard.isClass),
+    shape: { ...shape, indirection, cv: 'unknown' },
+  };
+}
+
+function guardFails(
+  guard: CppReturnGuard,
+  argument: (name: string) => ConstraintArgClass,
+): boolean {
+  const verdict = (expr: ConstraintExpr): ArityVerdict => {
+    if (expr.kind === 'unknown') return 'unknown';
+    if (expr.kind !== 'atomic') return evaluateLogical(expr, verdict);
+    const args = expr.args.map((name) => certainArgument(argument(name), guard));
+    return REGISTRY.get(expr.name)?.(args) ?? 'unknown';
+  };
+  return verdict(guard.expr) === 'incompatible';
+}
+
 /** Public surface — registered as `ScopeResolver.constraintCompatibility`. */
 export function cppConstraintCompatibility(
   _callsite: Callsite,
   def: SymbolDefinition,
   ctx: ConstraintContext,
+  returnGuard?: CppReturnGuard,
 ): ArityVerdict {
   const payload = def.templateConstraints as CppConstraintPayload | undefined;
   if (payload === undefined) return 'unknown';
+  const argument = (name: string) => resolveTemplateParamConstraintArg(name, payload, ctx, def);
+  if (returnGuard && guardFails(returnGuard, argument)) return 'incompatible';
   // A false local concept rejects a candidate even when a non-type
   // parameter prevents ordering. Raw trailing trait names lose their
   // qualifiers in the payload and cannot establish a verdict by name.
-  if (
+  const verdict = (sameType?: CppSameType) =>
     payload.trailingClause &&
-    evaluate(payload.trailingClause, payload, ctx, def, 'local') === 'incompatible'
-  )
-    return 'incompatible';
-  return evaluate(payload.expr, payload, ctx, def);
+    evaluate(payload.trailingClause, payload, ctx, def, 'local', sameType) === 'incompatible'
+      ? 'incompatible'
+      : evaluate(payload.expr, payload, ctx, def, 'all', sameType);
+  const known = verdict();
+  if (known !== 'unknown') return known;
+  // The alias I in Pair<T, I> cannot be looked up here. If the constraint is
+  // false even when I matches the argument, the candidate is never viable.
+  return verdict((given) => given) === 'incompatible' ? 'incompatible' : 'unknown';
 }
 
 /** Keeping a candidate with an unknown guard is safe. Promoting it because
@@ -346,27 +410,32 @@ function evaluate(
   ctx: ConstraintContext,
   def?: SymbolDefinition,
   predicates: 'all' | 'local' = 'all',
+  sameType?: CppSameType,
 ): ArityVerdict {
+  const argument = (name: string) =>
+    resolveTemplateParamConstraintArg(name, payload, ctx, def, sameType);
   switch (expr.kind) {
     case 'unknown':
       return 'unknown';
     case 'atomic': {
-      if (expr.condition) {
-        const arg = resolveTemplateParamConstraintArg(expr.args[0], payload, ctx, def);
-        return evaluateConceptCondition(expr.condition, arg);
-      }
+      if (expr.condition) return evaluateConceptCondition(expr.condition, argument(expr.args[0]));
       const evaluator = predicates === 'all' ? REGISTRY.get(expr.name) : undefined;
-      if (evaluator === undefined) return 'unknown';
-      const classes = expr.args.map((paramName) =>
-        resolveTemplateParamConstraintArg(paramName, payload, ctx, def),
-      );
-      return evaluator(classes);
+      return evaluator?.(expr.args.map(argument)) ?? 'unknown';
     }
     case 'and':
     case 'or':
     case 'not':
-      return evaluateLogical(expr, (child) => evaluate(child, payload, ctx, def, predicates));
+      return evaluateLogical(expr, (child) =>
+        evaluate(child, payload, ctx, def, predicates, sameType),
+      );
   }
+}
+
+/** What an unqualified call such as f<int>(1.5) writes for a parameter. */
+function explicitTypeArgument(name: string, ctx: ConstraintContext, def?: SymbolDefinition) {
+  const list = ctx.argumentTypeClasses?.[0]?.explicitTypeArguments;
+  const index = list ? (def?.typeParameters?.findIndex((param) => param.name === name) ?? -1) : -1;
+  return list && index >= 0 ? extractTemplateArguments(list)?.[index] : undefined;
 }
 
 function resolveTemplateParamConstraintArg(
@@ -376,6 +445,8 @@ function resolveTemplateParamConstraintArg(
   def?: SymbolDefinition,
   sameType?: CppSameType,
 ): ConstraintArgClass {
+  const fixed = explicitTypeArgument(paramName, ctx, def);
+  if (fixed) return classifyTemplateArgument(fixed);
   // JSON parsing restores Object.prototype on both deduction maps.
   if (!Object.hasOwn(payload.paramArgIndex, paramName)) return { typeClass: 'unknown' };
   const argIdx = payload.paramArgIndex[paramName];

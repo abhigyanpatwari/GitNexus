@@ -1029,11 +1029,14 @@ function recordCppMethodObject(
       ? cppMethodConfig.extractVisibility(fnNode)
       : 'public';
   const restricted = visibility !== 'public';
+  const object = declaredCppMethodObject(fnNode);
   const method =
     captures['@declaration.method'] ??
-    (explicit === undefined || restricted ? captures['@declaration.function'] : undefined);
+    // A deleted member has no method capture.
+    (explicit === undefined || restricted || object?.isConstrained
+      ? captures['@declaration.function']
+      : undefined);
   if (method) {
-    const object = declaredCppMethodObject(fnNode);
     if (explicit === undefined || restricted) {
       objects.methods[sourceRangeKey(method.range)] = {
         cv: 'none',
@@ -2065,7 +2068,16 @@ function inferCppCallArgTypeClasses(
     );
   }
   captureArgumentLookups(argList, callee, classes, match);
+  recordExplicitArguments(callee, classes);
   return classes.length > 0 ? classes : undefined;
+}
+
+// In f<int>(1.5) the constraints of f apply to int. A qualified or member
+// call keeps its arguments in the written name.
+function recordExplicitArguments(callee: SyntaxNode | null, classes: ParameterTypeClass[]) {
+  if (callee?.type !== 'template_function' || !classes.length) return;
+  const explicitTypeArguments = callee.childForFieldName('arguments')?.text;
+  if (explicitTypeArguments) classes[0] = { ...classes[0], explicitTypeArguments };
 }
 
 function inferCppBinaryOperatorArgTypes(

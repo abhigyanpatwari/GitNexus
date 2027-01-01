@@ -14,10 +14,12 @@ import {
   CppNamespaceTypes,
   cppFileReturnIdentity,
   cppTemplateParameters,
+  cppTypeParameters,
   type CppTemplateReturn,
 } from './return-type-identity.js';
 import { comparableReturnTypes } from './return-type-terms.js';
 import { cppDependentReturnType, cppTemplateParameterName } from './template-parameters.js';
+import { cppTemplateSignature } from './template-signature.js';
 
 type Qualifier = (node: SyntaxNode, name: string) => string;
 const byTree = new WeakMap<object, ReadonlyMap<number, string>>();
@@ -92,8 +94,9 @@ function signature(node: SyntaxNode) {
   // The worker appends the shape after any namespace suffix. Compare
   // the complete ordinary ID here without emitting that tag twice.
   const shapes = parameters.map((p) => p.typeClass).filter((shape) => shape !== undefined);
-  const tag = shapes.length === parameters.length ? parameterShapeIdTag(types, shapes, true) : '';
-  return { suffix, key: suffix + tag };
+  const complete = shapes.length === parameters.length;
+  const tag = complete ? parameterShapeIdTag(types, shapes, true) : '';
+  return { suffix, key: suffix + tag, arity, types, shapes: complete ? shapes : undefined };
 }
 
 function sharedSignatures<T>(
@@ -121,7 +124,7 @@ interface TemplateOverload extends CppTemplateReturn {
 function templateOverloadSignature(
   { node, scope }: NamespaceFunction,
   ns: string,
-  key: string,
+  { arity, types, shapes }: ReturnType<typeof signature>,
 ): TemplateOverload | undefined {
   const declaration = cppDeclarationOf(node);
   const template = declaration.parent;
@@ -130,10 +133,15 @@ function templateOverloadSignature(
   const params = cppTemplateParameters(template);
   const result = extractCppDeclarationReturnType(declaration, declarator);
   if (!result) return;
-  const constraints = extractCppTemplateConstraints(template, declarator);
+  // A prototype and its body can name their template parameters differently.
+  const parameters = {
+    parameterTypeClasses: shapes,
+    templateConstraints: extractCppTemplateConstraints(template, declarator),
+    typeParameters: cppTypeParameters(params),
+  };
   return {
     id: node.id,
-    key: JSON.stringify([ns, key, constraints]),
+    key: JSON.stringify([ns, arity, cppTemplateSignature(parameters, types)]),
     value: normalizeCppTemplateArgType(result),
     dependent: !!cppDependentReturnType(result, params.map(cppTemplateParameterName)),
     params,
@@ -186,9 +194,9 @@ function graphOverloads(
     // The class extractor numbers anonymous blocks separately. For free
     // functions, each reopening in this file names the same namespace.
     const ns = qualify(node, '').replace(/@anon\d+/g, '@anon1');
-    const { suffix, key } = signature(node);
-    const template = templateOverloadSignature(entry, ns, key);
-    return { id: node.id, ns, suffix, key, template };
+    const written = signature(node);
+    const template = templateOverloadSignature(entry, ns, written);
+    return { id: node.id, ns, suffix: written.suffix, key: written.key, template };
   });
   const shared = sharedSignatures(entries, ({ key, ns }) => ({ key, value: ns }));
   const returns = returnSuffixes(

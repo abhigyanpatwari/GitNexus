@@ -1,4 +1,5 @@
 import type { SymbolDefinition } from 'gitnexus-shared';
+import { typeSpelling } from './arity-metadata.js';
 import {
   argumentTerms,
   templateArgumentKeys,
@@ -16,6 +17,8 @@ import { canonicalCppTypeTerm } from './template-specialization.js';
 
 const TYPE_KEYWORD =
   /^(?:const|volatile|typename|template|class|struct|union|enum|sizeof|alignof|noexcept|decltype|true|false|nullptr)$/;
+
+const BUILTIN_WORDS = /(?<!\S)(?:(?:signed|unsigned|short|long|int|char|double)(?:\s|$))+/g;
 
 interface ReturnTypeLookup {
   readonly definitions: TemplateDefinitions;
@@ -36,6 +39,21 @@ export interface CppReturnIdentity {
   /** Present if every part of the type could be read. */
   readonly structure?: CppReturnType;
   readonly text: CppReturnType;
+}
+
+/** Whether two declarations can return the same type. An open name matches anything,
+ * and a using directive can supply the std:: that one of them writes. */
+export function possiblySameReturnType(a: CppReturnType, b: CppReturnType) {
+  if (a.open === b.open) return a.type === b.type;
+  const names = new Set([...a.open.split(','), ...b.open.split(',')]);
+  const tokensOf = ({ type }: CppReturnType) => type.match(/[<>,*&()[\]]|[^\s<>,*&()[\]]+/g) ?? [];
+  const isOpen = (token = '') => token.startsWith('?') && names.has(token.slice(1));
+  const plain = (token = '') => token.replace(/^\?(?:::)?std::/, '?');
+  const [left, right] = [tokensOf(a), tokensOf(b)];
+  const length = Math.max(left.length, right.length);
+  for (let i = 0; i < length; i++)
+    if (plain(left[i]) !== plain(right[i])) return isOpen(left[i]) || isOpen(right[i]);
+  return true;
 }
 
 /** Compare the declarations of one signature by structure. If one of them
@@ -60,22 +78,56 @@ function* writtenNames(tokens: readonly (readonly [string, boolean])[]) {
   }
 }
 
-/** Look up each name where it is written, and collect the ones that stay
- * open. Inside a dependent type such as enable_if_t<is_integral_v<T>>, a
- * different template is a different condition rather than a possible alias. */
+const CLOSING: Readonly<Record<string, string>> = { '(': ')', '[': ']', '{': '}', '<': '>' };
+/** The offset after a bracketed list, or after only its first element. */
+function listEnd(tokens: readonly string[], start: number, first: boolean) {
+  const open: string[] = [];
+  for (let i = start; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (CLOSING[token]) open.push(CLOSING[token]);
+    else if (first && token === ',' && open.length === 1) return i;
+    else if (open.includes(token) && (token !== '>' || open.at(-1) === '>')) {
+      // A < that is still open inside parentheses was a comparison.
+      open.length = open.lastIndexOf(token);
+      if (!open.length) return i;
+    }
+  }
+  return tokens.length;
+}
+
+/** The templates that the condition of enable_if_t<is_integral_v<T>, R> or an
+ * operand of decltype names. A different template there is a different condition.
+ * Anywhere else, a template of an unknown header can be an alias of another. */
+function conditionNames(value: string) {
+  const tokens = Array.from(cppTemplateTokens(value));
+  const text = tokens.map(([token]) => token);
+  const names = new Set<string>();
+  const named = [...writtenNames(tokens)];
+  for (const [i, token] of text.entries()) {
+    const condition = /^enable_if(?:_[tc])?$/.test(token) && text[i + 1] === '<';
+    if (!condition && token !== 'decltype') continue;
+    const end = listEnd(text, i + 1, condition);
+    for (const { start, name } of named) if (start > i && start < end) names.add(name);
+  }
+  return names;
+}
+
+/** Look up each name where it is written, and collect the ones that stay open. */
 function returnTypeNames(
   owner: SymbolDefinition,
-  dependent: boolean,
+  conditions: ReadonlySet<string>,
   resolve: ResolveArgument,
   open: Set<string>,
 ): ResolveArgument {
-  const slots = new Map(owner.typeParameters?.map(({ name }, i) => [name, '$' + i]));
-  let head = true;
+  const slots = new Map<string, string>(
+    owner.typeParameters?.map(({ name }, i) => [name, '$' + i]),
+  );
   return (name, origin, role) => {
     if (typeof role === 'object') return resolve(name, origin, role);
     const written = origin === owner;
-    const condition = role === 'template' && dependent && written && !head;
-    head = false;
+    // The name of !is_integral_v<T> starts with its operator.
+    const condition =
+      role === 'template' && written && conditions.has(name.replace(/^[^:_\p{XID_Start}]+/u, ''));
     const [first, ...rest] = name.split('::');
     const slot = written && slots.get(first);
     if (slot) return [slot, ...rest].join('::');
@@ -93,6 +145,7 @@ function expressionType(
   owner: SymbolDefinition,
   resolve: ResolveArgument,
   open: Set<string>,
+  aliased: (name: string) => string | undefined,
   nameOf: (id: string) => string,
 ) {
   const tokens = Array.from(cppTemplateTokens(value));
@@ -100,14 +153,14 @@ function expressionType(
   for (const { start, end, name, applied } of writtenNames(tokens)) {
     if (CPP_FUNDAMENTAL_POINTEE.test(name)) continue;
     const found = resolve(name, owner, applied ? 'template' : undefined);
-    if (typeof found !== 'string') {
-      open.add(name);
-      continue;
-    }
+    const known = typeof found === 'string' ? nameOf(found) : !applied && aliased(name);
+    if (!known) open.add(name);
     text.fill('', start, end);
-    text[start] = nameOf(found);
+    text[start] = known || '?' + name;
   }
-  return text.filter(Boolean).join(' ');
+  // An alias of unsigned int can stand for unsigned.
+  const type = text.filter(Boolean).join(' ');
+  return type.replaceAll(BUILTIN_WORDS, (words) => typeSpelling(words) + ' ').trimEnd();
 }
 
 function nameList(names: ReadonlySet<string>) {
@@ -131,15 +184,23 @@ export function cppReturnTypeIdentity(
     ...(isValue(i) && { isValue: true as const }),
   }));
   const open = new Set<string>();
-  const names = returnTypeNames(owner, dependent, resolve, open);
+  const conditions = dependent ? conditionNames(value) : new Set<string>();
+  const names = returnTypeNames(owner, conditions, resolve, open);
   const argumentsOf = templateArgumentKeys(definitions, names, facts, shapes);
   const args = argumentsOf(undefined, '<' + value + '>', owner, actual);
   const term = args && argumentTerms(args, shapes, nameOf)?.[0];
   // A concrete type we cannot read could be equal to any other type.
   if (!term && !dependent) return { text: { type: value, open: value } };
   const unread = new Set<string>();
-  const written = returnTypeNames(owner, dependent, resolve, unread);
-  const type = expressionType(value, owner, written, unread, nameOf);
+  const written = returnTypeNames(owner, conditions, resolve, unread);
+  const aliasedArguments = templateArgumentKeys(definitions, written, facts, shapes);
+  const aliased = (name: string) => {
+    const target = aliasedArguments(undefined, '<' + name + '>', owner, actual);
+    const [term] = (target && argumentTerms(target, shapes, nameOf)) ?? [];
+    // The tokens of const S or S* depend on how the other declaration writes it.
+    return term?.kind === 'named' && !term.cv.size ? term.name : undefined;
+  };
+  const type = expressionType(value, owner, written, unread, aliased, nameOf);
   return {
     structure: term && { type: canonicalCppTypeTerm(term), open: nameList(open) },
     text: { type, open: nameList(unread) },

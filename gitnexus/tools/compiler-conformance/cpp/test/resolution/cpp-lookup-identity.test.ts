@@ -52,11 +52,12 @@ void two(S s) { s.second(1, 2); }
 void three(S s) { s.third(1, 2, 3); }`,
   });
 
+  // The ID of each method still counts the parameters of the first declarator.
   it('reads the parameters of the called declarator', () => {
-    expect(calls(result()).map(([source, target]) => [source, target.split('#')[0]])).toEqual([
-      ['one', 'Method:main.cpp:S.first'],
-      ['three', 'Method:main.cpp:S.third'],
-      ['two', 'Method:main.cpp:S.second'],
+    expect(calls(result())).toEqual([
+      ['one', 'Method:main.cpp:S.first#1'],
+      ['three', 'Method:main.cpp:S.third#1'],
+      ['two', 'Method:main.cpp:S.second#1'],
     ]);
   });
 });
@@ -554,6 +555,254 @@ void general() { primary().run(); }`,
       ['member', 'Method:main.cpp:Maker.get#0'],
       ['selected', 'Method:main.cpp:Slot<int>.run#0'],
       ['stored', box],
+    ]);
+  });
+});
+
+/** The return types that tell functions of this name apart, or an empty string. */
+function returnNames(result: PipelineResult, name: RegExp) {
+  return functionIds(result, name)
+    .map((id) => decodeURIComponent(/~return:([^~]*)/.exec(id)?.[1] ?? ''))
+    .sort();
+}
+
+describe('C++ return types declared in the same file', () => {
+  const result = useFixture('cpp-return-type-names', {
+    'main.cpp': `typedef struct { int x; } First, *Pointer, Second;
+typedef struct Tag { int x; } Named;
+struct Other {};
+namespace api {
+template<class T> First joined(T);
+template<class T> Second joined(T) { return {}; }
+template<class T> First* pointer(T);
+template<class T> Pointer pointer(T) { return nullptr; }
+template<class T> Tag tagged(T);
+template<class T> Named tagged(T) { return {}; }
+template<class T> First layered(T);
+template<class T> Pointer layered(T);
+}
+namespace lib {
+inline namespace v1 { struct Item {}; }
+template<class T> Item early(T);
+template<class T> Other early(T);
+template<class T> v1::Item inlined(T);
+template<class T> lib::Item inlined(T) { return {}; }
+inline namespace v2 { struct Item {}; }
+}
+void joined() { api::joined(1); }
+void pointer() { api::pointer(1); }
+void tagged() { api::tagged(1); }
+void inlined() { lib::inlined(1); }`,
+  });
+
+  it('gives each name of one type the same function', () => {
+    for (const name of ['joined', 'pointer', 'tagged', 'inlined'])
+      expect(returnNames(result(), new RegExp(`^${name}$`)), name).toEqual(['', '']);
+    expect(calls(result()).map(([source, target]) => [source, target.split('~', 1)[0]])).toEqual([
+      ['inlined', 'Function:main.cpp:inlined#1'],
+      ['joined', 'Function:main.cpp:joined#1'],
+      ['pointer', 'Function:main.cpp:pointer#1'],
+      ['tagged', 'Function:main.cpp:tagged#1'],
+    ]);
+  });
+
+  it('separates types that differ where the function is declared', () => {
+    expect(returnNames(result(), /^layered$/)).toEqual(['First', 'Pointer']);
+    expect(returnNames(result(), /^early$/)).toEqual(['Item', 'Other']);
+  });
+});
+
+describe('C++ return types with an unsupported expression', () => {
+  const result = useFixture('cpp-return-type-expressions', {
+    'main.cpp': `#include <type_traits>
+struct S {};
+struct W {};
+using R = S;
+using U = unsigned;
+template<class T> constexpr bool held = true;
+namespace api {
+template<class T> std::enable_if_t<!held<T>, R> split(T);
+template<class T> std::enable_if_t<!held<T>, W> split(T);
+template<class T> std::enable_if_t<(sizeof(T) > 0), R> joined(T);
+template<class T> std::enable_if_t<(sizeof(T) > 0), S> joined(T) { return {}; }
+template<class T> std::enable_if_t<(sizeof(T) > 0), U> number(T);
+template<class T> std::enable_if_t<(sizeof(T) > 0), unsigned int> number(T) { return 1; }
+}
+void joined() { api::joined(1); }
+void number() { api::number(1); }`,
+  });
+
+  it('reads the alias behind a name in the expression', () => {
+    expect(returnNames(result(), /^split$/)).toEqual([
+      'std::enable_if_t<!held<T>, R>',
+      'std::enable_if_t<!held<T>, W>',
+    ]);
+    expect(calls(result()).map(([source]) => source)).toEqual(['joined', 'number']);
+  });
+});
+
+describe('C++ return types with names from another header', () => {
+  const split = `template<class T> std::enable_if_t<std::is_integral_v<T>, int> f(T);
+template<class T> std::enable_if_t<!std::is_integral_v<T>, int> f(T);`;
+  const call = `}
+void integer() { api::f(1); }
+void floating() { api::f(1.5); }`;
+  const unknown = '#include <type_traits>\n#include "unknown.h"\n';
+  const nested = useFixture('cpp-return-nested-aliases', {
+    'lib.h': `template<class T> using A = T;
+template<class T> using B = T;
+template<class T, class U> struct Pair {};`,
+    'main.cpp': `#include "lib.h"
+template<class T = int> Pair<T, A<T>> f();
+template<class T> Pair<T, B<T>> f() { return {}; }
+void call() { f(); }`,
+  });
+  const body = useFixture('cpp-return-unknown-body', {
+    'main.cpp': `${unknown}namespace api {
+${split}
+template<class T> Ints<T> f(T) { return 1; }
+${call}`,
+  });
+  const prototype = useFixture('cpp-return-unknown-prototype', {
+    'main.cpp': `${unknown}namespace api {
+${split}
+template<class T> Ints<T> f(T);
+${call}`,
+  });
+  const partial = useFixture('cpp-return-partly-unknown', {
+    'main.cpp': `${unknown}namespace api {
+${split.replaceAll(', int>', ', R>')}
+${split.replaceAll('f(T);', 'f(T) { return 1; }')}
+${call}`,
+  });
+  const directive = useFixture('cpp-return-using-directive', {
+    'main.cpp': `${unknown}using namespace std;
+namespace api {
+${split}
+${split.replaceAll('std::', '').replaceAll('f(T);', 'f(T) { return 1; }')}
+${call}`,
+  });
+  const targets = (result: PipelineResult) =>
+    calls(result).map(([source, target]) => [
+      source,
+      decodeURIComponent(/~return:([^~]*)/.exec(target)?.[1] ?? ''),
+    ]);
+  const conditions = [
+    ['floating', 'std::enable_if_t<!std::is_integral_v<T>, int>'],
+    ['integer', 'std::enable_if_t<std::is_integral_v<T>, int>'],
+  ];
+
+  it('allows two nested templates to be aliases of one type', () => {
+    expect(calls(nested()).map(([source]) => source)).toEqual(['call']);
+    expect(returnNames(nested(), /^f$/)).toEqual(['']);
+  });
+
+  it('keeps a declaration with every function that it can belong to', () => {
+    // The only body can complete either prototype.
+    expect(targets(body())).toEqual([
+      ['floating', ''],
+      ['integer', ''],
+    ]);
+    expect(targets(prototype())).toEqual(conditions);
+  });
+
+  it('compares the known parts of a partly unknown type', () => {
+    expect(targets(partial())).toEqual(conditions);
+    expect(targets(directive()).map(([source, type]) => [source, type.includes('!')])).toEqual([
+      ['floating', true],
+      ['integer', false],
+    ]);
+  });
+});
+
+describe('C++ template parameters with different names', () => {
+  const result = useFixture('cpp-renamed-return-parameters', {
+    'main.cpp': `template<class T = int> T* f();
+template<class U> U* f() { return nullptr; }
+template<class T> T& f();`,
+  });
+
+  it('compares the return type of every declaration', () => {
+    expect(returnNames(result(), /^f$/)).toEqual(['T&', 'T*', 'T*']);
+  });
+});
+
+describe('C++ classes declared after the lookup', () => {
+  const result = useFixture('cpp-later-unnamed-class', {
+    'main.cpp': `namespace N { struct X { void run(); }; }
+void before(N::X x) { x.run(); }
+namespace N { namespace { struct X { void stop(); }; } }`,
+  });
+
+  it('ignores an unnamed namespace that follows the function', () => {
+    expect(calls(result())).toEqual([['before', 'Method:main.cpp:N.X.run#0']]);
+  });
+});
+
+describe('C++ lambda parameters in a template argument', () => {
+  const result = useFixture('cpp-lambda-parameter-scope', {
+    'main.cpp': `namespace N { constexpr int value = 1; }
+struct Local { static constexpr int value = 2; };
+template<int> struct Box;
+template<> struct Box<[]<class N = Local, int i = N::value>() { return i; }()> { struct Inner {}; };
+template<> struct Box<[]<class N = Local, int i = ::N::value>() { return i; }()> { struct Inner {}; };
+template<> struct Box<[]<class N = Local, int i = int{3}, int k = [] { return 1; }(), int j = ::N::value>() { return i + j + k; }()> { struct Inner {}; };
+template<> struct Box<[] { return 31; }() + ::N::value> { struct Inner {}; };`,
+  });
+
+  it('keeps the :: of a name that the parameters can shadow', () => {
+    const inner = [...result().graph.iterNodes()]
+      .map(({ id }) => id)
+      .filter((id) => id.endsWith('.Inner'))
+      .map((id) => id.slice('Struct:main.cpp:Box<'.length, -'>.Inner'.length));
+    expect(inner.sort()).toEqual([
+      '[]<class N=Local,int i=.N.value>(){return i;}()',
+      '[]<class N=Local,int i=N.value>(){return i;}()',
+      '[]<class N=Local,int i=int{3},int k=[]{return 1;}(),int j=.N.value>(){return i+j+k;}()',
+      '[]{return 31;}()+N.value',
+    ]);
+  });
+});
+
+describe('C++ constants converted to a narrower alias', () => {
+  const result = useFixture('cpp-constant-conversions', {
+    'main.cpp': `struct Nested {};
+struct Fallback {};
+using Byte = unsigned char;
+using Alias = Byte;
+using Big = long long;
+namespace lib { using Byte = unsigned short; constexpr Byte wrapped = 65537; }
+constexpr Byte zero = 256;
+constexpr Alias one = 257;
+constexpr Big negative = 0xffffffffffffffffULL;
+constexpr unsigned long long maximum = -1;
+enum class Shade : unsigned char { dark = 1 + 1 };
+template<int V> struct Int { struct In {}; };
+template<long long V> struct Wide { struct In {}; };
+template<unsigned long long V> struct Max { struct In {}; };
+Nested is0(Int<0>::In); Fallback is0(...);
+Nested is1(Int<1>::In); Fallback is1(...);
+Nested is256(Int<256>::In); Fallback is256(...);
+Nested isNegative(Wide<-1>::In); Fallback isNegative(...);
+Nested isMaximum(Max<18446744073709551615ull>::In); Fallback isMaximum(...);
+void narrowed(Int<zero>::In x) { is0(x); }
+void notOriginal(Int<zero>::In x) { is256(x); }
+void throughAlias(Int<one>::In x) { is1(x); }
+void nearest(Int<lib::wrapped>::In x) { is1(x); }
+void wide(Wide<negative>::In x) { isNegative(x); }
+void unsignedWide(Max<maximum>::In x) { isMaximum(x); }`,
+  });
+
+  it('uses the converted value', () => {
+    const shape = (name: string, type: string) =>
+      `Function:main.cpp:${name}#1~In~shape:${type.split('<', 1)[0]}::In:none:value:0:${encodeURIComponent(type + '::In')}`;
+    expect(calls(result())).toEqual([
+      ['narrowed', shape('is0', 'Int<0>')],
+      ['nearest', shape('is1', 'Int<1>')],
+      ['notOriginal', 'Function:main.cpp:is256'],
+      ['throughAlias', shape('is1', 'Int<1>')],
+      ['unsignedWide', shape('isMaximum', 'Max<18446744073709551615ull>')],
+      ['wide', shape('isNegative', 'Wide<-1>')],
     ]);
   });
 });

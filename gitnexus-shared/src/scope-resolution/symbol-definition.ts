@@ -68,6 +68,9 @@ export interface ParameterTypeClass {
    * On an argument, the unary call supplies a typed expression without explicit type arguments.
    * Both facts are needed to authorize deduction from this argument alone. */
   singleArgumentDeduction?: true;
+  /** On the first argument of a call, the type argument list that the call
+   * writes out. These arguments are fixed and not deduced from any argument. */
+  explicitTypeArguments?: string;
 }
 
 /**

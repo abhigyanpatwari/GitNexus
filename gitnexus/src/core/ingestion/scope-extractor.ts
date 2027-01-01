@@ -938,7 +938,7 @@ function isCvLevel(x: unknown): x is NonNullable<ParameterTypeClass['cvLevels']>
 function attachNonEmptyString(
   shape: ParameterTypeClass,
   o: Record<string, unknown>,
-  key: 'typeIdentity' | 'sourceArrayType',
+  key: 'typeIdentity' | 'sourceArrayType' | 'explicitTypeArguments',
 ): boolean {
   const value = o[key];
   if (value === undefined) return true;
@@ -993,6 +993,7 @@ function attachOptionalShapeFields(shape: ParameterTypeClass, o: Record<string, 
   if (
     !attachNonEmptyString(shape, o, 'typeIdentity') ||
     !attachNonEmptyString(shape, o, 'sourceArrayType') ||
+    !attachNonEmptyString(shape, o, 'explicitTypeArguments') ||
     !attachReferenceFields(shape, o) ||
     !attachListFields(shape, o)
   ) {

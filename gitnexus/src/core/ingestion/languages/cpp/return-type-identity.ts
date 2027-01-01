@@ -15,13 +15,28 @@ interface DeclaredType {
 }
 
 const TYPE_TAG = /^(?:class|struct|union|enum)_specifier$/;
+
+/** Whether a name can stand for a path. It can leave out an unnamed or inline
+ * namespace, or write the inline one without its @. */
+function namesPath(name: string, path: string) {
+  const written = name.split('::');
+  let matched = new Set([0]);
+  for (const segment of path.split('::')) {
+    const next = new Set(segment.startsWith('@') ? matched : []);
+    for (const i of matched)
+      if (written[i] === segment || '@' + written[i] === segment) next.add(i + 1);
+    matched = next;
+  }
+  return matched.has(written.length);
+}
+
 /** The types a file declares at namespace scope, by qualified name. An include
  * graph is not available yet, so a name from a header stays unknown here. */
 export class CppNamespaceTypes {
   // Conditional branches can declare different types of the same name.
   private readonly types = new Map<string, DeclaredType | null>();
-  // The members that unnamed and inline namespaces add to an enclosing one.
-  private readonly added = new Map<string, string | null>();
+  // By simple name, the paths through an unnamed or inline namespace.
+  private readonly added = new Map<string, { readonly path: string; readonly at: number }[]>();
   readonly defs = { get: (id: string) => this.types.get(id)?.def };
 
   private declare(name: string | undefined, scope: string, node: SyntaxNode, target?: string) {
@@ -41,12 +56,14 @@ export class CppNamespaceTypes {
       filePath: '',
       type: target === undefined ? 'Class' : 'Typedef',
       declaredType: target,
-      typeParameters: slots?.map(({ name = '', defaultType }) => ({ name, defaultType })),
+      typeParameters: params && cppTypeParameters(params),
     };
-    this.types.set(path, { def, facts, scope, at: node.startIndex });
-    const named = path.split('::').filter((segment) => !segment.startsWith('@'));
-    const outer = named.join('::');
-    if (outer !== path) this.added.set(outer, this.added.has(outer) ? null : path);
+    const at = node.startIndex;
+    this.types.set(path, { def, facts, scope, at });
+    if (!path.includes('@')) return;
+    const added = this.added.get(name);
+    if (added) added.push({ path, at });
+    else this.added.set(name, [{ path, at }]);
   }
 
   add(node: SyntaxNode, scope: string) {
@@ -61,36 +78,47 @@ export class CppNamespaceTypes {
     const type = node.childForFieldName('type');
     if (!type) return;
     this.add(type, scope);
-    const tag = TYPE_TAG.test(type.type);
-    const base = tag ? type.childForFieldName('name')?.text : type.text;
-    const { cv } = cppMethodQualifiers(node);
-    for (const declarator of node.childrenForFieldName('declarator')) {
+    const declarators = node.childrenForFieldName('declarator').map((declarator) => {
       const layers: string[] = [];
-      const name = cppTypedefName(declarator, layers)?.text;
+      return { declarator, name: cppTypedefName(declarator, layers)?.text, layers };
+    });
+    const tag = TYPE_TAG.test(type.type);
+    let base = tag ? type.childForFieldName('name')?.text : type.text;
+    let { cv } = cppMethodQualifiers(node);
+    if (!base) {
+      // An unnamed type takes the name of its first plain typedef, with its cv.
+      base = declarators.find(({ layers }) => !layers.length)?.name;
+      cv = 'none';
+      this.declare(base, scope, node);
+    }
+    if (!base) return;
+    for (const { declarator, name, layers } of declarators) {
       // typedef struct S S only repeats the name of the tag.
-      if (base && base === name) continue;
-      const target = base && (cv === 'none' ? '' : cv + ' ') + base + layers.join('');
-      // An unnamed type takes the name of its first plain typedef.
-      if (target || !layers.length) this.declare(name, scope, node, target);
+      if (base === name) continue;
+      const target = (cv === 'none' ? '' : cv + ' ') + base + layers.join('');
+      this.declare(name, scope, declarator, target);
     }
   }
 
-  private addedMember(path: string) {
-    const added = this.added.get(path);
-    return typeof added === 'string' ? this.types.get(added) : added;
+  /** The type that a path denotes before a position, or null if it is unclear.
+   * A direct member hides one that an unnamed or inline namespace adds. */
+  private member(path: string, at: number) {
+    const direct = this.types.get(path);
+    if (direct === null || (direct && direct.at < at)) return direct;
+    const name = path.slice(path.lastIndexOf(':') + 1);
+    const added = this.added
+      .get(name)
+      ?.filter((entry) => entry.at < at && namesPath(path, entry.path));
+    if (added?.length) return added.length > 1 ? null : this.types.get(added[0].path);
   }
 
-  /** Lexical lookup from a namespace, ignoring declarations that follow the use.
-   * A direct member hides one that an unnamed or inline namespace adds. */
+  /** Lexical lookup from a namespace, ignoring declarations that follow the use. */
   find(name: string, from: { readonly scope: string; readonly at: number }) {
     const absolute = name.startsWith('::');
     const path = absolute ? name.slice(2) : name;
     let scope = absolute ? '' : from.scope;
     for (;;) {
-      const member = scope ? scope + '::' + path : path;
-      const type = [this.types.get(member), this.addedMember(member)].find(
-        (found) => found === null || (found && found.at < from.at),
-      );
+      const type = this.member(scope ? scope + '::' + path : path, from.at);
       if (type !== undefined) return type ?? undefined;
       if (!scope) return;
       scope = scope.slice(0, Math.max(0, scope.lastIndexOf('::')));
@@ -105,6 +133,13 @@ export class CppNamespaceTypes {
 export function cppTemplateParameters(template: SyntaxNode) {
   const list = template.childForFieldName('parameters')?.namedChildren ?? [];
   return list.filter((param) => param.type !== 'comment');
+}
+
+export function cppTypeParameters(params: readonly SyntaxNode[]) {
+  return cppParameterSlots(params, true)?.map(({ name = '', defaultType }) => ({
+    name,
+    defaultType,
+  }));
 }
 
 export interface CppTemplateReturn {

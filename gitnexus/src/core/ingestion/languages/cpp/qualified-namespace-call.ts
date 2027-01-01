@@ -33,6 +33,7 @@ import { narrowExplicitOverloads, rejectsArguments } from './explicit-overloads.
 import {
   comparePositions,
   collapseCppRedeclarations,
+  cppDeclarationsOfNode,
   groupCppRedeclarations,
   findCallableBindingsAndAdlBlocker,
 } from './callable-bindings.js';
@@ -55,6 +56,7 @@ import {
   CPP_PLACEHOLDER_TYPES,
   normalizeCppTypeName,
   cppStandardFactory,
+  cppStandardFactoryElement,
 } from './interpret.js';
 import type {
   cppArgumentCategory,
@@ -90,8 +92,9 @@ function visibleReturnDeclaration(
 ): SymbolDefinition {
   const visible = declarations.find((d) => d.nodeId === selected.nodeId);
   if (visible) return visible;
-  const [group] = groupCppRedeclarations([selected, ...declarations], scopes);
-  return group[1] ?? selected;
+  const groups = groupCppRedeclarations([selected, ...declarations], scopes);
+  const [group, other] = groups.filter((defs) => defs.includes(selected));
+  return (!other && group[1]) || selected;
 }
 
 type QualifiedTarget = SymbolDefinition | 'ambiguous' | undefined;
@@ -549,6 +552,14 @@ export function resolveCppQualifiedCallee(
     lookup,
   );
   if (producer === 'ambiguous') return;
+  // A stored std::make_unique<T>() keeps its written form. Its members need
+  // both the wrapper and the element, and the return type names one of them.
+  if (
+    producer?.namespacePrefix === 'std' &&
+    comparePositions(site.atRange, position) !== 0 &&
+    cppStandardFactoryElement(written, () => true)
+  )
+    return;
   const owner = producer && pass.index.ownerScopeByDefId.get(producer.nodeId);
   let selected: QualifiedCallee | undefined = producer;
   if (!producer) selected = classFactoryResult(parts.receiver, explicit, site, lookup, scopes);
@@ -775,7 +786,7 @@ function declarationAnchor(
 ) {
   if (!selected || selected === 'ambiguous' || members.length < 2) return selected;
   const others = members.filter((member) => member !== selected);
-  const [group] = groupCppRedeclarations([selected, ...others], scopes);
+  const group = cppDeclarationsOfNode([selected, ...others], scopes);
   const constraints = JSON.stringify(selected.templateConstraints);
   let first = selected;
   for (const member of group) {

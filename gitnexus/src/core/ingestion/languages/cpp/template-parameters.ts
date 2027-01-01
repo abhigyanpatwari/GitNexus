@@ -6,7 +6,8 @@ import {
   ungroupedOffsets,
   withoutTypeComments,
 } from '../../utils/type-parameters.js';
-import { cppMethodQualifiers } from './implicit-object.js';
+import { combineCppCv, cppMethodQualifiers, type CppImplicitObject } from './implicit-object.js';
+import type { ConstraintExpr } from './constraint-extractor.js';
 import type { CppParameterKind } from './integer-literal.js';
 
 export function isCppMemberTemplate(template: SyntaxNode): boolean {
@@ -219,19 +220,34 @@ export interface CppTemplateFacts {
   readonly specializationArguments?: string;
   /** What the body of an auto function returns, written like a declared type. */
   readonly deducedReturn?: string;
+  /** What enable_if in the return type requires of the template arguments. */
+  readonly returnGuard?: ConstraintExpr;
 }
 
-const MAKE_FUNCTION = /^(?:::\s*)?std\s*::\s*make_(unique|shared|optional)\s*(<[^]*>)$/;
+const MAKE_FUNCTION = /^(?:::\s*)?std\s*::\s*make_(unique|shared|optional)\s*</;
 
-/** The name that a declarator introduces and the pointers in front of it. */
-function declaredName(declarator: SyntaxNode) {
-  let node: SyntaxNode | null = declarator;
+/** A type as its declaration writes it. Behind a pointer, the qualifiers
+ * belong to the pointee. */
+interface ValueType {
+  readonly name: string;
+  readonly cv: CppImplicitObject['cv'];
+  readonly pointers: string;
+  readonly ref: string;
+}
+
+/** The name that a declarator introduces and the pointers or reference in front of it. */
+function declaredName(declarator: SyntaxNode | null) {
+  let node = declarator;
   let pointers = '';
+  let ref = '';
+  let isArray = false;
   while (node && node.type !== 'identifier') {
-    if (node.type === 'pointer_declarator') pointers += '*';
+    if (node.type.endsWith('pointer_declarator')) pointers += '*';
+    else if (node.type.endsWith('reference_declarator')) ref = node.child(0)?.text ?? '';
+    else if (node.type === 'array_declarator') isArray = true;
     node = node.childForFieldName('declarator') ?? node.namedChild(0);
   }
-  return { name: node?.text, pointers };
+  return { name: node?.text, pointers, ref, isArray };
 }
 
 /** The nearest declarator of the name that is in scope where it is used. */
@@ -246,45 +262,88 @@ function visibleLocal(use: SyntaxNode): SyntaxNode | undefined {
   }
 }
 
-/** The type or the initializer that a local declaration gives the name. */
-function localValue(use: SyntaxNode): SyntaxNode | string | undefined {
-  const declarator = visibleLocal(use);
-  const declaration = declarator?.parent;
-  if (!declaration) return;
-  const type = declaration.childForFieldName('type');
-  if (type?.type === 'placeholder_type_specifier')
-    return declarator.childForFieldName('value') ?? undefined;
-  const { pointers } = declaredName(declarator);
-  const { cv } = cppMethodQualifiers(declaration);
-  return (pointers && cv !== 'none' ? cv + ' ' : '') + (type?.text ?? '') + pointers;
+/** The type of an expression that names it. Any other call can return anything. */
+function constructedType(value: SyntaxNode, names: readonly string[]): ValueType | undefined {
+  const named = (name?: string, pointers = ''): ValueType | undefined =>
+    name ? { name, cv: 'none', pointers, ref: '' } : undefined;
+  const type = value.childForFieldName('type')?.text;
+  if (value.type === 'compound_literal_expression') return named(type);
+  if (value.type === 'new_expression') return named(type, '*');
+  const callee = value.childForFieldName('function');
+  const made = MAKE_FUNCTION.exec(callee?.text ?? '')?.[1];
+  if (!made) return named(names.find((name) => name === callee?.text));
+  // The arguments after the first are the types of the constructor arguments.
+  const [args] = callee?.descendantsOfType('template_argument_list') ?? [];
+  const element = args?.namedChildren.find((arg) => arg.type !== 'comment')?.text;
+  return named(element && `std::${made === 'optional' ? made : made + '_ptr'}<${element}>`);
 }
 
-/** The type of an expression that names it. Any other call can return anything. */
-function constructedType(value: SyntaxNode, names: readonly string[]): string | undefined {
-  const type = value.childForFieldName('type')?.text;
-  if (value.type === 'compound_literal_expression') return type;
-  if (value.type === 'new_expression') return type && type + '*';
-  const callee = value.childForFieldName('function')?.text ?? '';
-  const [, made, args] = MAKE_FUNCTION.exec(callee) ?? [];
-  if (made) return `std::${made === 'optional' ? made : made + '_ptr'}${args}`;
-  return names.find((name) => name === callee);
+function valueType(value: SyntaxNode, names: readonly string[]): ValueType | undefined {
+  if (value.type !== 'identifier') return constructedType(value, names);
+  // Every step moves to an earlier declaration, so this ends.
+  const local = visibleLocal(value);
+  return local?.parent
+    ? declaredType(local.parent, local, local.childForFieldName('value'), names)
+    : undefined;
+}
+
+/** The type of a variable, or of what a function returns. A placeholder takes
+ * it from the value. */
+function declaredType(
+  declaration: SyntaxNode,
+  declarator: SyntaxNode | null,
+  value: SyntaxNode | null | undefined,
+  names: readonly string[],
+): ValueType | undefined {
+  const type = declaration.childForFieldName('type');
+  const { pointers, ref, isArray } = declaredName(declarator);
+  if (!type || isArray) return;
+  let { cv } = cppMethodQualifiers(declaration);
+  // A constexpr variable is const, but a constexpr pointer can point to anything.
+  const isConstexpr = declaration.namedChildren.some((part) => part.text === 'constexpr');
+  if (isConstexpr && !pointers && declaration.type === 'declaration')
+    cv = combineCppCv(cv, 'const');
+  if (type.type !== 'placeholder_type_specifier') return { name: type.text, cv, pointers, ref };
+
+  const source = value ? valueType(value, names) : undefined;
+  // decltype(auto) has exactly the declared type of the name it returns.
+  if (!source || type.text !== 'auto') return source;
+  if (pointers && !source.pointers) return;
+  // A copy loses the qualifiers of the value itself, but not those of a pointee.
+  const kept = ref || source.pointers ? source.cv : 'none';
+  // A named variable is an lvalue, so auto&& refers to it like auto&.
+  const binds = ref === '&' || (ref && value?.type === 'identifier');
+  return {
+    name: source.name,
+    cv: pointers === source.pointers ? combineCppCv(kept, cv) : kept,
+    pointers: source.pointers,
+    ref: binds ? '&' : '',
+  };
+}
+
+/** The type after `->`, which can also be a placeholder. */
+function trailingReturnType(fn: SyntaxNode) {
+  let node = fn.childForFieldName('declarator');
+  while (node && node.type !== 'function_declarator')
+    node = node.childForFieldName('declarator') ?? node.namedChild(0);
+  const trailing = node?.namedChildren.find((child) => child.type === 'trailing_return_type');
+  return trailing?.namedChildren.find((child) => child.type === 'type_descriptor');
 }
 
 /** Read the return type of an auto function template from its first own return. */
 export function cppDeducedReturn(fn: SyntaxNode, names: readonly string[]): string | undefined {
   const body = fn.childForFieldName('body');
-  if (!body || fn.childForFieldName('type')?.type !== 'placeholder_type_specifier') return;
+  const written = trailingReturnType(fn) ?? fn;
+  if (!body || written.childForFieldName('type')?.type !== 'placeholder_type_specifier') return;
   const own = body.descendantsOfType('return_statement').find((statement) => {
     let scope = statement.parent;
     while (scope && !/^(?:lambda_expression|function_definition)$/.test(scope.type))
       scope = scope.parent;
     return scope?.id === fn.id;
   });
-  let value: SyntaxNode | string | null | undefined = own?.namedChild(0);
-  // Every step moves to an earlier declaration, so this ends.
-  while (value && typeof value !== 'string' && value.type === 'identifier')
-    value = localValue(value);
-  return typeof value === 'string' ? value : value && constructedType(value, names);
+  const declarator = written.childForFieldName('declarator');
+  const type = declaredType(written, declarator, own?.namedChild(0), names);
+  return type && (type.cv === 'none' ? '' : type.cv + ' ') + type.name + type.pointers + type.ref;
 }
 
 // Whitespace removal can turn a qualifier and a name into one identifier.

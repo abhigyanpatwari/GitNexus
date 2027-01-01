@@ -54,6 +54,7 @@ import {
   CPP_VALUE_ARGUMENT_PREFIX,
   cppStandardFactory,
   cppStandardFactoryElement,
+  cppStandardWrapper,
   normalizeCppTypeName,
 } from './interpret.js';
 import type { CppParameterKind } from './integer-literal.js';
@@ -98,6 +99,7 @@ import {
   type QualifiedBaseTemplate,
   cppCanNameInheritedAlias,
   cppConstantArgument,
+  cppConstantTypeName,
   cppHasNestedConversions,
   cppHasQualifiedFriends,
   cppNeedsTemplateLookup,
@@ -357,10 +359,11 @@ function indexNamespaceQualifiers(scope: Scope, index: AliasIndex) {
   }
 }
 
-// Fixed slots in Pair<T, Tag> and concrete template return types
+// Named constants, fixed slots in Pair<T, Tag> and concrete template return types
 // use aliases visible at the function declaration.
-function needsDeclarationScope(def: SymbolDefinition) {
+function needsDeclarationScope(def: SymbolDefinition, index: AliasIndex) {
   return (
+    (index.constants && cppConstantTypeName(def)) ||
     (def.type === 'Function' && def.templateConstraints && def.returnType) ||
     def.parameterTypeClasses?.some((param) => (param.templateArguments?.length ?? 0) > 1)
   );
@@ -370,7 +373,7 @@ function indexFileAliases(file: ParsedFile, index: AliasIndex): void {
   for (const scope of file.scopes) {
     indexNamespaceQualifiers(scope, index);
     for (const def of scope.ownedDefs) {
-      if (needsDeclarationScope(def)) index.declaredIn.set(def.nodeId, scope.id);
+      if (needsDeclarationScope(def, index)) index.declaredIn.set(def.nodeId, scope.id);
       if (!isAlias(def) || !def.qualifiedName) continue;
       const name = def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1);
       const owner = aliasScope(scope, name, def, index.scopes, index.corrected);
@@ -2235,6 +2238,15 @@ function forwardedParameterName(spelling: string) {
   return term?.kind === 'named' && !term.qualifier ? term.name : undefined;
 }
 
+/** The type binder does not look up named values. An enumerator has no declared type. */
+function namesValue(name: string, from: Scope, use: Use) {
+  const { point: position, index } = use;
+  if (findReceiverTypeBinding(from.id, name, index.scopes, { position })) return true;
+  if (namedCategory(name, from, use) === 'value') return true;
+  const site = { inScope: from.id, atRange: position };
+  return constantArgumentName(name, undefined, site, index) !== undefined;
+}
+
 function canForwardBaseArguments(
   def: SymbolDefinition,
   supplied: readonly string[],
@@ -2262,13 +2274,7 @@ function canForwardBaseArguments(
     const slot = forwarded ? params.findIndex((param) => param.name === forwarded) : -1;
     const kind = slot >= 0 ? facts?.parameterKinds?.[slot] : undefined;
     if (kind) return (kind === 'type') === (kinds[i] === 'type');
-    // Named values are not interned as integer literals by the type binder.
-    return (
-      kinds[i] !== 'type' &&
-      !!findReceiverTypeBinding(from.id, name, use.index.scopes, {
-        position: use.point,
-      })
-    );
+    return kinds[i] !== 'type' && namesValue(name, from, use);
   });
 }
 
@@ -2870,7 +2876,13 @@ function constantArgumentName(
   if (!lookup) return;
   const { from, use } = lookup;
   const constant = lookupType(name, from, { ...use, constant: true });
-  if (constant) return 'tag' in constant ? undefined : cppConstantArgument(constant);
+  if (constant) {
+    if ('tag' in constant) return;
+    return cppConstantArgument(constant, undefined, (type) => {
+      const { argumentsOf } = templateBindings(index, site);
+      return argumentsOf(undefined, '<' + type + '>', constant)?.[0]?.id;
+    });
+  }
   const last = name.lastIndexOf('::');
   const owner = last > 0 ? lookupType(name.slice(0, last), from, use) : undefined;
   if (!owner || 'tag' in owner) return;
@@ -3336,12 +3348,22 @@ export function cppAliasFieldOwner(site: ReferenceSite, scopes: ScopeResolutionI
 /** Resolve aliases, qualified names and template applications in the result's
  * own scope. A chained call has no local receiver binding to expand later. */
 export function cppReturnTypeAlias(ref: TypeRef, scopes?: ScopeResolutionIndexes) {
-  if (ref.source !== 'return-annotation' || !scopes) return;
-  const index = byPass.get(scopes);
+  const index = scopes && byPass.get(scopes);
   if (!index) return;
+  if (ref.source === 'return-annotation') return returnedClass(ref, index);
+  // The binding keeps the written factory. In p->next->run() the first
+  // arrow reaches its element, as it does in p->run().
+  const element = standardElement(ref, index);
+  return element && (returnedClass(element.type, index) ?? null);
+}
+
+function returnedClass(ref: TypeRef, index: AliasIndex) {
+  const { scopes } = index;
   const qualified = ref.rawName.includes('::');
   const applied = ref.rawName.includes('<');
-  const alias = receiverAlias(ref, index, cppFactoryCall(ref, scopes), qualified || applied);
+  const element = ref.source === 'constructor-inferred';
+  const site = cppFactoryCall(ref, scopes);
+  const alias = receiverAlias(ref, index, site, qualified || applied || element);
   if (alias === null) return null;
   // A global lookup already checked includes and declaration order. A
   // workspace-wide retry could pick a type invisible at the call.
@@ -3384,11 +3406,29 @@ function returnedPointee(ref: TypeRef, index: AliasIndex, site?: ReferenceSite) 
   const standard = cppStandardFactory(spelling);
   const isStandard = !!standard && standardNamespace(ref, index)(standard.namespace);
   if (!isStandard && receiverAlias(ref, index, site, true)) return;
-  const isConst = standard?.optional && cppArrowObjectIsConst(file, site);
+  const isConst = standard?.name === 'optional' && cppArrowObjectIsConst(file, site);
   return {
     ...(ref.typeArgs?.[0] ?? ref),
     rawName: normalizeCppTypeName(element, { preserveGlobal: true }),
     declaredSpelling: `${isConst ? 'const ' : ''}${element}*`,
+  };
+}
+
+/** The element of a stored make_unique<T>() or unique_ptr<T>(…). */
+function standardElement(ref: TypeRef, index: AliasIndex) {
+  if (ref.source !== 'constructor-inferred') return;
+  const spelling = ref.declaredSpelling ?? ref.rawName;
+  const factory = cppStandardFactory(spelling);
+  const element = factory && cppStandardFactoryElement(spelling, standardNamespace(ref, index));
+  if (!element) return;
+  return { factory, element, type: typeNamed(ref, element) };
+}
+
+function typeNamed(ref: TypeRef, spelling: string): TypeRef {
+  return {
+    ...ref,
+    rawName: normalizeCppTypeName(spelling, { preserveGlobal: true }),
+    declaredSpelling: spelling,
   };
 }
 
@@ -3401,19 +3441,17 @@ function factoryPointee(
   // The arrow after a subscript belongs to the element, not to the result.
   if (ref.source !== 'constructor-inferred')
     return indexed ? undefined : returnedPointee(ref, index, site);
-  const spelling = ref.declaredSpelling ?? ref.rawName;
-  const type = cppStandardFactoryElement(spelling, standardNamespace(ref, index));
-  if (!type) return;
+  const standard = standardElement(ref, index);
+  if (!standard) return;
+  const { factory, element, type } = standard;
+  const file = site && index.scopes.scopeTree.getScope(site.inScope)?.filePath;
+  // p.reset() calls a member of the wrapper, never one of its element.
+  if (file && !indexed && site.callForm === 'member' && !cppReceiverUsesArrow(file, site))
+    return typeNamed(ref, cppStandardWrapper(factory, element));
   // [optional.observe] optional::operator->() const returns const T*. The
   // arrow of a const smart pointer still returns T*.
-  const file = site && index.scopes.scopeTree.getScope(site.inScope)?.filePath;
-  const isConst =
-    !!file && cppArrowObjectIsConst(file, site) && cppStandardFactory(spelling)?.optional;
-  return {
-    ...ref,
-    rawName: normalizeCppTypeName(type, { preserveGlobal: true }),
-    declaredSpelling: `${isConst ? 'const ' : ''}${type}*`,
-  };
+  const isConst = !!file && cppArrowObjectIsConst(file, site) && factory.name.endsWith('optional');
+  return { ...type, declaredSpelling: `${isConst ? 'const ' : ''}${element}*` };
 }
 
 export function cppAliasReceiverOwner(

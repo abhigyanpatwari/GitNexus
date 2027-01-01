@@ -470,7 +470,7 @@ struct Any { template<class T> operator T() const; };`;
       return def && cppConstantArgument(def)?.replace(def.nodeId, name).replace('\0', ' ');
     });
     const color = 'enum:constants.cpp:4:0';
-    expect(values).toEqual(['1', '4l', '?computed', `0 ${color}`, `5 ${color}`, `6 ${color}`]);
+    expect(values).toEqual(['1', '4l', '?=computed', `0 ${color}`, `5 ${color}`, `6 ${color}`]);
   });
 
   it.each([
@@ -653,6 +653,10 @@ struct Any { template<class T> operator T() const; };`;
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, parameterKinds: ['bad'] }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, parameterKinds: [{ typeName: 1 }] }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 2, parameterKinds: ['value'] }],
+    [{ name: 'X', startLine: 1, startCol: 0, returnGuard: null }],
+    [{ name: 'X', startLine: 1, startCol: 0, returnGuard: { kind: 'atomic', name: 'X' } }],
+    [{ name: 'X', startLine: 1, startCol: 0, returnGuard: { kind: 'not', child: {} } }],
+    [{ name: 'X', startLine: 1, startCol: 0, returnGuard: { kind: 'and', children: [1] } }],
     [{ name: 'X', startLine: 1, startCol: 0, parameterKinds: ['type'], parameterSlots: [] }],
     [{ name: 'X', startLine: 1, startCol: 0, parameterKinds: ['type'], parameterSlots: [null] }],
     [

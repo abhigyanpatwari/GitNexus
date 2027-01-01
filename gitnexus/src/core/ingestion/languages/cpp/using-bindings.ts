@@ -247,6 +247,17 @@ function linkNamespaceChildren(nodes: ReadonlyMap<ScopeId, NamespaceNode>): void
   }
 }
 
+/** The files that include a header which is not indexed. */
+function filesWithMissingHeaders(parsedFiles: readonly ParsedFile[]) {
+  const leaf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+  const indexed = new Set(parsedFiles.map(({ filePath }) => leaf(filePath)));
+  const missing = ({ parsedImports }: ParsedFile) =>
+    parsedImports.some(
+      (include) => include.kind === 'wildcard' && !indexed.has(leaf(include.targetRaw)),
+    );
+  return new Set(parsedFiles.filter(missing).map(({ filePath }) => filePath));
+}
+
 function createNamespaceLookup(
   parsedFiles: readonly ParsedFile[],
   getScope: (id: ScopeId) => Scope | undefined,
@@ -286,7 +297,8 @@ function createNamespaceLookup(
     }
   }
   linkNamespaceChildren(nodes);
-  return { namespacePath, namespaces, inlinePaths };
+  const incomplete = filesWithMissingHeaders(parsedFiles);
+  return { namespacePath, namespaces, inlinePaths, incomplete };
 }
 
 type Nominations = Map<string, { target: string; block?: Scope }[]>;
@@ -300,7 +312,7 @@ type AliasLookup = (path: string) => string | null | undefined;
 function aliasDestination(
   parts: readonly string[],
   owner: Scope,
-  { namespacePath, namespaces, inlinePaths }: ReturnType<typeof createNamespaceLookup>,
+  { namespacePath, namespaces, inlinePaths, incomplete }: ReturnType<typeof createNamespaceLookup>,
   visible: (scope: Scope) => boolean,
   alias: AliasLookup,
   directives: Nominations,
@@ -310,6 +322,8 @@ function aliasDestination(
   const deferred = new Map<string, Set<string>>();
   const child = (path: string, part: string) => (path ? path + '.' + part : part);
   const opened = (name: string) => namespaces.get(name)?.some(({ scope }) => visible(scope));
+  const missingHeader = () =>
+    namespaces.get('')?.some(({ scope }) => incomplete.has(scope.filePath) && visible(scope));
   // Inline namespaces contribute to the direct lookup set, even if an
   // enclosing namespace already contains a matching declaration.
   const inlineGroup = (path: string) => {
@@ -348,7 +362,7 @@ function aliasDestination(
     if (opened(target)) return target;
     // An unindexed library header still declares ::std directly. That hides
     // any std nominated by a using-directive in the global namespace.
-    if (absolute && name === 'std') return name;
+    if (absolute && name === 'std' && missingHeader()) return name;
   };
   const lookup = (path: string, part: string, unqualified: boolean) => {
     const pending = new Set([path]);

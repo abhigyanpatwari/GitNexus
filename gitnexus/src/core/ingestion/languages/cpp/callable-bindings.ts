@@ -10,7 +10,6 @@ import type {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupBindingsAt, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
-import type { CppConstraintPayload } from './constraint-extractor.js';
 import {
   cppCallableNamespace,
   cppUnqualifiedFunctionVisible,
@@ -19,8 +18,12 @@ import {
 } from './file-local-linkage.js';
 import { enclosingNamespaces } from './inline-namespaces.js';
 import { cppHeaderVisibleBefore } from './include-closure.js';
-import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
-import { comparableReturnTypes } from './return-type-terms.js';
+import {
+  comparableReturnTypes,
+  possiblySameReturnType,
+  type CppReturnType,
+} from './return-type-terms.js';
+import { cppTemplateSignature } from './template-signature.js';
 import type { cppTemplateReturnIdentity } from './type-aliases.js';
 
 function includedOverloads(
@@ -277,76 +280,6 @@ function callableDefinitionIndex(scopes: ScopeResolutionIndexes) {
   return facts.definitions;
 }
 
-// Non-type parameters keep their declared type and position. Only omit
-// simple literal defaults. Preserve packs, constraints and complex defaults.
-function readValueSlot(tokens: readonly string[], start: number, name: string) {
-  const index = tokens.indexOf(name, start);
-  if (index <= start) return;
-  const kind = tokens.slice(start, index).join(' ');
-  if (!CPP_FUNDAMENTAL_POINTEE.test(kind) && !['class', 'typename', 'auto'].includes(kind)) return;
-  let end = index + 1;
-  if (tokens[end] === '=') {
-    if (!/^(?:\d+|true|false)$/.test(tokens[end + 1])) return;
-    end += 2;
-  }
-  return { kind: kind === 'class' ? 'typename' : kind, end };
-}
-
-function valueTemplateSlots(def: SymbolDefinition, tokens: readonly string[]) {
-  if (tokens[0] !== '<' || !def.typeParameters?.length) return;
-  const kinds: string[] = [];
-  let start = 1;
-  for (const param of def.typeParameters) {
-    const slot = readValueSlot(tokens, start, param.name);
-    if (!slot) return;
-    kinds.push(slot.kind);
-    if (tokens[slot.end] !== (kinds.length === def.typeParameters.length ? '>' : ',')) return;
-    start = slot.end + 1;
-  }
-  if (start === tokens.length) return kinds;
-}
-
-/** Parameter names can differ between a template prototype and its body.
- * Only rebind direct type slots. Keep richer substitution evidence intact. */
-function callableParameters(def: SymbolDefinition, types: readonly string[]) {
-  const template = def.templateConstraints as CppConstraintPayload | undefined;
-  const parameters = template?.parameterListTokens
-    ? valueTemplateSlots(def, template.parameterListTokens)
-    : template?.templateParams?.length;
-  if (
-    !parameters ||
-    template?.expr?.kind !== 'unknown' ||
-    template.paramUnwraps ||
-    template.emptyPackNeedsSelection !== undefined ||
-    template.deducedPackSource !== undefined ||
-    // A default can appear on just one declaration of the same function.
-    def.typeParameters?.some((p) =>
-      Object.keys(p).some((key) => key !== 'name' && key !== 'defaultType'),
-    )
-  )
-    return [types, def.parameterTypeClasses, def.typeParameters, template];
-  // The constraint payload lists only type parameters. A validated value
-  // parameter list also has positions for N in Array<T, N>.
-  const names =
-    template.parameterListTokens && def.typeParameters
-      ? def.typeParameters.map((param) => param.name)
-      : template.templateParams;
-  const slots = new Map(names.map((name, i) => [name, i]));
-  const canonical = (token: string) => slots.get(token) ?? token;
-  // Defaults, including expressions such as Box<T>, can be supplied
-  // by a different declaration. The default alone is not a constraint.
-  const expr = { ...template.expr, defaultType: undefined };
-  return [
-    types.map(canonical),
-    def.parameterTypeClasses?.map((shape) => ({ ...shape, base: canonical(shape.base) })),
-    parameters,
-    expr,
-    template.constraintOrder,
-    template.leadingClauseTokens?.map(canonical),
-    template.trailingClause?.tokens.map(canonical),
-  ];
-}
-
 /** Top-level parameter cv is already absent. Pointee cv, namespace,
  * internal linkage and associated constraints still distinguish candidates. */
 function callableSignature(
@@ -370,36 +303,83 @@ function callableSignature(
     local ? def.filePath : null,
     unnamed ?? def.namespacePrefix ?? '',
     def.qualifiedName,
-    callableParameters(def, types),
+    cppTemplateSignature(def, types),
   ]);
+}
+
+interface ReturnGroup {
+  readonly result: CppReturnType;
+  readonly defs: SymbolDefinition[];
 }
 
 // Templates can have the same parameters and differ in their return type. One
 // function can also spell its type in several ways, or use a name that only its
 // header knows. Separate the group only if two of the types certainly differ.
-function separateReturnTypes(group: readonly SymbolDefinition[], scopes: ScopeResolutionIndexes) {
+function returnGroups(group: readonly SymbolDefinition[], scopes: ScopeResolutionIndexes) {
   const returnIdentity = callableDefinitionScopes.get(scopes.scopeTree)?.returnIdentity;
-  if (group.length < 2 || !returnIdentity) return [group];
+  if (group.length < 2 || !returnIdentity) return;
   const types = group.map((def) => returnIdentity(def, scopes) ?? { text: { type: '', open: '' } });
-  const comparable = new Map<string, string>();
-  const byType = new Map<string, SymbolDefinition[]>();
-  let distinct = false;
-  for (const [i, { type, open }] of comparableReturnTypes(types).entries()) {
-    distinct ||= (comparable.get(open) ?? type) !== type;
-    comparable.set(open, type);
-    const key = JSON.stringify([type, open]);
+  const byType = new Map<string, ReturnGroup>();
+  for (const [i, result] of comparableReturnTypes(types).entries()) {
+    const key = JSON.stringify([result.type, result.open]);
     const same = byType.get(key);
-    if (same) same.push(group[i]);
-    else byType.set(key, [group[i]]);
+    if (same) same.defs.push(group[i]);
+    else byType.set(key, { result, defs: [group[i]] });
   }
-  return distinct ? [...byType.values()] : [group];
+  const groups = [...byType.values()];
+  return new Set(groups.map(({ result }) => result.open)).size < groups.length ? groups : undefined;
 }
 
-/** Group the declarations of each callable, in their original order. */
+interface RedeclarationGroup {
+  readonly own: readonly SymbolDefinition[];
+  /** Declarations that return an unknown alias, which can name the same type. */
+  readonly possible: readonly SymbolDefinition[];
+  /** The groups it can belong to, if they differ from each other. */
+  readonly alternatives: readonly (readonly SymbolDefinition[])[];
+}
+
+// Never combine two types that certainly differ, also if a third can be either.
+function withPossibleRedeclarations(groups: readonly ReturnGroup[]): RedeclarationGroup[] {
+  return groups.map((group) => {
+    const related = groups.filter(
+      (other) => other !== group && possiblySameReturnType(group.result, other.result),
+    );
+    const members: ReturnGroup[] = [];
+    for (const other of related)
+      if (members.every((m) => possiblySameReturnType(m.result, other.result))) members.push(other);
+    return {
+      own: group.defs,
+      possible: members.flatMap((m) => m.defs),
+      alternatives: members.length < related.length ? related.map((m) => m.defs) : [],
+    };
+  });
+}
+
+function redeclarationGroups(
+  defs: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+): RedeclarationGroup[] {
+  return sharedCallableSignatures(defs, scopes).flatMap((group) => {
+    const separate = returnGroups(group, scopes);
+    return separate
+      ? withPossibleRedeclarations(separate)
+      : [{ own: group, possible: [], alternatives: [] }];
+  });
+}
+
+/** Group the declarations of each callable. A declaration whose return type is
+ * only partly known is in every group that it can belong to. */
 export function groupCppRedeclarations(
   defs: readonly SymbolDefinition[],
   scopes: ScopeResolutionIndexes,
 ): (readonly SymbolDefinition[])[] {
+  return redeclarationGroups(defs, scopes).map(({ own, possible }) => [...own, ...possible]);
+}
+
+function sharedCallableSignatures(
+  defs: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+) {
   const groups = new Map<string | SymbolDefinition, SymbolDefinition[]>();
   for (const def of defs) {
     const key = callableSignature(def, scopes) ?? def;
@@ -407,7 +387,22 @@ export function groupCppRedeclarations(
     if (group) group.push(def);
     else groups.set(key, [def]);
   }
-  return [...groups.values()].flatMap((group) => separateReturnTypes(group, scopes));
+  return [...groups.values()];
+}
+
+/** The declarations with the signature of the first one that also share its graph ID.
+ * The ID includes a return type only if it certainly differs from another one. */
+export function cppDeclarationsOfNode(
+  defs: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+): readonly SymbolDefinition[] {
+  const [group] = sharedCallableSignatures(defs, scopes);
+  const separate = returnGroups(group, scopes);
+  const own = separate?.[0];
+  if (!own) return group;
+  const isNamed = ({ result }: ReturnGroup) =>
+    separate.some((g) => g.result !== result && g.result.open === result.open);
+  return isNamed(own) ? own.defs : separate.filter((g) => !isNamed(g)).flatMap((g) => g.defs);
 }
 
 /** Accumulate defaults from visible declarations without mutating shared definitions. */
@@ -484,6 +479,27 @@ function declarationsAndIncludes(
   return events.sort((a, b) => comparePositions(b.at, a.at));
 }
 
+function hasBody(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  const anchor = definitionIdPosition(def.nodeId, def.filePath);
+  const key = anchor && `${def.filePath}\0${anchor.line}\0${anchor.column}`;
+  return !!key && callableDefinitionIndex(scopes).anchors.has(key);
+}
+
+// An uncertain redeclaration can supply defaults, or the only body. It never
+// replaces a body or a prototype whose return type is known. It is an overload
+// of its own if each function that it can belong to already has a body.
+function likelyRedeclarations(
+  { own, possible, alternatives }: RedeclarationGroup,
+  scopes: ScopeResolutionIndexes,
+): readonly SymbolDefinition[] {
+  const defined = (defs: readonly SymbolDefinition[]) => defs.some((def) => hasBody(def, scopes));
+  if (alternatives.length && !(defined(own) && alternatives.every(defined))) return [];
+  if (!possible.length) return own;
+  const bodies = possible.filter((def) => hasBody(def, scopes));
+  if (defined(own)) return [...own, ...possible.filter((def) => !bodies.includes(def))];
+  return bodies.length === 1 ? [...own, ...possible] : own;
+}
+
 function mergeRedeclarations(
   group: readonly SymbolDefinition[],
   scopes: ScopeResolutionIndexes,
@@ -493,9 +509,9 @@ function mergeRedeclarations(
   const index = callableDefinitionIndex(scopes);
   let definition: SymbolDefinition | undefined;
   for (const def of group) {
-    const anchor = definitionIdPosition(def.nodeId, def.filePath);
-    if (!anchor || !index.files.has(def.filePath)) return group;
-    if (!index.anchors.has(`${def.filePath}\0${anchor.line}\0${anchor.column}`)) continue;
+    if (!definitionIdPosition(def.nodeId, def.filePath) || !index.files.has(def.filePath))
+      return group;
+    if (!hasBody(def, scopes)) continue;
     // Multiple bodies are distinct evidence. Never choose one by visit order.
     if (definition) return group;
     definition = def;
@@ -520,9 +536,12 @@ export function collapseCppRedeclarations(
   visible?: (def: SymbolDefinition) => boolean,
 ): SymbolDefinition[] {
   if (defs.length < 2) return visible ? defs.filter(visible) : [...defs];
-  const groups = groupCppRedeclarations(defs, scopes);
-  if (groups.length === defs.length) return visible ? defs.filter(visible) : [...defs];
-  return groups.flatMap((group) => {
+  const groups = redeclarationGroups(defs, scopes)
+    .map((group) => likelyRedeclarations(group, scopes))
+    .filter((group) => group.length > 0);
+  if (groups.length === defs.length && groups.every((group) => group.length === 1))
+    return visible ? defs.filter(visible) : [...defs];
+  const callables = groups.flatMap((group) => {
     if (visible && !group.some(visible)) return [];
     // A visible prototype can link to a unique implementation in another file.
     const merged = mergeRedeclarations(group, scopes, caller);
@@ -532,4 +551,6 @@ export function collapseCppRedeclarations(
     const local = group.filter(visible);
     return local.length === group.length ? merged : mergeRedeclarations(local, scopes, caller);
   });
+  // One body can complete several groups.
+  return [...new Map(callables.map((def) => [def.nodeId, def])).values()];
 }

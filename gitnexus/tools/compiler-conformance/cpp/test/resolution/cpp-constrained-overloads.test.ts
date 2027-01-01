@@ -4,6 +4,7 @@ import {
   getNodesByLabelFull,
   getRelationships,
   it,
+  type PipelineResult,
   useFixture,
 } from '../../../support/fixtures.js';
 
@@ -189,5 +190,118 @@ describe('C++ associated constraints', () => {
     expect(targets('unknownCall', 'guarded')).toEqual([]);
     expect(targets('unknownRequirement', 'render')).toEqual([]);
     expect(targets('unknownLayout', 'sized')).toEqual([]);
+  });
+});
+
+/** The overload each caller selects, by the start of its declaration. */
+function selected(result: PipelineResult) {
+  return getRelationships(result, 'CALLS')
+    .map(({ source, rel }) => {
+      const node = result.graph.getNode(rel.targetId);
+      return [source, node?.properties.startLine];
+    })
+    .sort();
+}
+
+describe('C++ constraints that depend on other names', () => {
+  const result = useFixture('cpp-constraint-names', {
+    'main.cpp': `#include <type_traits>
+template<class A, class B> struct Pair {};
+using I = int;
+struct Flags { static constexpr int T = 1; };
+namespace api {
+template<class T> requires std::is_integral_v<T> void aliased(Pair<T, I>);
+template<class T> void aliased(Pair<T, int>, int = 0);
+template<class T> requires (Flags::T == 1) void member(T);
+template<class V> requires (Flags::T == 1) void member(V) {}
+}
+void deduced(Pair<double, int> p) { api::aliased(p); }
+void qualified() { api::member(1); }`,
+  });
+
+  it('rejects a constraint behind an alias and leaves Flags::T alone', () => {
+    expect(selected(result())).toEqual([
+      ['deduced', 6],
+      ['qualified', 8],
+    ]);
+  });
+});
+
+describe('C++ enable_if in a return type', () => {
+  const source = `#include <type_traits>
+#include <cstdint>
+struct S {};
+using Int = int;
+typedef unsigned char Byte;
+using Same = S;
+using Pointer = int*;
+struct One { using Local = int; };
+struct Two { using Local = S; };
+namespace api {
+template<class T> std::enable_if_t<std::is_integral_v<T>, int> pick(T);
+template<class T> std::enable_if_t<!std::is_integral_v<T>, int> pick(T) { return 2; }
+template<class T> typename std::enable_if<std::is_integral<T>::value && !std::is_same<T, bool>::value, int>::type both(T);
+template<class T> typename std::enable_if<std::is_floating_point<T>::value, int>::type both(T) { return 2; }
+template<class T> auto tail(T) -> std::enable_if_t<std::is_pointer<T>::value>;
+template<class T> auto tail(T) -> std::enable_if_t<(std::is_class<T>::value)> {}
+template<class T> std::enable_if_t<std::is_class_v<T>, int> object(const T&);
+template<class T> std::enable_if_t<!std::is_class_v<T>, int> object(const T&) { return 2; }
+}
+template<class T> std::enable_if_t<std::is_integral_v<T>, int> plain(T);
+template<class T> std::enable_if_t<!std::is_integral_v<T>, int> plain(T) { return 2; }
+struct Member {
+  template<class T> std::enable_if_t<std::is_integral_v<T>, int> pick(T) { return 1; }
+  template<class T> std::enable_if_t<std::is_floating_point_v<T>, int> pick(T) { return 2; }
+};
+void integer() { api::pick(1); }
+void floating() { api::pick(1.5); }
+void fixedWidth(std::uint32_t x) { api::pick(x); }
+void alias(Int x) { api::pick(x); }
+void typedefName(Byte x) { api::pick(x); }
+void classAlias(Same x) { api::pick(x); }
+void pointerAlias(Pointer x) { api::pick(x); }
+void conflicting(One::Local x) { api::pick(x); }
+void conjunction() { api::both(1); }
+void conjunctionElse() { api::both(1.5); }
+void trailing(int* x) { api::tail(x); }
+void trailingElse(S x) { api::tail(x); }
+void reference(const S& x) { api::object(x); }
+void referenceElse(Int x) { api::object(x); }
+void explicitInteger() { api::pick<int>(1.5); }
+void explicitFloating() { api::pick<double>(1); }
+void explicitAlias() { plain<Int>(1.5); }
+void unqualified() { plain(1.5); }
+void member(Member m) { m.pick(1.5); }
+void memberExplicit(Member m) { m.pick<int>(1.5); }`;
+  const result = useFixture('cpp-return-type-conditions', { 'main.cpp': source });
+  const line = (text: string) => source.split('\n').findIndex((row) => row.includes(text));
+
+  it('selects the overload whose condition holds for the argument', () => {
+    const [integral, other] = [line('int> pick(T);'), line('int> pick(T) { return 2; }')];
+    const plain = line('int> plain(T);');
+    expect(selected(result()).filter(([caller]) => !`${caller}`.startsWith('member'))).toEqual([
+      ['alias', integral],
+      ['classAlias', other],
+      ['conjunction', line('is_integral<T>::value &&')],
+      ['conjunctionElse', line('std::is_floating_point<T>::value')],
+      ['explicitAlias', plain],
+      ['explicitFloating', other],
+      ['explicitInteger', integral],
+      ['fixedWidth', integral],
+      ['floating', other],
+      ['integer', integral],
+      ['pointerAlias', other],
+      ['reference', line('std::is_class_v<T>, int> object')],
+      ['referenceElse', line('!std::is_class_v<T>, int> object')],
+      ['trailing', line('is_pointer<T>')],
+      ['trailingElse', line('is_class<T>::value')],
+      ['typedefName', integral],
+      ['unqualified', plain + 1],
+    ]);
+  });
+
+  it('links a member template, whose overloads still share one node', () => {
+    const members = selected(result()).filter(([caller]) => `${caller}`.startsWith('member'));
+    expect(members.map(([caller]) => caller)).toEqual(['member', 'memberExplicit']);
   });
 });

@@ -276,3 +276,38 @@ describe('C++ standard conversion after a conversion function', () => {
     ).toEqual([]);
   });
 });
+
+describe('C++ conversions with a condition', () => {
+  const result = useFixture('cpp-conditional-conversions', {
+    'main.cpp': `template<class T> struct Box {
+  Box(int) requires (sizeof(T) == 1) = delete;
+  Box(long);
+};
+template<bool B> struct Value {
+  operator int() const requires (B) = delete;
+  operator long() const;
+};
+struct Source { explicit(sizeof(long) == 8) operator int() const = delete; operator long() const; };
+struct Target { explicit(sizeof(long) == 8) Target(int) = delete; Target(long); };
+namespace api {
+void box(Box<int>);
+void value(int);
+void source(int);
+void target(Target);
+}
+void constrainedConstructor() { api::box(1); }
+void constrainedOperator(Value<false> v) { api::value(v); }
+void conditionalOperator(Source s) { api::source(s); }
+void conditionalConstructor() { api::target(1); }`,
+  });
+
+  it('keeps the call if the condition can remove the better conversion', () => {
+    const calls = getRelationships(result(), 'CALLS').map(({ source, target }) => [source, target]);
+    expect(calls.sort()).toEqual([
+      ['conditionalConstructor', 'target'],
+      ['conditionalOperator', 'source'],
+      ['constrainedConstructor', 'box'],
+      ['constrainedOperator', 'value'],
+    ]);
+  });
+});

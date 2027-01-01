@@ -373,3 +373,19 @@ void ambiguous_head() { wrong::work(); }
     expect(getRelationships(invalid(), 'CALLS')).toEqual([]);
   });
 });
+
+describe('C++ aliases of the global std', () => {
+  const source = `namespace lib { namespace std { void work(); } }
+using namespace lib;
+namespace api = ::std;
+void call() { api::work(); }`;
+  const own = useFixture('cpp-global-std-own', { 'main.cpp': source });
+  const standard = useFixture('cpp-global-std-header', {
+    'main.cpp': '#include <vector>\n' + source,
+  });
+
+  it('expects a hidden global std only in a file that includes an unknown header', () => {
+    expect(getRelationships(own(), 'CALLS').map(({ target }) => target)).toEqual(['work']);
+    expect(getRelationships(standard(), 'CALLS')).toEqual([]);
+  });
+});

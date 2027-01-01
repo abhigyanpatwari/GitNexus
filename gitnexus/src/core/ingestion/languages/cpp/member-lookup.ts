@@ -65,6 +65,7 @@ import {
   argumentTerms,
   baseParameterBindings,
   bindDeducedType,
+  CPP_UNKNOWN_VALUE,
   sameDeducedType,
   sameTemplateArguments,
   specializedBase,
@@ -86,6 +87,7 @@ import {
 import { extractCppVisibility } from './member-visibility.js';
 import {
   captureCppConstants,
+  cppTypedValue,
   isCapturedConstant,
   type CapturedConstant,
 } from './named-constants.js';
@@ -96,6 +98,7 @@ import {
   cppTemplateArgumentUses,
   type CppSameType,
 } from './constraint-filter.js';
+import { cppReturnGuard, isConstraintExpr } from './constraint-extractor.js';
 import { preferCppConstraint } from './constraint-order.js';
 import {
   clearCppImplicitObjects,
@@ -367,10 +370,31 @@ export function cppNamesConstant(def: SymbolDefinition): boolean {
   return def.type === 'Variable' || def.type === 'Property';
 }
 
+/** The declared type of a constant, if it has to be looked up. */
+export function cppConstantTypeName(def: SymbolDefinition) {
+  return constantAt(def.filePath, positionKey(def.nameRange))?.typeName;
+}
+
+function variableValue(
+  { value, typeName }: CapturedConstant,
+  def: SymbolDefinition,
+  typeOf?: (name: string) => string | undefined,
+) {
+  if (!value || !typeName) return value;
+  const type = typeOf?.(typeName);
+  if (type) return cppTypedValue(value, type);
+  // An alias of an unsigned type would wrap a negative value.
+  return value.startsWith('-') ? undefined : `${value}\0?${def.nodeId}`;
+}
+
 /** A constant as a template argument. An enumerator keeps its enum next to the
  * value, for a parameter that deduces the type. A `?` marks what is not known, and
  * the declaration that follows it makes two uses of one constant equal. */
-export function cppConstantArgument(def: SymbolDefinition, enumerator?: string) {
+export function cppConstantArgument(
+  def: SymbolDefinition,
+  enumerator?: string,
+  typeOf?: (name: string) => string | undefined,
+) {
   const key =
     enumerator === undefined
       ? positionKey(def.nameRange)
@@ -378,12 +402,11 @@ export function cppConstantArgument(def: SymbolDefinition, enumerator?: string) 
   const fact = constantAt(def.filePath, key);
   if (!fact?.member) {
     if (enumerator !== undefined) return;
-    return fact?.value?.replace(/\?$/, '?' + def.nodeId) ?? '?' + def.nodeId;
+    return (fact && variableValue(fact, def, typeOf)) ?? CPP_UNKNOWN_VALUE + def.nodeId;
   }
-  const enumeration = `enum:${def.filePath}:${fact.member.slice(0, fact.member.lastIndexOf(':'))}`;
-  return fact.value === undefined
-    ? `?${enumeration}:${fact.member}`
-    : `${fact.value}\0${enumeration}`;
+  const value = fact.value ?? `${CPP_UNKNOWN_VALUE}${def.filePath}:${fact.member}`;
+  const start = fact.member.slice(0, fact.member.lastIndexOf(':'));
+  return `${value}\0enum:${def.filePath}:${start}`;
 }
 
 let directParentsByDefId = new Map<string, readonly string[]>();
@@ -396,7 +419,8 @@ let inheritedLookupCache = new Map<string, CachedInheritedLookup>();
 const possibleBaseNames = new Map<string, Set<string>>();
 const conversionClassIds = new Map<string, string>();
 const conversionTemplates = new Map<string, CppTemplateFacts>();
-const conversionAliasNames = new Set<string>();
+// The type behind each alias name, or an empty string if it has several.
+const conversionAliases = new Map<string, string>();
 const identityTokens = new Map<string, string>();
 let nestedConversionTypes = new WeakMap<ParameterTypeClass, string>();
 interface ConversionParent extends EnclosingTemplates {
@@ -497,7 +521,7 @@ function certainArgument(arg: string, kind?: CppParameterKind): string | undefin
   const type = text.replaceAll(ARGUMENT_NAME, (name) => {
     if (/^(?:const|volatile)$/.test(name) || CPP_FUNDAMENTAL_POINTEE.test(name)) return name;
     const id = conversionClassIds.get(name.replace(/^::/, ''));
-    if (id && !conversionAliasNames.has(trailingIdentifier(name))) return identityToken(id);
+    if (id && !conversionAliases.has(trailingIdentifier(name))) return identityToken(id);
     certain = false;
     return name;
   });
@@ -1413,7 +1437,7 @@ export function clearCppMemberLookupState(): void {
   ancestorsByDefId = new Map();
   inheritedConstructorBases.clear();
   possibleBaseNames.clear();
-  conversionAliasNames.clear();
+  conversionAliases.clear();
   conversionClassIds.clear();
   conversionTemplates.clear();
   identityTokens.clear();
@@ -1646,8 +1670,10 @@ function functionTemplateFacts(
   );
   const names = recovered.parameterSlots.flatMap(({ name }) => name ?? []);
   const deducedReturn = cppDeducedReturn(node, names);
+  const returnGuard = cppReturnGuard(node, fn);
   return {
     ...(deducedReturn && { deducedReturn }),
+    ...(returnGuard && { returnGuard }),
     parameterKinds: [...params.map(parameterKind), ...invented.map(() => 'type' as const)],
     parameterSlots: [
       ...recovered.parameterSlots,
@@ -2044,6 +2070,7 @@ export function applyCppMemberLookupSideChannel(
             name.forwardDeclaration.startCol >= 0)) &&
         (name.conversionTemplate === undefined || name.conversionTemplate === true) &&
         (name.deducedReturn === undefined || typeof name.deducedReturn === 'string') &&
+        (name.returnGuard === undefined || isConstraintExpr(name.returnGuard)) &&
         (name.specializationArguments === undefined ||
           (name.specialization && typeof name.specializationArguments === 'string')) &&
         (name.specializedMember === undefined ||
@@ -3166,11 +3193,34 @@ function indexConversionClasses(
 }
 
 function indexConversionAliases(parsedFiles: readonly ParsedFile[]): void {
-  conversionAliasNames.clear();
+  conversionAliases.clear();
   for (const { localDefs } of parsedFiles) {
-    for (const def of localDefs)
-      if (def.type === 'Typedef' || def.type === 'TypeAlias')
-        conversionAliasNames.add(simpleName(def));
+    for (const def of localDefs) {
+      if (def.type !== 'Typedef' && def.type !== 'TypeAlias') continue;
+      const name = simpleName(def);
+      const type = def.typeParameters?.length ? '' : (def.declaredType ?? '');
+      conversionAliases.set(name, (conversionAliases.get(name) ?? type) === type ? type : '');
+    }
+  }
+}
+
+export function cppNamesClass(spelling: string): boolean {
+  return conversionClassIds.has(trailingIdentifier(spelling));
+}
+
+/** The type behind a name, if its aliases in the workspace leave no choice.
+ * Scopes are unknown here, so a name that is also a class has no certain type. */
+export function cppAliasedType(spelling: string): string | undefined {
+  let type = spelling;
+  // An alias can be declared in terms of itself in broken code.
+  for (let hops = 0; hops < 8; hops++) {
+    const name = trailingIdentifier(type);
+    const target = conversionAliases.get(name);
+    // C code often writes typedef struct S {…} S.
+    if (target === undefined || target === name) return type;
+    // An array or a function becomes a pointer when it is passed.
+    if (!target || conversionClassIds.has(name) || /[[(]/.test(target)) return;
+    type = target;
   }
 }
 

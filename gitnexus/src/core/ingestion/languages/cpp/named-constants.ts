@@ -5,9 +5,11 @@ import { boundIntegerId, integerId, valueParameterKind } from './integer-literal
 export interface CapturedConstant {
   readonly startLine: number;
   readonly startCol: number;
-  /** The value as a template argument spells it, e.g. 4l for a long. It ends in `?`
-   * if the declared type needs lookup. An unknown value is left out. */
+  /** The value as a template argument spells it, e.g. 4l for a long. An unknown
+   * value is left out. */
   readonly value?: string;
+  /** The declared type if it needs lookup. The value is then the initializer. */
+  readonly typeName?: string;
   /** The start of the enum and the name of the enumerator. */
   readonly member?: string;
   readonly scoped?: true;
@@ -25,37 +27,45 @@ function literalText(node: SyntaxNode | null | undefined): string | undefined {
   return /^-?\d+$/.test(integerId(text, false)) ? text : undefined;
 }
 
-const SIGNED_BITS: Partial<Record<string, number>> = { 'signed char': 8, short: 16, value: 32 };
-const UNSIGNED_BITS: Partial<Record<string, number>> = {
-  'unsigned char': 8,
-  char8_t: 8,
-  'unsigned short': 16,
-  char16_t: 16,
-  unsigned: 32,
-  char32_t: 32,
+// A long has 32 bits on some targets and 64 on others.
+const SIGNED_BITS: Partial<Record<string, readonly number[]>> = {
+  'signed char': [8],
+  short: [16],
+  value: [32],
+  long: [32, 64],
+  'long long': [64],
+};
+const UNSIGNED_BITS: Partial<Record<string, readonly number[]>> = {
+  'unsigned char': [8],
+  char8_t: [8],
+  'unsigned short': [16],
+  char16_t: [16],
+  unsigned: [32],
+  char32_t: [32],
+  'unsigned long': [32, 64],
+  'unsigned long long': [64],
 };
 
 /** Initialization converts the value, so an unsigned char holds 255 for -1. */
 function convertedValue(value: string, kind: string): string | undefined {
-  const signed = SIGNED_BITS[kind];
-  if (signed) return String(BigInt.asIntN(signed, BigInt(value)));
-  const unsigned = UNSIGNED_BITS[kind];
-  if (unsigned) return String(BigInt.asUintN(unsigned, BigInt(value)));
+  const wrap = SIGNED_BITS[kind] ? BigInt.asIntN : BigInt.asUintN;
+  const widths = SIGNED_BITS[kind] ?? UNSIGNED_BITS[kind];
+  if (widths) {
+    const [first, ...others] = widths.map((bits) => wrap(bits, BigInt(value)));
+    return others.every((other) => other === first) ? String(first) : value;
+  }
   // The target decides the sign of char and the size of wchar_t.
   const portable = kind !== 'char' && kind !== 'wchar_t';
   return portable || /^(?:\d\d?|1[01]\d|12[0-7])$/.test(value) ? value : undefined;
 }
 
-function typedValue(text: string, type: string): string | undefined {
+/** The value of a constant of the given type, unless only a class could hold it. */
+export function cppTypedValue(text: string, type: string): string | undefined {
   const kind = valueParameterKind(type);
   if (kind === 'auto') return integerId(text, true);
-  const value = integerId(text, false);
-  if (typeof kind === 'string') {
-    const converted = convertedValue(value, kind);
-    return converted && boundIntegerId(converted, kind);
-  }
-  // An alias of an unsigned type would wrap a negative value.
-  return value.startsWith('-') ? undefined : value + '\0?';
+  if (typeof kind !== 'string') return;
+  const converted = convertedValue(integerId(text, false), kind);
+  return converted && boundIntegerId(converted, kind);
 }
 
 function captureVariables(node: SyntaxNode, output: CapturedConstant[]): void {
@@ -63,14 +73,16 @@ function captureVariables(node: SyntaxNode, output: CapturedConstant[]): void {
   if (!parts.some((part) => part.type === 'type_qualifier' && /^const(?:expr)?$/.test(part.text)))
     return;
   const type = node.childForFieldName('type')?.text.replace(/\s+/g, ' ') ?? '';
+  const isNamed = typeof valueParameterKind(type) === 'object';
   function add(name: SyntaxNode | null, initializer: SyntaxNode | null | undefined) {
     const text = literalText(initializer);
-    const value = text && typedValue(text, type);
+    const value = text && (isNamed ? integerId(text, false) : cppTypedValue(text, type));
     if (!name || !value) return;
     output.push({
       startLine: name.startPosition.row + 1,
       startCol: name.startPosition.column,
       value,
+      ...(isNamed && { typeName: type }),
     });
   }
   for (const [i, part] of parts.entries()) {
@@ -126,6 +138,7 @@ export function isCapturedConstant(item: Partial<CapturedConstant> | null | unde
     Number.isSafeInteger(item?.startLine) &&
     Number.isSafeInteger(item?.startCol) &&
     (item?.value === undefined || typeof item.value === 'string') &&
+    (item?.typeName === undefined || typeof item.typeName === 'string') &&
     (item?.member === undefined || typeof item.member === 'string') &&
     (item?.scoped === undefined || item.scoped === true)
   );

@@ -3559,7 +3559,7 @@ void badInt() { api::f<int>(); }`,
   });
 
   it('keeps the default on its own template and rejects ambiguous calls', () => {
-    const make = 'Function:main.cpp:make#0~c:16619u1';
+    const make = 'Function:main.cpp:make#0~return:T~c:16619u1';
     expect(callTargets(result())).toEqual([
       ['deduced', make],
       ['deduced', 'Method:main.cpp:Widget.run#0'],
@@ -5713,6 +5713,49 @@ void afterInitializer(Box<After>::In x) { eleven(x); }`,
       ['secondOther', 'Fallback'],
       ['secondQualified', 'Nested'],
       ['unscoped', 'Nested'],
+    ]);
+  });
+});
+
+describe('C++ enumerators in the arguments of an alias base', () => {
+  const result = useFixture('cpp-alias-base-enumerators', {
+    'main.cpp': `enum Plain { one = 1, wide = sizeof(long) * 2 };
+enum class Tone { dark, light = sizeof(long) };
+struct Host { enum Kind { left }; };
+struct Type {};
+template<int N> struct Number { void run(); };
+template<int N> using NumberAlias = Number<N>;
+template<Tone T> struct Shade { void run(); };
+template<Tone T> using ShadeAlias = Shade<T>;
+struct Known : NumberAlias<one> {};
+struct Computed : NumberAlias<wide> {};
+struct Member : NumberAlias<Host::left> {};
+struct Scoped : ShadeAlias<Tone::dark> {};
+struct ScopedComputed : ShadeAlias<Tone::light> {};
+struct Invalid : NumberAlias<Type> {};
+void known(Known x) { x.run(); }
+void scoped(Scoped x) { x.run(); }`,
+  });
+
+  it('keeps the base with and without a known value', () => {
+    expect(
+      getRelationships(result(), 'EXTENDS')
+        .map(({ source, target }) => [source, target])
+        .sort(),
+    ).toEqual([
+      ['Computed', 'Number'],
+      ['Known', 'Number'],
+      ['Member', 'Number'],
+      ['Scoped', 'Shade'],
+      ['ScopedComputed', 'Shade'],
+    ]);
+    expect(
+      getRelationships(result(), 'CALLS')
+        .map(({ source, rel }) => [source, rel.targetId])
+        .sort(),
+    ).toEqual([
+      ['known', 'Method:main.cpp:Number.run#0'],
+      ['scoped', 'Method:main.cpp:Shade.run#0'],
     ]);
   });
 });

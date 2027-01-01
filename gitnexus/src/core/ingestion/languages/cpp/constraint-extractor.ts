@@ -480,11 +480,12 @@ function parseRequiresClause(requiresClause: SyntaxNode): ConstraintExpr | undef
  * Requirement sequences retain their syntax for identity. Substitution
  * would be necessary to decide whether each requirement is satisfied.
  */
-function parseAtomicOrBoolean(node: SyntaxNode): ConstraintExpr {
+function parseAtomicOrBoolean(node: SyntaxNode, readsValue = false): ConstraintExpr {
+  const parse = (child: SyntaxNode) => parseAtomicOrBoolean(child, readsValue);
   // Unwrap parentheses.
   if (node.type === 'parenthesized_expression') {
     const inner = node.namedChildren.find((child) => !child.isExtra);
-    return inner ? parseAtomicOrBoolean(inner) : { kind: 'unknown' };
+    return inner ? parse(inner) : { kind: 'unknown' };
   }
   // Boolean composition.
   if (
@@ -503,8 +504,8 @@ function parseAtomicOrBoolean(node: SyntaxNode): ConstraintExpr {
     const opText =
       node.childForFieldName('operator')?.text ?? findBinaryOperatorToken(node, left, right);
     if (left !== null && right !== null && opText !== null) {
-      const l = parseAtomicOrBoolean(left);
-      const r = parseAtomicOrBoolean(right);
+      const l = parse(left);
+      const r = parse(right);
       if (opText === '&&') return { kind: 'and', children: [l, r] };
       if (opText === '||') return { kind: 'or', children: [l, r] };
     }
@@ -514,7 +515,7 @@ function parseAtomicOrBoolean(node: SyntaxNode): ConstraintExpr {
     const opNode = node.childForFieldName('operator') ?? node.namedChild(0);
     const arg = node.childForFieldName('argument') ?? node.namedChild(1) ?? node.namedChild(0);
     if (opNode !== null && opNode.text === '!' && arg !== null && arg !== opNode) {
-      return { kind: 'not', child: parseAtomicOrBoolean(arg) };
+      return { kind: 'not', child: parse(arg) };
     }
     return { kind: 'unknown' };
   }
@@ -533,10 +534,73 @@ function parseAtomicOrBoolean(node: SyntaxNode): ConstraintExpr {
       if (atom.kind !== 'atomic' || (scope === 'std' && atom.name.endsWith('_v'))) return atom;
       return { ...atom, name: `${scope ?? ''}::${atom.name}` };
     }
-    return { kind: 'unknown' };
+    return (readsValue && traitValue(node)) || { kind: 'unknown' };
   }
   if (node.type === 'requires_expression') return requirementIdentity(node);
   return { kind: 'unknown' };
+}
+
+/** The part of a qualified name after std::. Other scopes are kept. */
+function withoutStd(node: SyntaxNode | null | undefined) {
+  const isStd =
+    node?.type === 'qualified_identifier' && node.childForFieldName('scope')?.text === 'std';
+  return isStd ? node.childForFieldName('name') : node;
+}
+
+/** is_integral<T>::value has the same meaning as is_integral_v<T>. */
+function traitValue(node: SyntaxNode): ConstraintExpr | undefined {
+  const member = withoutStd(node);
+  const trait = member?.childForFieldName('scope');
+  if (trait?.type !== 'template_type' || member?.childForFieldName('name')?.text !== 'value')
+    return;
+  const atom = parseAtomicTemplate(trait);
+  return atom.kind === 'atomic' ? { ...atom, name: atom.name + '_v' } : atom;
+}
+
+/** P in a return type such as enable_if_t<P, R>. A false P removes the
+ * overload from the call. The constraint payload names the graph node and
+ * the return type is not part of that name, so keep the two apart. */
+export function cppReturnGuard(
+  declaration: SyntaxNode,
+  fn: SyntaxNode,
+): ConstraintExpr | undefined {
+  const trailing = childOfType(fn, 'trailing_return_type');
+  const written = trailing
+    ? childOfType(trailing, 'type_descriptor')?.childForFieldName('type')
+    : declaration.childForFieldName('type');
+  const type = withoutStd(written?.type === 'dependent_type' ? written.firstNamedChild : written);
+  // The longer form is typename enable_if<P, R>::type.
+  const isMember = type?.childForFieldName('name')?.text === 'type';
+  const guard = isMember ? type.childForFieldName('scope') : type;
+  if (guard?.type !== 'template_type') return;
+  if (guard.childForFieldName('name')?.text !== (isMember ? 'enable_if' : 'enable_if_t')) return;
+  const first = guard.childForFieldName('arguments')?.namedChildren.find((arg) => !arg.isExtra);
+  const condition = first?.type === 'type_descriptor' ? first.childForFieldName('type') : first;
+  const expr = condition && parseAtomicOrBoolean(condition, true);
+  return expr && expr.kind !== 'unknown' ? expr : undefined;
+}
+
+/** Cached facts can come from a damaged file. */
+export function isConstraintExpr(value: unknown): value is ConstraintExpr {
+  if (value === null || typeof value !== 'object') return false;
+  const expr = value as Partial<Record<'kind' | 'name' | 'args' | 'child' | 'children', unknown>>;
+  switch (expr.kind) {
+    case 'unknown':
+      return true;
+    case 'atomic':
+      return (
+        typeof expr.name === 'string' &&
+        Array.isArray(expr.args) &&
+        expr.args.every((arg) => typeof arg === 'string')
+      );
+    case 'not':
+      return isConstraintExpr(expr.child);
+    case 'and':
+    case 'or':
+      return Array.isArray(expr.children) && expr.children.every(isConstraintExpr);
+    default:
+      return false;
+  }
 }
 
 /** Preserve order, parameter declarations, noexcept and return constraints.

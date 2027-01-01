@@ -1778,15 +1778,15 @@ function qualifiedClassCandidatesInNamespace(
   return classesWithNamespacePrefix(startScope, normParts, scopes, isRootAnchored);
 }
 
-type NamespaceFileVisibility = (
+type NamespaceVisibility = (
   scopes: ScopeResolutionIndexes,
   from: Scope,
-  declaringFile: string,
+  def: SymbolDefinition,
 ) => boolean;
 
 // Only declarations with a transparent namespace segment need the provider's
-// file visibility rule. The callback reads the current lookup's indexes.
-const transparentNamespaceVisibility = new WeakMap<DefinitionNamespaces, NamespaceFileVisibility>();
+// visibility rule. The callback reads the current lookup's indexes.
+const transparentNamespaceVisibility = new WeakMap<DefinitionNamespaces, NamespaceVisibility>();
 
 function classesWithNamespacePrefix(
   startScope: ScopeId,
@@ -1810,7 +1810,7 @@ function classesWithNamespacePrefix(
       const visible = transparentNamespaceVisibility.get(def);
       if (!visible) return isClassFileImportGrounded(startScope, def, scopes, tail);
       const from = scopes.scopeTree.getScope(startScope);
-      return from !== undefined && visible(scopes, from, def.filePath);
+      return from !== undefined && visible(scopes, from, def);
     },
   );
 }
@@ -2559,8 +2559,8 @@ export function tagNamespacePrefixes(
     readonly namespaceName?: (scope: ParsedFile['scopes'][number]) => string | undefined;
     /** Omit transparent segments for lookup while preserving the full graph path. */
     readonly lookupPrefix?: (graphPrefix: string) => string;
-    /** Whether a scope can see a file's declarations reached through an omitted segment. */
-    readonly transparentNamespaceVisible?: NamespaceFileVisibility;
+    /** Whether a scope can see a declaration reached through an omitted segment. */
+    readonly transparentNamespaceVisible?: NamespaceVisibility;
   } = {},
 ): void {
   // Whether a def's `qualifiedName` may ALREADY encode its enclosing namespace.
