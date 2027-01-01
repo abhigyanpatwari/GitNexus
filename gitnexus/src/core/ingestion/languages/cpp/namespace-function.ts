@@ -3,10 +3,19 @@ import { cppMethodConfig } from '../../method-extractors/configs/c-cpp.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
 import { normalizeCppTemplateArgType } from './arity-metadata.js';
-import { CPP_NAMESPACE_SCOPE_WRAPPERS, extractCppDeclarationReturnType } from './captures.js';
+import {
+  CPP_NAMESPACE_SCOPE_WRAPPERS,
+  extractCppDeclarationReturnType,
+  isInlineNamespace,
+} from './captures.js';
 import { extractCppTemplateConstraints } from './constraint-extractor.js';
 import { cppDeclarationOf, findCppFunctionDeclarator } from './detached-member-owner.js';
-import { CPP_FUNDAMENTAL_POINTEE, normalizeCppTypeName } from './interpret.js';
+import {
+  CppNamespaceTypes,
+  cppReturnIdentity,
+  cppTemplateParameters,
+  type CppTemplateReturn,
+} from './return-type-identity.js';
 import { cppDependentReturnType, cppTemplateParameterName } from './template-parameters.js';
 
 type Qualifier = (node: SyntaxNode, name: string) => string;
@@ -25,13 +34,23 @@ function* namespaceDeclarators(node: SyntaxNode) {
   }
 }
 
-function indexNamespaceFunctions(node: SyntaxNode, functions: Map<string, SyntaxNode[]>) {
+interface NamespaceFunction {
+  readonly node: SyntaxNode;
+  /** Qualified name of the namespace, without unnamed and inline ones. */
+  readonly scope: string;
+}
+
+function indexNamespaceFunctions(
+  node: SyntaxNode,
+  scope: string,
+  functions: Map<string, NamespaceFunction[]>,
+) {
   for (const entry of namespaceDeclarators(node)) {
     const name = findCppFunctionDeclarator(entry)?.childForFieldName('declarator');
     if (name?.type !== 'identifier' && name?.type !== 'operator_name') continue;
     const spelling = name.text;
     const bucket = functions.get(spelling) ?? [];
-    bucket.push(entry);
+    bucket.push({ node: entry, scope });
     functions.set(spelling, bucket);
   }
 }
@@ -40,25 +59,27 @@ function indexNamespaceFunctions(node: SyntaxNode, functions: Map<string, Syntax
 // cannot contribute a competing namespace-scope function. Prototypes
 // can be the only declaration a caller sees in a header.
 function namespaceFunctions(root: SyntaxNode) {
-  const pending = [root];
-  const functions = new Map<string, SyntaxNode[]>();
-  const tags = new Set<string>();
-  for (const container of pending) {
+  const pending = [{ container: root, scope: '' }];
+  const functions = new Map<string, NamespaceFunction[]>();
+  const types = new CppNamespaceTypes();
+  for (const { container, scope } of pending) {
     for (const node of container.namedChildren) {
-      if (/^(?:class|struct|union|enum)_specifier$/.test(node.type)) {
-        const name = node.childForFieldName('name');
-        if (name) tags.add(name.text);
-      }
-      indexNamespaceFunctions(node, functions);
-      if (
-        node.type === 'namespace_definition' ||
-        node.type === 'declaration_list' ||
-        CPP_NAMESPACE_SCOPE_WRAPPERS.has(node.type)
-      )
-        pending.push(node);
+      types.add(node, scope);
+      indexNamespaceFunctions(node, scope, functions);
+      if (node.type === 'namespace_definition')
+        pending.push({ container: node, scope: namespaceScope(node, scope) });
+      else if (node.type === 'declaration_list' || CPP_NAMESPACE_SCOPE_WRAPPERS.has(node.type))
+        pending.push({ container: node, scope });
     }
   }
-  return { functions, tags };
+  return { functions, types };
+}
+
+// Lookup from an enclosing namespace also finds the members of these two.
+function namespaceScope(node: SyntaxNode, scope: string) {
+  const name = node.childForFieldName('name')?.text.replaceAll(/\s/g, '');
+  if (!name || isInlineNamespace(node)) return scope;
+  return scope ? scope + '::' + name : name;
 }
 
 function signature(node: SyntaxNode) {
@@ -90,77 +111,98 @@ function sharedSignatures<T>(
   return shared;
 }
 
-// A return-only overload can be viable through its own template defaults.
-// Preserve different concrete types as well as dependent expressions.
+interface TemplateOverload extends CppTemplateReturn {
+  readonly id: number;
+  readonly key: string;
+}
+
 function templateOverloadSignature(
-  node: SyntaxNode,
+  { node, scope }: NamespaceFunction,
   ns: string,
   key: string,
-  tags: ReadonlySet<string>,
-) {
+): TemplateOverload | undefined {
   const declaration = cppDeclarationOf(node);
   const template = declaration.parent;
   if (template?.type !== 'template_declaration') return;
   const declarator = findCppFunctionDeclarator(node);
-  const parameters = template.childForFieldName('parameters')?.namedChildren ?? [];
+  const params = cppTemplateParameters(template);
   const result = extractCppDeclarationReturnType(declaration, declarator);
   if (!result) return;
-  const dependent = cppDependentReturnType(result, parameters.map(cppTemplateParameterName));
-  const value = normalizeCppTemplateArgType(result);
-  const base = normalizeCppTypeName(value);
   const constraints = extractCppTemplateConstraints(template, declarator);
   return {
+    id: node.id,
     key: JSON.stringify([ns, key, constraints]),
-    value,
-    dependent,
-    // An unindexed name can be a typedef from a header. Only lookup after
-    // linking the include graph can establish that alias's concrete type.
-    concrete: CPP_FUNDAMENTAL_POINTEE.test(base) || tags.has(base.split('::').at(-1) ?? base),
-    defaulted: parameters.some((p) => p.type.startsWith('optional_')),
+    value: normalizeCppTemplateArgType(result),
+    dependent: !!cppDependentReturnType(result, params.map(cppTemplateParameterName)),
+    params,
+    scope,
+    at: declaration.startIndex,
   };
 }
 
+// A return-only overload can be viable through its own template defaults.
+// Separate the templates whose return types certainly differ. Declarations
+// of one function can still spell its type differently (using R = S).
+function returnSuffixes(templates: readonly TemplateOverload[], types: CppNamespaceTypes) {
+  const suffixes = new Map<number, string>();
+  const spelled = sharedSignatures(templates, (template) => template);
+  const results = templates
+    .filter(({ key }) => spelled.has(key))
+    .map((template) => {
+      const { type, open } = cppReturnIdentity(template, types);
+      return { ...template, key: JSON.stringify([template.key, [...open].sort()]), type };
+    });
+  const returns = sharedSignatures(results, ({ key, type }) => ({ key, value: type }));
+  const concrete = sharedSignatures(results, ({ dependent, key, type }) =>
+    dependent ? undefined : { key, value: type },
+  );
+  const first = new Map<string, string>();
+  for (const { id, key, type, value, dependent } of results) {
+    if (!returns.has(key) || !(dependent || concrete.has(key))) continue;
+    const identity = JSON.stringify([key, type]);
+    const spelling = first.get(identity) ?? value;
+    first.set(identity, spelling);
+    suffixes.set(id, '~return:' + encodeURIComponent(spelling));
+  }
+  return suffixes;
+}
+
 function graphOverloads(
-  group: readonly SyntaxNode[],
+  group: readonly NamespaceFunction[],
   qualify: Qualifier,
   suffixes: Map<number, string>,
-  tags: ReadonlySet<string>,
+  types: CppNamespaceTypes,
 ) {
-  const entries = group.map((node) => {
+  const entries = group.map((entry) => {
+    const { node } = entry;
     // The class extractor numbers anonymous blocks separately. For free
     // functions, each reopening in this file names the same namespace.
     const ns = qualify(node, '').replace(/@anon\d+/g, '@anon1');
     const { suffix, key } = signature(node);
-    const template = templateOverloadSignature(node, ns, key, tags);
+    const template = templateOverloadSignature(entry, ns, key);
     return { id: node.id, ns, suffix, key, template };
   });
   const shared = sharedSignatures(entries, ({ key, ns }) => ({ key, value: ns }));
-  const returns = sharedSignatures(entries, ({ template }) => template);
-  const concrete = sharedSignatures(entries, ({ template }) =>
-    template?.concrete ? template : undefined,
+  const returns = returnSuffixes(
+    entries.flatMap(({ template }) => template ?? []),
+    types,
   );
-  for (const { template } of entries) {
-    if (template?.defaulted) concrete.add(template.key);
-  }
-  for (const { ns, key, suffix, id, template } of entries) {
+  for (const { ns, key, suffix, id } of entries) {
     const owner = ns && shared.has(key) ? '~namespace:' + ns : '';
-    const result =
-      template && returns.has(template.key) && (template.dependent || concrete.has(template.key))
-        ? '~return:' + encodeURIComponent(template.value)
-        : '';
+    const result = returns.get(id) ?? '';
     if (owner || result) suffixes.set(id, suffix + owner + result);
   }
 }
 
 function namespaceSuffixes(root: SyntaxNode, qualify: Qualifier) {
   const suffixes = new Map<number, string>();
-  const { functions, tags } = namespaceFunctions(root);
+  const { functions, types } = namespaceFunctions(root);
   for (const group of functions.values()) {
     if (group.length < 2) continue;
     // Ordinary overloads in one scope already have distinct signature IDs.
-    const parent = group[0].parent?.id;
-    if (group.every((node) => node.parent?.id === parent)) continue;
-    graphOverloads(group, qualify, suffixes, tags);
+    const parent = group[0].node.parent?.id;
+    if (group.every(({ node }) => node.parent?.id === parent)) continue;
+    graphOverloads(group, qualify, suffixes, types);
   }
   return suffixes;
 }

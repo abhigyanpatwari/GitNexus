@@ -5,7 +5,6 @@ import {
   withoutTypeComments,
 } from '../../utils/type-parameters.js';
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
-import type { CppParameterKind } from './integer-literal.js';
 
 /**
  * Interpret a C++ import capture into a ParsedImport.
@@ -43,22 +42,22 @@ export function interpretCppImport(captures: CaptureMatch): ParsedImport | null 
 }
 
 /** Placeholder type specifiers: the declared type is deduced, never named. */
-const CPP_PLACEHOLDER_TYPES: ReadonlySet<string> = new Set(['auto', 'decltype(auto)']);
+export const CPP_PLACEHOLDER_TYPES: ReadonlySet<string> = new Set(['auto', 'decltype(auto)']);
 
 export const CPP_STANDARD_INDEX_CONTAINER =
   /^(?:::\s*)?std\s*::\s*(vector|deque|array|span|map|unordered_map|tuple)\s*</;
 
 // Keep the entire qualifier, including any leading ::, for namespace lookup.
 const STANDARD_FACTORY =
-  /^([^<]+)::\s*(?:optional|shared_ptr|unique_ptr|make_optional|(?:make_shared|make_unique|allocate_shared)(?:_for_overwrite)?)\s*</;
+  /^([^<]+)::\s*(?:((?:make_)?optional)|shared_ptr|unique_ptr|(?:make_shared|make_unique|allocate_shared)(?:_for_overwrite)?)\s*</;
 
 // Use the same spelling for detection, namespace lookup and argument parsing.
 // Comments may contain angle brackets of their own.
 export function cppStandardFactory(spelling: string) {
   if (!spelling.includes('<')) return;
   const text = withoutTypeComments(spelling);
-  const ns = STANDARD_FACTORY.exec(text)?.[1];
-  if (ns) return { namespace: ns.replace(/\s/g, ''), text };
+  const match = STANDARD_FACTORY.exec(text);
+  if (match) return { namespace: match[1].replace(/\s/g, ''), optional: !!match[2], text };
 }
 
 // The delimiter scanner skips grouped expressions such as (2 > 1).
@@ -256,12 +255,7 @@ export const CPP_FUNDAMENTAL_POINTEE =
 
 /** Unambiguous value expressions in a template argument list. */
 export const CPP_VALUE_ARGUMENT_PREFIX =
-  /^(?:[\d(+-]|(?:u8|[LUu])?R?['"]|(?:true|false|nullptr|sizeof|alignof|noexcept)(?!\p{XID_Continue}))/u;
-
-/** Whether an explicit template argument can fill a parameter of this kind. */
-export function cppArgumentFitsKind(arg: string, kind: CppParameterKind | undefined) {
-  return !(kind === 'type' ? CPP_VALUE_ARGUMENT_PREFIX : CPP_FUNDAMENTAL_POINTEE).test(arg);
-}
+  /^(?:[\d(+\-&!~*.[]|(?:u8|[LUu])?R?['"]|(?:true|false|nullptr|sizeof|alignof|noexcept)(?!\p{XID_Continue}))/u;
 
 const squeezeWhitespace = (text: string): string => text.replace(/\s+/g, '');
 

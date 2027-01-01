@@ -33,7 +33,7 @@ import type { ParsedFile, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-sh
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
-import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
+import { ungroupedOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { isSemanticModelValidatorEnabled } from '../../utils/env.js';
 import { cppHeaderVisibleBefore } from './include-closure.js';
 
@@ -549,18 +549,17 @@ export function splitCppQualifiedCallee(
   callee = withoutTypeComments(callee);
   if (callerScope !== undefined && scopes !== undefined && !/^\s*::/.test(callee)) {
     const root = callee.trim().split('::')[0]?.trim();
-    if (root !== undefined) {
-      if (isCppNamespaceQualifierShadowed(root, callerScope, scopes, position)) return undefined;
-    }
+    if (root !== undefined && isCppNamespaceQualifierShadowed(root, callerScope, scopes, position))
+      return undefined;
   }
+  // A comparison in make<(2 > 1), ns::Item> cannot close the list.
   const separators: number[] = [];
   let angleDepth = 0;
-  for (const i of syntaxOffsets(callee)) {
+  for (const i of ungroupedOffsets(callee)) {
     const ch = callee[i];
     if (ch === '<') angleDepth++;
-    else if (ch === '>') {
-      if (angleDepth > 0) angleDepth--;
-    } else if (angleDepth === 0 && ch === ':' && callee[i + 1] === ':') {
+    else if (ch === '>') angleDepth = Math.max(0, angleDepth - 1);
+    else if (angleDepth === 0 && ch === ':' && callee[i + 1] === ':') {
       separators.push(i);
     }
   }

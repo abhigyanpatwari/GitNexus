@@ -3,6 +3,7 @@ import {
   cppBaseConversionRank,
   cppMayDeriveFrom,
   cppNestedConversionType,
+  isOpenCppConversion,
   sameCppConversionClass,
 } from './member-lookup.js';
 import { cvConversionCost, isCppPointerTypeClass, typeSpelling } from './arity-metadata.js';
@@ -325,6 +326,16 @@ function arithmeticConversionRank(from: string, to: string, arg?: Shape): number
   return from === 'float' && to === 'double' ? 1 : 2;
 }
 
+function conversionType(type: string, shape?: Shape): string {
+  return cppNestedConversionType(shape?.typeIdentity ?? typeSpelling(type), shape);
+}
+
+/** Whether the rank assumes that two template instances are equal without proof. */
+export function isOpenStandardConversion(arg: Shape, param: Shape): boolean {
+  const target = conversionType(param.base, param);
+  return target.includes('>::') && isOpenCppConversion(conversionType(arg.base, arg), target);
+}
+
 /** Only conversions established by the argument and parameter sidecars participate. */
 export function cppStandardConversionRank(
   argType: string,
@@ -336,8 +347,8 @@ export function cppStandardConversionRank(
   const arrayRank = arrayReferenceBindingRank(arg, param);
   if (arrayRank !== undefined) return arrayRank;
   arg = decayFunctionLvalue(arg, param);
-  const from = cppNestedConversionType(arg?.typeIdentity ?? typeSpelling(argType), arg);
-  const target = cppNestedConversionType(param?.typeIdentity ?? typeSpelling(paramType), param);
+  const from = conversionType(argType, arg);
+  const target = conversionType(paramType, param);
   const to = sameCppConversionClass(from, target) ? from : target;
   if (isCppPointerTypeClass(arg) || isCppPointerTypeClass(param)) {
     return pointerConversionRank(argType, from, to, arg, param);
@@ -348,6 +359,11 @@ export function cppStandardConversionRank(
   }
   if (!acceptsTemporary(param)) return Infinity;
   return arithmeticConversionRank(from, to, arg);
+}
+
+/** Two parameters can spell one type with different qualifiers. */
+export function isSameConversionType(left: Shape, right: Shape): boolean {
+  return conversionType(left.base, left) === conversionType(right.base, right);
 }
 
 /** The order of two pointer parameters whose cv sets cross, when they do. */

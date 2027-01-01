@@ -88,10 +88,8 @@ void actual_factory_namespace() { Factory::make().m(); }
       expect(targets(caller)).toEqual(['ParsedDoc']);
     },
   );
-  it('leaves an unsupported class-qualified factory unresolved without borrowing a namespace', () => {
-    // This is valid C++ and should eventually target NoArg::m. The current
-    // namespace factory hook cannot resolve a class owner.
-    expect(targets('class_qualifier_collision')).toEqual([]);
+  it('resolves a class-qualified factory without borrowing a namespace of that name', () => {
+    expect(targets('class_qualifier_collision')).toEqual(['NoArg']);
   });
   it('keeps the real namespace that shares the class name', () => {
     expect(targets('actual_factory_namespace')).toEqual(['OneArg']);

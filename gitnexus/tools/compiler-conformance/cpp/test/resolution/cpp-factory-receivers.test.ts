@@ -140,6 +140,47 @@ void shadow() { auto p = std::optional<Dog>(Dog{}); p->bark(); }
   });
 });
 
+describe('C++ constness of a standard factory result', () => {
+  const result = useFixture('cpp-standard-factory-constness', {
+    'main.cpp': `#include <memory>
+#include <optional>
+struct Item { void read(); void read() const; void only(); };
+void constOptional() { const auto p = std::make_optional<Item>(); p->read(); }
+void postfixConst() { auto const p = std::make_optional<Item>(); p->read(); }
+void constructed() { const auto p = std::optional<Item>(Item{}); p->read(); }
+void copied() { auto q = std::make_optional<Item>(); const auto p = q; p->read(); }
+void constElement() { auto p = std::make_optional<const Item>(Item{}); p->read(); }
+void plainOptional() { auto p = std::make_optional<Item>(); p->read(); p->only(); }
+void plainCopy() { const auto q = std::make_optional<Item>(); auto p = q; p->read(); }
+void constUnique() { const auto p = std::make_unique<Item>(); p->read(); p->only(); }
+void constShared() { const auto p = std::make_shared<Item>(); p->read(); p->only(); }
+void constPointer() { const auto p = std::unique_ptr<Item>(new Item); p->read(); }
+void nested() { const auto p = std::make_unique<std::optional<Item>>(); p->reset(); }
+void badOptional() { const auto p = std::make_optional<Item>(); p->only(); }
+void badConstructed() { const auto p = std::optional<Item>(Item{}); p->only(); }`,
+  });
+
+  it('applies the constness of an optional to its element but not of a smart pointer', () => {
+    const only = 'Method:main.cpp:Item.only#0';
+    const read = 'Method:main.cpp:Item.read#0';
+    expect(memberCalls(result())).toEqual([
+      ['constElement', read + '$const'],
+      ['constOptional', read + '$const'],
+      ['constPointer', read],
+      ['constShared', only],
+      ['constShared', read],
+      ['constUnique', only],
+      ['constUnique', read],
+      ['constructed', read + '$const'],
+      ['copied', read + '$const'],
+      ['plainCopy', read],
+      ['plainOptional', only],
+      ['plainOptional', read],
+      ['postfixConst', read + '$const'],
+    ]);
+  });
+});
+
 describe('C++ factory returning an alias of an incomplete template', () => {
   const result = useFixture('cpp-factory-incomplete-alias', {
     'main.cpp': `template<class T> struct Base;
@@ -192,6 +233,118 @@ void badFirst() { api::make()->ptr()->run(); }`,
       ['via', ptr],
       ['wrongArrow', value],
       ['wrongDot', ptr],
+    ]);
+  });
+});
+
+describe('C++ results of a static member factory', () => {
+  const result = useFixture('cpp-static-member-factory', {
+    'factory.h': `struct Widget { void run(); };
+struct Gadget { void run(); };
+struct Base { template<class T> static T* inherited(); };
+struct Factory : Base {
+  template<class T> static T* create();
+  template<class T> static Gadget* create(int);
+  template<class T, class U = T> static U* fallback();
+  template<class T> static T value() { return T(); }
+  template<class T> static auto deduced() { return new T(); }
+  template<class T> static decltype(auto) exact() { return T(); }
+  template<class T> static auto trailing() -> Gadget* { return nullptr; }
+  static Gadget* plain();
+  static Widget* plain(int);
+};
+namespace api {
+struct Registry { struct Inner { template<class T> static T* get(); }; };
+template<class T> struct Box {
+  template<class U> static U* make();
+  static T* own();
+  void run();
+};
+}
+template<class T> T* Factory::create() { return new T(); }`,
+    'main.cpp': `#include "factory.h"
+using Alias = Factory;
+void create() { auto p = Factory::create<Widget>(); p->run(); }
+void chained() { Factory::create<Widget>()->run(); }
+void alias() { auto p = Alias::create<Widget>(); p->run(); }
+void overload() { auto p = Factory::create<Widget>(1); p->run(); }
+void fallback() { auto p = Factory::fallback<Widget>(); p->run(); }
+void inherited() { auto p = Factory::inherited<Widget>(); p->run(); }
+void value() { auto p = Factory::value<Widget>(); p.run(); }
+void deduced() { auto p = Factory::deduced<Widget>(); p->run(); }
+void exact() { auto p = Factory::exact<Widget>(); p.run(); }
+void trailing() { auto p = Factory::trailing<Widget>(); p->run(); }
+void plain() { auto p = Factory::plain(); p->run(); }
+void plainInt() { auto p = Factory::plain(1); p->run(); }
+void nested() { auto p = api::Registry::Inner::get<Widget>(); p->run(); }
+void applied() { auto p = api::Box<int>::make<Widget>(); p->run(); }
+void classParameter() { auto p = api::Box<Widget>::own(); p->run(); }`,
+  });
+
+  it('uses the return type of the selected member with its explicit arguments', () => {
+    const widget = 'Method:factory.h:Widget.run#0';
+    const gadget = 'Method:factory.h:Gadget.run#0';
+    const runs = memberCalls(result()).filter(([, target]) => target.endsWith('.run#0'));
+    expect(runs).toEqual([
+      ['alias', widget],
+      ['applied', widget],
+      ['chained', widget],
+      ['create', widget],
+      ['deduced', widget],
+      ['exact', widget],
+      ['fallback', widget],
+      ['inherited', widget],
+      ['nested', widget],
+      ['overload', gadget],
+      ['plain', gadget],
+      ['plainInt', widget],
+      ['trailing', gadget],
+      ['value', widget],
+    ]);
+  });
+});
+
+describe('C++ factories returning a smart pointer', () => {
+  const result = useFixture('cpp-smart-pointer-result', {
+    'main.cpp': `#include <memory>
+#include <optional>
+struct Widget { void run(); void read(); void read() const; void reset(); };
+template<class T> using Ref = std::shared_ptr<T>;
+template<class T> using Raw = T*;
+namespace api {
+template<class T> std::unique_ptr<T> unique();
+template<class T> std::shared_ptr<T> shared();
+template<class T> Ref<T> alias();
+template<class T> Raw<T> raw();
+template<class T> std::optional<T> optional();
+template<class T> std::unique_ptr<T>* address();
+std::unique_ptr<Widget> plain();
+}
+struct Factory { template<class T> static std::unique_ptr<T> make(); };
+void unique() { auto p = api::unique<Widget>(); p->run(); }
+void shared() { const auto p = api::shared<Widget>(); p->read(); }
+void alias() { auto p = api::alias<Widget>(); p->run(); }
+void raw() { auto p = api::raw<Widget>(); p->run(); }
+void optional() { auto p = api::optional<Widget>(); p->read(); }
+void constOptional() { const auto p = api::optional<Widget>(); p->read(); }
+void plain() { auto p = api::plain(); p->run(); }
+void member() { auto p = Factory::make<Widget>(); p->run(); }
+void wrapper() { auto p = api::unique<Widget>(); p.reset(); }
+void address() { auto p = api::address<Widget>(); p->reset(); }`,
+  });
+
+  it('follows an arrow to the pointee but leaves members of the wrapper alone', () => {
+    const run = 'Method:main.cpp:Widget.run#0';
+    const members = memberCalls(result()).filter(([, target]) => target.includes(':Widget.'));
+    expect(members).toEqual([
+      ['alias', run],
+      ['constOptional', 'Method:main.cpp:Widget.read#0$const'],
+      ['member', run],
+      ['optional', 'Method:main.cpp:Widget.read#0'],
+      ['plain', run],
+      ['raw', run],
+      ['shared', 'Method:main.cpp:Widget.read#0'],
+      ['unique', run],
     ]);
   });
 });

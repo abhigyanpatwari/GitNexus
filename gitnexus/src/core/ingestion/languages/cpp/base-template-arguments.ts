@@ -29,7 +29,7 @@ import {
 
 // An argument comes from the object declaration, a base specifier, or the
 // qualifier at the call site (no origin). Each has a different lookup scope.
-type Origin = TypeRef | SymbolDefinition | undefined;
+export type Origin = TypeRef | SymbolDefinition | undefined;
 
 function nestedOrigins(origin: Origin) {
   return origin && 'rawName' in origin ? origin.typeArgs : undefined;
@@ -43,6 +43,11 @@ export interface MemberRole {
   readonly enclosing?: BoundTemplate;
 }
 export type ArgumentRole = 'receiver' | 'template' | MemberRole;
+
+/** The templates that one pass can apply. Its identity also owns the parsed syntax. */
+export interface TemplateDefinitions {
+  readonly defs: { get(id: string): SymbolDefinition | undefined };
+}
 
 // A compound alias must be expanded where it was declared, in the same
 // interning table as the written template arguments.
@@ -98,9 +103,9 @@ function parseList(list: string): readonly Term[] | null {
 
 // Only parsed syntax is reusable. Rebind names at the caller or declaration
 // on every comparison, even when two files use the same spelling.
-const syntaxByPass = new WeakMap<ScopeResolutionIndexes, Map<string, readonly Term[] | null>>();
+const syntaxByPass = new WeakMap<TemplateDefinitions, Map<string, readonly Term[] | null>>();
 
-function parseArguments(list: string, scopes: ScopeResolutionIndexes) {
+function parseArguments(list: string, scopes: TemplateDefinitions) {
   let cache = syntaxByPass.get(scopes);
   if (!cache) {
     cache = new Map();
@@ -129,7 +134,7 @@ function qualifiedName(term: Extract<CppTypeTerm, { name: string }>) {
 
 // The class-scope pass already reads these facts. Keep only the exceptional
 // declarations whose argument positions differ from the list of bindings.
-const positionalClasses = new WeakMap<ScopeResolutionIndexes, Map<string, CppTemplateFacts>>();
+const positionalClasses = new WeakMap<TemplateDefinitions, Map<string, CppTemplateFacts>>();
 
 export function registerPositionalClass(
   scopes: ScopeResolutionIndexes,
@@ -157,7 +162,7 @@ function validAliasArguments(owner: SymbolDefinition, args: ArgumentList, info?:
  * this one lookup so e.g. D<T> : B<Pair<T, T>> cannot double the size of the
  * substituted type at every hop. No state is shared between instantiations. */
 export function templateArgumentKeys(
-  scopes: ScopeResolutionIndexes,
+  scopes: TemplateDefinitions,
   resolve: ResolveArgument,
   facts: (owner: SymbolDefinition) => CppTemplateFacts | undefined,
   shapes?: ArgumentShapes,
@@ -228,7 +233,10 @@ export function templateArgumentKeys(
       if (position >= 0) return actual?.[position];
       const resolved = resolveName(name, at);
       if (!resolved) return;
-      return typeof resolved === 'string' ? { id: resolved, cv: 'none' } : aliasArgument(resolved);
+      if (typeof resolved !== 'string') return aliasArgument(resolved);
+      // The name of a constant stands for its value.
+      const isValue = VALUE_ARGUMENT.test(resolved);
+      return { id: resolved, cv: 'none', ...(isValue && { isValue }) };
     }
     // Outer<int>::X and Outer<long>::X share the declaration of X. Bind
     // the enclosing arguments at their origin before comparing the members.
@@ -313,6 +321,9 @@ export function templateArgumentKeys(
       // A typedef or earlier type parameter is bound where the template
       // was declared. A missing type cannot justify an int conversion.
       const type = substitute('<' + kind.typeName + '>', owner, args)?.[0];
+      // Only an enumerator converts to an enum parameter, and only to its own enum.
+      if (type && arg.id.includes('\0enum:') && scopes.defs.get(type.id)?.type === 'Enum')
+        return arg;
       if (!type || !CPP_FUNDAMENTAL_POINTEE.test(type.id)) return;
       kind = valueParameterKind(type.id);
       if (typeof kind === 'object') return;
@@ -328,14 +339,17 @@ export function templateArgumentKeys(
     args: (Argument | undefined)[],
     info?: CppTemplateFacts,
   ): boolean {
-    const params = info?.parameterSlots ?? owner.typeParameters;
+    const params: CppTemplateFacts['parameterSlots'] = info?.parameterSlots ?? owner.typeParameters;
     if (!params || args.length >= params.length) return true;
     expanding ??= new Set();
     if (expanding.has(owner.nodeId) || --remaining < 0) return false;
     expanding.add(owner.nodeId);
     for (let i = args.length; i < params.length; i++) {
-      const fallback = params[i].defaultType;
-      const arg = fallback ? substitute('<' + fallback + '>', owner, args)?.[0] : undefined;
+      const { defaultType: fallback, defaultPosition: at } = params[i];
+      const origin = at
+        ? { ...owner, nameRange: { ...at, endLine: at.startLine, endCol: at.startCol } }
+        : owner;
+      const arg = fallback ? substitute('<' + fallback + '>', origin, args)?.[0] : undefined;
       args.push(bindValue(owner, info?.parameterKinds?.[i], arg, args));
     }
     expanding.delete(owner.nodeId);
@@ -401,6 +415,22 @@ export function sameTemplateArguments(wanted: ArgumentList, actual?: ArgumentLis
 
 export type CppArgumentSite = Pick<ReferenceSite, 'inScope' | 'atRange' | 'argumentDetails'>;
 
+/** The type of a named argument was written where the variable is declared. */
+export function bindDeducedType(
+  argumentsOf: BoundTemplate['argumentsOf'],
+  site: CppArgumentSite,
+  scopes: ScopeResolutionIndexes,
+  { type, index, declaredBy }: CppDeduction,
+) {
+  if (declaredBy) return argumentsOf(undefined, '<' + type + '>', declaredBy);
+  const source = site.argumentDetails?.[index]?.lookup;
+  const origin =
+    source &&
+    findReceiverTypeBinding(site.inScope, source.name, scopes, { position: site.atRange });
+  if (source && !origin) return;
+  return argumentsOf(undefined, '<' + type + '>', origin);
+}
+
 // Each spelling must resolve to one type in the same interning table.
 // In particular, two failed lookups cannot establish equality.
 export function sameDeducedType(
@@ -410,15 +440,7 @@ export function sameDeducedType(
   left: CppDeduction,
   right: CppDeduction,
 ) {
-  function bind({ type, index, declaredBy }: CppDeduction) {
-    if (declaredBy) return argumentsOf(undefined, '<' + type + '>', declaredBy);
-    const source = site.argumentDetails?.[index]?.lookup;
-    const origin =
-      source &&
-      findReceiverTypeBinding(site.inScope, source.name, scopes, { position: site.atRange });
-    if (source && !origin) return;
-    return argumentsOf(undefined, '<' + type + '>', origin);
-  }
+  const bind = (deduced: CppDeduction) => bindDeducedType(argumentsOf, site, scopes, deduced);
   if (!left.declaredBy && left.type === right.type && !site.argumentDetails) return left;
   const wanted = bind(left);
   if (wanted?.length !== 1 || !wanted[0]) return;

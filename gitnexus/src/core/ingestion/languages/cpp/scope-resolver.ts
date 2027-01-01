@@ -69,10 +69,13 @@ import {
   cppAliasFieldOwner,
   cppAliasReceiverOwner,
   cppAliasSpecializationMatcher,
+  cppArgumentCategory,
   cppNamespaceAliasCall,
   cppReturnTypeAlias,
   cppTemplateReturnName,
+  cppExplicitSignatures,
   cppSameFactoryArgument,
+  cppQualifiedClassMembers,
   cppQualifiedMemberOwner,
   cppUniqueUsingBase,
   cppAccessCaller,
@@ -150,6 +153,9 @@ const qualifiedLookup = {
   typeNameAt: cppTypeNameAt,
   factoryTypeArgument: cppFactoryTypeArgument,
   sameFactoryArgument: cppSameFactoryArgument,
+  argumentCategory: cppArgumentCategory,
+  explicitSignatures: cppExplicitSignatures,
+  classMembers: cppQualifiedClassMembers,
 };
 
 function isDeclaredGlobally(def: SymbolDefinition) {
@@ -524,7 +530,11 @@ export const cppScopeResolver: ScopeResolver = {
         uniqueUsingBase: cppUniqueUsingBase,
         narrowing: CPP_NARROWING_HOOKS,
         supplied: args?.supplied,
+        explicitSignatures: (methods) =>
+          args && cppExplicitSignatures(methods, args.supplied, site, scopes),
         sameType: (a, b) => cppSameFactoryArgument(a, b, site, scopes),
+        categoryOf: (spelling, declaredBy) =>
+          cppArgumentCategory(spelling, site, scopes, declaredBy),
       },
     );
     if (!member && qualified) return { kind: 'unknown', candidateIds: [] };

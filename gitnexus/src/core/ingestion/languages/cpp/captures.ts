@@ -1236,12 +1236,16 @@ function recordCppMemberObject(
   facts: CppImplicitObjectFacts,
 ): void {
   const arrow = receiver.parent?.childForFieldName('operator')?.text === '->';
-  const object = inferCppMemberObject(receiver, arrow);
+  // Resolve a name once, for both the object and its declaration's cv.
+  const declarator =
+    receiver.type === 'identifier' ? lookupCppVariableDeclarator(receiver) : undefined;
+  const object = inferCppMemberObject(receiver, declarator, arrow);
   if (!object && !arrow) return;
   const key = sourceRangeKey(call.range);
   if (arrow) {
     facts.arrows ??= {};
-    facts.arrows[key] = true;
+    const auto = declarator && classifyAutoObject(declarator);
+    facts.arrows[key] = auto?.cv.includes('const') ? 'const' : true;
   }
   if (object) facts.receivers[key] = object;
 }
@@ -1264,11 +1268,14 @@ function classifyAutoObject(init: SyntaxNode): CppImplicitObject | undefined {
   return { category: 'lvalue', cv };
 }
 
-function inferCppMemberObject(receiver: SyntaxNode, arrow: boolean): CppImplicitObject | undefined {
-  // Resolve a name once. A placeholder can describe the receiver even when
-  // the initializer's type is still unknown at capture time.
+function inferCppMemberObject(
+  receiver: SyntaxNode,
+  declarator: SyntaxNode | undefined,
+  arrow: boolean,
+): CppImplicitObject | undefined {
+  // A placeholder can describe the receiver even when the initializer's
+  // type is still unknown at capture time.
   const named = receiver.type === 'identifier';
-  const declarator = named ? lookupCppVariableDeclarator(receiver) : undefined;
   const type = named ? typeClassForDeclarator(declarator) : inferCppExpressionTypeClass(receiver);
   if (type.cv === 'unknown')
     return !arrow && declarator ? classifyAutoObject(declarator) : undefined;
@@ -1999,13 +2006,20 @@ function inferCppCallArgTypes(node: SyntaxNode): string[] | undefined {
 
 // A block-local alias can hide a type used at a variable declaration.
 // Even one argument can contain a fixed template slot such as Pair<T, I>.
+// An enclosing argument, as in Box<I>::In, can name a local alias or constant.
 function captureArgumentLookups(
   args: SyntaxNode,
   callee: SyntaxNode | null,
+  shapes: readonly ParameterTypeClass[],
   match: Record<string, Capture>,
 ) {
   if (args.namedChildCount === 0) return;
-  if (callee?.type !== 'qualified_identifier' && callee?.type !== 'field_expression') return;
+  if (
+    callee?.type !== 'qualified_identifier' &&
+    callee?.type !== 'field_expression' &&
+    !shapes.some((shape) => (shape.typeIdentity ?? shape.base).includes('>::'))
+  )
+    return;
   const values = args.namedChildren;
   if (!values.some((value) => value.type === 'identifier')) return;
   const details = values.map((value) =>
@@ -2023,7 +2037,6 @@ function inferCppCallArgTypeClasses(
   if (argList === null) return undefined;
 
   const callee = node.childForFieldName('function');
-  captureArgumentLookups(argList, callee, match);
   let calledName = callee;
   if (callee?.type === 'qualified_identifier') calledName = callee.childForFieldName('name');
   if (callee?.type === 'field_expression') calledName = callee.childForFieldName('field');
@@ -2047,6 +2060,7 @@ function inferCppCallArgTypeClasses(
         : shape,
     );
   }
+  captureArgumentLookups(argList, callee, classes, match);
   return classes.length > 0 ? classes : undefined;
 }
 
@@ -2923,7 +2937,7 @@ function visibleClassSpelling(node: SyntaxNode, qualifiedName: string): string |
  * Tree-sitter-cpp exposes the `inline` keyword as an anonymous child
  * node — we scan direct children for that keyword.
  */
-function isInlineNamespace(nsNode: SyntaxNode): boolean {
+export function isInlineNamespace(nsNode: SyntaxNode): boolean {
   for (let i = 0; i < nsNode.childCount; i++) {
     const c = nsNode.child(i);
     if (c === null) continue;

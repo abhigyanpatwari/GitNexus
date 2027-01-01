@@ -5285,6 +5285,513 @@ void badChar(Chr<'y'>::In x) { takesChar(x).run(); }`,
   });
 });
 
+/** The return type of the overload that each call selects. */
+function selectedOverloads(result: PipelineResult) {
+  return getRelationships(result, 'CALLS')
+    .map(({ source, rel }) => [source, result.graph.getNode(rel.targetId)?.properties.returnType])
+    .sort();
+}
+
+describe('C++ named constants in enclosing arguments', () => {
+  const overloads = `struct Nested {};
+struct Fallback {};
+template<int N> struct Box { struct In {}; };
+constexpr int one = 1, two = 2;
+enum { First = 1, Second = 2 };
+enum Color { Red = 1, Blue = 2 };
+namespace other { constexpr int one = 2; static const int big = 1'000; }
+struct Limits { static constexpr int one = 1, two = 2; enum { three = 3 }; };
+Nested literal(Box<1>::In);
+Fallback literal(...);
+Nested named(Box<one>::In);
+Fallback named(...);
+Nested large(Box<1000>::In);
+Fallback large(...);
+Nested alone(Box<one>::In);
+`;
+  const result = useFixture('cpp-enclosing-constants', {
+    'main.cpp':
+      overloads +
+      `void literalSame(Box<one>::In x) { literal(x); }
+void literalOther(Box<two>::In x) { literal(x); }
+void namedSame(Box<1>::In x) { named(x); }
+void namedOther(Box<2>::In x) { named(x); }
+void spelledSame(Box<one>::In x) { named(x); }
+void spelledOther(Box<two>::In x) { named(x); }
+void aloneSame(Box<1>::In x) { alone(x); }
+void badAlone(Box<two>::In x) { alone(x); }
+void memberSame(Box<Limits::one>::In x) { named(x); }
+void memberOther(Box<Limits::two>::In x) { named(x); }
+void memberEnum(Box<Limits::three>::In x) { named(x); }
+void enumSame(Box<First>::In x) { named(x); }
+void enumOther(Box<Second>::In x) { named(x); }
+void scopedSame(Box<Color::Red>::In x) { named(x); }
+void scopedOther(Box<Color::Blue>::In x) { named(x); }
+void qualifiedOther(Box<other::one>::In x) { named(x); }
+void separated(Box<other::big>::In x) { large(x); }
+namespace other {
+void nearer(Box<one>::In x) { named(x); }
+void global(Box<::one>::In x) { named(x); }
+}
+void shadowed() { constexpr int one = 2; Box<one>::In x; named(x); }
+void before() { Box<one>::In x; { constexpr int one = 2; named(x); } }
+void temporary() { named(Box<two>::In{}); }`,
+  });
+
+  it('compares the values visible where each argument is written', () => {
+    expect(selectedOverloads(result())).toEqual([
+      ['aloneSame', 'Nested'],
+      ['before', 'Nested'],
+      ['enumOther', 'Fallback'],
+      ['enumSame', 'Nested'],
+      ['global', 'Nested'],
+      ['literalOther', 'Fallback'],
+      ['literalSame', 'Nested'],
+      ['memberEnum', 'Fallback'],
+      ['memberOther', 'Fallback'],
+      ['memberSame', 'Nested'],
+      ['namedOther', 'Fallback'],
+      ['namedSame', 'Nested'],
+      ['nearer', 'Fallback'],
+      ['qualifiedOther', 'Fallback'],
+      ['scopedOther', 'Fallback'],
+      ['scopedSame', 'Nested'],
+      ['separated', 'Nested'],
+      ['shadowed', 'Fallback'],
+      ['spelledOther', 'Fallback'],
+      ['spelledSame', 'Nested'],
+      ['temporary', 'Fallback'],
+    ]);
+  });
+});
+
+describe('C++ header constants in enclosing arguments', () => {
+  const result = useFixture('cpp-enclosing-header-constants', {
+    'values.h': `constexpr int kOne = 1;
+namespace cfg { inline constexpr int size = 4; }`,
+    'box.h': `#include "values.h"
+struct Nested {};
+struct Fallback {};
+template<int N> struct Box { struct In {}; };
+Nested take(Box<kOne>::In);
+Fallback take(...);
+Nested sized(Box<cfg::size>::In);
+Fallback sized(...);`,
+    'main.cpp': `#include "box.h"
+void literal(Box<1>::In x) { take(x); }
+void named(Box<kOne>::In x) { take(x); }
+void other(Box<cfg::size>::In x) { take(x); }
+void four(Box<4>::In x) { sized(x); }
+void five(Box<5>::In x) { sized(x); }`,
+  });
+
+  it('reads a constant through the include that supplies it', () => {
+    expect(selectedOverloads(result())).toEqual([
+      ['five', 'Fallback'],
+      ['four', 'Nested'],
+      ['literal', 'Nested'],
+      ['named', 'Nested'],
+      ['other', 'Fallback'],
+    ]);
+  });
+});
+
+describe('C++ types of constants forwarded to a deduced parameter', () => {
+  const result = useFixture('cpp-enclosing-constant-types', {
+    'main.cpp': `struct Nested {};
+struct Fallback {};
+using Size = decltype(sizeof(0));
+constexpr int four = 4;
+constexpr long wide = 4;
+constexpr Size size = 4;
+constexpr bool on = true;
+constexpr char letter = 'x';
+constexpr int minus = -4;
+template<auto V> struct Auto { struct In {}; };
+template<Size V> struct Sized { struct In {}; };
+template<bool V> struct Flag { struct In {}; };
+template<char V> struct Letter { struct In {}; };
+template<int V> struct Int { struct In {}; };
+Nested deduced(Auto<4>::In);
+Fallback deduced(...);
+Nested sized(Sized<4>::In);
+Fallback sized(...);
+Nested flag(Flag<true>::In);
+Fallback flag(...);
+Nested letters(Letter<'x'>::In);
+Fallback letters(...);
+Nested negative(Int<-4>::In);
+Fallback negative(...);
+void fromInt(Auto<four>::In x) { deduced(x); }
+void fromLong(Auto<wide>::In x) { deduced(x); }
+void fromSize(Sized<size>::In x) { sized(x); }
+void fromBool(Flag<on>::In x) { flag(x); }
+void fromChar(Letter<letter>::In x) { letters(x); }
+void fromMinus(Int<minus>::In x) { negative(x); }
+void fromPlus(Int<four>::In x) { negative(x); }`,
+  });
+
+  it('keeps the declared type only where the parameter deduces it', () => {
+    expect(selectedOverloads(result())).toEqual([
+      ['fromBool', 'Nested'],
+      ['fromChar', 'Nested'],
+      ['fromInt', 'Nested'],
+      ['fromLong', 'Fallback'],
+      ['fromMinus', 'Nested'],
+      ['fromPlus', 'Fallback'],
+      ['fromSize', 'Nested'],
+    ]);
+  });
+});
+
+describe('C++ aliases in enclosing arguments', () => {
+  const result = useFixture('cpp-enclosing-qualified-aliases', {
+    'main.cpp': `struct Nested {};
+struct Fallback {};
+struct Cat {};
+namespace types { using I = int; using L = long; using Again = I; using Pet = ::Cat; }
+namespace other { using I = long; struct Cat {}; using Same = types::I; }
+template<class A, class B> struct Pair {};
+template<class T> struct Box { struct In {}; };
+Nested take(Box<types::I>::In);
+Fallback take(...);
+Nested alone(Box<types::I>::In);
+Nested pointer(Box<types::I*>::In);
+Fallback pointer(...);
+Nested pair(Box<Pair<const types::I, types::Pet>>::In);
+Fallback pair(...);
+Nested cat(Box<Cat>::In);
+Fallback cat(...);
+void same(Box<types::I>::In x) { take(x); }
+void target(Box<int>::In x) { take(x); }
+void chained(Box<types::Again>::In x) { take(x); }
+void crossed(Box<other::Same>::In x) { take(x); }
+void global(Box<::types::I>::In x) { take(x); }
+void leaf(Box<other::I>::In x) { take(x); }
+void different(Box<types::L>::In x) { take(x); }
+namespace nominated { using namespace types; void directive(Box<I>::In x) { take(x); } void wrongDirective(Box<L>::In x) { take(x); } }
+void aloneSame(Box<int>::In x) { alone(x); }
+void badAlone(Box<types::L>::In x) { alone(x); }
+void pointerSame(Box<int*>::In x) { pointer(x); }
+void pointerOther(Box<types::L*>::In x) { pointer(x); }
+void pairSame(Box<Pair<const int, Cat>>::In x) { pair(x); }
+void pairOther(Box<Pair<const int, other::Cat>>::In x) { pair(x); }
+void catSame(Box<types::Pet>::In x) { cat(x); }
+void catOther(Box<other::Cat>::In x) { cat(x); }`,
+  });
+
+  it('resolves a qualified alias at any depth of the argument', () => {
+    expect(selectedOverloads(result())).toEqual([
+      ['aloneSame', 'Nested'],
+      ['catOther', 'Fallback'],
+      ['catSame', 'Nested'],
+      ['chained', 'Nested'],
+      ['crossed', 'Nested'],
+      ['different', 'Fallback'],
+      ['directive', 'Nested'],
+      ['global', 'Nested'],
+      ['leaf', 'Fallback'],
+      ['pairOther', 'Fallback'],
+      ['pairSame', 'Nested'],
+      ['pointerOther', 'Fallback'],
+      ['pointerSame', 'Nested'],
+      ['same', 'Nested'],
+      ['target', 'Nested'],
+      ['wrongDirective', 'Fallback'],
+    ]);
+  });
+});
+
+describe('C++ template defaults in enclosing arguments', () => {
+  const result = useFixture('cpp-enclosing-defaults', {
+    'main.cpp': `#include <string>
+struct Nested {};
+struct Fallback {};
+using Default = int;
+constexpr int one = 1;
+template<class T> struct Alloc {};
+template<int N, auto M = N> struct Forward { struct In {}; };
+template<unsigned N, auto M = N> struct Unsigned { struct In {}; };
+template<int N = one> struct Number { struct In {}; };
+template<class T, class U = Default> struct Two { struct In {}; };
+template<class T, class A = Alloc<T>> struct List { struct In {}; };
+template<class T, class S = std::string> struct Text { struct In {}; };
+Nested forward(Forward<1, 1>::In);
+Fallback forward(...);
+Nested alone(Forward<1, 1>::In);
+Nested converted(Unsigned<1, 1u>::In);
+Fallback converted(...);
+Nested number(Number<1>::In);
+Fallback number(...);
+Nested two(Two<int, int>::In);
+Fallback two(...);
+Nested list(List<int, Alloc<int>>::In);
+Fallback list(...);
+Nested text(Text<int>::In);
+Fallback text(...);
+void forwarded(Forward<1u>::In x) { forward(x); }
+void forwardedName(Forward<one>::In x) { forward(x); }
+void forwardedAlone(Forward<1u>::In x) { alone(x); }
+void written(Forward<1, 1u>::In x) { forward(x); }
+void badWritten(Forward<1, 1u>::In x) { alone(x); }
+void convertedDefault(Unsigned<1>::In x) { converted(x); }
+void convertedOther(Unsigned<1, 1>::In x) { converted(x); }
+void numberDefault(Number<>::In x) { number(x); }
+void numberOther(Number<2>::In x) { number(x); }
+void twoDefault(Two<int>::In x) { two(x); }
+void twoOther(Two<long>::In x) { two(x); }
+void listDefault(List<int>::In x) { list(x); }
+void listOther(List<long>::In x) { list(x); }
+void textDefault(Text<int, std::string>::In x) { text(x); }
+void textOther(Text<long>::In x) { text(x); }`,
+  });
+
+  it('forwards an argument only after converting it to its parameter', () => {
+    expect(selectedOverloads(result())).toEqual([
+      ['convertedDefault', 'Nested'],
+      ['convertedOther', 'Fallback'],
+      ['forwarded', 'Nested'],
+      ['forwardedAlone', 'Nested'],
+      ['forwardedName', 'Nested'],
+      ['listDefault', 'Nested'],
+      ['listOther', 'Fallback'],
+      ['numberDefault', 'Nested'],
+      ['numberOther', 'Fallback'],
+      ['textDefault', 'Nested'],
+      ['textOther', 'Fallback'],
+      ['twoDefault', 'Nested'],
+      ['twoOther', 'Fallback'],
+      ['written', 'Fallback'],
+    ]);
+  });
+});
+
+describe('C++ enclosing arguments on the way to a parameter', () => {
+  const result = useFixture('cpp-enclosing-argument-conversions', {
+    'main.cpp': `struct Nested {};
+struct Fallback {};
+constexpr int one = 1, two = 2;
+namespace types { using I = int; using L = long; }
+template<int N> struct Box { struct In {}; struct Sub : In {}; struct Leaf : Box<N>::In {}; template<class T> struct Mid { struct Deep {}; }; };
+struct First : Box<one>::In {};
+struct Second : Box<two>::In {};
+struct Wrapped { Wrapped(Box<1>::In); };
+struct ToFirst { operator Box<one>::In(); };
+struct ToSecond { operator Box<two>::In(); };
+struct Host { Nested take(Box<1>::In); Fallback take(...); };
+Nested value(Box<1>::In);
+Fallback value(...);
+Nested constant(const Box<1>::In&);
+Fallback constant(...);
+Nested pointer(Box<1>::In*);
+Fallback pointer(...);
+Nested wrapped(Wrapped);
+Fallback wrapped(...);
+Nested deep(Box<1>::Mid<int>::Deep);
+Fallback deep(...);
+void baseSame(First x) { value(x); }
+void baseOther(Second x) { value(x); }
+void subSame(Box<one>::Sub x) { value(x); }
+void subOther(Box<two>::Sub x) { value(x); }
+void leafSame(Box<one>::Leaf x) { value(x); }
+void leafOther(Box<two>::Leaf x) { value(x); }
+void referenceSame(Box<one>::In x) { constant(x); }
+void referenceOther(Box<two>::In x) { constant(x); }
+void pointerSame(Box<one>::In* x) { pointer(x); }
+void pointerOther(Box<two>::In* x) { pointer(x); }
+void constructorSame(Box<one>::In x) { wrapped(x); }
+void constructorOther(Box<two>::In x) { wrapped(x); }
+void operatorSame(ToFirst x) { value(x); }
+void operatorOther(ToSecond x) { value(x); }
+void memberSame(Host h, Box<one>::In x) { h.take(x); }
+void memberOther(Host h, Box<two>::In x) { h.take(x); }
+void deepSame(Box<one>::Mid<types::I>::Deep x) { deep(x); }
+void deepOuter(Box<two>::Mid<types::I>::Deep x) { deep(x); }
+void deepInner(Box<one>::Mid<types::L>::Deep x) { deep(x); }`,
+  });
+
+  it('applies the same comparison to every conversion of the argument', () => {
+    expect(selectedOverloads(result())).toEqual([
+      ['baseOther', 'Fallback'],
+      ['baseSame', 'Nested'],
+      ['constructorOther', 'Fallback'],
+      ['constructorSame', 'Nested'],
+      ['deepInner', 'Fallback'],
+      ['deepOuter', 'Fallback'],
+      ['deepSame', 'Nested'],
+      ['leafOther', 'Fallback'],
+      ['leafSame', 'Nested'],
+      ['memberOther', 'Fallback'],
+      ['memberSame', 'Nested'],
+      ['operatorOther', 'Fallback'],
+      ['operatorSame', 'Nested'],
+      ['pointerOther', 'Fallback'],
+      ['pointerSame', 'Nested'],
+      ['referenceOther', 'Fallback'],
+      ['referenceSame', 'Nested'],
+      ['subOther', 'Fallback'],
+      ['subSame', 'Nested'],
+    ]);
+  });
+});
+
+describe('C++ enumerators in enclosing arguments', () => {
+  const result = useFixture('cpp-enclosing-enumerators', {
+    'main.cpp': `struct Nested {};
+struct Fallback {};
+enum class Tone { Dark, Light, Grey = 7, Blue };
+enum class Mode { Light, Dark };
+enum Plain { First = 1, Second, Copy = Second };
+using Alias = Tone;
+constexpr int Grey = 1;
+struct Host { enum Kind { Left, Right }; };
+template<Tone T> struct Shade { struct In {}; };
+template<Plain P> struct Step { struct In {}; };
+template<Host::Kind K> struct Side { struct In {}; };
+template<int N> struct Box { struct In {}; };
+template<auto V> struct Auto { struct In {}; };
+Nested dark(Shade<Tone::Dark>::In);
+Fallback dark(...);
+Nested blue(Shade<Tone::Blue>::In);
+Fallback blue(...);
+Nested second(Step<Second>::In);
+Fallback second(...);
+Nested left(Side<Host::Left>::In);
+Fallback left(...);
+Nested number(Box<1>::In);
+Fallback number(...);
+Nested deduced(Auto<Tone::Dark>::In);
+Fallback deduced(...);
+Nested integer(Auto<1>::In);
+Fallback integer(...);
+void darkSame(Shade<Tone::Dark>::In x) { dark(x); }
+void darkOther(Shade<Tone::Light>::In x) { dark(x); }
+void darkAlias(Shade<Alias::Dark>::In x) { dark(x); }
+void counted(Shade<Tone::Blue>::In x) { blue(x); }
+void countedOther(Shade<Tone::Grey>::In x) { blue(x); }
+void secondQualified(Step<Plain::Second>::In x) { second(x); }
+void secondOther(Step<First>::In x) { second(x); }
+void leftSame(Side<Host::Kind::Left>::In x) { left(x); }
+void leftOther(Side<Host::Right>::In x) { left(x); }
+void unscoped(Box<First>::In x) { number(x); }
+void besideScoped(Box<Grey>::In x) { number(x); }
+void sameEnum(Auto<Tone::Dark>::In x) { deduced(x); }
+void otherEnum(Auto<Mode::Light>::In x) { deduced(x); }
+void enumIsNoInt(Auto<First>::In x) { integer(x); }`,
+  });
+
+  it('compares the value and, if it is deduced, the enum', () => {
+    expect(selectedOverloads(result())).toEqual([
+      ['besideScoped', 'Nested'],
+      ['counted', 'Nested'],
+      ['countedOther', 'Fallback'],
+      ['darkAlias', 'Nested'],
+      ['darkOther', 'Fallback'],
+      ['darkSame', 'Nested'],
+      ['enumIsNoInt', 'Fallback'],
+      ['leftOther', 'Fallback'],
+      ['leftSame', 'Nested'],
+      ['otherEnum', 'Fallback'],
+      ['sameEnum', 'Nested'],
+      ['secondOther', 'Fallback'],
+      ['secondQualified', 'Nested'],
+      ['unscoped', 'Nested'],
+    ]);
+  });
+});
+
+describe('C++ nested types named inside their namespace', () => {
+  const result = useFixture('cpp-enclosing-relative-names', {
+    'main.cpp': `struct Nested {};
+struct Fallback {};
+template<int N> struct Box { struct In {}; };
+namespace app {
+constexpr int one = 1, two = 2;
+template<int N> struct Box { struct In {}; };
+Nested take(Box<one>::In);
+Fallback take(...);
+Nested outer(::Box<1>::In);
+Fallback outer(...);
+void relative(Box<1>::In x) { take(x); }
+void relativeOther(Box<two>::In x) { take(x); }
+void absolute(::app::Box<1>::In x) { take(x); }
+void absoluteOther(::Box<1>::In x) { take(x); }
+void hidden(Box<1>::In x) { outer(x); }
+}
+void qualified(app::Box<app::one>::In x) { app::take(x); }
+void unrelated(Box<1>::In x) { app::take(x); }
+void global(Box<app::one>::In x) { app::outer(x); }
+using namespace app;
+void wrongValue(app::Box<two>::In x) { take(x); }`,
+  });
+
+  it('identifies the enclosing template before comparing its arguments', () => {
+    expect(selectedOverloads(result())).toEqual([
+      ['absolute', 'Nested'],
+      ['absoluteOther', 'Fallback'],
+      ['global', 'Nested'],
+      ['hidden', 'Fallback'],
+      ['qualified', 'Nested'],
+      ['relative', 'Nested'],
+      ['relativeOther', 'Fallback'],
+      ['unrelated', 'Fallback'],
+      ['wrongValue', 'Fallback'],
+    ]);
+  });
+});
+
+describe('C++ enclosing arguments without a known value', () => {
+  const result = useFixture('cpp-unknown-enclosing-arguments', {
+    'main.cpp': `struct Nested {};
+struct Fallback {};
+struct Unrelated {};
+constexpr int computed = 2 - 1;
+constexpr int sum = 1 + 1;
+enum class Tone { Dark, Light };
+template<int N> struct Box { struct In {}; };
+template<Tone T> struct Shade { struct In {}; };
+struct Wrapped { Wrapped(Box<1>::In); };
+Nested open(Box<1>::In);
+Fallback open(...);
+Nested alone(Box<1>::In);
+Nested viable(Box<1>::In);
+Fallback viable(Unrelated);
+Nested wrapped(Wrapped);
+Fallback wrapped(...);
+Nested exact(Box<computed>::In);
+Fallback exact(Box<sum>::In);
+Nested second(Box<1>::In, int);
+Fallback second(Box<1>::In, const char*);
+Nested tone(Shade<Tone::Dark>::In);
+Fallback tone(Shade<Tone::Light>::In);
+namespace n { using ::computed; Nested imported(Box<computed>::In); Fallback imported(...); }
+void undecided(Box<computed>::In x) { open(x); }
+void undecidedSum(Box<sum>::In x) { open(x); }
+void undecidedWrapped(Box<computed>::In x) { wrapped(x); }
+void sole(Box<computed>::In x) { alone(x); }
+void soleViable(Box<computed>::In x) { viable(x); }
+void exactSame(Box<computed>::In x) { exact(x); }
+void exactOther(Box<sum>::In x) { exact(x); }
+void otherArgument(Box<computed>::In x) { second(x, 1); }
+void dark(Shade<Tone::Dark>::In x) { tone(x); }
+void light(Shade<Tone::Light>::In x) { tone(x); }
+void sameConstant(Box<computed>::In x) { n::imported(x); }`,
+  });
+
+  it('links the nested parameter only when no viable overload could be meant', () => {
+    expect(selectedOverloads(result())).toEqual([
+      ['dark', 'Nested'],
+      ['exactOther', 'Fallback'],
+      ['exactSame', 'Nested'],
+      ['light', 'Fallback'],
+      ['otherArgument', 'Nested'],
+      ['sameConstant', 'Nested'],
+      ['sole', 'Nested'],
+      ['soleViable', 'Nested'],
+    ]);
+  });
+});
+
 describe('C++ character escapes in a nested specialization argument', () => {
   const result = useFixture('cpp-nested-character-escapes', {
     'main.cpp': `template<char C> struct Box { struct In {}; };

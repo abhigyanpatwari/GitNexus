@@ -1,23 +1,44 @@
-import type { ParameterTypeClass, ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type {
+  ParameterTypeClass,
+  ParsedFile,
+  ScopeId,
+  SymbolDefinition,
+  TypeParameter,
+} from 'gitnexus-shared';
 import type { CppConstraintPayload } from './constraint-extractor.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { classifyCppParameterType, normalizeCppParamType, typeSpelling } from './arity-metadata.js';
-import { cppMethodObject, cppObjectCanBind, type CppImplicitObject } from './implicit-object.js';
+import {
+  cppMethodObject,
+  cppObjectCanBind,
+  cppObjectNoWorse,
+  type CppImplicitObject,
+} from './implicit-object.js';
 import {
   cppConversionBaseNames,
   cppConversionClass,
+  cppConversionTemplateOwners,
+  cppHasUnknownBase,
+  cppMayDeriveFrom,
+  cppNestedConversionType,
+  recordCppConversionType,
   sameCppConversionClass,
 } from './member-lookup.js';
 import {
   compareCppConversions,
   cppStandardConversionRank,
   isArithmeticType,
+  isOpenStandardConversion,
 } from './standard-conversions.js';
+import { mentionsBaseParameter } from './template-parameters.js';
 
 const userDefinedConversions = new Map<string, CppConversion[]>();
 const pendingUserDefinedConversions: PendingUserDefinedConversion[] = [];
 const classIdentitiesBySimpleName = new Map<string, Set<string>>();
 const conversionAliases = new Set<string>();
+// Only deduction can tell which types a template constructor or conversion
+// function accepts. The class of Any(T) or operator T() is listed here.
+const deducedConversions = { from: new Set<string>(), to: new Set<string>() };
 
 interface CppConversion {
   /** A conversion-type-id whose meaning is independent of the declaring class's scope. */
@@ -27,6 +48,9 @@ interface CppConversion {
   readonly targetTypeClass?: ParameterTypeClass;
   readonly receiver?: CppImplicitObject;
   readonly requiresSelection?: boolean;
+  readonly isDeleted?: boolean;
+  /** Never converts implicitly, but still hides an inherited member. */
+  readonly isExplicit?: boolean;
   readonly constructorParameter?: ParameterTypeClass;
   readonly deducedPackSource?: boolean;
 }
@@ -42,6 +66,53 @@ export function clearCppUserDefinedConversions(): void {
   pendingUserDefinedConversions.length = 0;
   classIdentitiesBySimpleName.clear();
   conversionAliases.clear();
+  deducedConversions.from.clear();
+  deducedConversions.to.clear();
+}
+
+/** A failed lookup proves no mismatch if either class deduces a conversion,
+ * has one whose type is not known (e.g. an alias of the argument type), or
+ * could inherit one from a class outside the index. */
+export function mayHaveOtherCppConversion(
+  argType: string,
+  paramType: string,
+  isKnown: (type: ParameterTypeClass) => boolean,
+): boolean {
+  const sources = [argType, ...(cppConversionBaseNames(argType) ?? [])];
+  const targets = [paramType, ...(cppConversionBaseNames(paramType, true) ?? [])];
+  const deduces = (classes: ReadonlySet<string>, names: readonly string[]) =>
+    names.some((name) => classes.has(name.split('::').at(-1) ?? ''));
+  const unknown = (type?: ParameterTypeClass) => type !== undefined && !isKnown(type);
+  return (
+    cppHasUnknownBase(argType) ||
+    cppHasUnknownBase(paramType) ||
+    deduces(deducedConversions.from, sources) ||
+    deduces(deducedConversions.to, targets) ||
+    sources.some((name) =>
+      lookupConversionTargets(name, '*')?.some(
+        (op) => !op.isExplicit && unknown(op.targetTypeClass),
+      ),
+    ) ||
+    targets.some((name) =>
+      lookupConversionTargets('*', name)?.some(
+        (ctor) => !ctor.isExplicit && unknown(ctor.constructorParameter),
+      ),
+    )
+  );
+}
+
+function recordDeducedConversion(
+  classes: Set<string>,
+  className: string,
+  parameters: readonly TypeParameter[],
+  type: ParameterTypeClass | undefined,
+) {
+  const dependent = parameters.some(
+    ({ name }) =>
+      type?.base === name ||
+      type?.templateArguments?.some((arg) => mentionsBaseParameter(arg, name)),
+  );
+  if (dependent) classes.add(className);
 }
 
 function lookupConversionTargets(argType: string, paramType: string): CppConversion[] | undefined {
@@ -75,6 +146,7 @@ function conversionTargetMatchesParam(
   argTypeClass?: ParameterTypeClass,
   paramTypeClass?: ParameterTypeClass,
 ): boolean {
+  if (conversion.isExplicit) return false;
   if (conversion.receiver && argTypeClass) {
     if (argTypeClass.pointerDepth > 0) return false;
     if (
@@ -93,12 +165,21 @@ function conversionTargetMatchesParam(
   return Number.isFinite(conversionResultRank(result, paramTypeClass));
 }
 
+/** The expression that a conversion function returns, not its source object. */
+function conversionResult(result: ParameterTypeClass): ParameterTypeClass {
+  const reference = result.referenceKind ?? result.indirection;
+  const type = result.typeIdentity ?? result.base;
+  return {
+    ...result,
+    // The copy has no entry of its own for the enclosing arguments after lookup.
+    ...(type.includes('>::') && { typeIdentity: cppNestedConversionType(type, result) }),
+    valueCategory: reference === 'lvalue-ref' ? 'lvalue' : 'rvalue',
+  };
+}
+
 /** The standard conversion that follows a conversion function, from its result to the parameter. */
 function conversionResultRank(result: ParameterTypeClass, param: ParameterTypeClass): number {
-  // The destination binds the conversion's result expression, not its source object.
-  const reference = result.referenceKind ?? result.indirection;
-  const valueCategory = reference === 'lvalue-ref' ? 'lvalue' : 'rvalue';
-  return cppStandardConversionRank(result.base, param.base, { ...result, valueCategory }, param);
+  return cppStandardConversionRank(result.base, param.base, conversionResult(result), param);
 }
 
 /** A class passed by value can still need an inaccessible or deleted copy constructor. */
@@ -143,36 +224,67 @@ function hidesConversion(local: CppConversion, inherited: CppConversion): boolea
   return !conversionAliases.has(name) && hasUniqueCppConversionClass(target);
 }
 
-/** Inherited members may be hidden, inaccessible, or reached through multiple subobjects. */
-function inheritedConversionMayApply(
+/** An inherited constructor is hidden by one for the same parameter type. */
+function hidesConstructor(local: CppConversion, inherited: CppConversion): boolean {
+  const parameter = ({ constructorParameter: type }: CppConversion) =>
+    type && [
+      type.typeIdentity ?? type.base,
+      type.templateArguments,
+      type.indirection,
+      type.pointerDepth,
+      type.indirection !== 'value' && [type.cv, type.cvLevels, type.pointerCv],
+    ];
+  return JSON.stringify(parameter(local)) === JSON.stringify(parameter(inherited));
+}
+
+/** Matching members of the bases, unless a class on the way down hides them. */
+function inheritedMembers(
+  type: string,
+  bases: ReadonlySet<string> | undefined,
+  membersOf: (name: string) => readonly CppConversion[] | undefined,
+  matches: (member: CppConversion) => boolean,
+  hides: typeof hidesConversion,
+) {
+  if (!bases?.size) return [];
+  const names = [type, ...bases];
+  return [...bases].flatMap((base) => {
+    const members = membersOf(base)?.filter(matches) ?? [];
+    if (!members.length) return [];
+    const derived = names.filter((name) => name === type || cppMayDeriveFrom(name, base));
+    return members.filter(
+      (member) => !derived.some((name) => membersOf(name)?.some((local) => hides(local, member))),
+    );
+  });
+}
+
+function inheritedConversions(
   argType: string,
   paramType: string,
   arg?: ParameterTypeClass,
   param?: ParameterTypeClass,
-): boolean {
-  const declared = lookupConversionTargets(argType, '*');
-  for (const base of cppConversionBaseNames(argType) ?? []) {
-    const operators = lookupConversionTargets(base, '*');
-    if (
-      operators?.some((op) => {
-        if (declared?.some((local) => hidesConversion(local, op))) return false;
-        return conversionTargetMatchesParam(op, arg, param);
-      })
-    )
-      return true;
-  }
+): CppConversion[] {
+  const operators = inheritedMembers(
+    argType,
+    cppConversionBaseNames(argType),
+    (name) => lookupConversionTargets(name, '*'),
+    (op) => conversionTargetMatchesParam(op, arg, param),
+    hidesConversion,
+  );
   // An inherited constructor produces a temporary of the destination class.
   if (
     param &&
     param.indirection !== 'unknown' &&
     !Number.isFinite(conversionResultRank(classifyCppParameterType(paramType), param))
   )
-    return false;
-  for (const base of cppConversionBaseNames(paramType, true) ?? []) {
-    const constructors = lookupConversionTargets('*', base);
-    if (constructors?.some((ctor) => conversionTargetMatchesParam(ctor, arg))) return true;
-  }
-  return false;
+    return operators;
+  const constructors = inheritedMembers(
+    paramType,
+    cppConversionBaseNames(paramType, true),
+    (name) => lookupConversionTargets('*', name),
+    (ctor) => conversionTargetMatchesParam(ctor, arg),
+    hidesConstructor,
+  );
+  return [...operators, ...constructors];
 }
 
 /** The conversions registered for the pair, and with both shapes known, those for a wildcard side. */
@@ -190,31 +302,90 @@ function conversionCandidates(
   return candidates;
 }
 
+function hasOpenSequence(
+  { constructorParameter, targetTypeClass }: CppConversion,
+  arg: ParameterTypeClass,
+  param: ParameterTypeClass,
+): boolean {
+  if (constructorParameter) return isOpenStandardConversion(arg, constructorParameter);
+  return !!targetTypeClass && isOpenStandardConversion(conversionResult(targetTypeClass), param);
+}
+
+/** Negative if `left` is better ([over.match.best]), and NaN if that is unknown. */
+function compareSelection(
+  left: CppConversion,
+  right: CppConversion,
+  arg: ParameterTypeClass,
+  param: ParameterTypeClass,
+): number {
+  if (hasOpenSequence(left, arg, param) || hasOpenSequence(right, arg, param)) return Number.NaN;
+  const { constructorParameter: a, targetTypeClass: result, receiver } = left;
+  const { constructorParameter: b, targetTypeClass: otherResult, receiver: other } = right;
+  if (a && b) {
+    if (left.deducedPackSource || right.deducedPackSource) return Number.NaN;
+    const rank = (source: ParameterTypeClass) =>
+      cppStandardConversionRank(arg.base, source.base, arg, source);
+    return compareCppConversions(rank(a), rank(b), arg, a, b);
+  }
+  if (a || b || !result || !otherResult) return Number.NaN;
+  const object = { cv: 'none', category: arg.valueCategory } as const;
+  const order =
+    Number(cppObjectNoWorse(other, receiver, object)) -
+    Number(cppObjectNoWorse(receiver, other, object));
+  // Only the kind of the second conversion orders two different result types.
+  const kind = (type: ParameterTypeClass) => Math.floor(conversionResultRank(type, param));
+  return order || kind(result) - kind(otherResult);
+}
+
+/** Arithmetic conversions have no order beyond their rank. The promotions of wchar_t depend on the target. */
+function isScalar(type?: ParameterTypeClass): boolean {
+  const name = type?.typeIdentity ?? type?.base ?? '';
+  return !type?.pointerDepth && name !== 'wchar_t' && isArithmeticType(name);
+}
+
 /**
- * The one conversion that carries `argType` to `paramType`: undefined when none
- * applies, `'unresolved'` when several do, or one needs selection (a deleted,
- * conditionally explicit or inaccessible one), or an inherited one may apply.
+ * The conversion that overload resolution selects to carry `argType` to
+ * `paramType`, undefined when none applies. It is `'invalid'` when the
+ * selection is certain to fail (a tie or a deleted member), and
+ * `'unresolved'` when it depends on a base class, access, a constraint or a
+ * missing type.
  */
-function soleConversion(
+function selectedConversion(
   argType: string,
   paramType: string,
   arg?: ParameterTypeClass,
   param?: ParameterTypeClass,
-): CppConversion | undefined | 'unresolved' {
-  let match: CppConversion | undefined;
-  for (const candidate of conversionCandidates(
-    argType,
-    paramType,
-    arg !== undefined && param !== undefined,
-  )) {
-    if (!conversionTargetMatchesParam(candidate, arg, param)) continue;
-    // A deleted conversion participates in overload resolution. Multiple viable
-    // conversion functions or constructors require selection within that set.
-    if (needsConversionSelection(candidate, argType, arg) || match) return 'unresolved';
-    match = candidate;
+): CppConversion | undefined | 'unresolved' | 'invalid' {
+  const known = arg !== undefined && param !== undefined;
+  const inherited = inheritedConversions(argType, paramType, arg, param);
+  const viable = [...conversionCandidates(argType, paramType, known)]
+    .filter((candidate) => conversionTargetMatchesParam(candidate, arg, param))
+    .concat(inherited);
+  if (!known) return viable.length > 1 ? 'unresolved' : usable(viable[0]);
+  const best = viable.filter(
+    (candidate) => !viable.some((other) => compareSelection(other, candidate, arg, param) < 0),
+  );
+  if (best.length <= 1) return usable(best[0]);
+  const tied = best.every(({ constructorParameter, targetTypeClass }) =>
+    constructorParameter
+      ? isScalar(arg) && isScalar(constructorParameter)
+      : isScalar(param) && isScalar(targetTypeClass),
+  );
+  return tied ? 'invalid' : 'unresolved';
+
+  function usable(selected?: CppConversion) {
+    if (!selected) return;
+    if (selected.isDeleted) return 'invalid';
+    // The path to a base may be private or repeated.
+    const undecided =
+      inherited.includes(selected) || needsConversionSelection(selected, argType, arg);
+    return undecided ? 'unresolved' : selected;
   }
-  if (inheritedConversionMayApply(argType, paramType, arg, param)) return 'unresolved';
-  return match;
+}
+
+/** Even as the only function in a call, its parameter cannot be initialized. */
+export function isInvalidCppConversion(arg: ParameterTypeClass, param: ParameterTypeClass) {
+  return selectedConversion(arg.base, param.base, arg, param) === 'invalid';
 }
 
 /** The standard sequence before a constructor or after a conversion function is part of the same conversion. */
@@ -224,9 +395,18 @@ export function cppUserDefinedConversionRank(
   arg?: ParameterTypeClass,
   param?: ParameterTypeClass,
 ): number {
-  const match = soleConversion(argType, paramType, arg, param);
-  if (match === 'unresolved') return Number.NaN;
+  const match = selectedConversion(argType, paramType, arg, param);
+  if (typeof match === 'string') return Number.NaN;
   return match ? 4 : Infinity;
+}
+
+/** Whether the standard sequence inside a user-defined conversion depends on unknown arguments. */
+export function isOpenUserDefinedConversion(
+  arg: ParameterTypeClass,
+  param: ParameterTypeClass,
+): boolean {
+  const match = selectedConversion(arg.base, param.base, arg, param);
+  return typeof match === 'object' && hasOpenSequence(match, arg, param);
 }
 
 /**
@@ -241,9 +421,9 @@ export function cppUserDefinedConversionOrder(
   left: ParameterTypeClass,
   right: ParameterTypeClass,
 ): number | undefined {
-  const first = soleConversion(arg.base, left.base, arg, left);
-  const second = soleConversion(arg.base, right.base, arg, right);
-  if (first === undefined || first === 'unresolved' || first !== second) return undefined;
+  const first = selectedConversion(arg.base, left.base, arg, left);
+  const second = selectedConversion(arg.base, right.base, arg, right);
+  if (first === undefined || typeof first === 'string' || first !== second) return undefined;
   const result = first.targetTypeClass;
   if (result === undefined) return undefined;
   return compareCppConversions(
@@ -278,11 +458,63 @@ function qualifiedConstructorOwner(
   return parts.length > 1 ? parts.join('::') : undefined;
 }
 
+function recordMethodConversions(
+  def: SymbolDefinition,
+  classDef: SymbolDefinition,
+  className: string,
+  ownerNames: readonly string[],
+  inScope: ScopeId,
+) {
+  const parameters = [...(classDef.typeParameters ?? []), ...(def.typeParameters ?? [])];
+  const object = cppMethodObject(def);
+  const { isDeleted, isExplicit } = def;
+  const requiresSelection = isDeleted || object?.conditionalExplicit || object?.restrictedAccess;
+  if (
+    simpleNameOf(def) === className &&
+    def.parameterTypes?.[0] &&
+    (def.requiredParameterCount ?? def.parameterTypes.length) <= 1
+  ) {
+    const constraints = def.templateConstraints as CppConstraintPayload | undefined;
+    const source = def.parameterTypeClasses?.[0];
+    if (!isExplicit) recordDeducedConversion(deducedConversions.to, className, parameters, source);
+    for (const target of ownerNames) {
+      registerPendingCppUserDefinedConversion(def.parameterTypes[0], target, target, {
+        targetTypeClass: classifyCppParameterType(target),
+        constructorParameter: source,
+        deducedPackSource: constraints?.deducedPackSource,
+        requiresSelection: requiresSelection || constraints?.emptyPackNeedsSelection,
+        isDeleted,
+        isExplicit,
+      });
+    }
+    return;
+  }
+  const convTarget = conversionOperatorTarget(def);
+  if (convTarget === undefined) return;
+  const { targetType, targetTypeClass, builtinTarget, classTarget } = convTarget;
+  recordCppConversionType(targetTypeClass, { inScope, atRange: def.declarationRange });
+  if (!isExplicit)
+    recordDeducedConversion(deducedConversions.from, className, parameters, targetTypeClass);
+  for (const owner of ownerNames) {
+    registerPendingCppUserDefinedConversion(owner, targetType, owner, {
+      targetTypeClass,
+      builtinTarget,
+      classTarget,
+      receiver: object,
+      requiresSelection,
+      isDeleted,
+      isExplicit,
+    });
+  }
+}
+
 export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
   const scopesById = new Map<ScopeId, (typeof parsed.scopes)[number]>();
   for (const scope of parsed.scopes) scopesById.set(scope.id, scope);
 
   recordConversionNames(parsed);
+  for (const name of cppConversionTemplateOwners(parsed.filePath))
+    deducedConversions.from.add(name);
 
   for (const classScope of parsed.scopes) {
     if (classScope.kind !== 'Class') continue;
@@ -294,41 +526,8 @@ export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
     const qualified = qualifiedConstructorOwner(classScope, scopesById, className);
     const ownerNames = qualified ? [className, qualified] : [className];
     const methodDefs = collectClassMethodDefs(classScope.id, parsed, scopesById, className);
-    for (const def of methodDefs) {
-      if (def.isExplicit === true) continue;
-      const object = cppMethodObject(def);
-      const requiresSelection =
-        def.isDeleted || object?.conditionalExplicit || object?.restrictedAccess;
-      const simpleName = simpleNameOf(def);
-      if (
-        simpleName === className &&
-        def.parameterTypes?.[0] &&
-        (def.requiredParameterCount ?? def.parameterTypes.length) <= 1
-      ) {
-        const constraints = def.templateConstraints as CppConstraintPayload | undefined;
-        for (const target of ownerNames) {
-          registerPendingCppUserDefinedConversion(def.parameterTypes[0], target, target, {
-            targetTypeClass: classifyCppParameterType(target),
-            constructorParameter: def.parameterTypeClasses?.[0],
-            deducedPackSource: constraints?.deducedPackSource,
-            requiresSelection: requiresSelection || constraints?.emptyPackNeedsSelection,
-          });
-        }
-        continue;
-      }
-      const convTarget = conversionOperatorTarget(def);
-      if (convTarget !== undefined) {
-        for (const owner of ownerNames) {
-          registerPendingCppUserDefinedConversion(owner, convTarget.targetType, owner, {
-            targetTypeClass: convTarget.targetTypeClass,
-            builtinTarget: convTarget.builtinTarget,
-            classTarget: convTarget.classTarget,
-            receiver: object,
-            requiresSelection,
-          });
-        }
-      }
-    }
+    for (const def of methodDefs)
+      recordMethodConversions(def, classDef, className, ownerNames, classScope.id);
   }
 
   rebuildCppUserDefinedConversions();

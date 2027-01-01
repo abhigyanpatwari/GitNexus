@@ -24,17 +24,22 @@
 import type { ParameterTypeClass } from 'gitnexus-shared';
 import type { ConversionRankFn } from '../../scope-resolution/passes/overload-narrowing.js';
 import { normalizeCppParamType } from './arity-metadata.js';
-import { hasIndexedCppNestedClass } from './member-lookup.js';
+import { cppNestedConversionType, hasIndexedCppNestedClass } from './member-lookup.js';
 import {
   arrayReferenceBindingRank,
   compareCppConversions,
   cppStandardConversionRank,
   isArithmeticType,
+  isOpenStandardConversion,
+  isSameConversionType,
 } from './standard-conversions.js';
 import {
   cppUserDefinedConversionOrder,
   cppUserDefinedConversionRank,
   hasUniqueCppConversionClass,
+  isInvalidCppConversion,
+  isOpenUserDefinedConversion,
+  mayHaveOtherCppConversion,
 } from './user-defined-conversions.js';
 
 export const CPP_BRACED_INIT_TYPE_PREFIX = 'braced-init:';
@@ -81,18 +86,19 @@ function knownConversionType(type: ParameterTypeClass): boolean {
     type.base.startsWith('enum:') ||
     type.pointeeKind === 'function' ||
     hasUniqueCppConversionClass(type.base) ||
-    hasIndexedCppNestedClass(type.typeIdentity ?? type.base)
+    hasIndexedCppNestedClass(cppNestedConversionType(type.typeIdentity ?? type.base, type))
   );
 }
 
 function knownMismatch(argument: ParameterTypeClass, parameter: ParameterTypeClass): boolean {
   const arrayRank = arrayReferenceBindingRank(argument, parameter);
   if (arrayRank !== undefined) return arrayRank === Infinity;
-  return (
-    knownConversionType(argument) &&
-    knownConversionType(parameter) &&
-    rankConversion(argument.base, parameter.base, argument, parameter) === Infinity
-  );
+  if (!knownConversionType(argument) || !knownConversionType(parameter)) return false;
+  const rank = rankConversion(argument.base, parameter.base, argument, parameter);
+  const fails = Number.isNaN(rank)
+    ? isInvalidCppConversion(argument, parameter)
+    : rank === Infinity;
+  return fails && !mayHaveOtherCppConversion(argument.base, parameter.base, knownConversionType);
 }
 
 /** Rank 4 is a user-defined conversion; ranks from 5 up are the ellipsis. */
@@ -100,8 +106,36 @@ function isUserDefinedRank(rank: number): boolean {
   return rank >= 4 && rank < 5;
 }
 
-/** Even an ambiguous or deleted user-defined sequence ranks below a standard conversion. */
+function isOpenConversion(
+  rank: number,
+  argument: ParameterTypeClass,
+  param: ParameterTypeClass,
+): boolean {
+  if (rank < 4) return isOpenStandardConversion(argument, param);
+  return isUserDefinedRank(rank) && isOpenUserDefinedConversion(argument, param);
+}
+
+/** A conversion that assumes equal template instances is either better than it looks
+ * or not viable at all. It can lose against a proven one, but never win. */
 function compareConversions(
+  leftRank: number,
+  rightRank: number,
+  argument?: ParameterTypeClass,
+  left?: ParameterTypeClass,
+  right?: ParameterTypeClass,
+): number {
+  const order = conversionOrder(leftRank, rightRank, argument, left, right);
+  if (!argument || !left || !right) return order;
+  const openLeft = isOpenConversion(leftRank, argument, left);
+  const openRight = isOpenConversion(rightRank, argument, right);
+  if (openLeft && openRight) return isSameConversionType(left, right) ? order : Number.NaN;
+  if (openLeft) return order >= 0 ? 1 : Number.NaN;
+  if (openRight) return order <= 0 ? -1 : Number.NaN;
+  return order;
+}
+
+/** Even an ambiguous or deleted user-defined sequence ranks below a standard conversion. */
+function conversionOrder(
   leftRank: number,
   rightRank: number,
   argument?: ParameterTypeClass,

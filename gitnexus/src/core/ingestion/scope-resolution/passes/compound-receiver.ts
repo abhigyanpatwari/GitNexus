@@ -282,8 +282,7 @@ interface ResolveCompoundReceiverOptions {
    *  qualified route. Absent ⇒ both lookups are exactly as before. */
   readonly qualifiedTypeSpellings?: boolean;
   /** Resolve a free-call head with no callable binding using the provider's
-   *  `resolveQualifiedCallee` hook. Providers can also supply a qualifier
-   *  splitter and member lookup as a fallback. */
+   *  `resolveQualifiedCallee` hook. Absent ⇒ such a call stays untyped. */
   readonly resolveQualifiedCallee?: QualifiedCalleeResolver;
   /** `ScopeResolver.qualifiedTypeLookupSpelling`, tried before `rawName` by
    *  declared and returned receiver types (member, head and fold lookups).

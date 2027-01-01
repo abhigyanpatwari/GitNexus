@@ -3,6 +3,8 @@ import {
   applyCppMemberLookupSideChannel,
   clearCppMemberLookupState,
   collectCppMemberLookupSideChannel,
+  cppConstantArgument,
+  cppConversionTemplateOwners,
   cppTypeNameAt,
   type CppMemberLookupSideChannel,
 } from '../../../../src/core/ingestion/languages/cpp/member-lookup.js';
@@ -23,6 +25,7 @@ import {
 } from '../../../../src/core/ingestion/languages/cpp/capture-side-channel.js';
 
 import {
+  cppArrowObjectIsConst,
   cppImplicitObjectFacts,
   cppReceiverUsesArrow,
   setCppImplicitObjects,
@@ -108,8 +111,13 @@ struct Child : Base { using Base::read; friend struct Peer; };`,
     );
     const facts = collectCppMemberLookupSideChannel(file);
     const body = facts.typeNames?.find((entry) => entry.name === 'Box' && entry.startLine === 3);
-    expect(body?.templateArity).toBe(1);
-    expect(body?.requiredTemplateArity).toBeUndefined();
+    expect(body).toMatchObject({
+      templateArity: 1,
+      requiredTemplateArity: 0,
+      parameterSlots: [
+        { name: 'U', defaultType: 'Widget', defaultPosition: { startLine: 2, startCol: 27 } },
+      ],
+    });
     expect(facts.memberUsings).toHaveLength(1);
     expect(facts.baseEdges).toHaveLength(1);
     expect(facts.classFriends).toHaveLength(1);
@@ -382,7 +390,8 @@ template<auto M, class U> struct Box {};`,
 
   it('preserves arrow syntax before an alias from a header is bound', () => {
     const file = 'pointer.cpp';
-    const source = 'void f(Ptr p, Ref r) { p->read(); r.read(); }';
+    const source =
+      'void f(Ptr p, Ref r) { const auto c = make(); p->read(); r.read(); c->read(); }';
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ captures');
     const payload = JSON.parse(JSON.stringify(collectCppCaptureSideChannel(file)));
@@ -390,14 +399,21 @@ template<auto M, class U> struct Box {};`,
     applyCppCaptureSideChannel({ ...parsed, captureSideChannel: payload });
     const calls = parsed.referenceSites.filter((site) => site.kind === 'call');
     expect(
-      calls.map((site) => [site.explicitReceiver?.name, cppReceiverUsesArrow(file, site)]),
+      calls
+        .filter((site) => site.callForm === 'member')
+        .map((site) => [
+          site.explicitReceiver?.name,
+          cppReceiverUsesArrow(file, site),
+          cppArrowObjectIsConst(file, site),
+        ]),
     ).toEqual([
-      ['p', true],
-      ['r', false],
+      ['p', true, false],
+      ['r', false, false],
+      ['c', true, true],
     ]);
   });
 
-  it('replays fixed factory template parameters without assigning an arity to a pack', () => {
+  it('replays the kind and slot of each factory template parameter, including a pack', () => {
     const file = 'factory.cpp';
     const source = `template<class T, int N = 0>
 T make();
@@ -412,24 +428,57 @@ int many();`;
     applyCppCaptureSideChannel({ ...parsed, captureSideChannel: snapshot });
     expect(cppTypeNameAt(file, { startLine: 2, startCol: 0 })).toMatchObject({
       name: 'make',
-      templateArity: 2,
-      requiredTemplateArity: 1,
       parameterKinds: ['type', 'value'],
+      parameterSlots: [{ name: 'T' }, { name: 'N', defaultType: '0' }],
     });
     expect(cppTypeNameAt(file, { startLine: 4, startCol: 0 })).toMatchObject({
       name: 'build',
-      templateArity: 1,
-    });
-    const pack = cppTypeNameAt(file, { startLine: 6, startCol: 0 });
-    expect(pack).toStrictEqual({
-      name: 'many',
-      startLine: 6,
-      startCol: 0,
-      templatePack: true,
       parameterKinds: ['type'],
+      parameterSlots: [{ name: 'T' }],
     });
-    expect(pack?.templateArity).toBeUndefined();
-    expect(pack?.requiredTemplateArity).toBeUndefined();
+    expect(cppTypeNameAt(file, { startLine: 6, startCol: 0 })).toMatchObject({
+      name: 'many',
+      parameterKinds: ['type'],
+      parameterSlots: [{ name: 'Ts', pack: true }],
+    });
+  });
+
+  it('replays constants and conversion function templates after a worker transfer', () => {
+    const file = 'constants.cpp';
+    const source = `constexpr int one = 1;
+const long wide = 4;
+constexpr int computed = one + 1;
+enum Color { Red, Green = 5, Blue };
+struct Any { template<class T> operator T() const; };`;
+    const parsed = extractParsedFile(cppProvider, source, file);
+    if (!parsed) throw new Error('Missing C++ captures');
+    const payload = JSON.parse(JSON.stringify(collectCppCaptureSideChannel(file)));
+    clearCppMemberLookupState();
+    expect(cppConversionTemplateOwners(file)).toEqual([]);
+    applyCppCaptureSideChannel({ ...parsed, captureSideChannel: payload });
+
+    expect(cppConversionTemplateOwners(file)).toEqual(['Any']);
+    const values = ['one', 'wide', 'computed', 'Red', 'Green', 'Blue'].map((name) => {
+      const def = parsed.localDefs.find((candidate) => candidate.qualifiedName === name);
+      return def && cppConstantArgument(def)?.replace(def.nodeId, name).replace('\0', ' ');
+    });
+    const color = 'enum:constants.cpp:4:0';
+    expect(values).toEqual(['1', '4l', '?computed', `0 ${color}`, `5 ${color}`, `6 ${color}`]);
+  });
+
+  it.each([
+    { startLine: 1 },
+    { startLine: 1, startCol: 0, value: 4 },
+    { startLine: 1, startCol: 0, member: true },
+    { startLine: 1, startCol: 0, scoped: 'yes' },
+  ])('discards a malformed constant from the parse worker (%#)', (constant) => {
+    const file = 'broken-constant.cpp';
+    const facts = { baseEdges: [], memberUsings: [], typeNames: [] };
+    applyCppMemberLookupSideChannel(file, {
+      ...facts,
+      constants: [constant],
+    } as unknown as CppMemberLookupSideChannel);
+    expect(collectCppMemberLookupSideChannel(file).constants).toBeUndefined();
   });
 
   it('replays sparse type names and invalidates positions when the file changes', () => {
@@ -614,6 +663,15 @@ int many();`;
         startCol: 0,
         parameterKinds: ['type'],
         parameterSlots: [{ defaultType: false }],
+      },
+    ],
+    [
+      {
+        name: 'X',
+        startLine: 1,
+        startCol: 0,
+        parameterKinds: ['type'],
+        parameterSlots: [{ defaultType: 'T', defaultPosition: { startLine: 0, startCol: 0 } }],
       },
     ],
     [{ name: null, startLine: 1, startCol: 0 }],

@@ -1,6 +1,11 @@
-import type { SymbolDefinition } from 'gitnexus-shared';
+import type { SourcePosition, SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
+import {
+  parameterDelimiters,
+  syntaxOffsets,
+  ungroupedOffsets,
+  withoutTypeComments,
+} from '../../utils/type-parameters.js';
 import type { CppParameterKind } from './integer-literal.js';
 
 export function isCppMemberTemplate(template: SyntaxNode): boolean {
@@ -172,7 +177,11 @@ export function cppTemplateParameterName(param: SyntaxNode): string | undefined 
   while (node) {
     if (node.type === 'identifier' || node.type === 'type_identifier') return node.text;
     if (node.type === 'qualified_identifier') node = node.childForFieldName('name');
-    else if (node.type === 'parenthesized_declarator' || node.type === 'reference_declarator')
+    else if (
+      node.type === 'parenthesized_declarator' ||
+      node.type === 'reference_declarator' ||
+      node.type === 'variadic_declarator'
+    )
       node = node.namedChildren.find((child) => child.type !== 'comment') ?? null;
     else node = node.childForFieldName('declarator');
   }
@@ -183,6 +192,23 @@ export function cppTemplateParameterName(param: SyntaxNode): string | undefined 
 export interface CppParameterSlot {
   readonly name?: string;
   readonly defaultType?: string;
+  /** The earlier declaration that supplies the default. Its names are looked
+   * up there, even if the completed class sees a nearer declaration. */
+  readonly defaultPosition?: SourcePosition;
+  readonly pack?: true;
+}
+
+// No parameter can be called auto. An argument for a placeholder function
+// parameter is the only source for the template slot it invents.
+export const CPP_INVENTED_SLOT = 'auto';
+
+export function isCppParameterPack(param: SyntaxNode): boolean {
+  const slot =
+    param.type === 'template_template_parameter_declaration' ? param.lastNamedChild : param;
+  return (
+    slot?.type === 'variadic_type_parameter_declaration' ||
+    slot?.type === 'variadic_parameter_declaration'
+  );
 }
 
 export interface CppTemplateFacts {
@@ -218,7 +244,138 @@ export function cppParameterSlots(
     if (param.type === 'comment') continue;
     const value =
       param.childForFieldName('default_type') ?? param.childForFieldName('default_value');
-    slots.push({ name: cppTemplateParameterName(param), defaultType: value?.text });
+    slots.push({
+      name: cppTemplateParameterName(param),
+      defaultType: value?.text,
+      ...(isCppParameterPack(param) && { pack: true as const }),
+    });
   }
   return slots;
+}
+
+function aliasArgumentTokens(spelling: string, start: number): string {
+  if (!spelling.includes('<', start)) return spelling;
+  // Reserve the last '>' for the alias. Nested template-ids have
+  // matching closers. Unpaired '<' tokens (including a shift) belong
+  // to a value expression such as count < Limit<T>::value.
+  const opens: number[] = [];
+  for (const i of ungroupedOffsets(spelling, start)) {
+    if (i === spelling.length - 1) break;
+    if (spelling[i] === '<') opens.push(i);
+    else if (spelling[i] === '>') opens.pop();
+  }
+  if (!opens.length) return spelling;
+  const tokens = spelling.split('');
+  for (const i of opens) tokens[i] = ' ';
+  return tokens.join('');
+}
+
+export function aliasArgumentCount(
+  spelling: string,
+  angle: number,
+  accepts: (argument: string, position: number, comparison: boolean) => boolean,
+): number | undefined {
+  // Only count top-level arguments. A comparison inside parentheses
+  // cannot open or close a template argument list.
+  let count = 0;
+  let start = angle + 1;
+  const tokens = aliasArgumentTokens(spelling, start);
+  for (const end of parameterDelimiters(tokens, start)) {
+    const last = spelling[end] === '>';
+    const argument = withoutTypeComments(spelling.slice(start, end)).trim();
+    if (argument) {
+      const comparison =
+        tokens !== spelling && tokens.slice(start, end) !== spelling.slice(start, end);
+      if (!accepts(argument, count, comparison)) return;
+      count++;
+    } else if (count || !last) return;
+    if (last) return end === spelling.length - 1 ? count : undefined;
+    start = end + 1;
+  }
+}
+
+/** An empty list has no arguments. A malformed one is null. */
+export function baseArguments(spelling: string) {
+  const args: string[] = [];
+  const count = aliasArgumentCount(spelling, spelling.indexOf('<'), (arg) => {
+    args.push(arg);
+    return true;
+  });
+  return count === undefined ? null : args;
+}
+
+/** A pack takes the rest of the list. Nothing written can reach a later slot. */
+export function cppSlotArguments(
+  facts: CppTemplateFacts | undefined,
+  args: readonly string[],
+): readonly string[] {
+  const pack = facts?.parameterSlots?.findIndex((slot) => slot.pack) ?? -1;
+  return pack < 0 ? args : args.slice(0, pack + 1);
+}
+
+export type CppArgumentCategory = 'type' | 'value' | 'template';
+/** Read a name at the call, or where the given template was declared. */
+export type CppCategoryOf = (
+  spelling: string,
+  declaredBy?: SymbolDefinition,
+) => CppArgumentCategory | undefined;
+
+// The suffix is conventional for types such as std::size_t, never for concepts.
+const VALUE_TYPE_NAME = /(?:\bauto|_t)$/;
+
+// The name before a parameter can be its type or a concept, as in
+// "template<Color C>" and "template<Integral T>". Concepts are not indexed.
+function takesValue(kind: CppParameterKind, def: SymbolDefinition, categoryOf: CppCategoryOf) {
+  if (typeof kind !== 'object') return kind !== 'type';
+  const { typeName } = kind;
+  return (
+    VALUE_TYPE_NAME.test(typeName) ||
+    !!def.typeParameters?.some((p) => p.name === typeName) ||
+    categoryOf(typeName, def) === 'type'
+  );
+}
+
+function argumentFits(
+  arg: string,
+  kind: CppParameterKind | undefined,
+  def: SymbolDefinition,
+  categoryOf: CppCategoryOf,
+) {
+  const category = kind && categoryOf(arg);
+  if (!category) return true;
+  // Inside Box its bare name denotes the current instance as well.
+  if (kind === 'type') return category !== 'value';
+  // Only a template template parameter has no declared type.
+  if (typeof kind === 'object' && !kind.typeName) return category === 'template';
+  return category === 'value' || !takesValue(kind, def, categoryOf);
+}
+
+/** Check an explicit list against the declared slots. Every slot it leaves
+ * open needs a default or a function argument to deduce it from. */
+export function cppAcceptsTemplateArguments(
+  def: SymbolDefinition,
+  facts: CppTemplateFacts | undefined,
+  args: readonly string[] | undefined,
+  arity: number | undefined,
+  categoryOf: CppCategoryOf,
+): boolean {
+  const slots: readonly CppParameterSlot[] = facts?.parameterSlots ?? def.typeParameters ?? [];
+  // A written list, even an empty one, excludes ordinary functions.
+  if (!slots.length) return args === undefined;
+  const supplied = args ?? [];
+  const filled = cppSlotArguments(facts, supplied).length;
+  if (filled > slots.length) return false;
+  const kinds = facts?.parameterKinds;
+  const fits = (arg: string, i: number) =>
+    argumentFits(arg, kinds?.[Math.min(i, filled - 1)], def, categoryOf);
+  if (!supplied.every(fits)) return false;
+  if (arity === undefined) return true;
+  return slots.slice(filled).every(
+    ({ name, defaultType, pack }) =>
+      pack ||
+      defaultType ||
+      // An earlier declaration can supply the default.
+      def.typeParameters?.some((p) => p.name === name && p.defaultType) ||
+      cppHasDeductionSource(def, name, arity),
+  );
 }
