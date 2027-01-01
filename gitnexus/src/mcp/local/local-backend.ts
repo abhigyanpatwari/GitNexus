@@ -11142,6 +11142,12 @@ export class LocalBackend {
       }
     }
 
+    // The engine returns these rows in any order, and the same call answered with
+    // the processes of a symbol swapped. Sort here, as the BFS does (#2787).
+    for (const list of perSymbolProcesses.values()) {
+      list.sort((x, y) => compareCodeUnits(x.id, y.id));
+    }
+
     // Attach processes field to each paginated item.
     for (const items of Object.values(paginatedGrouped)) {
       for (const it of items) {

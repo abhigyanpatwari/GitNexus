@@ -2331,6 +2331,48 @@ describe('LocalBackend.callTool', () => {
     });
   });
 
+  it('impact lists the processes of a symbol in one order, whatever order the rows come in', async () => {
+    const memberships = ['proc:webhook', 'proc:cron_daily', 'proc:route'].map((pid, i) => ({
+      sid: 'func:caller',
+      pid,
+      pName: pid,
+      pType: 'intra_community',
+      step: i + 1,
+    }));
+    const processIds = async (rows: typeof memberships) => {
+      (executeParameterized as any).mockImplementation((_repoId: string, cypher: string) => {
+        if (cypher.includes('r.type IN') && !cypher.includes('STEP_IN_PROCESS')) {
+          return Promise.resolve([
+            {
+              id: 'func:caller',
+              name: 'caller',
+              type: 'Function',
+              filePath: 'src/uses-main.ts',
+              relType: 'CALLS',
+              confidence: 0.9,
+            },
+          ]);
+        }
+        if (cypher.includes('WHERE n.name =')) {
+          return Promise.resolve([
+            { id: 'func:main', name: 'main', type: 'Function', filePath: 'src/index.ts' },
+          ]);
+        }
+        if (cypher.includes('COUNT(DISTINCT s.id)')) {
+          return Promise.resolve(
+            rows.map((row) => ({ pId: row.pid, name: row.pName, hits: 1, minStep: row.step })),
+          );
+        }
+        return Promise.resolve(cypher.includes('RETURN s.id AS sid') ? rows : []);
+      });
+      const result = await backend.callTool('impact', { target: 'main', direction: 'upstream' });
+      return result.byDepth[1][0].processes.map((entry: { id: string }) => entry.id);
+    };
+    const sorted = ['proc:cron_daily', 'proc:route', 'proc:webhook'];
+    expect(await processIds(memberships)).toEqual(sorted);
+    expect(await processIds([...memberships].reverse())).toEqual(sorted);
+  });
+
   it('impact summaryOnly:true skips the per-symbol STEP_IN_PROCESS enrichment pass', async () => {
     // Resolver returns target; BFS returns one caller; aggregation returns one process row.
     (executeParameterized as any).mockImplementation((_repoId: string, cypher: string) => {
