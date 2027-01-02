@@ -108,22 +108,22 @@ export function computeCppDeclarationArity(node: SyntaxNode): CppArityInfo {
   };
 }
 
+const NOT_ARGUMENTS = new Set(['(', ',', ')', 'comment']);
+
+/** The arguments of a call_expression or new_expression in order, or undefined
+ * when it has no argument list. One that cannot be parsed keeps its position:
+ * the parser marks its ERROR node as an extra, like a comment. */
+export function cppCallArguments(node: SyntaxNode): readonly SyntaxNode[] | undefined {
+  return node
+    .childForFieldName('arguments')
+    ?.children.filter((child) => !NOT_ARGUMENTS.has(child.type));
+}
+
 /**
  * Compute call-site arity from a call_expression node.
  */
 export function computeCppCallArity(node: SyntaxNode): number {
-  const argList = node.childForFieldName('arguments');
-  if (argList === null) return 0;
-
-  let count = 0;
-  for (let i = 0; i < argList.childCount; i++) {
-    const child = argList.child(i);
-    if (child === null) continue;
-    if (child.type !== ',' && child.type !== '(' && child.type !== ')') {
-      count++;
-    }
-  }
-  return count;
+  return cppCallArguments(node)?.length ?? 0;
 }
 
 /**
@@ -174,6 +174,17 @@ export function normalizeCppParamType(raw: string): string {
     'std::nullptr_t': 'null',
   };
   return STD_MAP[t] ?? t;
+}
+
+/** Normalize a type-specifier text for argument type matching.
+ *  Strips qualifiers (const, volatile), namespace prefixes (std::),
+ *  and pointer/reference markers. */
+export function normalizeCppTypeText(text: string): string {
+  let t = text.trim();
+  t = t.replaceAll(/\b(const|volatile|static|extern|mutable)\b/g, '').trim();
+  t = t.replace(/^.*::/, ''); // strip namespace prefix
+  t = t.replaceAll(/[*&]/g, '').trim();
+  return t;
 }
 
 function classifyParameterCv(source: string, pointerDepth: number): ParameterTypeClass['cv'] {

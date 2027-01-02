@@ -53,9 +53,8 @@ function qualifiedCallSpelling(receiver: string, member: string, raw?: string) {
   };
 }
 
-/** Qualified calls rank viable overloads. Return-type lookup has no argument
- * evidence and can only use a single callable after merging redeclarations. */
-export function resolveCppQualifiedNamespaceMember(
+/** The visible overloads of a namespace member after merging redeclarations. */
+export function cppQualifiedNamespaceOverloads(
   receiverName: string,
   memberName: string,
   parsedFiles: readonly ParsedFile[],
@@ -63,7 +62,7 @@ export function resolveCppQualifiedNamespaceMember(
   callsite?: QualifiedCallsite,
   callerScope?: ScopeId,
   lookupAlias?: typeof cppNamespaceAliasCall,
-): SymbolDefinition | 'ambiguous' | undefined {
+) {
   const { receiver, explicit } = qualifiedCallSpelling(
     receiverName,
     memberName,
@@ -91,12 +90,24 @@ export function resolveCppQualifiedNamespaceMember(
     alias?.visible,
   );
   if (!allHits.length) return 'ambiguous';
+  return { overloads: allHits, declarations, viaAlias: alias !== undefined };
+}
+
+/** Qualified calls rank viable overloads. Return-type lookup has no argument
+ * evidence and can only use a single callable after merging redeclarations. */
+export function resolveCppQualifiedNamespaceMember(
+  ...lookup: Parameters<typeof cppQualifiedNamespaceOverloads>
+): SymbolDefinition | 'ambiguous' | undefined {
+  const [, , , scopes, callsite, callerScope] = lookup;
+  const found = cppQualifiedNamespaceOverloads(...lookup);
+  if (typeof found !== 'object') return found;
+  const { overloads, declarations, viaAlias } = found;
   if (!callsite) {
-    return allHits.length === 1
-      ? visibleReturnDeclaration(declarations, allHits[0], callerScope, scopes)
+    return overloads.length === 1
+      ? visibleReturnDeclaration(declarations, overloads[0], callerScope, scopes)
       : 'ambiguous';
   }
-  return narrowQualifiedCall(allHits, callsite, alias !== undefined);
+  return narrowQualifiedCall(overloads, callsite, viaAlias);
 }
 
 function narrowQualifiedCall(

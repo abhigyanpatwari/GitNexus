@@ -4792,23 +4792,14 @@ int main() { caller(); }
 `,
   });
 
-  // The index does not type a call result, so it cannot prove which `take` g++ selects. The
-  // call stays unresolved: no `take` edge at all (not take(int) through other::Widget, and
-  // not a guess at take(const char*)), a refusal naming both overloads, and the call to the
-  // function `Widget` itself is still linked.
-  it('refuses take(Widget()) without linking either overload', () => {
+  // `Widget` names the function here, so the argument has the type that function returns
+  // and other::Widget plays no part in the choice.
+  it('types take(Widget()) from the function, not from the unrelated class', () => {
     const res = fixture();
     const calls = getRelationships(res, 'CALLS').filter((c) => c.source === 'caller');
-    expect(calls.map((c) => c.target)).toEqual(['Widget']);
-    const refusals = getResolutionOutcomes(res).filter(
-      (outcome) => outcome.kind === 'suppressed' && outcome.name === 'take',
-    );
-    expect(refusals).toEqual([
-      expect.objectContaining({
-        reason: 'conversion-rank-tied',
-        candidateIds: [expect.any(String), expect.any(String)],
-      }),
-    ]);
+    expect(calls.map((c) => c.target).sort()).toEqual(['Widget', 'take']);
+    const take = calls.find((c) => c.target === 'take');
+    expect(res.graph.getNode(take!.rel.targetId)?.properties.parameterTypes).toEqual(['char']);
   });
 });
 
@@ -4821,8 +4812,11 @@ describe('C++ overload resolution — multi-level qualification and value catego
   //   c_r2_literal r2(int&&)  c_r2_lvalue r2(const int&)  c_r3_literal r3(const int&&)
   //   c_r4_lvalue_converts r4(double&&)  c_fw_generic fw(T&&)  c_m_literal m(const int&)
   //   c_w1_temp w1(const Widget&)  c_w1_brace w1(const Widget&)  c_w2_lvalue w2(const Widget&)
-  // Calls whose argument category is not known to the index (`x + 1`, `int()`,
-  // `std::move(x)`, a call result) record no edge, as on main.
+  //   c_r1_callval r1(const int&)  c_r1_callref r1(int&)  c_r2_callval r2(int&&)
+  //   c_r2_move r2(int&&)  c_w1_call w1(const Widget&)  c_w2_call w2(Widget&&)
+  //   c_w2_move w2(Widget&&)
+  // Calls whose argument category is not known to the index (`x + 1`, `int()`, `int(x)`)
+  // record no edge.
   const fixture = useFixture('cpp-overload-qualification-categories', {
     'main.cpp': `#include <cstdio>
 #include <utility>
@@ -4995,19 +4989,25 @@ void c_r4_lvalue_converts() { int x = 0; r4(x); }
     expect(bound('c_fw_generic', 'fw')).toEqual(['T&&']);
   });
 
+  it('binds a call result by the declared return type of the callee', () => {
+    expect(bound('c_r1_callval', 'r1')).toEqual(['const int&']);
+    expect(bound('c_r1_callref', 'r1')).toEqual(['int&']);
+    expect(bound('c_r2_callval', 'r2')).toEqual(['int&&']);
+    expect(bound('c_w1_call', 'w1')).toEqual(['const Widget&']);
+    expect(bound('c_w2_call', 'w2')).toEqual(['Widget&&']);
+  });
+
+  it('binds std::move(x) to the rvalue reference', () => {
+    expect(bound('c_r2_move', 'r2')).toEqual(['int&&']);
+    expect(bound('c_w2_move', 'w2')).toEqual(['Widget&&']);
+  });
+
   it('records no edge when the argument category is not known', () => {
     for (const [caller, callee] of [
       ['c_r1_arith', 'r1'],
       ['c_r1_tempint', 'r1'],
       ['c_r1_castint', 'r1'],
-      ['c_r1_callval', 'r1'],
-      ['c_r1_callref', 'r1'],
-      ['c_r2_move', 'r2'],
       ['c_r2_arith', 'r2'],
-      ['c_r2_callval', 'r2'],
-      ['c_w1_call', 'w1'],
-      ['c_w2_call', 'w2'],
-      ['c_w2_move', 'w2'],
     ]) {
       expect(bound(caller, callee)).toEqual([]);
     }

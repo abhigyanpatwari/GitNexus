@@ -232,6 +232,8 @@ let directParentsByDefId = new Map<string, readonly string[]>();
 let virtualEdges = new Set<string>();
 let ancestorsByDefId = new Map<string, ReadonlySet<string>>();
 let memberUsingsByDefId = new Map<string, readonly ResolvedMemberUsing[]>();
+/** Names that a class takes from a base that could not be resolved. */
+const unresolvedUsingNames = new Map<string, Set<string>>();
 const templateUsingNames = new Set<string>();
 let inheritedLookupCache = new Map<string, CachedInheritedLookup>();
 const possibleBaseNames = new Map<string, Set<string>>();
@@ -777,6 +779,7 @@ export function clearCppMemberLookupState(): void {
   conversionParents.clear();
   accessibleBaseCache.clear();
   memberUsingsByDefId = new Map();
+  unresolvedUsingNames.clear();
   templateUsingNames.clear();
   inheritedLookupCache = new Map();
   unaddressableMemberDefs.clear();
@@ -1439,6 +1442,12 @@ function introducedLookup(
   return { using, lookup };
 }
 
+/** Whether this class takes members with this name from a base by `using`. */
+export function cppHasMemberUsing(classId: string, name: string): boolean {
+  if (unresolvedUsingNames.get(classId)?.has(name)) return true;
+  return memberUsingsByDefId.get(classId)?.some(({ memberName }) => memberName === name) ?? false;
+}
+
 function introducedAccess(
   foundIn: string,
   memberName: string,
@@ -1983,6 +1992,7 @@ function attachHierarchyAccess(
   const exactHosts = new Map<string, SymbolDefinition[]>();
   const nextVirtualEdges = new Set<string>();
   const nextUsings = new Map<string, ResolvedMemberUsing[]>();
+  unresolvedUsingNames.clear();
   templateUsingNames.clear();
 
   function addBase(child: SymbolDefinition, edge: CapturedBaseEdge) {
@@ -2008,7 +2018,11 @@ function attachHierarchyAccess(
 
   function addUsing(child: SymbolDefinition, using: CapturedMemberUsing) {
     const entry = resolveMemberUsing(child, using, defById);
-    if (!entry) return;
+    if (!entry) {
+      const names = unresolvedUsingNames.get(child.nodeId) ?? new Set();
+      unresolvedUsingNames.set(child.nodeId, names.add(using.memberName));
+      return;
+    }
     if (entry.templateArguments) templateUsingNames.add(entry.memberName);
     const bucket = nextUsings.get(child.nodeId);
     if (bucket === undefined) nextUsings.set(child.nodeId, [entry]);

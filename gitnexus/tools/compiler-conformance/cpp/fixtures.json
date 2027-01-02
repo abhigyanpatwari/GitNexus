@@ -1,5 +1,11 @@
 [
   {
+    "project": "cpp-argument-calls",
+    "families": ["bind", "print", "draw", "show", "add", "pair"],
+    "sites": 23,
+    "edges": 23
+  },
+  {
     "project": "cpp-namespace-alias-calls",
     "families": ["process", "pick", "work", "run", "trace", "convert"],
     "sites": 26,

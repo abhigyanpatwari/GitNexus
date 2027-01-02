@@ -11,6 +11,8 @@
  *   - `capturedByFile`                         (member-lookup.ts)
  *   - `factsByFile` via `cppImplicitObjectFacts` (implicit-object.ts)
  *   - `declarationsByFile`                     (using-bindings.ts)
+ *   - `factsByFile` via `takeCppArgumentCalls`  (argument-calls.ts), which
+ *     `resolveCppArgumentCalls` reads from the snapshot and never restores
  *
  * On the worker path those maps are filled in the WORKER process and lost
  * across the worker→main MessageChannel (and the disk-backed parsedfile-store),
@@ -35,6 +37,7 @@ import {
   setCppImplicitObjects,
   type CppImplicitObjectFacts,
 } from './implicit-object.js';
+import { takeCppArgumentCalls, type CppArgumentCalls } from './argument-calls.js';
 import { cppIndexDeclarations, type CppIndexDeclaration } from './index-declarations.js';
 import { cppIndexSpecializations, type CppIndexSpecialization } from './index-operand.js';
 import { collectCppUsingDeclarations, type CppUsingDeclaration } from './using-bindings.js';
@@ -89,6 +92,7 @@ export interface CppCaptureSideChannel {
   readonly indexDeclarations?: readonly CppIndexDeclaration[];
   readonly indexSpecializations?: readonly CppIndexSpecialization[];
   readonly ctad?: CppCtadSideChannel;
+  readonly argumentCalls?: CppArgumentCalls;
 }
 
 /**
@@ -107,6 +111,7 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
   const indexDeclarations = cppIndexDeclarations(filePath);
   const indexSpecializations = cppIndexSpecializations(filePath);
   const ctad = collectCppCtadSideChannel(filePath);
+  const argumentCalls = takeCppArgumentCalls(filePath);
   const hasCtad =
     ctad.sites.length > 0 || ctad.classShapes.length > 0 || ctad.deductionGuides.length > 0;
 
@@ -125,6 +130,7 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     !memberLookup.classFriends?.length &&
     usingDeclarations.length + indexSpecializations.length + indexDeclarations.length === 0 &&
     implicitObjects === undefined &&
+    argumentCalls === undefined &&
     !hasCtad;
   if (isEmpty) return undefined;
 
@@ -140,6 +146,7 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     ...(indexDeclarations.length ? { indexDeclarations } : {}),
     ...(indexSpecializations.length ? { indexSpecializations } : {}),
     ...(hasCtad ? { ctad } : {}),
+    ...(argumentCalls && { argumentCalls }),
   };
 }
 

@@ -29,9 +29,11 @@ import {
   classifyCppDeclaredType,
   computeCppDeclarationArity,
   computeCppCallArity,
+  cppCallArguments,
   extractCppOperatorCastTargetType,
   findCppOperatorCast,
   normalizeCppParamType,
+  normalizeCppTypeText,
 } from './arity-metadata.js';
 import { markCppAnonymousNamespaceRange, markFileLocal } from './file-local-linkage.js';
 import {
@@ -71,6 +73,12 @@ import {
 } from './using-bindings.js';
 import { logger } from '../../../logger.js';
 import { recordCppIndexDeclaration } from './index-declarations.js';
+import {
+  recordCppArgumentCalls,
+  recordCppReturnType,
+  resetCppArgumentCalls,
+  type CppMovedArgument,
+} from './argument-calls.js';
 import {
   cppIndexOperand,
   recordCppIndexSpecialization,
@@ -449,6 +457,7 @@ export function emitCppScopeCaptures(
   const objectFacts: CppImplicitObjectFacts = { methods: {}, receivers: {} };
   resetCppUsingDeclarations(filePath);
   resetCppIndexSpecializations(filePath);
+  resetCppArgumentCalls(filePath);
 
   // #2432: reset the per-file lookup index. The identifier-argument type
   // lookups below used to re-walk the AST per identifier (full-tree DFS in
@@ -617,6 +626,12 @@ export function emitCppScopeCaptures(
             fnNode,
             returnType,
           );
+          recordCppReturnType(
+            fnNode,
+            nodeMap['@declaration.name'],
+            grouped['@declaration.name']?.range,
+            filePath,
+          );
         }
         if (explicit === true) {
           grouped['@declaration.is-explicit'] = syntheticCapture(
@@ -771,6 +786,7 @@ export function emitCppScopeCaptures(
         'binary_expression',
       );
       if (cNode !== null) {
+        recordCppArgumentCalls(cNode, filePath, movedArgument);
         const argTypes =
           cNode.type === 'binary_expression'
             ? inferCppBinaryOperatorArgTypes(cNode, grouped['@reference.call.free'] !== undefined)
@@ -1907,45 +1923,29 @@ function getTypeIdentifierName(node: SyntaxNode): string {
  * temporaries; other complex expressions return empty string (unknown).
  */
 function inferCppCallArgTypes(node: SyntaxNode): string[] | undefined {
-  const argList = node.childForFieldName('arguments');
-  if (argList === null) return undefined;
-
-  const types: string[] = [];
-  for (let i = 0; i < argList.childCount; i++) {
-    const child = argList.child(i);
-    if (child === null) continue;
-    if (child.type === ',' || child.type === '(' || child.type === ')') continue;
-    types.push(inferCppExpressionType(child));
-  }
-  return types.length > 0 ? types : undefined;
+  const args = cppCallArguments(node);
+  return args?.length ? args.map((arg) => inferCppExpressionType(arg)) : undefined;
 }
 
 function inferCppCallArgTypeClasses(node: SyntaxNode): ParameterTypeClass[] | undefined {
-  const argList = node.childForFieldName('arguments');
-  if (argList === null) return undefined;
+  const args = cppCallArguments(node);
+  if (!args?.length) return undefined;
 
   const callee = node.childForFieldName('function');
   let calledName = callee;
   if (callee?.type === 'qualified_identifier') calledName = callee.childForFieldName('name');
   if (callee?.type === 'field_expression') calledName = callee.childForFieldName('field');
   const implicitUnary =
-    argList.namedChildCount === 1 &&
+    args.length === 1 &&
     (calledName?.type === 'identifier' || calledName?.type === 'field_identifier');
-  const classes: ParameterTypeClass[] = [];
-  for (let i = 0; i < argList.childCount; i++) {
-    const child = argList.child(i);
-    if (child === null) continue;
-    if (child.type === ',' || child.type === '(' || child.type === ')') continue;
-    const shape = inferCppExpressionTypeClass(child);
-    classes.push(
-      implicitUnary &&
-        (child.type === 'identifier' || child.type === 'number_literal') &&
-        shape.valueCategory
-        ? { ...shape, singleArgumentDeduction: true }
-        : shape,
-    );
-  }
-  return classes.length > 0 ? classes : undefined;
+  return args.map((arg) => {
+    const shape = inferCppExpressionTypeClass(arg);
+    return implicitUnary &&
+      (arg.type === 'identifier' || arg.type === 'number_literal') &&
+      shape.valueCategory
+      ? { ...shape, singleArgumentDeduction: true }
+      : shape;
+  });
 }
 
 function inferCppBinaryOperatorArgTypes(
@@ -2061,6 +2061,29 @@ function builtinAddressType(node: SyntaxNode): ParameterTypeClass | undefined {
     pointerDepth: 1,
     valueCategory: 'rvalue',
   };
+}
+
+/** `std::move(x)` is the variable `x` as an expiring value. Moving an array or
+ * a function needs the pointer conversions that only a plain name goes through. */
+function movedVariable(node: SyntaxNode): SyntaxNode | undefined {
+  if (node.type !== 'call_expression') return undefined;
+  const callee = node.childForFieldName('function')?.text;
+  if (callee !== 'std::move' && callee !== '::std::move') return undefined;
+  const args = node.childForFieldName('arguments')?.namedChildren.filter((arg) => !arg.isExtra);
+  if (args?.length !== 1 || args[0].type !== 'identifier') return undefined;
+  const shape = lookupDeclaredTypeClassForIdentifier(args[0]);
+  return shape.sourceArrayType || shape.pointeeKind ? undefined : args[0];
+}
+
+function movedArgument(node: SyntaxNode): CppMovedArgument | undefined {
+  const variable = movedVariable(node);
+  if (!variable) return undefined;
+  const type = lookupDeclaredTypeForIdentifier(variable);
+  const shape = lookupDeclaredTypeClassForIdentifier(variable);
+  const written = lookupFullTypeSpellingForIdentifier(variable);
+  return type && shape.cv !== 'unknown'
+    ? { type, shape: { ...shape, valueCategory: 'rvalue' }, written }
+    : undefined;
 }
 
 function inferCppExpressionType(node: SyntaxNode): string {
@@ -2563,17 +2586,6 @@ function enclosingFunctionParametersFor(fnNode: SyntaxNode): Map<string, SyntaxN
   return index;
 }
 
-/** Normalize a type-specifier text for argument type matching.
- *  Strips qualifiers (const, volatile), namespace prefixes (std::),
- *  and pointer/reference markers. */
-function normalizeCppTypeText(text: string): string {
-  let t = text.trim();
-  t = t.replace(/\b(const|volatile|static|extern|mutable)\b/g, '').trim();
-  t = t.replace(/^.*::/, ''); // strip namespace prefix
-  t = t.replace(/[*&]/g, '').trim();
-  return t;
-}
-
 interface CppTypeNames {
   callbackAliases: Map<string, { at: number; shape: ParameterTypeClass }>;
   enumNames: Set<string>;
@@ -2858,16 +2870,7 @@ function isParenthesizedFunctionCall(callNode: SyntaxNode): boolean {
  * not the return type.
  */
 function inferCppCallAdlArgs(callNode: SyntaxNode): CppAdlArgInfo[] {
-  const argList = callNode.childForFieldName('arguments');
-  if (argList === null) return [];
-  const out: CppAdlArgInfo[] = [];
-  for (let i = 0; i < argList.childCount; i++) {
-    const child = argList.child(i);
-    if (child === null) continue;
-    if (child.type === ',' || child.type === '(' || child.type === ')') continue;
-    out.push(classifyAdlArg(child));
-  }
-  return out;
+  return cppCallArguments(callNode)?.map((arg) => classifyAdlArg(arg)) ?? [];
 }
 
 const ADL_TEMPLATE_RECURSION_MAX_DEPTH = 8;
