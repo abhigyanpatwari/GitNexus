@@ -125,7 +125,7 @@ describe('initializeAgent repo-identity writes (#2419)', () => {
     expect(result.current.currentRepo).toBe('/ws/b/reels');
     const backend = vi.mocked(createGraphRAGAgent).mock.calls[0][1];
     await backend.executeQuery('RETURN 1');
-    expect(runQuery).toHaveBeenCalledWith('RETURN 1', '/ws/b/reels');
+    expect(runQuery).toHaveBeenCalledWith('RETURN 1', '/ws/b/reels', expect.any(Function));
   });
 
   it('does not expose an old setup error or end a newer setup', async () => {
