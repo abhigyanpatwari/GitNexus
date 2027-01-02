@@ -13,8 +13,24 @@ const DECLARATION_RE =
 
 // Static initialisers and TypeScript namespaces contain even var declarations.
 // The name of a class expression is local to the class.
-const FUNCTION_SCOPE =
-  /^(?:function_declaration|function_expression|generator_function_declaration|generator_function|method_definition|arrow_function|class_static_block|internal_module)$/;
+const FUNCTION_SCOPE = new Set([
+  'function_declaration',
+  'function_expression',
+  'generator_function_declaration',
+  'generator_function',
+  'method_definition',
+  'arrow_function',
+  'class_static_block',
+  'internal_module',
+  // Signature parameters never introduce bindings in the surrounding code.
+  'function_signature',
+  'method_signature',
+  'abstract_method_signature',
+  'call_signature',
+  'construct_signature',
+  'function_type',
+  'constructor_type',
+]);
 const BLOCK_SCOPE =
   /^(?:statement_block|for_in_statement|for_statement|catch_clause|switch_body|class)$/;
 
@@ -29,12 +45,16 @@ export function bindingScope(owner: Parser.SyntaxNode): Parser.SyntaxNode {
   const hoisted =
     (scope.type === 'variable_declarator' && scope.parent?.type === 'variable_declaration') ||
     (scope.type === 'for_in_statement' && scope.childForFieldName('kind')?.type === 'var');
-  if (scope.type === 'function_declaration' || scope.type === 'generator_function_declaration') {
+  if (
+    ['function_declaration', 'generator_function_declaration', 'function_signature'].includes(
+      scope.type,
+    )
+  ) {
     scope = scope.parent ?? scope;
   }
   while (
     scope.parent &&
-    !FUNCTION_SCOPE.test(scope.type) &&
+    !FUNCTION_SCOPE.has(scope.type) &&
     (hoisted || !BLOCK_SCOPE.test(scope.type))
   ) {
     scope = scope.parent;

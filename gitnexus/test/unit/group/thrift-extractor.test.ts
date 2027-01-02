@@ -265,6 +265,30 @@ service LoopB extends LoopA { void b() }`,
     expect(servicesByName.get('UserService')?.[0].methods).toEqual(methods);
   });
 
+  it.each([true, false])(
+    'respects whether differently cased paths identify the same file (%s)',
+    async (same) => {
+      writeFile('base.thrift', 'service Base { void ping() }');
+      writeFile('other.thrift', 'service Other {}');
+      writeFile(
+        'client.thrift',
+        'include "Base.thrift"\nservice Client extends Base.Base { void own() }',
+      );
+      const stat = fsp.lstat;
+      const include = path.join(tmpDir, 'Base.thrift');
+      const target = path.join(tmpDir, same ? 'base.thrift' : 'other.thrift');
+      const lookup = vi.spyOn(fsp, 'lstat').mockImplementation((file, options) => {
+        return stat(file === include ? target : file, options);
+      });
+      try {
+        const { servicesByName } = await buildThriftContext(tmpDir);
+        expect(servicesByName.get('Client')?.[0].methods).toEqual(same ? ['own', 'ping'] : ['own']);
+      } finally {
+        lookup.mockRestore();
+      }
+    },
+  );
+
   it('does not replace an external include with an unrelated in-repo service', async () => {
     writeFile('base.thrift', 'service Base { void external() }');
     writeFile('repo/base.thrift', 'service Base { void wrong() }');

@@ -36,6 +36,15 @@ describe('GoWorkspaceExtractor', () => {
     return result.links;
   }
 
+  it('links a quoted module path without its trailing comment', async () => {
+    const contracts = await contractsFor({
+      'lib/go.mod': '// module stale\nmodule `org/lib` // local library\r\n',
+      'lib/lib.go': 'package lib\ntype Config struct{}\n',
+      'app/main.go': 'package main\nimport "org/lib"\nvar _ lib.Config\n',
+    });
+    expect(contracts).toEqual(['org/lib::Config']);
+  });
+
   it('selects package names separately for each importing file’s build constraints', async () => {
     const contracts = await contractsFor({
       'lib/lib_linux.go': 'package lib\ntype Native struct{}\n',

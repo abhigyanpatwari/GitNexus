@@ -109,6 +109,7 @@ const GO_TOPIC_SPEC: LanguagePatterns<Omit<TopicMeta, 'decode'>> = {
       query: `
         (call_expression
           function: (selector_expression
+            operand: [(identifier) (selector_expression)] @subscriber
             field: (field_identifier) @method (#eq? @method "SubscribeTopics"))
           arguments: (argument_list . (comment)* .
             (composite_literal

@@ -691,6 +691,15 @@ function shadowDestructuredNames(
   }
 }
 
+function recordAnnotation(bindings: ClientBindings, target: Parser.SyntaxNode) {
+  // An annotation reserves a function-local name without assigning it a value.
+  if (target.type !== 'identifier') return;
+  const scope = enclosingScope(target.parent);
+  if (scope?.type !== 'function_definition') return;
+  const key = bindingKey(scope, target.text);
+  if (!bindings.has(key)) bindings.set(key, []);
+}
+
 function recordAssignment(bindings: ClientBindings, node: Parser.SyntaxNode) {
   const withAlias = node.type === 'as_pattern';
   if (withAlias && node.parent?.type !== 'with_item') return;
@@ -700,6 +709,10 @@ function recordAssignment(bindings: ClientBindings, node: Parser.SyntaxNode) {
   if (!target) return;
   // Python evaluates the right side (or iterable) before rebinding the target.
   const value = withAlias ? node.firstNamedChild : node.childForFieldName('right');
+  if (node.type === 'assignment' && !value && node.childForFieldName('type')) {
+    recordAnnotation(bindings, target);
+    return;
+  }
   const offset = value?.endIndex ?? target.endIndex;
   if (target.type !== 'identifier' && target.type !== 'attribute') {
     shadowDestructuredNames(bindings, target, offset);

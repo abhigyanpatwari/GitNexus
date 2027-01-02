@@ -115,30 +115,33 @@ describe('PythonWorkspaceExtractor', () => {
     expect(result.links).toHaveLength(0);
   });
 
-  it('discovers imports via setup.py', async () => {
-    await writeFile(
-      'core/setup.py',
-      "from setuptools import setup\nsetup(name='mycore', version='1.0', install_requires=[])\n",
-    );
-    await writeFile('core/mycore/__init__.py', 'class Engine: pass\n');
+  it.each(["'mycore'", "'my' 'core'", "'my' # prefix\n  'core'"])(
+    'discovers imports via setup.py with name=%s',
+    async (name) => {
+      await writeFile(
+        'core/setup.py',
+        `from setuptools import setup\nsetup(name=${name}, version='1.0', install_requires=[])\n`,
+      );
+      await writeFile('core/mycore/__init__.py', 'class Engine: pass\n');
 
-    await writeFile(
-      'app/setup.py',
-      "from setuptools import setup\nsetup(name='myapp', version='1.0', install_requires=['mycore>=1.0'])\n",
-    );
-    await writeFile('app/myapp/run.py', 'from mycore import Engine\n');
+      await writeFile(
+        'app/setup.py',
+        "from setuptools import setup\nsetup(name='myapp', version='1.0', install_requires=['mycore>=1.0'])\n",
+      );
+      await writeFile('app/myapp/run.py', 'from mycore import Engine\n');
 
-    const repos = { core: 'mycore', app: 'myapp' };
-    const repoPaths = new Map([
-      ['core', path.join(tmpDir, 'core')],
-      ['app', path.join(tmpDir, 'app')],
-    ]);
+      const repos = { core: 'mycore', app: 'myapp' };
+      const repoPaths = new Map([
+        ['core', path.join(tmpDir, 'core')],
+        ['app', path.join(tmpDir, 'app')],
+      ]);
 
-    const result = await extractPythonWorkspaceLinks(repos, repoPaths);
+      const result = await extractPythonWorkspaceLinks(repos, repoPaths);
 
-    expect(result.links).toHaveLength(1);
-    expect(result.links[0].contract).toBe('mycore::Engine');
-  });
+      expect(result.links).toHaveLength(1);
+      expect(result.links[0].contract).toBe('mycore::Engine');
+    },
+  );
 
   it('handles hyphenated package names (normalized to underscore in imports)', async () => {
     await writeFile(
@@ -419,6 +422,26 @@ describe('PythonWorkspaceExtractor', () => {
       "project = 'myapp'\nsetup(name=project, install_requires=['data' 'lib>=1.0'])\n",
     ],
     [
+      'setup.py, static package with a formatted version',
+      'setup.py',
+      "setup(name='myapp', install_requires=[f'datalib>={MIN_VERSION}'])",
+    ],
+    [
+      'setup.py, adjacent strings before a formatted version',
+      'setup.py',
+      "setup(name='myapp', install_requires=['data' rf'lib[extra]=={version}'])",
+    ],
+    [
+      'setup.py, global declared after the wrapper but before its call',
+      'setup.py',
+      "def main():\n    setup(name='myapp', install_requires=REQUIRES)\nREQUIRES = ['datalib']\nmain()",
+    ],
+    [
+      'setup.py, wrapper concatenation with a reassigned global under the main guard',
+      'setup.py',
+      "base = []\ndef main():\n    setup(name='myapp', install_requires=base + ['other'])\nif __name__ == '__main__':\n    base = ['datalib']\n    main()",
+    ],
+    [
       'setup.py, options inside the main guard',
       'setup.py',
       "from setuptools import setup\nif __name__ == '__main__':\n    opts = dict(name='myapp', install_requires=['datalib'])\n    setup(**opts)\n",
@@ -483,6 +506,13 @@ describe('PythonWorkspaceExtractor', () => {
     "install_requires = ['datalib']\nsetup(name='myapp')",
     "if other:\n    opts = {'install_requires':['datalib']}\nsetup(name='myapp', **opts)",
     "deps = ['datalib']\ndeps = []\nsetup(name='myapp', install_requires=deps)",
+    "setup(name='myapp', install_requires=[f'datalib{suffix}>=1', f'{prefix}datalib>=1'])",
+    "setup(name='my' f'{suffix}', install_requires=['datalib'])",
+    "deps = ['datalib']\ndef main():\n    setup(name='myapp', install_requires=deps)\ndeps = []\nmain()",
+    "def main():\n    setup(name='myapp', install_requires=deps)\nmain()\ndeps = ['datalib']",
+    "def main():\n    deps = []\n    setup(name='myapp', install_requires=deps)\ndeps = ['datalib']\nmain()",
+    "def main(deps):\n    setup(name='myapp', install_requires=deps)\ndeps = ['datalib']\nmain([])",
+    "def main():\n    if True:\n        deps = []\n    setup(name='myapp', install_requires=deps)\ndeps = ['datalib']\nmain()",
   ])('does not infer unused or out-of-scope dependencies from %s', async (source) => {
     expect(await contractsFor('setup.py', source)).toEqual([]);
   });

@@ -36,9 +36,9 @@ async function parseGoMod(
     return null;
   }
 
-  const moduleMatch = content.match(/^module\s+(\S+)/m);
-  if (!moduleMatch) return null;
-  const modulePath = moduleMatch[1];
+  const { workspaceModulePathReaders } = await import('../../ingestion/languages/index.js');
+  const modulePath = workspaceModulePathReaders.gomod(content);
+  if (!modulePath) return null;
 
   const requires: string[] = [];
 

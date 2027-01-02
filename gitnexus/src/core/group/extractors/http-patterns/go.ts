@@ -3,6 +3,7 @@ import type Parser from 'tree-sitter';
 import Go from 'tree-sitter-go';
 import { inSeries } from '../../../../lib/utils.js';
 import { goImportPackageName } from '../../../ingestion/languages/go/import-package-name.js';
+import { workspaceModulePathReaders } from '../../../ingestion/languages/index.js';
 import {
   isEchoImportPath,
   isGinImportPath,
@@ -1045,9 +1046,7 @@ function muxModuleForDir(
   const cached = cache.get(dir);
   if (cached !== undefined) return cached;
   const manifest = readFile(posix.join(dir, 'go.mod'));
-  const path = /^[ \t]*module[ \t]+(["`]?)([^\s"`]+)\1[ \t]*(?:\/\/.*)?$/m.exec(
-    manifest ?? '',
-  )?.[2];
+  const path = manifest == null ? null : workspaceModulePathReaders.gomod(manifest);
   let mod: MuxModule | null = path ? { dir, path, packages: new Map() } : null;
   const parent = posix.dirname(dir);
   if (manifest == null && dir !== parent) mod = muxModuleForDir(parent, readFile, cache);

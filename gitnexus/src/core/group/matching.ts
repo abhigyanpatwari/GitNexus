@@ -330,7 +330,7 @@ function explicitHeadRoutes(contracts: StoredContract[]) {
       providers.add(p);
     }
   }
-  return { routes, providers };
+  return { routes, providers, first };
 }
 
 function servesHead(
@@ -342,7 +342,7 @@ function servesHead(
   return (
     !id.startsWith('http::GET::') ||
     (provider.meta.acceptsHead === true &&
-      headRoutes(provider).some((key) => !explicit.routes.has(key)))
+      eligibleHeadRoutes(provider, explicit.first).some((key) => !explicit.routes.has(key)))
   );
 }
 

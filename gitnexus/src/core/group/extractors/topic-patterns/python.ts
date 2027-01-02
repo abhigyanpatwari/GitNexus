@@ -7,9 +7,9 @@ import type { TopicMeta } from './types.js';
 const STATIC_STRING = '[(string) (concatenated_string)]';
 
 function subscriptionBinding(statement: SyntaxNode, local: string) {
-  if (statement.type === 'expression_statement') {
-    const target = statement.firstNamedChild?.childForFieldName('left');
-    return target?.text === local ? null : undefined;
+  if (statement.type === 'expression_statement' || statement.type === 'for_statement') {
+    const assignment = statement.type === 'for_statement' ? statement : statement.firstNamedChild;
+    return targetBinds(assignment?.childForFieldName('left') ?? null, local) ? null : undefined;
   }
   if (statement.type !== 'import_from_statement' && statement.type !== 'import_statement') {
     return statement.childForFieldName('name')?.text === local ? null : undefined;
@@ -32,34 +32,74 @@ function shadowsFactory(fn: SyntaxNode, local: string) {
   });
 }
 
-// A closure observes its outer bindings at invocation. When no direct call
-// is visible, use the enclosing block's final bindings.
-function subscriptionScope(statement: SyntaxNode) {
+function invokesSubscription(statement: SyntaxNode, name: string) {
+  return statement.descendantsOfType('call').some((call) => {
+    if (call.childForFieldName('function')?.text !== name) return false;
+    const owner = call.closest(['function_definition', 'lambda']);
+    return !owner || owner.startIndex < statement.startIndex;
+  });
+}
+
+// A closure observes its outer bindings at each invocation. When no direct
+// call is visible, use the enclosing block's final bindings.
+function* subscriptionScope(statement: SyntaxNode) {
   const definition =
     statement.type === 'decorated_definition'
       ? statement.childForFieldName('definition')
       : statement;
-  if (definition?.type !== 'function_definition') return statement.previousNamedSibling;
-  const name = definition.childForFieldName('name')?.text;
-  for (let next = statement.nextNamedSibling; next; next = next.nextNamedSibling) {
-    const call = next.firstNamedChild;
-    if (call?.type === 'call' && call.childForFieldName('function')?.text === name)
-      return next.previousNamedSibling;
+  if (definition?.type !== 'function_definition') {
+    yield statement.previousNamedSibling;
+    return;
   }
-  return statement.parent?.lastNamedChild ?? null;
+  const name = definition.childForFieldName('name')?.text;
+  if (!name) return;
+  let called = false;
+  for (let next = statement.nextNamedSibling; next; next = next.nextNamedSibling) {
+    if (invokesSubscription(next, name)) {
+      called = true;
+      yield next.previousNamedSibling;
+    }
+    if (subscriptionBinding(next, name) !== undefined) break;
+  }
+  if (!called) yield statement.parent?.lastNamedChild ?? null;
 }
 
-function subscriptionTarget(name: SyntaxNode) {
+function* subscriptionBindings<T>(
+  statement: SyntaxNode,
+  resolve: (node: SyntaxNode) => T | undefined,
+) {
+  let previous = -1;
+  for (const start of subscriptionScope(statement)) {
+    for (let prev = start; prev && prev.startIndex > previous; prev = prev.previousNamedSibling) {
+      const binding = resolve(prev);
+      if (binding === undefined) continue;
+      yield binding;
+      break;
+    }
+    if (start) previous = start.startIndex;
+  }
+}
+
+function subscriptionShadowed(scope: SyntaxNode, name: SyntaxNode) {
+  return (
+    subscriptionLoop(scope, name) ||
+    (scope.type === 'function_definition' && shadowsFactory(scope, name.text))
+  );
+}
+
+function* subscriptionTarget(name: SyntaxNode) {
   const local = name.text;
   for (let cur: SyntaxNode | null = name; cur; cur = cur.parent) {
-    if (cur.type === 'function_definition' && shadowsFactory(cur, local)) return null;
+    if (subscriptionShadowed(cur, name)) return;
     if (cur.parent?.type !== 'module' && cur.parent?.type !== 'block') continue;
-    for (let prev = subscriptionScope(cur); prev; prev = prev.previousNamedSibling) {
-      const binding = subscriptionBinding(prev, local);
-      if (binding !== undefined) return binding;
+    let found = false;
+    for (const binding of subscriptionBindings(cur, (prev) => subscriptionBinding(prev, local))) {
+      found = true;
+      if (binding) yield binding;
     }
+    if (found) return;
   }
-  return local;
+  yield local;
 }
 
 function subscriptionFactory(value: SyntaxNode | null) {
@@ -67,13 +107,17 @@ function subscriptionFactory(value: SyntaxNode | null) {
   const fn = value.childForFieldName('function');
   const name = fn?.childForFieldName('object') ?? fn;
   if (name?.type !== 'identifier') return false;
-  const target = subscriptionTarget(name);
-  if (!target) return false;
   const member = fn?.childForFieldName('attribute')?.text;
-  const qualified = member ? `${target}.${member}` : target;
-  return ['Consumer', 'KafkaConsumer', 'confluent_kafka.Consumer', 'kafka.KafkaConsumer'].includes(
-    qualified,
-  );
+  for (const target of subscriptionTarget(name)) {
+    const qualified = member ? `${target}.${member}` : target;
+    if (
+      ['Consumer', 'KafkaConsumer', 'confluent_kafka.Consumer', 'kafka.KafkaConsumer'].includes(
+        qualified,
+      )
+    )
+      return true;
+  }
+  return false;
 }
 
 function targetBinds(target: SyntaxNode | null, name: string): boolean {
@@ -96,18 +140,23 @@ function subscriptionLoop(loop: SyntaxNode, receiver: SyntaxNode) {
 }
 
 function subscriptionAssignment(statement: SyntaxNode, receiver: SyntaxNode) {
-  for (let prev = subscriptionScope(statement); prev; prev = prev.previousNamedSibling) {
+  const assignments = subscriptionBindings(statement, (prev) => {
     if (subscriptionLoop(prev, receiver)) return false;
-    if (prev.type !== 'expression_statement') continue;
+    if (prev.type !== 'expression_statement') return;
     const assignment = prev.firstNamedChild;
     if (
       assignment?.type !== 'assignment' ||
       !targetBinds(assignment.childForFieldName('left'), receiver.text)
     )
-      continue;
+      return;
     return subscriptionFactory(assignment.childForFieldName('right'));
+  });
+  let assigned: boolean | undefined;
+  for (const kafka of assignments) {
+    if (kafka) return true;
+    assigned = false;
   }
-  return undefined;
+  return assigned;
 }
 
 function kafkaReceiver(receiver: SyntaxNode) {
@@ -115,9 +164,7 @@ function kafkaReceiver(receiver: SyntaxNode) {
   // Follow enclosing functions and the module, but never borrow a consumer
   // through a local parameter, loop variable, or sibling branch.
   for (let cursor: SyntaxNode | null = receiver; cursor; cursor = cursor.parent) {
-    if (subscriptionLoop(cursor, receiver)) return false;
-    if (cursor.type === 'function_definition' && shadowsFactory(cursor, receiver.text))
-      return false;
+    if (subscriptionShadowed(cursor, receiver)) return false;
     if (cursor.parent?.type !== 'module' && cursor.parent?.type !== 'block') continue;
     const assigned = subscriptionAssignment(cursor, receiver);
     if (assigned !== undefined) return assigned;

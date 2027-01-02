@@ -149,7 +149,7 @@ function collectCrateImports(
   //   use crate_name::module::{Type1, Type2};
   // An unfinished declaration ends before the next one, so it can't hide it.
   const useRegex =
-    /(?:^|(?<=[;\]]))[\t ]*use\s+(\w+)::((?:[\p{ID_Continue}\t\r :{},*#]|\n(?![\t ]*use\s))+);/gmu;
+    /(?:^|(?<=[;{\]]))[\t ]*use\s+(\w+)::((?:[\p{ID_Continue}\t\r :{},*#]|\n(?![\t ]*use\s))+);/gmu;
   let match;
   while ((match = useRegex.exec(content)) !== null) {
     const crateName = match[1];
@@ -188,8 +188,13 @@ function codeOnly(source: string): string {
     code += source.slice(end, match.index);
     const token = match[0];
     if (literals && (token.startsWith('"') || token.startsWith('r'))) {
-      if (!literals.has(token)) literals.set(token, literals.size);
-      code += `"${literals.get(token)}"`;
+      // Raw delimiters don't affect the value. Quote the body so a literal
+      // backslash stays distinct from an escape in a cooked string.
+      const key = token.startsWith('r')
+        ? JSON.stringify(token.slice(token.indexOf('"') + 1, token.lastIndexOf('"')))
+        : token;
+      if (!literals.has(key)) literals.set(key, literals.size);
+      code += `"${literals.get(key)}"`;
     } else {
       code += ' ';
     }
@@ -254,37 +259,65 @@ function cfgOverlap(left?: ReadonlyMap<string, boolean>, right?: ReadonlyMap<str
   return true;
 }
 
-// A mod item shadows a crate throughout its enclosing block, including
-// imports before the declaration. Record the block once after masking strings.
-function localModuleScopes(code: string, crates: ReadonlyMap<string, string>) {
-  type Scope = { start: number; end: number };
-  const root = { start: 0, end: code.length };
+type Scope = { start: number; end: number; module: number; disabled: boolean };
+
+// Ordinary blocks inherit the enclosing module's names. An inline mod
+// starts a fresh namespace, even when the parent has a same-named item.
+function* blockScopes(code: string, conditions: ReturnType<typeof itemCfg>) {
+  const root = { start: 0, end: code.length, module: -1, disabled: false };
   const blocks: Scope[] = [];
-  const conditions = itemCfg(code);
-  const scopes = new Map<string, { scope: Scope; cfg?: ReadonlyMap<string, boolean> }[]>();
-  for (const token of code.matchAll(/\bmod\s+(?:r#)?(\w+)(?=\s*[;{])|[{}]/g)) {
-    const name = token[1];
-    if (token[0] === '{') blocks.push({ start: token.index, end: code.length });
-    else if (token[0] === '}') {
+  const tokens = /\bmod\s+(?:r#)?([\p{ID_Continue}]+)\s*([;{])|\buse\b|[{}]/gu;
+  for (const token of code.matchAll(tokens)) {
+    const [text, name, delimiter] = token;
+    if (text === '}') {
       const block = blocks.pop();
       if (block) block.end = token.index;
-    } else if (name && crates.has(name)) {
-      const cfg = conditions.get(token.index);
-      if (cfg === null) continue;
-      const list = scopes.get(name) ?? [];
-      list.push({ scope: blocks.at(-1) ?? root, cfg });
-      scopes.set(name, list);
+      continue;
     }
+    const scope = blocks.at(-1) ?? root;
+    if (name || text === 'use') yield { name, index: token.index, scope };
+    if (text === '{' || delimiter === '{') {
+      blocks.push({
+        start: token.index,
+        end: code.length,
+        module: name ? token.index : scope.module,
+        disabled: scope.disabled || conditions.get(token.index) === null,
+      });
+    }
+  }
+}
+
+// A mod item shadows a crate throughout its block, including earlier imports.
+function localModuleScopes(code: string, crates: ReadonlyMap<string, string>) {
+  const conditions = itemCfg(code);
+  const uses = new Map<number, Scope>();
+  const scopes = new Map<string, { scope: Scope; cfg?: ReadonlyMap<string, boolean> }[]>();
+  for (const { name, index, scope } of blockScopes(code, conditions)) {
+    if (!name) {
+      uses.set(index, scope);
+      continue;
+    }
+    if (!crates.has(name)) continue;
+    const cfg = conditions.get(index);
+    if (cfg === null) continue;
+    const list = scopes.get(name) ?? [];
+    list.push({ scope, cfg });
+    scopes.set(name, list);
   }
   return (name: string, offset: number) => {
     const active = conditions.get(offset);
+    const enclosing = uses.get(offset);
     return (
       active === null ||
+      enclosing?.disabled ||
       scopes
         .get(name)
         ?.some(
           ({ scope, cfg }) =>
-            scope.start <= offset && offset < scope.end && cfgOverlap(cfg, active),
+            scope.module === enclosing?.module &&
+            scope.start <= offset &&
+            offset < scope.end &&
+            cfgOverlap(cfg, active),
         )
     );
   };

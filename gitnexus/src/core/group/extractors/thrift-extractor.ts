@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { inSeries } from '../../../lib/utils.js';
@@ -232,6 +231,34 @@ function searchIncludePaths(repoPath: string) {
   };
 }
 
+// A case-insensitive lookup can return an indexed file with a different spelling.
+// Keep an unrelated file as a shadow, even if its name differs only in case.
+async function relativeIncludes(
+  repoPath: string,
+  paths: string[],
+  candidates: ThriftServiceInfo[],
+) {
+  const relative = new Set<string>();
+  await inSeries(paths, async (file) => {
+    const stat = await fs.lstat(path.join(repoPath, file), { bigint: true }).catch(() => null);
+    if (!stat) return;
+    const match = candidates.find(
+      ({ thriftPath }) => thriftPath.toLowerCase() === file.toLowerCase(),
+    );
+    if (match && file !== match.thriftPath && stat.isFile() && stat.ino !== 0n) {
+      const indexed = await fs
+        .lstat(path.join(repoPath, match.thriftPath), { bigint: true })
+        .catch(() => null);
+      if (indexed?.ino === stat.ino && indexed.dev === stat.dev) {
+        relative.add(match.thriftPath);
+        return;
+      }
+    }
+    relative.add(file);
+  });
+  return relative;
+}
+
 /** The service a name after `extends` stands for, or undefined when it is missing or ambiguous. */
 async function findParentService(
   repoPath: string,
@@ -257,7 +284,7 @@ async function findParentService(
     matching.some((entry) => path.posix.isAbsolute(entry))
   )
     return undefined;
-  const relative = new Set(paths.filter((file) => existsSync(path.join(repoPath, file))));
+  const relative = await relativeIncludes(repoPath, paths, candidates);
   if (relative.size > 0) {
     return relative.size === 1
       ? candidates.find((info) => relative.has(info.thriftPath))

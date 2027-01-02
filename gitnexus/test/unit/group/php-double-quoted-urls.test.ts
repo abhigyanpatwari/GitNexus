@@ -118,6 +118,54 @@ refresh();`,
     expect(consumers(`$path='/api/users'; ${change} new Request('GET', $path);`)).toEqual([]);
   });
 
+  it('only uses paths assigned after the current global binding', () => {
+    expect(
+      consumers(`function send() {
+  $path='/api/local';
+  new Request('GET', $path);
+  global $path;
+  new Request('POST', $path);
+  $path="/api/shared";
+  new Request('PUT', $path);
+}`),
+    ).toEqual([
+      ['GET', '/api/local'],
+      ['PUT', '/api/shared'],
+    ]);
+  });
+
+  it.each([
+    ['global $path;', []],
+    ['global $other, $path;', []],
+    ['global $other;', [['GET', '/api/users']]],
+    ['function other() { global $path; }', [['GET', '/api/users']]],
+  ] as const)('limits global writer effects inside a function with %s', (declaration, expected) => {
+    expect(
+      consumers(`function changePath() { global $path; $path='/api/orders'; }
+function send() {
+  ${declaration}
+  $path="/api/users";
+  if ($ok) { changePath(); new Request('GET', $path); }
+}`),
+    ).toEqual(expected);
+  });
+
+  it.each([
+    ["$f='changePath'; $f();", []],
+    ["$f='CHANGEPATH'; ($f)();", []],
+    ['$f=$external; $f();', []],
+    ["$f='changePath'; $f='other'; $f();", [['GET', '/api/users']]],
+    ["$f='changePath'; $later=$f(...);", [['GET', '/api/users']]],
+  ] as const)('checks variable calls to global writers in %s', (call, expected) => {
+    expect(
+      consumers(`$path='/api/users';
+function changePath() { global $path; $path='/api/orders'; }
+function other() {}
+${call}
+new Request('GET', $path);`),
+    ).toEqual(expected);
+  });
+
   it.each([
     ['global $other, $path;', []],
     ['global $other;', [['GET', '/api/users']]],

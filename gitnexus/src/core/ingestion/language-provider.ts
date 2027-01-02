@@ -604,7 +604,11 @@ interface LanguageProviderConfig {
   /** Resolve package entry points and re-exports against known workspace files. */
   readonly workspaceModuleResolver?: {
     resolveFile(stem: string, files: ReadonlySet<string>): string | null;
-    resolveRequire?(stem: string, files: ReadonlySet<string>): string | null;
+    resolveRequire?(
+      stem: string,
+      files: ReadonlySet<string>,
+      directoryMain?: string,
+    ): string | null;
     matchSubpathMap(
       paths: ReadonlyMap<string, readonly string[]>,
       specifier: string,

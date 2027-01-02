@@ -51,6 +51,11 @@ describe('Express group provider provenance', () => {
   });
 
   it.each([
+    ['router.get("/items", list); router.get("/items", later);', 'list'],
+    [
+      'router.get("/items", list); router.get("/items", later); router.head("/items", status);',
+      'list',
+    ],
     ['router.get("/items", list); router.head("/items", status);', 'list'],
     ['router.head("/items", status); router.get("/items", list);', 'status'],
     ['router.head("/items", status); router.head("/items", later);', 'status'],
@@ -96,7 +101,7 @@ describe('Express group provider provenance', () => {
     });
     const graph = async (query: string) => {
       if (query.includes("type: 'HANDLES_ROUTE'"))
-        return ['GET', 'HEAD'].map((method) => ({
+        return (routes.includes('.head(') ? ['GET', 'HEAD'] : ['GET']).map((method) => ({
           fileId: 'server-file',
           filePath: 'server.ts',
           routePath: '/items',

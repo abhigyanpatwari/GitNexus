@@ -73,9 +73,11 @@ function nonCodeEnd(content: string, i: number) {
     const newline = content.indexOf('\n', i);
     return newline < 0 ? content.length : newline;
   }
-  if (content[i] === '?') {
+  // A question mark ending a predicate name doesn't introduce a character.
+  if (content[i] === '?' && !/[\w!?]/.test(content[i - 1] ?? '')) {
     if (content[i + 1] === '\\') return i + 3;
-    if (/["'#]/.test(content[i + 1])) return i + 2;
+    const point = content.codePointAt(i + 1);
+    return point !== undefined && point > 0xff_ff ? i + 3 : i + 2;
   }
   return i;
 }
@@ -193,6 +195,7 @@ function mixDependencies(code: string): string[] {
     let depth = 1;
     const tokens = /\[|\]|\{\s*:(\w+)\s*,\s*/g;
     const versionOrOptions = /""|@\w+|\w+\s*:|\[/y;
+    const versionCall = /(?:[A-Z]\w*\.)*[a-z_]\w*[?!]?\s*\(/y;
     tokens.lastIndex = start;
     let token;
     while ((token = tokens.exec(source)) !== null) {
@@ -200,7 +203,8 @@ function mixDependencies(code: string): string[] {
       else if (token[0] === ']') depth--;
       else if (depth === 1) {
         versionOrOptions.lastIndex = tokens.lastIndex;
-        if (versionOrOptions.test(source)) deps.add(token[1]);
+        versionCall.lastIndex = tokens.lastIndex;
+        if (versionOrOptions.test(source) || versionCall.test(source)) deps.add(token[1]);
       }
       if (depth === 0) break;
     }
@@ -287,7 +291,7 @@ function resolveModule(expr: string, aliases: Map<string, string>): string {
 
 // Advance to each reference in order so a nested alias cannot escape its block.
 function aliasScopes(code: string) {
-  const markers = /(?<![\w.:])(?:defp?|do:?|fn|end)(?![\w:])|[()[\]{};\n]/g;
+  const markers = /(?<![\w.:])(?:defp?|do:?|fn|else|end)(?![\w:])|[()[\]{};\n]/g;
   let marker = markers.exec(code);
   let aliases = new Map<string, string>();
   const parents: Map<string, string>[] = [];
@@ -307,29 +311,34 @@ function aliasScopes(code: string) {
       }
     }
   }
+  function advanceMarker(token: string, index: number) {
+    if (token.length === 1) {
+      handleDelimiter(token, index);
+    } else if (token === 'def' || token === 'defp') {
+      aliases = inline?.parent ?? aliases;
+      inline = undefined;
+      defining = true;
+    } else if (token === 'do:') {
+      if (defining) {
+        inline = { parent: aliases, depth: parents.length, brackets: 0 };
+        aliases = new Map(aliases);
+        defining = false;
+      }
+    } else if (token === 'else') {
+      // Both branches inherit the enclosing aliases, independently.
+      aliases = new Map(parents.at(-1));
+    } else if (token === 'end') {
+      aliases = parents.pop() ?? aliases;
+      if (inline && parents.length < inline.depth) inline = undefined;
+    } else {
+      defining = false;
+      parents.push(aliases);
+      aliases = new Map(aliases);
+    }
+  }
   return (position: number) => {
     while (marker && marker.index < position) {
-      const token = marker[0];
-      if (token.length === 1) {
-        handleDelimiter(token, marker.index);
-      } else if (token === 'def' || token === 'defp') {
-        aliases = inline?.parent ?? aliases;
-        inline = undefined;
-        defining = true;
-      } else if (token === 'do:') {
-        if (defining) {
-          inline = { parent: aliases, depth: parents.length, brackets: 0 };
-          aliases = new Map(aliases);
-          defining = false;
-        }
-      } else if (token === 'end') {
-        aliases = parents.pop() ?? aliases;
-        if (inline && parents.length < inline.depth) inline = undefined;
-      } else {
-        defining = false;
-        parents.push(aliases);
-        aliases = new Map(aliases);
-      }
+      advanceMarker(marker[0], marker.index);
       marker = markers.exec(code);
     }
     return aliases;

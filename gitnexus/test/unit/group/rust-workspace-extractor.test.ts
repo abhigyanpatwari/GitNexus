@@ -390,6 +390,27 @@ describe('RustWorkspaceExtractor', () => {
       ['Foo'],
     ],
     [
+      'inside a separate child module despite a crate-root module of the same name',
+      'mod shared {}\nmod inner {\n use shared::Foo;\n}\nuse shared::Local;',
+      ['Foo'],
+    ],
+    ['inside a one-line child module', 'mod shared {} mod inner { use shared::Foo; }', ['Foo']],
+    [
+      'outside a disabled inline module without exposing its imports',
+      'mod shared {}\n#[cfg(any())] mod disabled {\n use shared::Hidden;\n}\nmod inner { use shared::Foo; }',
+      ['Foo'],
+    ],
+    [
+      'inside nested modules with local declarations before and after the imports',
+      'mod outer {\n use shared::Local;\n mod shared {}\n pub mod inner {\n use shared::Foo;\n }\n}\nmod sibling {\n use shared::Bar;\n}',
+      ['Bar', 'Foo'],
+    ],
+    [
+      'inside an ordinary function block shadowed by a later module declaration',
+      'mod inner {\n fn f() {\n use shared::Local;\n }\n mod shared {}\n}',
+      [],
+    ],
+    [
       'under a cfg mutually exclusive with the local module',
       '#[cfg(test)]\nmod shared { pub struct Local; }\n#[cfg(not(test))]\nuse shared::Foo;\n#[cfg(test)]\nuse shared::Local;',
       ['Foo'],
@@ -412,6 +433,16 @@ describe('RustWorkspaceExtractor', () => {
     [
       'with opposite feature gates, retaining possible overlap with a different feature',
       '#[cfg(feature = "mock")]\n#[allow(unused)]\npub(crate) mod shared;\n#[cfg(not(feature="mock"))]\nuse shared::Foo;\n#[cfg(not(feature="other"))]\nuse shared::Local;',
+      ['Foo'],
+    ],
+    [
+      'with equivalent raw and ordinary feature names and an unrelated raw feature',
+      '#[cfg(feature = r#"mock"#)] mod shared;\n#[cfg(not(feature = "mock"))] use shared::Foo;\n#[cfg(not(feature = r##"other"##))] use shared::Local;',
+      ['Foo'],
+    ],
+    [
+      'with a plain raw feature name in the negated predicate',
+      '#[cfg(feature = "mock")] mod shared;\n#[cfg(not(feature = r"mock"))]\nuse shared::Foo;',
       ['Foo'],
     ],
     [

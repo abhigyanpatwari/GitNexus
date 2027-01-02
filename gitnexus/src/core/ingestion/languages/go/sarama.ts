@@ -1,98 +1,222 @@
 import type { SyntaxNode, Tree } from 'tree-sitter';
+import { inSeries } from '../../../../lib/utils.js';
+import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { stringLiteral } from '../../route-extractors/go-shared.js';
-import { goStructFields } from './index-struct-fields.js';
+import { goPackageDir, inferGoPackageName } from './package-clause.js';
+import { getGoParser } from './query.js';
 import { GoRouteBindings } from './route-bindings.js';
 
-function saramaImports(root: SyntaxNode) {
-  const aliases = new Set<string>();
+type KafkaClient = 'sarama' | 'confluent';
+type KafkaReceiver = { client: KafkaClient } | { struct: string };
+type TopicCaptures = Readonly<Record<string, SyntaxNode>>;
+
+// Imports belong to the declaring file. Resolve the exported names before
+// sharing a variable or a field with another file in the same package.
+function kafkaImports(root: SyntaxNode) {
+  const types = new Map<string, KafkaClient>();
+  const factories = new Map<string, KafkaClient>();
   for (const spec of root.descendantsOfType('import_spec')) {
     const path = stringLiteral(spec.childForFieldName('path'));
-    if (path === 'github.com/IBM/sarama' || path === 'github.com/Shopify/sarama')
-      aliases.add(spec.childForFieldName('name')?.text ?? 'sarama');
-  }
-  return aliases;
-}
-
-function saramaFields(root: SyntaxNode, aliases: ReadonlySet<string>) {
-  const groups = new Set(Array.from(aliases, (alias) => alias + '.ConsumerGroup'));
-  const fields = new Set<string>();
-  for (const declaration of root.namedChildren) {
-    if (declaration.type !== 'type_declaration') continue;
-    for (const spec of declaration.namedChildren) {
-      const name = spec.childForFieldName('name');
-      const type = spec.childForFieldName('type');
-      if (!name || type?.type !== 'struct_type') continue;
-      for (const field of goStructFields(type) ?? []) {
-        if (groups.has(field.type)) fields.add(name.text + '.' + field.name);
-      }
+    const alias = spec.childForFieldName('name')?.text;
+    if (alias === '_') continue;
+    if (path === 'github.com/IBM/sarama' || path === 'github.com/Shopify/sarama') {
+      const prefix = alias === '.' ? '' : (alias ?? 'sarama') + '.';
+      types.set(prefix + 'ConsumerGroup', 'sarama');
+      factories.set(prefix + 'NewConsumerGroup', 'sarama');
+      factories.set(prefix + 'NewConsumerGroupFromClient', 'sarama');
+    } else if (
+      path === 'github.com/confluentinc/confluent-kafka-go/kafka' ||
+      path === 'github.com/confluentinc/confluent-kafka-go/v2/kafka'
+    ) {
+      const prefix = alias === '.' ? '' : (alias ?? 'kafka') + '.';
+      types.set(prefix + 'Consumer', 'confluent');
+      factories.set(prefix + 'NewConsumer', 'confluent');
     }
   }
-  return fields;
+  return { types, factories };
 }
 
-function saramaPackage(root: SyntaxNode) {
-  const globals = new Map<string, SyntaxNode | null>();
-  for (const declaration of root.namedChildren) {
-    if (declaration.type !== 'var_declaration') continue;
-    for (const spec of declaration.descendantsOfType('var_spec')) {
-      const values = spec.childForFieldName('value')?.namedChildren;
-      for (const [index, name] of spec.childrenForFieldName('name').entries()) {
-        globals.set(name.text, spec.childForFieldName('type') ?? values?.[index] ?? null);
-      }
-    }
-  }
-  const aliases = saramaImports(root);
-  return {
-    aliases,
-    globals,
-    fields: saramaFields(root, aliases),
-    bindings: new GoRouteBindings(root),
-  };
-}
+type KafkaImports = ReturnType<typeof kafkaImports>;
 
-type SaramaContext = ReturnType<typeof saramaPackage>;
-const saramaBindings = new WeakMap<Tree, SaramaContext>();
-
-function saramaGroup(node: SyntaxNode | null, context: SaramaContext) {
-  const target = node?.type === 'call_expression' ? node.childForFieldName('function') : node;
-  if (!target) return false;
-  const pkg = target.childForFieldName('package') ?? target.childForFieldName('operand');
-  if (!pkg || !context.aliases.has(pkg.text) || context.bindings.lookup(pkg)) return false;
-  if (target.type === 'qualified_type')
-    return target.childForFieldName('name')?.text === 'ConsumerGroup';
-  if (node?.type !== 'call_expression') return false;
-  const method = target.childForFieldName('field')?.text;
-  return method === 'NewConsumerGroup' || method === 'NewConsumerGroupFromClient';
-}
-
-function saramaField(node: SyntaxNode | null, field: string, context: SaramaContext) {
+function unwrappedType(node: SyntaxNode | null) {
   if (node?.type === 'unary_expression' && node.childForFieldName('operator')?.text === '&')
     node = node.childForFieldName('operand');
   if (node?.type === 'composite_literal') node = node.childForFieldName('type');
   if (node?.type === 'pointer_type') node = node.firstNamedChild;
-  if (node?.type !== 'type_identifier' || context.bindings.lookup(node)) return false;
-  return context.fields.has(node.text + '.' + field);
+  return node;
 }
 
-function isSaramaReceiver(receiver: SyntaxNode) {
-  const tree = receiver.tree;
-  let context = saramaBindings.get(tree);
-  if (!context) {
-    context = saramaPackage(tree.rootNode);
-    saramaBindings.set(tree, context);
+function receiverName(target: SyntaxNode, bindings?: GoRouteBindings) {
+  const qualifier = target.childForFieldName('package') ?? target.childForFieldName('operand');
+  // For a dot import the identifier itself can be shadowed.
+  if (bindings?.lookup(qualifier ?? target)) return;
+  if (!qualifier) return target.text;
+  const member = target.childForFieldName('name') ?? target.childForFieldName('field');
+  return member && qualifier.text + '.' + member.text;
+}
+
+function receiverEvidence(
+  node: SyntaxNode | null,
+  imports: KafkaImports,
+  bindings?: GoRouteBindings,
+): KafkaReceiver | null {
+  node = unwrappedType(node);
+  if (!node) return null;
+  const call = node.type === 'call_expression';
+  if (!call && node.type !== 'type_identifier' && node.type !== 'qualified_type') return null;
+  const target = call ? node.childForFieldName('function') : node;
+  if (!target) return null;
+  const name = receiverName(target, bindings);
+  if (!name) return null;
+  const client = (call ? imports.factories : imports.types).get(name);
+  if (client) return { client };
+  return target.type === 'type_identifier' ? { struct: name } : null;
+}
+
+function newTopicDeclarations() {
+  return {
+    fields: new Map<string, Map<string, KafkaClient> | null>(),
+    globals: new Map<string, KafkaReceiver | null>(),
+  };
+}
+
+type TopicDeclarations = ReturnType<typeof newTopicDeclarations>;
+
+function collectKafkaFields(spec: SyntaxNode, imports: KafkaImports, facts: TopicDeclarations) {
+  const name = spec.childForFieldName('name');
+  const type = spec.childForFieldName('type');
+  if (!name || type?.type !== 'struct_type' || type.hasError) return;
+  const fields = new Map<string, KafkaClient>();
+  for (const field of type.firstNamedChild?.namedChildren ?? []) {
+    const target = unwrappedType(field.childForFieldName('type'));
+    if (!target) continue;
+    const client = imports.types.get(receiverName(target) ?? '');
+    if (!client) continue;
+    const names = field.childrenForFieldName('name');
+    if (!names.length) fields.set((target.childForFieldName('name') ?? target).text, client);
+    for (const id of names) fields.set(id.text, client);
   }
+  facts.fields.set(name.text, facts.fields.has(name.text) ? null : fields);
+}
+
+function collectKafkaGlobals(spec: SyntaxNode, imports: KafkaImports, facts: TopicDeclarations) {
+  const values = spec.childForFieldName('value')?.namedChildren;
+  for (const [index, name] of spec.childrenForFieldName('name').entries()) {
+    const node = spec.childForFieldName('type') ?? values?.[index] ?? null;
+    const evidence = receiverEvidence(node, imports);
+    facts.globals.set(name.text, facts.globals.has(name.text) ? null : evidence);
+  }
+}
+
+function collectTopicDeclarations(
+  root: SyntaxNode,
+  facts: TopicDeclarations,
+  imports = kafkaImports(root),
+) {
+  const pending = [...root.namedChildren];
+  for (const node of pending) {
+    switch (node.type) {
+      case 'type_declaration':
+      case 'var_declaration':
+      case 'var_spec_list':
+        pending.push(...node.namedChildren);
+        break;
+      case 'type_spec':
+        collectKafkaFields(node, imports, facts);
+        break;
+      case 'var_spec':
+        collectKafkaGlobals(node, imports, facts);
+        break;
+    }
+  }
+}
+
+function goTopicContext(root: SyntaxNode, shared?: TopicDeclarations) {
+  const imports = kafkaImports(root);
+  const declarations = shared ?? newTopicDeclarations();
+  if (!shared) collectTopicDeclarations(root, declarations, imports);
+  return { imports, declarations, bindings: new GoRouteBindings(root) };
+}
+
+function isKafkaReceiver(
+  receiver: SyntaxNode,
+  client: KafkaClient,
+  context: ReturnType<typeof goTopicContext>,
+) {
   const owner = receiver.childForFieldName('operand') ?? receiver;
   if (owner.type !== 'identifier') return false;
   const field = receiver.childForFieldName('field')?.text;
-  const matches = (node: SyntaxNode | null) =>
-    field ? saramaField(node, field, context) : saramaGroup(node, context);
-  const binding = context.bindings.lookup(owner);
-  if (!binding) return matches(context.globals.get(owner.text) ?? null);
-  if (binding.type) return matches(binding.type);
-  return binding.values.length > 0 && binding.values.every(matches);
+  const { declarations, bindings, imports } = context;
+  const matches = (evidence: KafkaReceiver | null) => {
+    if (!evidence) return false;
+    if ('client' in evidence) return !field && evidence.client === client;
+    return !!field && declarations.fields.get(evidence.struct)?.get(field) === client;
+  };
+  const binding = bindings.lookup(owner);
+  if (!binding) return matches(declarations.globals.get(owner.text) ?? null);
+  if (binding.type) return matches(receiverEvidence(binding.type, imports, bindings));
+  return (
+    binding.values.length > 0 &&
+    binding.values.every((value) => matches(receiverEvidence(value, imports, bindings)))
+  );
 }
 
-export function decodeGoTopic(value: SyntaxNode, captures: Readonly<Record<string, SyntaxNode>>) {
-  if (captures.group && !isSaramaReceiver(captures.group)) return null;
-  return stringLiteral(value);
+function bindGoTopics(shared?: TopicDeclarations) {
+  const contexts = new WeakMap<Tree, ReturnType<typeof goTopicContext>>();
+  return (value: SyntaxNode, captures: TopicCaptures) => {
+    const receiver = captures.group ?? captures.subscriber;
+    if (receiver) {
+      const tree = receiver.tree;
+      let context = contexts.get(tree);
+      if (!context) {
+        context = goTopicContext(tree.rootNode, shared);
+        contexts.set(tree, context);
+      }
+      if (!isKafkaReceiver(receiver, captures.group ? 'sarama' : 'confluent', context)) return null;
+    }
+    return stringLiteral(value);
+  };
+}
+
+export const decodeGoTopic = bindGoTopics();
+
+/** Only packages with receiver calls need sibling facts. Keep names, never syntax nodes. */
+export function prepareGoTopics(
+  files: readonly string[],
+  readFile: (file: string) => string | null,
+  releaseTrees: () => Promise<void>,
+) {
+  const directories = new Map<string, string[]>();
+  for (const file of files) {
+    const dir = goPackageDir(file);
+    const siblings = directories.get(dir) ?? [];
+    siblings.push(file);
+    directories.set(dir, siblings);
+  }
+  const decoders = new Map<string, typeof decodeGoTopic>();
+  return async (file: string, source: string) => {
+    if (!/\b(?:Consume|SubscribeTopics)\b/.test(source)) return;
+    const dir = goPackageDir(file);
+    const siblings = directories.get(dir);
+    const name = inferGoPackageName(source);
+    if (!name || !siblings || siblings.length < 2) return;
+    const key = JSON.stringify([dir, name]);
+    const cached = decoders.get(key);
+    if (cached) return cached;
+    const facts = newTopicDeclarations();
+    await inSeries(siblings, async (sibling) => {
+      const text = file === sibling ? source : readFile(sibling);
+      if (!text || !/\b(?:type|var)\b/.test(text) || inferGoPackageName(text) !== name) return;
+      await releaseTrees();
+      try {
+        const tree = parseSourceSafe(getGoParser(), text, undefined, undefined, sibling);
+        collectTopicDeclarations(tree.rootNode, facts);
+      } catch {
+        // A malformed sibling supplies no type evidence.
+      }
+    });
+    const decode = bindGoTopics(structuredClone(facts));
+    decoders.set(key, decode);
+    return decode;
+  };
 }

@@ -11,6 +11,7 @@ import { scanFile } from './tree-sitter-scanner.js';
 import {
   TOPIC_SCAN_GLOB,
   getProviderForFile,
+  topicPreparations,
   type Broker,
   type TopicMeta,
 } from './topic-patterns/index.js';
@@ -84,6 +85,7 @@ export class TopicExtractor implements ContractExtractor {
     const parser = new Parser();
     const out: ExtractedContract[] = [];
     const releaseTrees = createTreeReleaser();
+    const preparations = topicPreparations(files, (rel) => readSafe(repoPath, rel), releaseTrees);
 
     await inSeries(files, async (rel) => {
       const provider = getProviderForFile(rel);
@@ -91,6 +93,8 @@ export class TopicExtractor implements ContractExtractor {
 
       const content = readSafe(repoPath, rel);
       if (!content) return;
+      const prepare = preparations.get(provider);
+      const decode = prepare && (await prepare(rel, content));
 
       // Lets the previous files' dropped trees be freed (see native-tree-release.ts).
       await releaseTrees();
@@ -98,7 +102,7 @@ export class TopicExtractor implements ContractExtractor {
       for (const match of matches) {
         const valueNode = match.captures.value;
         if (!valueNode) continue;
-        const names = match.meta.decode(valueNode, match.captures);
+        const names = (decode ?? match.meta.decode)(valueNode, match.captures);
         for (const topicName of typeof names === 'string' ? [names] : (names ?? [])) {
           if (!topicName || (match.meta.allowsRegex && topicName.startsWith('^'))) continue;
           out.push(makeContract(topicName, match.meta, rel));

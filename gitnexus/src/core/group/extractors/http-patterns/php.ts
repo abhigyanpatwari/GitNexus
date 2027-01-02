@@ -294,7 +294,11 @@ function directCallee(call: SyntaxNode) {
   while (inner?.type === 'parenthesized_expression') {
     inner = inner.namedChildren.find((child) => child.type !== 'comment') ?? null;
   }
-  return inner?.type === 'anonymous_function' || inner?.type === 'arrow_function' ? inner : target;
+  return inner?.type === 'anonymous_function' ||
+    inner?.type === 'arrow_function' ||
+    inner?.type === 'variable_name'
+    ? inner
+    : target;
 }
 
 function referenceParameters(node: SyntaxNode) {
@@ -369,6 +373,12 @@ function globalFunctions(root: SyntaxNode) {
     if (!callee) return;
     if (callee.type === 'anonymous_function' || callee.type === 'arrow_function')
       return definition(callee);
+    if (callee.type === 'variable_name') {
+      // PHP uses a callable string as a fully qualified name, ignoring use aliases.
+      const literal = resolveLocalStringLiteral(callee);
+      if (!literal || literal.includes('{')) return null;
+      return fold(literal.replaceAll('\\\\', '\\').replace(/^\\/, ''));
+    }
     const name = fold(callee.text);
     if (name.startsWith('\\')) return name.slice(1);
     const scope = namespaceAt(call);
@@ -382,12 +392,12 @@ function globalFunctions(root: SyntaxNode) {
 
 // A nested function or closure does not execute when its parent is called.
 function globalWriterGraph(root: SyntaxNode, functions: ReturnType<typeof globalFunctions>) {
-  const callers = new Map<string, { site: number; caller?: string }[]>();
+  const callers = new Map<string | null, { site: number; caller?: string }[]>();
   const references = new Map<string, Set<number>>();
   for (const call of root.descendantsOfType('function_call_expression')) {
     const name = functions.calledFunction(call);
-    if (!name || !functions.declared.has(name)) continue;
-    const params = functions.declared.get(name);
+    if (name === undefined || (name !== null && !functions.declared.has(name))) continue;
+    const params = name && functions.declared.get(name);
     if (params) {
       for (const variable of referenceArguments(call, params)) {
         const sites = references.get(variable) ?? new Set<number>();
@@ -416,7 +426,10 @@ function globalWriterCalls(
   byVariable: Map<string, Set<string>>,
 ) {
   const writes = new Map(references);
-  for (const [variable, writers] of byVariable) {
+  for (const [variable, direct] of byVariable) {
+    // An unresolved variable call may reach any known global writer.
+    const writers = new Set<string | null>(direct);
+    writers.add(null);
     const sites = new Set(references.get(variable));
     // Set iteration visits newly added callers once, including cycles.
     for (const writer of writers) {
@@ -430,38 +443,45 @@ function globalWriterCalls(
   return writes;
 }
 
-// Named functions can be called before or after their declaration.
-function globalWriters(root: import('tree-sitter').SyntaxNode) {
-  const declarations = root.descendantsOfType('global_declaration');
-  if (!declarations.length && !root.descendantsOfType('reference_modifier').length) {
-    const empty = new Map<string, Set<number>>();
-    return { file: empty, references: empty };
-  }
-  const functions = globalFunctions(root);
-  const graph = globalWriterGraph(root, functions);
-  const byVariable = new Map<string, Set<string>>();
+function* globalDeclarations(declarations: SyntaxNode[]) {
   for (const declaration of declarations) {
     const owner = declaration.closest([
       'function_definition',
       'method_declaration',
       'anonymous_function',
     ]);
-    if (!owner || owner.type === 'method_declaration') continue;
+    if (!owner) continue;
+    for (const variable of declaration.namedChildren) {
+      if (variable.type === 'variable_name') yield { owner, variable };
+    }
+  }
+}
+
+// Named functions can be called before or after their declaration.
+function globalWriters(root: import('tree-sitter').SyntaxNode) {
+  const declarations = root.descendantsOfType('global_declaration');
+  const imports = new Map<string, number>();
+  if (!declarations.length && !root.descendantsOfType('reference_modifier').length) {
+    const empty = new Map<string, Set<number>>();
+    return { file: empty, references: empty, imports };
+  }
+  const functions = globalFunctions(root);
+  const graph = globalWriterGraph(root, functions);
+  const byVariable = new Map<string, Set<string>>();
+  for (const { owner, variable } of globalDeclarations(declarations)) {
+    const key = `${owner.startIndex}:${variable.text}`;
+    if (!imports.has(key)) imports.set(key, variable.startIndex);
+    if (owner.type === 'method_declaration') continue;
     const name = functions.definition(owner);
     const body = owner.childForFieldName('body');
     if (!body || !name) continue;
-    for (const variable of declaration.namedChildren) {
-      if (
-        variable.type !== 'variable_name' ||
-        !containsAssignmentTo(body, variable.text, false, graph.references.get(variable.text))
-      )
-        continue;
-      const writers = byVariable.get(variable.text) ?? new Set<string>();
-      writers.add(name);
-      byVariable.set(variable.text, writers);
-    }
+    if (!containsAssignmentTo(body, variable.text, false, graph.references.get(variable.text)))
+      continue;
+    const writers = byVariable.get(variable.text) ?? new Set<string>();
+    writers.add(name);
+    byVariable.set(variable.text, writers);
   }
-  return { file: globalWriterCalls(graph, byVariable), references: graph.references };
+  return { file: globalWriterCalls(graph, byVariable), references: graph.references, imports };
 }
 
 /**
@@ -488,25 +508,38 @@ function anonymousFunctionCaptures(
   return false; // no use(...) clause at all — nothing is captured
 }
 
+function globalScope(
+  scope: SyntaxNode,
+  variable: SyntaxNode,
+  imports?: ReadonlyMap<string, number>,
+) {
+  const owner = scope.closest(['function_definition', 'method_declaration', 'anonymous_function']);
+  if (!owner) return 0;
+  const declaration = imports?.get(`${owner.startIndex}:${variable.text}`);
+  return declaration !== undefined && declaration < variable.startIndex ? declaration : undefined;
+}
+
 // undefined continues the search in the enclosing block. null stops it at
 // the nearest write, even if the new value cannot be resolved.
 function literalFromSiblings(
   statement: import('tree-sitter').SyntaxNode,
   target: string,
-  fileScope: boolean,
+  globalStart: number | undefined,
   writers?: ReadonlySet<number>,
 ): string | null | undefined {
   let sibling = statement.previousNamedSibling;
-  while (sibling) {
-    const expression = sibling.firstNamedChild;
-    if (sibling.type === 'expression_statement' && expression?.type === 'assignment_expression') {
-      const lhs = expression.childForFieldName('left');
-      if (lhs?.type === 'variable_name' && lhs.text === target) {
-        const rhs = expression.childForFieldName('right');
-        return rhs && isPhpString(rhs) ? phpStringText(rhs) : null;
-      }
+  while (sibling && sibling.endIndex > (globalStart ?? 0)) {
+    const expression = sibling.type === 'expression_statement' ? sibling.firstNamedChild : null;
+    const lhs = expression?.childForFieldName('left');
+    if (
+      expression?.type === 'assignment_expression' &&
+      lhs?.type === 'variable_name' &&
+      lhs.text === target
+    ) {
+      const rhs = expression.childForFieldName('right');
+      return rhs && isPhpString(rhs) ? phpStringText(rhs) : null;
     }
-    if (containsAssignmentTo(sibling, target, fileScope, writers)) return null;
+    if (containsAssignmentTo(sibling, target, globalStart !== undefined, writers)) return null;
     sibling = sibling.previousNamedSibling;
   }
   return undefined;
@@ -557,7 +590,7 @@ function isOuterScopeVisible(scope: import('tree-sitter').SyntaxNode, target: st
  */
 function resolveLocalStringLiteral(
   varNode: import('tree-sitter').SyntaxNode,
-  globals: ReturnType<typeof globalWriters>,
+  globals?: ReturnType<typeof globalWriters>,
 ): string | null {
   const target = varNode.text; // includes the `$` sigil, e.g. "$resourcePath"
   let cursor: import('tree-sitter').SyntaxNode = varNode;
@@ -571,11 +604,9 @@ function resolveLocalStringLiteral(
     }
     if (!scope) return null;
 
-    const fileScope =
-      scope.type === 'program' ||
-      !scope.closest(['function_definition', 'method_declaration', 'anonymous_function']);
-    const writers = (fileScope ? globals.file : globals.references).get(target);
-    const literal = literalFromSiblings(stmt, target, fileScope, writers);
+    const globalStart = globalScope(scope, varNode, globals?.imports);
+    const writers = (globalStart === undefined ? globals?.references : globals?.file)?.get(target);
+    const literal = literalFromSiblings(stmt, target, globalStart, writers);
     if (literal !== undefined) return literal;
     if (!isOuterScopeVisible(scope, target)) return null;
     cursor = scope; // one block up: search resumes from this block's own position

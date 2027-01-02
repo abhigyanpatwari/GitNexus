@@ -66,6 +66,9 @@ describe('ElixirWorkspaceExtractor', () => {
     ['# {:auth, github: "acme/auth"}', 0],
     ['{:auth_client, "~> 1.0"}', 0],
     ['{:auth, @auth_version}', 1],
+    ['{:auth, auth_version(), path: "../auth"}', 1],
+    ['{:auth, Versions.required(:auth)}', 1],
+    ['{:auth, false, path: "../auth"}', 0],
     ['{:auth, false}', 0],
     ['{:auth, :enabled}', 0],
     ['{:auth, 10}', 0],
@@ -451,6 +454,8 @@ end`,
     '@doc ~S"""\n " Auth.Hidden.call() "\n """\n alias Auth.Token',
     String.raw`@quote ?\"` + '\n alias Auth.Token',
     'def first, do: (alias Other.Auth; Auth.ignore())\n def second, do: Auth.Token.check()',
+    'if ok do\n alias Other.Auth\n Auth.Hidden.check()\nelse\n Auth.Token.check()\nend',
+    'alias Web.Auth\n if ok do\n alias Other.Auth\nelse\n Auth.Hidden.check()\nend\n Elixir.Auth.Token.check()',
     'def state, do: :Auth\n alias Auth.Token',
   ])('only links executable, in-scope references in %s', async (source) => {
     await writeFile('auth/mix.exs', '[app: :auth]');
@@ -458,6 +463,18 @@ end`,
     await writeFile('web/lib/login.ex', `defmodule Web.Login do\n ${source}\nend`);
     expect((await extractNamed(['auth', 'web'])).links.map((l) => l.contract)).toEqual([
       'Auth.Token',
+    ]);
+  });
+
+  it('distinguishes character literals from module references', async () => {
+    await writeFile('a/mix.exs', '[app: :a]');
+    await writeFile('web/mix.exs', '[app: :web, deps: [{:a, "1"}]]');
+    await writeFile(
+      'web/lib/login.ex',
+      'defmodule Web.Login do\n def code, do: ?A\n def ready?, do: A.Token.ready?()\nend',
+    );
+    expect((await extractNamed(['a', 'web'])).links.map((link) => link.contract)).toEqual([
+      'A.Token',
     ]);
   });
 

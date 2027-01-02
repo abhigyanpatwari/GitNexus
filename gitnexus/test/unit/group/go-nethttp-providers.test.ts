@@ -564,13 +564,19 @@ func send() { http.Head("/items") }`,
   });
 
   it.each([
-    ['example.com/service/api', ['status']],
-    ['example.com/root/app/api', ['list', 'status']],
-  ] as const)('uses the nearest module for a command importing %s', async (path, expected) => {
+    ['example.com/service/api', 'module "example.com/service" // nested module', ['status']],
+    [
+      'example.com/root/app/api',
+      'module "example.com/service" // nested module',
+      ['list', 'status'],
+    ],
+    ['example.com/service/api', 'module example.com/service//comment', ['status']],
+    ['example.com/root/app/api', 'go 1.23', ['list', 'status']],
+  ] as const)('uses the nearest module for %s with %s', async (path, manifest, expected) => {
     expect(
       await goHeadHandlers({
         'go.mod': 'module example.com/root\n',
-        'app/go.mod': 'module "example.com/service" // nested module\n',
+        'app/go.mod': manifest + '\r\n',
         'app/main.go': `package main
 import "net/http"
 import routes "${path}"

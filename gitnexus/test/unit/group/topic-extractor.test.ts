@@ -484,7 +484,8 @@ func run(group sarama.ConsumerGroup) { _ = group.Consume(ctx, []string{"order.pl
         'confluent-kafka-go SubscribeTopics',
         'internal/consumer.go',
         `package consumer
-func run() { _ = c.SubscribeTopics([]string{"order.placed", "order.paid"}, nil) }`,
+import "github.com/confluentinc/confluent-kafka-go/v2/kafka"
+func run(c *kafka.Consumer) { _ = c.SubscribeTopics([]string{"order.placed", "order.paid"}, nil) }`,
         'kafka',
       ],
       [
@@ -559,6 +560,100 @@ producer.send({topic: 'old', ['topic']: 'sent'});`,
         ]);
       },
     );
+
+    it('ignores Python calls inside an uninvoked function or lambda', async () => {
+      writeFile(
+        'app/reader.py',
+        `from kafka import KafkaConsumer
+reader = KafkaConsumer()
+def run():
+    reader.subscribe(['unused'])
+def deferred():
+    run()
+later = lambda: run()
+reader = Events()
+run()
+`,
+      );
+      expect(await extractor.extract(null, tmpDir, makeRepo(tmpDir))).toEqual([]);
+    });
+
+    it('checks the receiver at each direct invocation of a Python closure', async () => {
+      writeFile(
+        'app/reader.py',
+        `from kafka import KafkaConsumer
+def run():
+    first.subscribe(['first'])
+    second.subscribe(['second'])
+    other.subscribe(['never'])
+    Factory().subscribe(['factory'])
+from unrelated import Consumer as Factory
+first = KafkaConsumer()
+second = Events()
+other = Events()
+run()
+from kafka import KafkaConsumer as Factory
+first = Events()
+second = KafkaConsumer()
+other = Events()
+run()
+other = KafkaConsumer()
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::factory',
+        'topic::first',
+        'topic::second',
+      ]);
+    });
+
+    it('resolves Python subscriptions at calls in assignments, await and nested expressions', async () => {
+      writeFile(
+        'app/reader.py',
+        `from kafka import KafkaConsumer
+def run():
+    reader.subscribe(['assigned'])
+def nested():
+    reader.subscribe(['nested'])
+async def outer():
+    async def consume():
+        client.subscribe(['awaited'])
+    client = KafkaConsumer()
+    await consume()
+    client = Events()
+reader = KafkaConsumer()
+result = run()
+print(nested())
+reader = Events()
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::assigned',
+        'topic::awaited',
+        'topic::nested',
+      ]);
+    });
+
+    it('stops resolving Python Kafka factories after destructuring and loop bindings', async () => {
+      writeFile(
+        'app/reader.py',
+        `from confluent_kafka import Consumer
+from kafka import KafkaConsumer as Client
+Consumer, other = EventConsumer, value
+c = Consumer(config)
+c.subscribe(['destructured'])
+for item, Client in factories:
+    Client().subscribe(['inside'])
+Client().subscribe(['after'])
+from kafka import KafkaConsumer as Client
+Client().subscribe(['restored'])
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId)).toEqual(['topic::restored']);
+    });
 
     it('finds Kafka clients assigned after a function definition in deferred scopes', async () => {
       writeFile(
@@ -692,10 +787,11 @@ Listener().subscribe(['out-of-scope'])
       writeFile(
         'src/consumer.go',
         `package consumer
+import stream "github.com/confluentinc/confluent-kafka-go/kafka"
 type Options struct { Name string }
-func run() {
-  catalog.SubscribeTopics(Options{"billing"}, nil)
-  catalog.SubscribeTopics([]string{"absent"})
+func run(c *stream.Consumer) {
+  c.SubscribeTopics(Options{"billing"}, nil)
+  c.SubscribeTopics([]string{"absent"})
   c.SubscribeTopics([]string{"live"}, nil)
 }`,
       );
@@ -719,7 +815,7 @@ func run() {
       );
       writeFile(
         'workers.go',
-        'package app\nfunc run(){ c.SubscribeTopics([]string{"^orders.*","\\x5eorders.*","orders\\x2eshipped",`raw\\x2eshipped`},nil) }',
+        'package app\nimport "github.com/confluentinc/confluent-kafka-go/v2/kafka"\nfunc run(c *kafka.Consumer){ c.SubscribeTopics([]string{"^orders.*","\\x5eorders.*","orders\\x2eshipped",`raw\\x2eshipped`},nil) }',
       );
       const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
       expect(rows.map((row) => row.contractId).sort()).toEqual([
@@ -728,6 +824,140 @@ func run() {
         'topic::raw\\x2epaid',
         'topic::raw\\x2eshipped',
       ]);
+    });
+
+    it('requires a Confluent consumer for SubscribeTopics, even with a matching method', async () => {
+      writeFile(
+        'src/main.go',
+        `package app
+import stream "github.com/confluentinc/confluent-kafka-go/v2/kafka"
+type Notifications struct{}
+func (*Notifications) SubscribeTopics(names []string, callback any) {}
+func run(alerts *Notifications) {
+  alerts.SubscribeTopics([]string{"alerts"}, nil)
+  c, _ := stream.NewConsumer(config)
+  c.SubscribeTopics([]string{"live"}, nil)
+  {
+    c := &Notifications{}
+    c.SubscribeTopics([]string{"local"}, nil)
+  }
+  {
+    stream := factory
+    other, _ := stream.NewConsumer(config)
+    other.SubscribeTopics([]string{"shadow"}, nil)
+  }
+}`,
+      );
+      writeFile(
+        'src/other.go',
+        `package app
+import "example.com/kafka"
+func runOther(c *kafka.Consumer) { c.SubscribeTopics([]string{"other"}, nil) }`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId)).toEqual(['topic::live']);
+    });
+
+    it('resolves Sarama dot imports without admitting shadowed types or constructors', async () => {
+      writeFile(
+        'src/main.go',
+        `package app
+import . "github.com/IBM/sarama"
+type Worker struct{ group ConsumerGroup }
+func run(q ConsumerGroup, w Worker) {
+  q.Consume(ctx, []string{"parameter"}, handler)
+  w.group.Consume(ctx, []string{"field"}, handler)
+  queue, _ := NewConsumerGroup(peers, id, cfg)
+  queue.Consume(ctx, []string{"factory"}, handler)
+  other, _ := NewConsumerGroupFromClient(id, client)
+  other.Consume(ctx, []string{"from-client"}, handler)
+  {
+    type ConsumerGroup = Local
+    var local ConsumerGroup
+    local.Consume(ctx, []string{"shadowed-type"}, handler)
+  }
+  {
+    NewConsumerGroup := localFactory
+    queue, _ := NewConsumerGroup(peers, id, cfg)
+    queue.Consume(ctx, []string{"shadowed-factory"}, handler)
+  }
+}`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::factory',
+        'topic::field',
+        'topic::from-client',
+        'topic::parameter',
+      ]);
+    });
+
+    it('shares Kafka fields and globals only within the declaring Go package', async () => {
+      writeFile(
+        'src/worker.go',
+        `package app
+import broker "github.com/Shopify/sarama"
+import stream "github.com/confluentinc/confluent-kafka-go/v2/kafka"
+type Worker struct{ group broker. /* queue */ ConsumerGroup; events *stream.Consumer }
+var client broker.ConsumerGroup
+var subscriber, _ = stream.NewConsumer(config)`,
+      );
+      writeFile(
+        'src/run.go',
+        `package app
+func (w *Worker) Run() {
+  w.group.Consume(ctx, []string{"field"}, handler)
+  client.Consume(ctx, []string{"global"}, handler)
+  w.events.SubscribeTopics([]string{"subscription"}, nil)
+  subscriber.SubscribeTopics([]string{"constructor"}, nil)
+  {
+    client := Local{}
+    client.Consume(ctx, []string{"shadowed"}, handler)
+  }
+}`,
+      );
+      writeFile(
+        'adjacent/run.go',
+        `package app
+func (w *Worker) Run() {
+  w.group.Consume(ctx, []string{"adjacent-field"}, handler)
+  client.Consume(ctx, []string{"adjacent-global"}, handler)
+}`,
+      );
+      writeFile(
+        'src/other.go',
+        `package other
+func run() { client.Consume(ctx, []string{"other-package"}, handler) }`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::constructor',
+        'topic::field',
+        'topic::global',
+        'topic::subscription',
+      ]);
+    });
+
+    it('rebuilds Go receiver declarations from the selected files on each extraction', async () => {
+      writeFile('.gitnexusignore', 'src/ignored.go\n');
+      writeFile(
+        'src/run.go',
+        `package app
+func run() {
+  client.Consume(ctx, []string{"live"}, handler)
+  ignored.Consume(ctx, []string{"ignored"}, handler)
+  testClient.Consume(ctx, []string{"test"}, handler)
+}`,
+      );
+      const header = 'package app\nimport broker "github.com/IBM/sarama"\n';
+      writeFile('src/client.go', header + 'var client broker. /* type */ ConsumerGroup');
+      writeFile('src/ignored.go', header + 'var ignored broker.ConsumerGroup');
+      writeFile('src/client_test.go', header + 'var testClient broker.ConsumerGroup');
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId)).toEqual(['topic::live']);
+
+      writeFile('src/client.go', 'package app\nvar client Local');
+      expect(await extractor.extract(null, tmpDir, makeRepo(tmpDir))).toEqual([]);
     });
 
     it('requires Sarama evidence for receivers of three-argument Consume calls', async () => {
@@ -865,7 +1095,8 @@ func run(group sarama.ConsumerGroup) { _ = group.Consume(/* run */ ctx, /* topic
         'confluent-kafka-go SubscribeTopics',
         'internal/consumer.go',
         `package consumer
-func run() {
+import "github.com/confluentinc/confluent-kafka-go/v2/kafka"
+func run(c *kafka.Consumer) {
 	_ = c.SubscribeTopics(
 		// every order topic
 		[]string{"order.placed", "order.paid"}, nil)

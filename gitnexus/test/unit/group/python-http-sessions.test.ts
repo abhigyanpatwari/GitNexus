@@ -268,6 +268,32 @@ for s in s.get('/rows'):
     ]);
   });
 
+  it('keeps an initialized client across annotations but clears it on assignment', () => {
+    expect(
+      consumers(`import httpx
+c = httpx.AsyncClient()
+c: httpx.AsyncClient
+c.get('/module')
+c: object = None
+c.get('/cleared')
+class Api:
+    def __init__(self):
+        self.client = httpx.Client()
+        self.client: httpx.Client
+    def read(self):
+        self.client: httpx.Client
+        self.client.get('/attribute')
+def local():
+    httpx: object
+    c = httpx.Client()
+    c.get('/unbound')
+`),
+    ).toEqual([
+      ['python-httpx', 'GET', '/module'],
+      ['python-httpx', 'GET', '/attribute'],
+    ]);
+  });
+
   it.each(['self.client = None', 'self.client: httpx.AsyncClient'])(
     'uses a unique async setup after a constructor placeholder %s',
     (placeholder) => {

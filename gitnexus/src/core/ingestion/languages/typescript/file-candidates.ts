@@ -39,14 +39,27 @@ export const JS_TO_TS: ReadonlyMap<string, readonly string[]> = new Map([
   ['.cjs', ['.cts']],
 ]);
 
-/** Prefer CommonJS runtime entries to unbuilt TypeScript or JSX sources. */
-export function resolveCommonJsFile(stem: string, files: ReadonlySet<string>): string | null {
+const COMMON_JS_SOURCES = TS_EXTENSIONS.filter(
+  (ext) => ext.endsWith('ts') || ext === '.tsx' || ext === '.jsx',
+);
+
+/** Try the file, the directory's main and its index before unbuilt sources. */
+export function resolveCommonJsFile(
+  stem: string,
+  files: ReadonlySet<string>,
+  directoryMain?: string,
+): string | null {
   if (!stem) return null;
-  for (const candidate of [stem, stem + '.js', stem + '/index.js']) {
-    if (files.has(candidate)) return candidate;
+  if (files.has(stem)) return stem;
+  if (files.has(stem + '.js')) return stem + '.js';
+  if (directoryMain) {
+    for (const candidate of [directoryMain, directoryMain + '.js', directoryMain + '/index.js']) {
+      if (files.has(candidate)) return candidate;
+    }
   }
-  const source = resolveFile(stem, files);
-  return source && (source.endsWith('.jsx') || /\.[cm]?tsx?$/.test(source)) ? source : null;
+  if (files.has(stem + '/index.js')) return stem + '/index.js';
+  const source = directoryMain && resolveFile(directoryMain, files, COMMON_JS_SOURCES);
+  return source || resolveFile(stem, files, COMMON_JS_SOURCES);
 }
 
 /** Prefer the runtime entry before looking for an unbuilt workspace source. */
@@ -68,7 +81,11 @@ export function resolveJavaScriptFile(stem: string, allFiles: ReadonlySet<string
  * the directory-index form. Nothing here searches: every candidate is derived
  * from the stem the caller already resolved from a declared source.
  */
-export function resolveFile(stem: string, allFiles: ReadonlySet<string>): string | null {
+export function resolveFile(
+  stem: string,
+  allFiles: ReadonlySet<string>,
+  extensions: readonly string[] = TS_EXTENSIONS,
+): string | null {
   if (stem === '') return null;
   if (allFiles.has(stem)) return stem;
 
@@ -82,10 +99,10 @@ export function resolveFile(stem: string, allFiles: ReadonlySet<string>): string
     }
   }
 
-  for (const candidate of TS_EXTENSIONS) {
+  for (const candidate of extensions) {
     if (allFiles.has(stem + candidate)) return stem + candidate;
   }
-  for (const candidate of TS_EXTENSIONS) {
+  for (const candidate of extensions) {
     if (allFiles.has(`${stem}/index${candidate}`)) return `${stem}/index${candidate}`;
   }
   return null;

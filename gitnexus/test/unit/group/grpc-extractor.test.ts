@@ -1203,6 +1203,17 @@ new Services.AuthServiceClient();`,
       expect(rows.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
     });
 
+    it('keeps method signature parameters local to the interface', async () => {
+      writeFile(
+        'src/client.ts',
+        `import * as services from './auth_grpc_pb';
+interface Factory { make(services: unknown): void }
+new services.AuthServiceClient(1);`,
+      );
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
+    });
+
     it('keeps var declarations inside a TypeScript namespace', async () => {
       writeFile(
         'src/client.ts',
