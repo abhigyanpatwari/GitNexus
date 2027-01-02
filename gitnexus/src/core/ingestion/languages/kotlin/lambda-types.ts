@@ -78,8 +78,9 @@ export function inheritLambdaTail(from: SymbolDefinition, to: SymbolDefinition):
   if (tail !== undefined) callableTails.set(to, tail);
 }
 
-const factsOf = (file: ParsedFile) =>
-  (file.captureSideChannel as KotlinCaptureSideChannel | undefined)?.lambdaTypes;
+const factsOfFile = (file: ParsedFile) =>
+  file.captureSideChannel as KotlinCaptureSideChannel | undefined;
+const factsOf = (file: ParsedFile) => factsOfFile(file)?.lambdaTypes;
 
 function packageSpelling(file: ParsedFile, name: string): string | undefined {
   const pkg = getKotlinPackageFact(file.filePath);
@@ -363,7 +364,12 @@ export function linkKotlinLambdaTypes(
   const pending = files.filter((file) => factsOf(file)?.tails.length);
   if (
     !pending.length ||
-    !files.some((file) => file.referenceSites.some((site) => site.hasTrailingLambda))
+    // `dog.run({ … })` has to know whether a project function takes the lambda.
+    !files.some(
+      (file) =>
+        factsOfFile(file)?.lambdaReceivers ||
+        file.referenceSites.some((site) => site.hasTrailingLambda),
+    )
   )
     return;
   const aliases = indexAliases(files);

@@ -23,7 +23,13 @@ import { kotlinClassIdentity } from '../../class-extractors/configs/jvm.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseTypeParameterList } from '../../utils/type-parameters.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
-import { isKotlinCheckedReceiver, isUppercaseName, kotlinArgumentTypes } from './argument-types.js';
+import {
+  isKotlinCheckedReceiver,
+  isUppercaseName,
+  kotlinArgumentTypes,
+  kotlinCastType,
+  kotlinCastValueType,
+} from './argument-types.js';
 import { canonicalName } from './identifiers.js';
 import { kotlinReadProjection } from './nullable-heritage.js';
 import { computeKotlinArityMetadata, type KotlinArityMetadata } from './arity-metadata.js';
@@ -38,7 +44,6 @@ import {
 import { getKotlinParser, getKotlinScopeQuery } from './query.js';
 import {
   bindKotlinCastReceiver,
-  kotlinCastType,
   kotlinSmartCastBinding,
   kotlinSmartCastStatement,
   smartCastKey,
@@ -49,6 +54,7 @@ import {
   type KotlinLambdaReceiver,
   type KotlinScopeFunctionCall,
 } from './lambda-receivers.js';
+import { captureKotlinReceiverFacts } from './implicit-receivers.js';
 import { collectKotlinNameClaims } from './lexical-bindings.js';
 import { markCompanionScope } from './companion-scopes.js';
 import {
@@ -62,6 +68,7 @@ import {
   setKotlinSafeCalls,
   setKotlinSmartCasts,
   setKotlinLambdaReceivers,
+  setKotlinReceiverFacts,
   setKotlinClassAnnotationFacts,
   setKotlinSpringAopFacts,
   setKotlinSpringConditionalFacts,
@@ -548,6 +555,11 @@ export function emitKotlinScopeCaptures(
       if (propNode !== null && propertyDeclHasConstructorValue(propNode)) {
         continue;
       }
+      // The query sees the type of `x as? Dog` but not the null of a failed cast.
+      const type = groupedNodes['@type-binding.type'];
+      const cast = type?.parent && kotlinCastType(type.parent);
+      if (cast)
+        grouped['@type-binding.type'] = syntheticCapture('@type-binding.type', type, cast.text);
     }
 
     if (grouped['@scope.function'] !== undefined) {
@@ -717,6 +729,7 @@ export function emitKotlinScopeCaptures(
   );
   setKotlinSmartCasts(filePath, binderTypes.smartCasts);
   setKotlinLambdaReceivers(filePath, binderTypes.lambdaReceivers);
+  setKotlinReceiverFacts(filePath, captureKotlinReceiverFacts(tree.rootNode));
   setKotlinLiteralReceivers(filePath, literalReceivers);
   setKotlinSafeCalls(filePath, safeCalls);
   setKotlinArgumentCalls(filePath, argumentCalls, namedArgumentTypes, receiverCalls);
@@ -1732,6 +1745,16 @@ function unresolvedKotlinProperty(
   }
 }
 
+/**
+ * Keep the arguments of an inferred collection, and the package name that tells two
+ * classes apart. Only a cast as the whole value also keeps its null: for other locals
+ * the joined branches of an `if` can add one that the value does not have.
+ */
+function kotlinLocalSpelling(prop: SyntaxNode, type: string): string {
+  if (type.includes('<') || kotlinCastValueType(prop.namedChildren.at(-1))) return type;
+  return /^[\w.]+\?*$/.test(type) ? stripKotlinNullable(type) : normalizeKotlinType(type);
+}
+
 function captureKotlinLocalProperty(
   prop: SyntaxNode,
   fnNode: SyntaxNode,
@@ -1761,12 +1784,10 @@ function captureKotlinLocalProperty(
         inferred.name,
         inferred.name.text,
       ),
-      // Keep the arguments of an inferred collection. For other locals
-      // preserve the existing normalized classifier for joined branches.
       '@type-binding.type': syntheticCapture(
         '@type-binding.type',
         inferred.source,
-        inferred.rawType.includes('<') ? inferred.rawType : normalizeKotlinType(inferred.rawType),
+        kotlinLocalSpelling(prop, inferred.rawType),
       ),
       // Same extent as the query's match for this declaration (#4483).
       ...(extent === null ? {} : { '@type-binding.extent': extent }),

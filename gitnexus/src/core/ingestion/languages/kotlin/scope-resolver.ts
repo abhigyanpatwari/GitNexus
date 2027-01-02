@@ -37,7 +37,7 @@ import {
   resolveKotlinImportTarget,
   type KotlinResolveContext,
 } from './index.js';
-import { dropWideningCasts } from './casts.js';
+import { bindKotlinSmartCasts } from './casts.js';
 import { bindKotlinLambdaReceivers, KOTLIN_UNKNOWN_THIS } from './lambda-receivers.js';
 import { clearCompanionScopes } from './companion-scopes.js';
 import { kotlinImportedOverloads } from './import-target.js';
@@ -480,7 +480,7 @@ function populateKotlinRangeBindings(
   const elementOf = loopElementResolver(scopes);
   const bindArguments = bindKotlinLoopArguments(scopes);
   for (const file of files) {
-    dropWideningCasts(file, scopes);
+    bindKotlinSmartCasts(file, scopes, model);
     const positions = kotlinLoopReturns.get(file.filePath);
     if (!positions) continue;
     const headers = new Map(

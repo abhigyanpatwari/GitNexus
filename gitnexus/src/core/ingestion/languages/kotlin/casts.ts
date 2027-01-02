@@ -8,7 +8,11 @@ import {
   type CaptureMatch,
   type ParsedFile,
   type Range,
+  type ReferenceSite,
+  type Scope,
+  type SourcePosition,
   type TypeBindingTakeover,
+  type TypeRef,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findReceiverTypeBinding } from '../../scope-resolution/scope/walkers.js';
@@ -20,10 +24,17 @@ import {
   type ElementIndexEvidence,
   type MixedChainStep,
 } from '../../utils/call-analysis.js';
-import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import type { SemanticModel } from '../../model/semantic-model.js';
+import { decodeReceiverChain, encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { kotlinCastType } from './argument-types.js';
 import { declarationPosition } from './package-facts.js';
 import { kotlinSmartCasts } from './capture-side-channel.js';
-import { kotlinTypeOwner } from './member-lookup.js';
+import {
+  kotlinTypeOwner,
+  kotlinTypeWithMember,
+  otherTypes,
+  type MemberStep,
+} from './member-lookup.js';
 
 const CHAIN_NODES = new Set([
   'call_expression',
@@ -35,15 +46,6 @@ const CHAIN_NODES = new Set([
 
 const firstOperand = (node: SyntaxNode): SyntaxNode | undefined =>
   node.namedChildren.find((child) => !child.isExtra);
-
-/** The type a cast gives its operand. `as?` adds the null of a failed cast. */
-export function kotlinCastType(node: SyntaxNode): { node: SyntaxNode; text: string } | undefined {
-  if (node.type !== 'as_expression') return undefined;
-  const type = node.namedChildren.filter((child) => !child.isExtra)[1];
-  if (type?.type !== 'user_type' && type?.type !== 'nullable_type') return undefined;
-  const safe = node.children.some((child) => child.type === 'as?');
-  return { node: type, text: safe && !type.text.endsWith('?') ? type.text + '?' : type.text };
-}
 
 /** What `node` is read from, or `undefined` when it is not an access. */
 function accessedExpression(node: SyntaxNode): SyntaxNode | undefined {
@@ -170,35 +172,132 @@ export function kotlinSmartCastBinding({ name, type, statement }: SmartCast): Ca
   };
 }
 
-/**
- * After `x as Swimmer` Kotlin sees both the declared type of `x` and `Swimmer`, but a
- * binding holds one type. Keep the cast's when it includes the members of the declared
- * one, and otherwise the declared type.
- */
-export function dropWideningCasts(file: ParsedFile, scopes: ScopeResolutionIndexes): void {
+/** The types of a smart-cast value without those that another one includes. */
+function combinedTypes(
+  before: readonly TypeRef[],
+  cast: TypeRef,
+  scopes: ScopeResolutionIndexes,
+): TypeRef[] {
+  const ownerOf = (type: TypeRef) => kotlinTypeOwner(type, scopes).definition;
+  const includes = (type: TypeRef, other: TypeRef) => {
+    const owner = ownerOf(type);
+    const base = ownerOf(other);
+    return (
+      !!owner &&
+      !!base &&
+      (owner.nodeId === base.nodeId ||
+        scopes.methodDispatch.mroFor(owner.nodeId).includes(base.nodeId))
+    );
+  };
+  // Nothing is known of a class outside the repository, so it cannot hide the other type.
+  const known = before.filter(ownerOf);
+  if (!ownerOf(cast)) return known.length ? [...known] : [cast];
+  if (known.some((type) => includes(type, cast))) return [...known];
+  return [...known.filter((type) => !includes(cast, type)), cast];
+}
+
+/** Combines the types of `x` before and after each `x as Swimmer`. */
+export function bindKotlinSmartCasts(
+  file: ParsedFile,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel | undefined,
+): void {
   const positions = kotlinSmartCasts.get(file.filePath);
   if (!positions) return;
   const casts = new Set(positions);
   for (const scope of file.scopes) {
     for (const [name, entries] of scope.typeBindingTakeovers ?? []) {
-      const kept = entries.filter((entry) => {
-        if (!casts.has(smartCastKey(name, entry.declaration)) || !entry.type) return true;
+      const combined: TypeBindingTakeover[] = [];
+      for (const [slot, entry] of entries.entries()) {
+        if (!entry.type || !casts.has(smartCastKey(name, entry.declaration))) continue;
         const declared = findReceiverTypeBinding(scope.id, name, scopes, {
           position: entry.declaration,
         });
-        const before = declared && kotlinTypeOwner(declared, scopes).definition;
-        if (!before) return true;
-        const after = kotlinTypeOwner(entry.type, scopes).definition;
-        return (
-          after !== undefined &&
-          (after.nodeId === before.nodeId ||
-            scopes.methodDispatch.mroFor(after.nodeId).includes(before.nodeId))
-        );
-      });
-      if (kept.length !== entries.length)
-        (scope.typeBindingTakeovers as Map<string, readonly TypeBindingTakeover[]>).set(name, kept);
+        const before = declared ? [declared, ...(otherTypes.get(declared) ?? [])] : [];
+        // The cast also rules out null.
+        const [first, ...others] = combinedTypes(before, entry.type, scopes).map(withoutNull);
+        const bound = { ...entry, type: first };
+        (entries as TypeBindingTakeover[])[slot] = bound;
+        if (!others.length) continue;
+        otherTypes.set(first, others);
+        combined.push(bound);
+      }
+      // A later cast of the same value follows, and its types win.
+      if (model)
+        for (const span of combined) bindMembersOfCast(file, scope, name, span, scopes, model);
     }
   }
+}
+
+function withoutNull(type: TypeRef): TypeRef {
+  return { ...type, declaredSpelling: type.declaredSpelling?.replace(/\?+$/, '') };
+}
+
+const isBefore = (a: SourcePosition, b: SourcePosition) =>
+  a.startLine < b.startLine || (a.startLine === b.startLine && a.startCol < b.startCol);
+
+/**
+ * Shared lookup reads one type for `x` in `x.swim()`. Give each such expression in the
+ * span the type that has the member.
+ */
+export function bindMembersOfCast(
+  file: ParsedFile,
+  scope: Scope,
+  name: string,
+  span: Pick<TypeBindingTakeover, 'from' | 'until' | 'type'>,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): void {
+  const type = span.type;
+  if (!type || !otherTypes.has(type)) return;
+  const added: TypeBindingTakeover[] = [];
+  for (const site of file.referenceSites) {
+    const at = site.atRange;
+    if (isBefore(at, span.from) || (span.until && !isBefore(at, span.until))) continue;
+    const step = firstStep(site, name);
+    if (!step || !readsNameOf(scope, site, name, scopes)) continue;
+    const until = { startLine: at.endLine, startCol: at.endCol };
+    const member = kotlinTypeWithMember(type, step, site, scopes, model);
+    // Also when it is the same type: the expression can be an argument of another one.
+    added.push({ from: at, until, declaration: at, type: member });
+  }
+  if (!added.length) return;
+  const takeovers = new Map(scope.typeBindingTakeovers);
+  const all = [...(takeovers.get(name) ?? []), ...added];
+  all.sort((a, b) => Number(isBefore(b.from, a.from)) - Number(isBefore(a.from, b.from)));
+  takeovers.set(name, all);
+  (scope as { typeBindingTakeovers?: Scope['typeBindingTakeovers'] }).typeBindingTakeovers =
+    takeovers;
+}
+
+function firstStep(site: ReferenceSite, name: string): MemberStep | undefined {
+  const chain = decodeReceiverChain(site.receiverChain);
+  if (chain) {
+    const step = chain.baseReceiverName === name ? chain.steps[0] : undefined;
+    if (step?.kind === 'index') return { kind: 'call', name: 'get' };
+    return step?.name
+      ? { kind: step.kind === 'call' ? 'call' : 'field', name: step.name }
+      : undefined;
+  }
+  if (site.explicitReceiver?.name !== name) return undefined;
+  return site.kind === 'call'
+    ? { kind: 'call', name: site.name, site }
+    : { kind: 'field', name: site.name };
+}
+
+/** Does no scope between the two declare the name again? */
+function readsNameOf(
+  scope: Scope,
+  site: ReferenceSite,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const tree = scopes.scopeTree;
+  for (let at = tree.getScope(site.inScope); at; at = tree.getParent(at.id)) {
+    if (at.id === scope.id) return true;
+    if (at.typeBindings.has(name) || at.typeBindingTakeovers?.has(name)) return false;
+  }
+  return false;
 }
 
 /** The declaration of `val x = y as Dog` starts where the smart cast of `y` does. */

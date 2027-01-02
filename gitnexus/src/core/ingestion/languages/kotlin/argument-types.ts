@@ -313,13 +313,36 @@ function declaredIdentifierType(identifier: SyntaxNode): ArgumentType {
   return binding ? argumentAtUse(binding.scope, identifier, binding.declared) : '';
 }
 
+/** The type a cast gives its operand. `as?` adds the null of a failed cast. */
+export function kotlinCastType(node: SyntaxNode): { node: SyntaxNode; text: string } | undefined {
+  if (node.type !== 'as_expression') return undefined;
+  const type = node.namedChildren.filter((child) => !child.isExtra)[1];
+  if (type?.type !== 'user_type' && type?.type !== 'nullable_type') return undefined;
+  const safe = node.children.some((child) => child.type === 'as?');
+  return { node: type, text: safe && !type.text.endsWith('?') ? type.text + '?' : type.text };
+}
+
+/** The type of a cast that is a variable's whole value, `val d = (x as? Dog)`. */
+export function kotlinCastValueType(value: SyntaxNode | undefined) {
+  while (value?.type === 'parenthesized_expression')
+    value = value.namedChildren.find((child) => !child.isExtra);
+  return value && kotlinCastType(value);
+}
+
 /** A plain member call can use the same non-null proof as an argument. */
 export function isKotlinCheckedReceiver(receiver: SyntaxNode | undefined): boolean {
   if (receiver?.type !== 'simple_identifier') return false;
   const binding = identifierBinding(receiver);
-  if (typeof binding?.declared !== 'string' || !binding.declared.endsWith('?')) return false;
-  const type = argumentAtUse(binding.scope, receiver, binding.declared);
+  if (!binding) return false;
+  const declared = safeCastLocal(binding.scope, receiver.text) ?? binding.declared;
+  if (typeof declared !== 'string' || !declared.endsWith('?')) return false;
+  const type = argumentAtUse(binding.scope, receiver, declared);
   return typeof type === 'string' && type !== '' && !type.endsWith('?');
+}
+
+// The initializer makes this local nullable, although no type is written on it.
+function safeCastLocal(scope: SyntaxNode, name: string): string | undefined {
+  return scope.type === 'statements' ? blockLocals(scope).get(name)?.cast : undefined;
 }
 
 function identifierBinding(
@@ -443,6 +466,8 @@ interface BlockLocal {
   /** Offset where the declaration ends; the local is visible after it. */
   readonly end: number;
   readonly type: ArgumentType;
+  /** The type of a cast that initializes the local. */
+  readonly cast?: string;
 }
 
 type TreeCache<T> = WeakMap<object, Map<number, T>>;
@@ -477,7 +502,11 @@ function blockLocals(block: SyntaxNode): ReadonlyMap<string, BlockLocal> {
       for (const name of names) {
         if (name === undefined || locals.has(name)) continue;
         const type = multi ? '' : localType(statement, variable);
-        locals.set(name, { end: statement.endIndex, type });
+        const cast =
+          type === INFERRED_LOCAL && !multi
+            ? kotlinCastValueType(statement.namedChildren.at(-1))?.text
+            : undefined;
+        locals.set(name, { end: statement.endIndex, type, cast });
       }
     }
     return locals;

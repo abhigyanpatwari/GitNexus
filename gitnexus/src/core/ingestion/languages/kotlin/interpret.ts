@@ -1,4 +1,11 @@
-import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
+import type {
+  CaptureMatch,
+  ParsedImport,
+  ParsedTypeBinding,
+  Range,
+  ScopeId,
+  TypeRef,
+} from 'gitnexus-shared';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { canonicalName } from './identifiers.js';
 import { kotlinNominalType } from './nullable-heritage.js';
@@ -148,4 +155,15 @@ function splitKotlinTypePath(container: string): string[] {
   }
   parts.push(container.slice(start, end).trim());
   return parts;
+}
+
+/** A type that is spelled in `scope`. */
+export function kotlinWrittenType(spelling: string, scope: ScopeId, range: Range): TypeRef {
+  return {
+    rawName: normalizeKotlinType(spelling),
+    declaredSpelling: spelling,
+    bindingRange: range,
+    declaredAtScope: scope,
+    source: 'self',
+  };
 }

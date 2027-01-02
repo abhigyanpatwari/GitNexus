@@ -114,7 +114,7 @@ function rankKotlinConversion(argType: string, paramType: string): number | unde
   return BASIC_TYPES.has(argument) && BASIC_TYPES.has(parameter) ? Infinity : undefined;
 }
 
-function declarationTypeScope(
+export function declarationTypeScope(
   def: SymbolDefinition,
   scopes: ScopeResolutionIndexes,
 ): ScopeId | undefined {
@@ -299,7 +299,7 @@ function callbackArity(type: string): number | undefined {
   return match[1] ? match[1].split(',').length : 0;
 }
 
-function acceptsLambda(type: string, arg: string): boolean | undefined {
+export function acceptsLambda(type: string, arg: string): boolean | undefined {
   const arity = callbackArity(type);
   if (arity === undefined) return BASIC_TYPES.has(type.replace(/\?$/, '')) ? false : undefined;
   return arg === KOTLIN_LAMBDA ? arity <= 1 : arg === KOTLIN_LAMBDA + arity;
