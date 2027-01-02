@@ -18,7 +18,7 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  *   - Consumer: `client.getService<X>('AuthService')`
  *   - Consumer: `new XxxServiceClient(...)` (generated client constructor)
  *   - Consumer: `new services.XxxServiceClient(...)` when `services` is an
- *     imported gRPC module, such as `./auth_grpc_pb`
+ *     imported module, and its path or the credentials show that it is gRPC
  *   - Consumer: `new foo.bar.Xxx(...)` when the file uses
  *     `loadPackageDefinition` (gRPC dynamic proto loader)
  *
@@ -27,6 +27,7 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  * `Parser.Query` is not portable across grammar objects.
  */
 
+const GRPC_CREDENTIALS_RE = /\bcreate(?:Insecure|Ssl)\b/;
 const SERVICE_CLIENT_RE = /^(\w+Service)Client$/;
 const CAPITALIZED_SERVICE_RE = /^[A-Z]\w+$/;
 
@@ -81,7 +82,8 @@ const NEW_QUALIFIED_CTOR_SPEC: PatternSpec<Record<string, never>> = {
     (new_expression
       constructor: (member_expression
         object: (_) @object
-        property: (property_identifier) @ctor))
+        property: (property_identifier) @ctor)
+      arguments: (arguments)? @args)
   `,
 };
 
@@ -114,6 +116,25 @@ const MODULE_SPECS: PatternSpec<Record<string, never>>[] = [
     `,
   },
 ];
+
+const IMPORT_EQUALS_SPEC: PatternSpec<Record<string, never>> = {
+  meta: {},
+  query: `(import_require_clause (identifier) @name source: (string) @source)`,
+};
+
+// Variables and parameters, which can have the same name as a module.
+const LOCAL_SPECS: PatternSpec<Record<string, never>>[] = [
+  { meta: {}, query: `(variable_declarator name: (identifier) @local)` },
+  { meta: {}, query: `(arrow_function parameter: (identifier) @local)` },
+];
+const JAVASCRIPT_PARAMETER_SPEC: PatternSpec<Record<string, never>> = {
+  meta: {},
+  query: `(formal_parameters (identifier) @local)`,
+};
+const TYPESCRIPT_PARAMETER_SPEC: PatternSpec<Record<string, never>> = {
+  meta: {},
+  query: `(required_parameter pattern: (identifier) @local)`,
+};
 
 // Detect whether the file uses `loadPackageDefinition` (gRPC dynamic
 // proto loader). Matches either a bare call or an `obj.loadPackageDefinition(...)`
@@ -154,10 +175,12 @@ interface NodeGrpcPatternBundle {
   newSimpleCtor: CompiledPatterns<Record<string, never>>;
   newQualifiedCtor: CompiledPatterns<Record<string, never>>;
   modules: CompiledPatterns<Record<string, never>>;
+  locals: CompiledPatterns<Record<string, never>>;
   loadPackageDefinition: CompiledPatterns<Record<string, never>>;
 }
 
 function compileBundle(language: Parser.Language, name: string): NodeGrpcPatternBundle {
+  const isJavaScript = language === JavaScript;
   const mk = (
     spec: PatternSpec<Record<string, never>> | PatternSpec<Record<string, never>>[],
     suffix: string,
@@ -173,7 +196,11 @@ function compileBundle(language: Parser.Language, name: string): NodeGrpcPattern
     getService: mk(GET_SERVICE_SPEC, 'get-service'),
     newSimpleCtor: mk(NEW_SIMPLE_CTOR_SPEC, 'new-simple-ctor'),
     newQualifiedCtor: mk(NEW_QUALIFIED_CTOR_SPEC, 'new-qualified-ctor'),
-    modules: mk(MODULE_SPECS, 'modules'),
+    modules: mk(isJavaScript ? MODULE_SPECS : [...MODULE_SPECS, IMPORT_EQUALS_SPEC], 'modules'),
+    locals: mk(
+      [...LOCAL_SPECS, isJavaScript ? JAVASCRIPT_PARAMETER_SPEC : TYPESCRIPT_PARAMETER_SPEC],
+      'locals',
+    ),
     loadPackageDefinition: mk(LOAD_PACKAGE_DEFINITION_SPECS, 'load-package-definition'),
   };
 }
@@ -248,13 +275,29 @@ function findFirstTypeAnnotationText(node: Parser.SyntaxNode): string | null {
   return null;
 }
 
-/** Local names of the whole gRPC modules in a file, such as a generated `auth_grpc_pb`. */
-function grpcModuleNames(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): Set<string> {
-  const names = new Set<string>();
+/**
+ * Local names of the whole modules in a file, and the path each one comes from.
+ * A name that the file also gives to something else is left out, because it is
+ * unclear which one a constructor call means.
+ */
+function moduleSources(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): Map<string, string> {
+  const sources = new Map<string, string>();
+  const moduleNodes = new Set<number>();
+  const ambiguous = new Set<string>();
   for (const { captures } of runCompiledPatterns(bundle.modules, tree)) {
-    if (captures.name && /grpc/i.test(captures.source?.text)) names.add(captures.name.text);
+    if (!captures.name || !captures.source) continue;
+    const name = captures.name.text;
+    if ((sources.get(name) ?? captures.source.text) !== captures.source.text) ambiguous.add(name);
+    sources.set(name, captures.source.text);
+    moduleNodes.add(captures.name.startIndex);
   }
-  return names;
+  for (const { captures } of runCompiledPatterns(bundle.locals, tree)) {
+    if (captures.local && !moduleNodes.has(captures.local.startIndex)) {
+      ambiguous.add(captures.local.text);
+    }
+  }
+  for (const name of ambiguous) sources.delete(name);
+  return sources;
 }
 
 function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetection[] {
@@ -319,10 +362,14 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
   // ─── Consumer: new XxxServiceClient(...), new services.XxxServiceClient(...) ──
   const qualifiedCtors = runCompiledPatterns(bundle.newQualifiedCtor, tree);
   const modules = qualifiedCtors.some(({ captures }) => SERVICE_CLIENT_RE.test(captures.ctor?.text))
-    ? grpcModuleNames(bundle, tree)
-    : new Set<string>();
-  const isGeneratedClient = ({ captures }: (typeof qualifiedCtors)[number]) =>
-    SERVICE_CLIENT_RE.test(captures.ctor?.text) && modules.has(captures.object?.text);
+    ? moduleSources(bundle, tree)
+    : new Map<string, string>();
+  const isGeneratedClient = ({ captures }: (typeof qualifiedCtors)[number]) => {
+    const source = modules.get(captures.object?.text);
+    if (source === undefined || !SERVICE_CLIENT_RE.test(captures.ctor?.text)) return false;
+    // `./auth_grpc_pb`, or `./auth` with `credentials.createInsecure()` as an argument
+    return /grpc/i.test(source) || GRPC_CREDENTIALS_RE.test(captures.args?.text);
+  };
   for (const match of [
     ...runCompiledPatterns(bundle.newSimpleCtor, tree),
     ...qualifiedCtors.filter(isGeneratedClient),

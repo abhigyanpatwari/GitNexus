@@ -907,6 +907,7 @@ export const authClient = new AuthServiceClient('localhost:50051', credentials.c
         "import services from './generated/auth_grpc_pb';",
         "import { credentials } from '@grpc/grpc-js';",
       ],
+      ['ts', "import services = require('./generated/auth_grpc_pb');", ''],
       // A file can also load other services at runtime
       [
         'ts',
@@ -933,6 +934,22 @@ export const authClient = new services.AuthServiceClient('localhost:50051', cred
       // Another module in the file is a gRPC module, this one is not
       ["import * as grpc from '@grpc/grpc-js';\nimport * as rest from './rest';", 'rest', []],
       ["const grpc = require('@grpc/grpc-js');\nconst rest = require('./rest');", 'rest', []],
+      // The name also stands for something else in the file
+      [
+        `import * as grpc from '@grpc/grpc-js';
+function one() { const services = require('./auth_grpc_pb'); }
+const services = grpc.loadPackageDefinition(definition);`,
+        'services',
+        ['consumer grpc::AuthServiceClient/*'],
+      ],
+      ["import * as auth from './auth_grpc_pb';\nfunction one(auth: Rest) {}", 'auth', []],
+      [
+        `function one() { const api = require('./rest'); }
+function two() { const api = require('./auth_grpc_pb'); }`,
+        'api',
+        [],
+      ],
+      ["import * as auth from './auth_grpc_pb';\nconst one = auth => 1;", 'auth', []],
       // Not a module
       ["import * as grpc from '@grpc/grpc-js';", 'services', []],
       // A service that is really named like this, loaded at runtime
@@ -951,6 +968,35 @@ export const authClient = new services.AuthServiceClient('localhost:50051', cred
         expect(contracts.map((c) => `${c.role} ${c.contractId}`)).toEqual(expected);
       },
     );
+
+    it.each(['ts', 'js'])(
+      'recognizes a gRPC client by its credentials (.%s)',
+      async (extension) => {
+        writeFile(
+          `src/client.${extension}`,
+          `import * as grpc from '@grpc/grpc-js';
+import * as auth from './generated/auth';
+import * as rest from './rest';
+new auth.AuthServiceClient('localhost:1', grpc.credentials.createInsecure());
+new rest.UserServiceClient('localhost:2', { credentials: 'include' });`,
+        );
+
+        const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+        expect(contracts.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
+      },
+    );
+
+    it('finds a service loaded at runtime that is created without brackets', async () => {
+      writeFile(
+        'src/client.js',
+        'const proto = grpc.loadPackageDefinition(definition);\nconst client = new proto.Greeter;',
+      );
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+      expect(contracts.map((c) => c.contractId)).toEqual(['grpc::Greeter/*']);
+    });
 
     it('test_extract_ts_non_service_client_constructor_is_ignored', async () => {
       writeFile(
