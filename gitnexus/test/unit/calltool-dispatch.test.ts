@@ -1591,9 +1591,15 @@ describe('LocalBackend.callTool', () => {
       }
     });
 
-    it('keeps the confirmed Interface kind when enrichment fails', async () => {
+    it('uses the confirmed Interface kind to expand typed properties when enrichment fails', async () => {
       const id = 'Interface:src/port.ts:Port';
-      const probe = vi.fn(() => [{ label: 'Interface' }]);
+      const property = {
+        uid: 'Property:src/client.ts:Client.port',
+        name: 'port',
+        filePath: 'src/client.ts',
+        kind: 'Property',
+        declaredType: 'Port',
+      };
       const enrich = vi.fn(() => {
         throw new Error('transient label lookup failure');
       });
@@ -1604,13 +1610,17 @@ describe('LocalBackend.callTool', () => {
           ];
         }
         if (query.includes('n.id IN $ids') && query.includes('AS label')) return enrich();
-        if (query.includes('MATCH (n:Interface) WHERE n.id = $symId RETURN')) return probe();
+        if (query.includes('MATCH (n:Interface) WHERE n.id = $symId RETURN')) {
+          return [{ label: 'Interface' }];
+        }
+        if (query.includes('RETURN p.id AS uid')) return [property];
         return [];
       });
       const context = await backend.callTool('context', { name: 'Port' });
       expect(enrich).toHaveBeenCalled();
-      expect(probe).toHaveBeenCalled();
       expect(context.symbol).toMatchObject({ uid: id, kind: 'Interface' });
+      // The UID alone can supply a display kind, but cannot trigger the expansion.
+      expect(context.typed_properties).toEqual([property]);
     });
 
     describe('says when it cuts a context list at 30 rows', () => {

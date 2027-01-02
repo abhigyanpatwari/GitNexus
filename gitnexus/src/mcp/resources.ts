@@ -431,18 +431,14 @@ async function getContextResource(backend: LocalBackend, repoName?: string): Pro
   lines.push(
     're_index: Run `npx gitnexus analyze --index-only` in terminal if data is stale ' +
       '(drop --index-only to also refresh AGENTS.md/CLAUDE.md and skills)',
-  );
-  lines.push('');
-  lines.push('resources_available:');
-  lines.push('  - gitnexus://repos: All indexed repositories');
-  lines.push(`  - gitnexus://repo/${context.projectName}/clusters: All functional areas`);
-  lines.push(`  - gitnexus://repo/${context.projectName}/processes: All execution flows`);
-  lines.push(`  - gitnexus://repo/${context.projectName}/cluster/{name}: Module details`);
-  lines.push(`  - gitnexus://repo/${context.projectName}/process/{name}: Process trace`);
-  lines.push(
+    '',
+    'resources_available:',
+    '  - gitnexus://repos: All indexed repositories',
+    `  - gitnexus://repo/${context.projectName}/clusters: Top 20 modules with at least five symbols`,
+    `  - gitnexus://repo/${context.projectName}/processes: Top 20 execution flows`,
+    `  - gitnexus://repo/${context.projectName}/cluster/{name}: Module details`,
+    `  - gitnexus://repo/${context.projectName}/process/{name}: Process trace by name or ID`,
     '  - gitnexus://group/{name}/contracts: Group contract registry (optional ?type=&repo=&unmatchedOnly=)',
-  );
-  lines.push(
     '  - gitnexus://group/{name}/status: Group index / contract staleness — separates a repo absent ' +
       'from the registry (missing, not unresolvable) from one whose entry could not be read ' +
       '(unresolvable + unresolvableReason), and carries unreadableRepos as absent=never recorded / ' +
@@ -671,10 +667,10 @@ async function getProcessDetailResource(
     ];
 
     if (steps.length > 0) {
-      lines.push('');
-      lines.push('trace:');
+      lines.push('', 'trace:');
       for (const step of steps) {
-        lines.push(`  ${step.step}: ${JSON.stringify(`${step.name} (${step.filePath})`)}`);
+        const traceValue = `${step.name} (${step.filePath})`;
+        lines.push(`  ${step.step}: ${JSON.stringify(traceValue)}`);
       }
     }
 

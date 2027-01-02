@@ -252,6 +252,9 @@ describe('readResource', () => {
     expect(backend.resolveRepo).toHaveBeenCalledWith('test-project');
     expect(result).toContain('test-project');
     expect(result).toContain('files: 10');
+    expect(result).toContain('/clusters: Top 20 modules with at least five symbols');
+    expect(result).toContain('/processes: Top 20 execution flows');
+    expect(result).toContain('/process/{name}: Process trace by name or ID');
   });
 
   it('returns error when context has no codebase loaded', async () => {
