@@ -591,12 +591,32 @@ describe('formatCypherResult', () => {
       '\n',
     ),
     row_count: rows,
-    graph_integrity: { status: 'unverified' },
+    graph_integrity: { status: 'verified', note: 'Checked.' },
+    staleness: { status: 'current' },
   });
 
   it('shows the table of a tabular result', () => {
     expect(formatCypherResult(table(2))).toBe('2 row(s):\n\n| id |\n| --- |\n| 0 |\n| 1 |');
     expect(formatCypherResult({ markdown: '', row_count: 0 })).toBe('Query returned 0 rows.');
+  });
+
+  it('says when the index is not current or its edges are not verified', () => {
+    const notes = {
+      staleness: { status: 'behind', hint: 'Index is 2 commits behind HEAD.' },
+      graph_integrity: { status: 'unverified', note: 'Some edges are not verified.' },
+    };
+    const expected =
+      '\n\nIndex: behind. Index is 2 commits behind HEAD.\nGraph integrity: unverified. Some edges are not verified.';
+
+    expect(formatCypherResult({ ...table(2), ...notes })).toBe(
+      formatCypherResult(table(2)) + expected,
+    );
+    expect(formatCypherResult({ markdown: '', row_count: 0, ...notes })).toBe(
+      `Query returned 0 rows.${expected}`,
+    );
+    expect(formatCypherResult({ ...table(2), staleness: { status: 'unknown' } })).toMatch(
+      /\n\nIndex: unknown\.$/,
+    );
   });
 
   it('truncates the table at 30 rows', () => {
