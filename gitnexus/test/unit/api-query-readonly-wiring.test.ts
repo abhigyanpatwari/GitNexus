@@ -21,7 +21,7 @@ describe('api query read-only wiring', () => {
       path.join(__dirname, '..', '..', 'src', 'server', 'api.ts'),
       'utf-8',
     );
-    expect(source).toContain("app.post('/api/query', async (req, res) => {");
+    expect(source).toContain("app.post('/api/query', createRouteLimiter(), async (req, res) => {");
     expect(source).toContain('await handleQueryRequest(req, res, resolveRepo);');
   });
 

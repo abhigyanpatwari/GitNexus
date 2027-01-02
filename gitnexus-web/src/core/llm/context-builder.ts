@@ -6,16 +6,18 @@
  * without needing to explore from scratch.
  */
 
+import { BackendError } from '../../services/backend-client';
+
 /**
- * Codebase statistics
+ * A null count was unavailable because the query budget was exhausted.
  */
 export interface CodebaseStats {
   projectName: string;
-  fileCount: number;
-  functionCount: number;
-  classCount: number;
-  interfaceCount: number;
-  methodCount: number;
+  fileCount: number | null;
+  functionCount: number | null;
+  classCount: number | null;
+  interfaceCount: number | null;
+  methodCount: number | null;
 }
 
 /**
@@ -66,7 +68,7 @@ export async function getCodebaseStats(
       { type: 'methods', query: 'MATCH (n:Method) RETURN COUNT(n) AS count' },
     ];
 
-    const counts: Record<string, number> = {};
+    const counts: Record<string, number | null> = {};
 
     for (const { type, query } of countQueries) {
       try {
@@ -74,18 +76,19 @@ export async function getCodebaseStats(
         // Handle both array and object result formats
         const row = result[0];
         counts[type] = Array.isArray(row) ? (row[0] ?? 0) : (row?.count ?? 0);
-      } catch {
+      } catch (error) {
+        if (error instanceof BackendError && error.code === 'rate_limited') break;
         counts[type] = 0;
       }
     }
 
     return {
       projectName,
-      fileCount: counts.files,
-      functionCount: counts.functions,
-      classCount: counts.classes,
-      interfaceCount: counts.interfaces,
-      methodCount: counts.methods,
+      fileCount: counts.files ?? null,
+      functionCount: counts.functions ?? null,
+      classCount: counts.classes ?? null,
+      interfaceCount: counts.interfaces ?? null,
+      methodCount: counts.methods ?? null,
     };
   } catch (error) {
     console.error('Failed to get codebase stats:', error);
@@ -380,12 +383,15 @@ export function formatContextForPrompt(context: CodebaseContext): string {
   lines.push(`### 📊 CODEBASE: ${stats.projectName}`);
 
   const statParts = [
-    `Files: ${stats.fileCount}`,
-    `Functions: ${stats.functionCount}`,
-    stats.classCount > 0 ? `Classes: ${stats.classCount}` : null,
-    stats.interfaceCount > 0 ? `Interfaces: ${stats.interfaceCount}` : null,
+    stats.fileCount !== null ? `Files: ${stats.fileCount}` : null,
+    stats.functionCount !== null ? `Functions: ${stats.functionCount}` : null,
+    (stats.classCount ?? 0) > 0 ? `Classes: ${stats.classCount}` : null,
+    (stats.interfaceCount ?? 0) > 0 ? `Interfaces: ${stats.interfaceCount}` : null,
   ].filter(Boolean);
-  lines.push(statParts.join(' | '));
+  if (statParts.length) lines.push(statParts.join(' | '));
+  if (Object.values(stats).includes(null)) {
+    lines.push('Query rate limit reached during setup. Missing counts are unknown.');
+  }
   lines.push('');
 
   // Hotspots

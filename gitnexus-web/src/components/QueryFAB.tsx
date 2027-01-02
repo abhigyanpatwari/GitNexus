@@ -9,6 +9,7 @@ import {
   Sparkles,
   Table,
 } from '@/lib/lucide-icons';
+import { BackendError } from '../services/backend-client';
 import { useAppState } from '../hooks/useAppState';
 import { useGraphRequest } from '../hooks/useGraphRequest';
 import { useTranslation } from 'react-i18next';
@@ -44,23 +45,47 @@ export const QueryFAB = () => {
     queryResult,
     clearQueryHighlights,
     graph,
-    currentRepo,
+    captureConnection,
     queryReadiness,
     serverDisconnected,
+    serverBaseUrl,
+    currentRepo,
   } = useAppState();
   const { beginRequest, runQuery, isDatabaseReady } = useGraphRequest();
 
   const [isExpanded, setIsExpanded] = useState(false);
   const [query, setQuery] = useState('');
   const [isRunning, setIsRunning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Error | null>(null);
   const [showExamples, setShowExamples] = useState(false);
   const [showResults, setShowResults] = useState(true);
 
+  // Completed diagnostics belong to the loaded graph across heartbeat outages.
+  useEffect(() => {
+    setError(null);
+  }, [graph, currentRepo, serverBaseUrl]);
+
+  // A stale response must not overwrite another connection's results or errors.
+  const requestId = useRef<symbol | null>(null);
   useEffect(() => {
     setIsRunning(false);
-    setError(null);
-  }, [graph, currentRepo, beginRequest]);
+    return () => {
+      // Only an interrupted Run leaves a superseded table behind. A heartbeat
+      // outage alone does not invalidate completed results for this graph.
+      if (requestId.current) clearQueryHighlights();
+      requestId.current = null;
+    };
+  }, [graph, currentRepo, serverBaseUrl, serverDisconnected, clearQueryHighlights]);
+
+  useEffect(() => {
+    if (
+      (serverDisconnected || queryReadiness === 'ready') &&
+      error instanceof BackendError &&
+      error.code === 'rate_limited'
+    ) {
+      setError(null);
+    }
+  }, [serverDisconnected, queryReadiness, error]);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -100,25 +125,37 @@ export const QueryFAB = () => {
     if (!query.trim() || isRunning || queryReadiness !== 'ready') return;
 
     if (!graph) {
-      setError(t('graph:queryFab.noProject'));
+      setError(new Error(t('graph:queryFab.noProject')));
       return;
     }
 
     const isCurrent = beginRequest();
     if (!isCurrent) return;
+    const id = Symbol();
+    requestId.current = id;
+    const current = captureConnection();
+    const ownsRequest = () => requestId.current === id && isCurrent() && current();
     setIsRunning(true);
     setError(null);
 
     try {
       const ready = await isDatabaseReady();
-      if (!isCurrent()) return;
+      if (!ownsRequest()) return;
       if (!ready) {
         clearQueryHighlights();
+        // Recovery only checks readiness. The user must submit again.
+        setError(new Error(t('graph:queryFab.notSent')));
         return;
       }
       const startTime = performance.now();
-      const rows = await runQuery(query);
-      if (!isCurrent()) return;
+      const rows = await runQuery(query, () => {
+        // The 429 is final. Readiness gates the next Run while the error body loads.
+        if (!ownsRequest()) return;
+        clearQueryHighlights();
+        setError(new BackendError(t('graph:queryFab.throttled'), 429, 'rate_limited'));
+        setIsRunning(false);
+      });
+      if (!ownsRequest()) return;
       const executionTime = performance.now() - startTime;
 
       // Extract node IDs from results - handles various formats
@@ -163,12 +200,16 @@ export const QueryFAB = () => {
       setQueryResult({ rows, nodeIds, executionTime });
       setHighlightedNodeIds(new Set(nodeIds));
     } catch (err) {
-      if (!isCurrent()) return;
-      setError(err instanceof Error ? err.message : t('graph:queryFab.executionFailed'));
+      if (!ownsRequest()) return;
+      setError(err instanceof Error ? err : new Error(t('graph:queryFab.executionFailed')));
       setQueryResult(null);
       setHighlightedNodeIds(new Set());
     } finally {
-      if (isCurrent()) setIsRunning(false);
+      if (requestId.current === id) {
+        // A disconnect may release the probe before the effect cleanup runs.
+        if (current()) requestId.current = null;
+        setIsRunning(false);
+      }
     }
   }, [
     query,
@@ -176,6 +217,7 @@ export const QueryFAB = () => {
     queryReadiness,
     graph,
     beginRequest,
+    captureConnection,
     isDatabaseReady,
     clearQueryHighlights,
     runQuery,
@@ -197,17 +239,22 @@ export const QueryFAB = () => {
     textareaRef.current?.focus();
   };
 
-  const handleClose = () => {
-    setIsExpanded(false);
-    setShowExamples(false);
+  const dismissQueryOutput = () => {
+    // A 429 can still be reading its body after the header alert is dismissed.
+    if (error instanceof BackendError && error.code === 'rate_limited') requestId.current = null;
     clearQueryHighlights();
     setError(null);
   };
 
+  const handleClose = () => {
+    setIsExpanded(false);
+    setShowExamples(false);
+    dismissQueryOutput();
+  };
+
   const handleClear = () => {
     setQuery('');
-    clearQueryHighlights();
-    setError(null);
+    dismissQueryOutput();
     textareaRef.current?.focus();
   };
 
@@ -244,6 +291,7 @@ export const QueryFAB = () => {
           <span className="text-sm font-medium">{t('graph:queryFab.cypherQuery')}</span>
         </div>
         <button
+          aria-label={t('common:actions.close')}
           onClick={handleClose}
           className="rounded-md p-1.5 text-text-muted transition-colors hover:bg-hover hover:text-text-primary"
         >
@@ -331,7 +379,9 @@ export const QueryFAB = () => {
 
       {error && (
         <div className="border-t border-red-500/20 bg-red-500/10 px-4 py-2">
-          <p className="font-mono text-xs text-red-400">{error}</p>
+          <p role="alert" className="font-mono text-xs text-red-400">
+            {error.message}
+          </p>
         </div>
       )}
 
