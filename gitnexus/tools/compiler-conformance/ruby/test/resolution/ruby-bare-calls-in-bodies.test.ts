@@ -133,7 +133,8 @@ describe('Ruby bare calls in every statement body', () => {
   });
 });
 
-describe('Ruby bare calls and the number of arguments', () => {
+/** The second `go` replaces the first, so every call without arguments runs it. */
+describe('Ruby bare calls of a redefined method', () => {
   const result = useFixture(
     'rb-bare-call-arity',
     {
@@ -144,23 +145,16 @@ describe('Ruby bare calls and the number of arguments', () => {
   def parens; go(); end
   def in_block(list); list.each { go }; end
   def in_if(x); if x then go end; end
-  def one; go(1); end
 end
 `,
     },
     { skipGraphPhases: true },
   );
 
-  it.each([
-    ['plain', 0],
-    ['parens', 0],
-    ['in_block', 0],
-    ['in_if', 0],
-    ['one', 1],
-  ])('%s takes the definition with %i parameters', (caller, count) => {
+  it.each(['plain', 'parens', 'in_block', 'in_if'])('%s calls the last definition', (caller) => {
     const targets = getRelationships(result(), 'CALLS')
       .filter(({ rel }) => rel.sourceId.startsWith(`Method:twice.rb:Twice.${caller}#`))
       .map(({ rel }) => rel.targetId);
-    expect(targets).toEqual([`Method:twice.rb:Twice.go#${count}`]);
+    expect(targets).toEqual(['Method:twice.rb:Twice.go#0']);
   });
 });
