@@ -532,6 +532,13 @@ export function collectEsmExportEvidence(
   if (filePath.endsWith('.d.ts')) return undefined;
   const namedLocals = new Set<string>();
   let localSpecifiers: Map<string, LocalExportSpecifier[]> | undefined;
+  const addSpecifier = (name: string, specifier: LocalExportSpecifier) => {
+    localSpecifiers ??= new Map();
+    const entries = localSpecifiers.get(name);
+    if (entries) entries.push(specifier);
+    else localSpecifiers.set(name, [specifier]);
+  };
+  let defaultToken: SyntaxNode | undefined;
   // Every local named as the default; two different ones (invalid input) name none.
   const defaults: PublishedDefault[] = [];
   // Any CommonJS export surface anywhere in the file — a direct `module.exports
@@ -548,13 +555,7 @@ export function collectEsmExportEvidence(
         if (child.type === 'export_clause') {
           for (const { name, publicName, typeOnly } of localExportSpecifiers(stmt, child)) {
             namedLocals.add(name);
-            localSpecifiers ??= new Map();
-            let entries = localSpecifiers.get(name);
-            if (!entries) {
-              entries = [];
-              localSpecifiers.set(name, entries);
-            }
-            entries.push({ publicName, typeOnly });
+            addSpecifier(name, { publicName, typeOnly });
             if (!typeOnly && canonicalModuleExportName(publicName.text) === 'default')
               defaults.push(namedDefault(root, name));
           }
@@ -566,13 +567,22 @@ export function collectEsmExportEvidence(
         }
       }
       const published = defaultExportLocal(stmt, root);
-      if (published !== undefined) defaults.push(published);
+      if (published !== undefined) {
+        defaults.push(published);
+        if (!published.wrapped)
+          defaultToken = stmt.children.find((child) => child.type === 'default');
+      }
     } else if (format !== 'esm' && hasTopLevelThisExportAssignment(stmt)) {
       commonJs = true;
     }
   }
   const defaultLocals = new Set(defaults.map(({ local }) => local));
   const [defaultLocal] = defaultLocals.size === 1 ? defaultLocals : [];
+  // An imported identifier has no local declaration to mark as the default.
+  // Give the import pass the public spelling, just as for `export { f as default }`.
+  if (defaultLocal !== undefined && defaultToken) {
+    addSpecifier(defaultLocal, { publicName: defaultToken, typeOnly: false });
+  }
   const wrapped = defaults.find(
     (published) => published.wrapped && published.local === defaultLocal,
   );
