@@ -8,6 +8,7 @@ import { logger } from '../../logger.js';
 interface ElixirAppMeta {
   appName: string;
   modulePrefix: string;
+  projectPrefix: string | undefined;
   groupPath: string;
   repoPath: string;
   deps: string[];
@@ -15,13 +16,14 @@ interface ElixirAppMeta {
 
 interface ImportedModule {
   appName: string;
+  modulePrefix: string;
   moduleName: string;
   filePath: string;
 }
 
 async function parseMixExs(
   repoPath: string,
-): Promise<{ appName: string; modulePrefix: string; deps: string[] } | null> {
+): Promise<Pick<ElixirAppMeta, 'appName' | 'modulePrefix' | 'projectPrefix' | 'deps'> | null> {
   const mixPath = path.join(repoPath, 'mix.exs');
   let content: string;
   try {
@@ -41,6 +43,11 @@ async function parseMixExs(
     .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
     .join('');
 
+  // A project can choose another one: `mix new my_api --module MyAPI` writes MyAPI.MixProject
+  const projectPrefix = content.match(
+    /^\s*defmodule\s+([A-Z][\w.]*)\.(?:MixProject|Mixfile)\b/m,
+  )?.[1];
+
   const deps: string[] = [];
 
   // {:dep_name, "~> 1.0"} or {:dep_name, in_umbrella: true}
@@ -52,7 +59,7 @@ async function parseMixExs(
     deps.push(m[1]);
   }
 
-  return { appName, modulePrefix, deps: [...new Set(deps)] };
+  return { appName, modulePrefix, projectPrefix, deps: [...new Set(deps)] };
 }
 
 async function scanElixirImports(
@@ -80,9 +87,9 @@ async function scanElixirImports(
       const aliasExpr = match[1];
       const modules = expandAlias(aliasExpr);
       for (const mod of modules) {
-        const appName = matchModuleToApp(mod, knownApps);
-        if (appName) {
-          results.push({ appName, moduleName: mod, filePath: relFile });
+        const app = matchModuleToApp(mod, knownApps);
+        if (app) {
+          results.push({ ...app, moduleName: mod, filePath: relFile });
         }
       }
     }
@@ -101,7 +108,7 @@ async function scanElixirImports(
       while ((match = refRegex.exec(codeOnly)) !== null) {
         const mod = match[1];
         if (!results.some((r) => r.moduleName === mod && r.filePath === relFile)) {
-          results.push({ appName, moduleName: mod, filePath: relFile });
+          results.push({ appName, modulePrefix: prefix, moduleName: mod, filePath: relFile });
         }
       }
     }
@@ -123,10 +130,13 @@ function expandAlias(expr: string): string[] {
   return [expr];
 }
 
-function matchModuleToApp(moduleName: string, knownApps: Map<string, string>): string | null {
-  for (const [prefix, appName] of knownApps) {
-    if (moduleName === prefix || moduleName.startsWith(prefix + '.')) {
-      return appName;
+function matchModuleToApp(
+  moduleName: string,
+  knownApps: Map<string, string>,
+): { appName: string; modulePrefix: string } | null {
+  for (const [modulePrefix, appName] of knownApps) {
+    if (moduleName === modulePrefix || moduleName.startsWith(modulePrefix + '.')) {
+      return { appName, modulePrefix };
     }
   }
   return null;
@@ -197,6 +207,7 @@ export async function extractElixirWorkspaceLinks(
     const meta: ElixirAppMeta = {
       appName: manifest.appName,
       modulePrefix: manifest.modulePrefix,
+      projectPrefix: manifest.projectPrefix,
       groupPath,
       repoPath,
       deps: manifest.deps,
@@ -219,11 +230,16 @@ export async function extractElixirWorkspaceLinks(
     const groupDeps = app.deps.filter((d) => appsByName.has(d));
     if (groupDeps.length === 0) continue;
 
-    const knownApps = new Map<string, string>();
-    for (const dep of groupDeps) {
-      const depMeta = appsByName.get(dep);
-      if (depMeta) knownApps.set(depMeta.modulePrefix, dep);
+    // The prefix from the app name is set last: it wins when two projects have the same name
+    const appsByPrefix = new Map<string, string>();
+    for (const key of ['projectPrefix', 'modulePrefix'] as const) {
+      for (const dep of groupDeps) {
+        const prefix = appsByName.get(dep)?.[key];
+        if (prefix) appsByPrefix.set(prefix, dep);
+      }
     }
+    // Longest prefix first, so that Acme.Auth.Token belongs to Acme.Auth and not to Acme
+    const knownApps = new Map([...appsByPrefix].sort(([a], [b]) => b.length - a.length));
 
     const imports = await scanElixirImports(app.repoPath, knownApps);
 
@@ -231,7 +247,7 @@ export async function extractElixirWorkspaceLinks(
       const providerApp = appsByName.get(imp.appName);
       if (!providerApp) continue;
 
-      const topModule = extractTopModule(imp.moduleName, providerApp.modulePrefix);
+      const topModule = extractTopModule(imp.moduleName, imp.modulePrefix);
       const key = `${app.groupPath}→${providerApp.groupPath}::${topModule}`;
       if (seen.has(key)) continue;
       seen.add(key);
