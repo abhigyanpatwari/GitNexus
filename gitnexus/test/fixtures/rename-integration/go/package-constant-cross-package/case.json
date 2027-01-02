@@ -1,0 +1,17 @@
+{
+  "language": "go",
+  "description": "Rename a package constant with its reads in the declaring and an importing package; keep a local variable that shadows it.",
+  "categories": ["constant", "cross-package", "shadowing"],
+  "target": {
+    "name": "Quota",
+    "kind": "Const",
+    "file": "limits/limits.go",
+    "startLine": 2
+  },
+  "newName": "Ceiling",
+  "expect": {
+    "status": "success",
+    "edits": 4
+  },
+  "edges": []
+}

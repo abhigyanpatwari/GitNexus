@@ -1,0 +1,21 @@
+{
+  "language": "go",
+  "description": "Refuse to rename a constant that has the name of a struct field in a composite literal; the key and the constant are not told apart.",
+  "categories": [
+    "constant",
+    "composite-literal",
+    "negative",
+    "unchanged-on-error"
+  ],
+  "target": {
+    "name": "Addr",
+    "kind": "Const",
+    "file": "server.go"
+  },
+  "newName": "Listen",
+  "expect": {
+    "status": "error",
+    "code": "ambiguous_reference",
+    "planningStatus": "blocked"
+  }
+}

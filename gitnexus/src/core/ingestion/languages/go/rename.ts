@@ -88,7 +88,7 @@ function withLexicalClaims(source: RenameSource): RenameSource {
               continue;
             claims.push({
               name,
-              range: def.nameRange ?? def.declarationRange,
+              range: def.declarationRange,
               kind: 'binding',
               purpose: 'value',
               ...(scope.kind === 'Module'
@@ -185,6 +185,16 @@ function cgoCNames(name: string): readonly string[] {
   return [...new Set([sized, tagged])].filter((spelling) => spelling !== name);
 }
 
+/** `Addr` before the colon in `http.Server{Addr: Addr}`, or a key of a map. */
+function isLiteralKey(node: Parser.SyntaxNode | undefined): boolean {
+  const element = node?.parent;
+  return (
+    element?.type === 'literal_element' &&
+    element.parent?.type === 'keyed_element' &&
+    element.parent.childForFieldName('key')?.id === element.id
+  );
+}
+
 export const goRenameProvider: RenameProvider = {
   // An indexed C source may call a function exported with a cgo `//export` directive.
   interoperatesWithSourceProvider: (provider) => provider.id === SupportedLanguages.C,
@@ -221,6 +231,11 @@ export const goRenameProvider: RenameProvider = {
   },
   checkOccurrence({ selected, source, occurrence, target, files, newName }) {
     const oldName = simpleQualifiedName(target) ?? '';
+    if (selected && ['Const', 'Variable'].includes(target.type) && isLiteralKey(occurrence.node))
+      return {
+        code: 'ambiguous_reference',
+        message: `The key ${oldName} at ${source.path}:${occurrence.range.startLine} can name a struct field.`,
+      };
     if (
       selected &&
       hidesExportFromPackage({
