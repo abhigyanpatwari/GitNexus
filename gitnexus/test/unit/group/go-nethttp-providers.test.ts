@@ -660,6 +660,85 @@ func registerHead(m *http.ServeMux) {}`,
     },
   );
 
+  it.each([
+    ['the declared package name', '"example.com/app/api"', 'routes.RegisterHead(m)', ['status']],
+    ['an import alias', 'r "example.com/app/api"', 'r.RegisterHead(m)', ['status']],
+    [
+      'a local function alias',
+      '"example.com/app/api"',
+      'install := routes.RegisterHead; install(m)',
+      ['status'],
+    ],
+    [
+      'another mux',
+      '"example.com/app/api"',
+      'routes.RegisterHead(http.NewServeMux())',
+      ['list', 'status'],
+    ],
+    [
+      'ambiguous arguments',
+      '"example.com/app/api"',
+      'routes.RegisterHead(m); routes.RegisterHead(http.NewServeMux())',
+      ['list', 'status'],
+    ],
+    [
+      'a shadowed package name',
+      '"example.com/app/api"',
+      '_ = routes.RegisterHead; routes := local; routes.RegisterHead(m)',
+      ['list', 'status'],
+    ],
+    [
+      'an external package',
+      'routes "example.org/api"',
+      'routes.RegisterHead(m)',
+      ['list', 'status'],
+    ],
+  ] as const)('resolves imported ServeMux helpers with %s', async (_, spec, invoke, expected) => {
+    expect(
+      await goHeadHandlers({
+        'go.mod': 'module example.com/app\n',
+        'cmd/main.go': `package main
+import "net/http"
+import ${spec}
+func main() {
+  m := http.NewServeMux()
+  m.HandleFunc("GET /items", list)
+  ${invoke}
+  http.Head("/items")
+}`,
+        'api/head.go': `package routes
+import "net/http"
+func RegisterHead(m *http.ServeMux) { m.HandleFunc("HEAD /items", status) }`,
+      }),
+    ).toEqual(expected);
+  });
+
+  it.each([
+    ['_', '', ['second', 'status']],
+    ['r', 'r.RegisterHead(http.DefaultServeMux)', ['status']],
+  ] as const)('scopes default mux calls for import %s', async (alias, call, expected) => {
+    expect(
+      await goHeadHandlers({
+        'go.mod': 'module example.com/app\n',
+        'cmd/first/main.go': `package main
+import "net/http"
+import "example.com/app/routes"
+func main() {
+  http.HandleFunc("GET /items", first)
+  routes.RegisterHead(http.DefaultServeMux)
+  http.Head("/items")
+}`,
+        'cmd/second/main.go': `package main
+import "net/http"
+import ${alias} "example.com/app/routes"
+func main() { http.HandleFunc("GET /items", second); ${call} }`,
+        'routes/head.go': `package routes
+import "net/http"
+func RegisterHead(m *http.ServeMux) { m.HandleFunc("HEAD /items", status) }`,
+      }),
+    ).toEqual(expected);
+  });
+
   it('keeps a GET fallback when a sibling file passes a different mux to the same helper', async () => {
     expect(
       await goHeadHandlers({

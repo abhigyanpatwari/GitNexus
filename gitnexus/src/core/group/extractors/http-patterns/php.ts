@@ -238,14 +238,20 @@ function capturesMutableVariable(
   );
 }
 
+type WriterSites = ReadonlySet<number> | 'any-call';
+
 function containsAssignmentTo(
   node: import('tree-sitter').SyntaxNode,
   target: string,
   fileScope: boolean,
-  writers?: ReadonlySet<number>,
+  writers?: WriterSites,
 ): boolean {
   if (node.type === 'function_definition') return false;
-  if (node.type === 'function_call_expression' && writers?.has(node.startIndex)) return true;
+  if (
+    node.type === 'function_call_expression' &&
+    (writers === 'any-call' || writers?.has(node.startIndex))
+  )
+    return true;
   if (node.type === 'method_declaration' || node.type === 'anonymous_function') {
     if (!capturesMutableVariable(node, target, fileScope)) return false;
   }
@@ -336,6 +342,12 @@ function* referenceArguments(call: SyntaxNode, params: SyntaxNode[]) {
   }
 }
 
+interface GlobalWrites {
+  file: Map<string, Set<number>>;
+  references: Map<string, Set<number>>;
+  imports: Map<string, number>;
+}
+
 // Repeated blocks of the same namespace share declarations but not imports.
 function globalFunctions(root: SyntaxNode) {
   const fold = (name: string) => name.replaceAll(/[A-Z]/g, (c) => c.toLowerCase());
@@ -368,14 +380,14 @@ function globalFunctions(root: SyntaxNode) {
       .descendantsOfType(['function_definition', 'anonymous_function', 'arrow_function'])
       .map((node) => [definition(node), referenceParameters(node)] as const),
   );
-  const calledFunction = (call: SyntaxNode) => {
+  const calledFunction = (call: SyntaxNode, globals?: GlobalWrites) => {
     const callee = directCallee(call);
     if (!callee) return;
     if (callee.type === 'anonymous_function' || callee.type === 'arrow_function')
       return definition(callee);
     if (callee.type === 'variable_name') {
       // PHP uses a callable string as a fully qualified name, ignoring use aliases.
-      const literal = resolveLocalStringLiteral(callee);
+      const literal = resolveLocalStringLiteral(callee, globals);
       if (!literal || literal.includes('{')) return null;
       return fold(literal.replaceAll('\\\\', '\\').replace(/^\\/, ''));
     }
@@ -391,11 +403,15 @@ function globalFunctions(root: SyntaxNode) {
 }
 
 // A nested function or closure does not execute when its parent is called.
-function globalWriterGraph(root: SyntaxNode, functions: ReturnType<typeof globalFunctions>) {
+function globalWriterGraph(
+  calls: SyntaxNode[],
+  functions: ReturnType<typeof globalFunctions>,
+  globals?: GlobalWrites,
+) {
   const callers = new Map<string | null, { site: number; caller?: string }[]>();
   const references = new Map<string, Set<number>>();
-  for (const call of root.descendantsOfType('function_call_expression')) {
-    const name = functions.calledFunction(call);
+  for (const call of calls) {
+    const name = functions.calledFunction(call, globals);
     if (name === undefined || (name !== null && !functions.declared.has(name))) continue;
     const params = name && functions.declared.get(name);
     if (params) {
@@ -457,16 +473,12 @@ function* globalDeclarations(declarations: SyntaxNode[]) {
   }
 }
 
-// Named functions can be called before or after their declaration.
-function globalWriters(root: import('tree-sitter').SyntaxNode) {
-  const declarations = root.descendantsOfType('global_declaration');
+function indexGlobalWriters(
+  declarations: SyntaxNode[],
+  functions: ReturnType<typeof globalFunctions>,
+  graph: ReturnType<typeof globalWriterGraph>,
+): GlobalWrites {
   const imports = new Map<string, number>();
-  if (!declarations.length && !root.descendantsOfType('reference_modifier').length) {
-    const empty = new Map<string, Set<number>>();
-    return { file: empty, references: empty, imports };
-  }
-  const functions = globalFunctions(root);
-  const graph = globalWriterGraph(root, functions);
   const byVariable = new Map<string, Set<string>>();
   for (const { owner, variable } of globalDeclarations(declarations)) {
     const key = `${owner.startIndex}:${variable.text}`;
@@ -482,6 +494,22 @@ function globalWriters(root: import('tree-sitter').SyntaxNode) {
     byVariable.set(variable.text, writers);
   }
   return { file: globalWriterCalls(graph, byVariable), references: graph.references, imports };
+}
+
+// Initially any intervening call can change a callable. Revisit uncertain
+// targets once the graph identifies which calls can actually write them.
+function globalWriters(root: SyntaxNode): GlobalWrites {
+  const declarations = root.descendantsOfType('global_declaration');
+  if (!declarations.length && !root.descendantsOfType('reference_modifier').length) {
+    const empty = new Map<string, Set<number>>();
+    return { file: empty, references: empty, imports: new Map() };
+  }
+  const functions = globalFunctions(root);
+  const calls = root.descendantsOfType('function_call_expression');
+  const graph = globalWriterGraph(calls, functions);
+  const initial = indexGlobalWriters(declarations, functions, graph);
+  if (!graph.callers.has(null)) return initial;
+  return indexGlobalWriters(declarations, functions, globalWriterGraph(calls, functions, initial));
 }
 
 /**
@@ -525,7 +553,7 @@ function literalFromSiblings(
   statement: import('tree-sitter').SyntaxNode,
   target: string,
   globalStart: number | undefined,
-  writers?: ReadonlySet<number>,
+  writers?: WriterSites,
 ): string | null | undefined {
   let sibling = statement.previousNamedSibling;
   while (sibling && sibling.endIndex > (globalStart ?? 0)) {
@@ -590,7 +618,7 @@ function isOuterScopeVisible(scope: import('tree-sitter').SyntaxNode, target: st
  */
 function resolveLocalStringLiteral(
   varNode: import('tree-sitter').SyntaxNode,
-  globals?: ReturnType<typeof globalWriters>,
+  globals?: GlobalWrites,
 ): string | null {
   const target = varNode.text; // includes the `$` sigil, e.g. "$resourcePath"
   let cursor: import('tree-sitter').SyntaxNode = varNode;
@@ -605,7 +633,8 @@ function resolveLocalStringLiteral(
     if (!scope) return null;
 
     const globalStart = globalScope(scope, varNode, globals?.imports);
-    const writers = (globalStart === undefined ? globals?.references : globals?.file)?.get(target);
+    const known = globalStart === undefined ? globals?.references : globals?.file;
+    const writers = known ? known.get(target) : 'any-call';
     const literal = literalFromSiblings(stmt, target, globalStart, writers);
     if (literal !== undefined) return literal;
     if (!isOuterScopeVisible(scope, target)) return null;

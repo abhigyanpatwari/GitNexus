@@ -32,12 +32,23 @@ function shadowsFactory(fn: SyntaxNode, local: string) {
   });
 }
 
-function invokesSubscription(statement: SyntaxNode, name: string) {
-  return statement.descendantsOfType('call').some((call) => {
-    if (call.childForFieldName('function')?.text !== name) return false;
-    const owner = call.closest(['function_definition', 'lambda']);
-    return !owner || owner.startIndex < statement.startIndex;
-  });
+function invokesSubscription(call: SyntaxNode, name: string, statement: SyntaxNode) {
+  if (call.childForFieldName('function')?.text !== name) return false;
+  const owner = call.closest(['function_definition', 'lambda']);
+  return !owner || owner.startIndex < statement.startIndex;
+}
+
+function* priorStatements(start: SyntaxNode | null) {
+  for (let prev = start; prev; prev = prev.previousNamedSibling) yield prev;
+}
+
+function* invocationPath(call: SyntaxNode, statement: SyntaxNode) {
+  for (let node: SyntaxNode | null = call; node; node = node.parent) {
+    if (node.id === statement.id || node.parent?.type === 'block') {
+      yield* priorStatements(node.previousNamedSibling);
+    }
+    if (node.id === statement.id) return;
+  }
 }
 
 // A closure observes its outer bindings at each invocation. When no direct
@@ -48,42 +59,47 @@ function* subscriptionScope(statement: SyntaxNode) {
       ? statement.childForFieldName('definition')
       : statement;
   if (definition?.type !== 'function_definition') {
-    yield statement.previousNamedSibling;
+    yield priorStatements(statement.previousNamedSibling);
     return;
   }
   const name = definition.childForFieldName('name')?.text;
   if (!name) return;
   let called = false;
   for (let next = statement.nextNamedSibling; next; next = next.nextNamedSibling) {
-    if (invokesSubscription(next, name)) {
+    for (const call of next.descendantsOfType('call')) {
+      if (!invokesSubscription(call, name, next)) continue;
       called = true;
-      yield next.previousNamedSibling;
+      yield invocationPath(call, next);
     }
     if (subscriptionBinding(next, name) !== undefined) break;
   }
-  if (!called) yield statement.parent?.lastNamedChild ?? null;
+  if (!called) yield priorStatements(statement.parent?.lastNamedChild ?? null);
 }
 
 function* subscriptionBindings<T>(
   statement: SyntaxNode,
   resolve: (node: SyntaxNode) => T | undefined,
 ) {
-  let previous = -1;
-  for (const start of subscriptionScope(statement)) {
-    for (let prev = start; prev && prev.startIndex > previous; prev = prev.previousNamedSibling) {
+  const seen = new Set<number>();
+  for (const path of subscriptionScope(statement)) {
+    for (const prev of path) {
+      if (seen.has(prev.id)) break;
+      seen.add(prev.id);
       const binding = resolve(prev);
       if (binding === undefined) continue;
       yield binding;
       break;
     }
-    if (start) previous = start.startIndex;
   }
 }
 
 function subscriptionShadowed(scope: SyntaxNode, name: SyntaxNode) {
+  const lambdaBody = scope.type === 'lambda' && scope.childForFieldName('body');
   return (
     subscriptionLoop(scope, name) ||
-    (scope.type === 'function_definition' && shadowsFactory(scope, name.text))
+    ((scope.type === 'function_definition' ||
+      (lambdaBody && lambdaBody.startIndex <= name.startIndex)) &&
+      shadowsFactory(scope, name.text))
   );
 }
 

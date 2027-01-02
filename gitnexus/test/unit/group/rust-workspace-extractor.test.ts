@@ -426,6 +426,36 @@ describe('RustWorkspaceExtractor', () => {
       ['Foo'],
     ],
     [
+      'unconditionally when the local module only exists for tests',
+      '#[cfg(test)] mod shared { pub struct Foo; }\nuse shared::Foo;',
+      ['Foo'],
+    ],
+    [
+      'with a trivially true import guard and a conditional local module',
+      '#[cfg(feature = "mock")] mod shared;\n#[cfg(all())] use shared::Foo;',
+      ['Foo'],
+    ],
+    [
+      'with a trivially true local module guard',
+      '#[cfg(not(any()))] mod shared;\nuse shared::Local;',
+      [],
+    ],
+    [
+      'with complementary local module guards covering every build',
+      '#[cfg(test)] mod shared;\n#[cfg(not(test))] mod shared;\nuse shared::Local;',
+      [],
+    ],
+    [
+      'inside a module whose guard also enables the local module',
+      '#[cfg(test)] mod tests { #[cfg(test)] mod shared;\n use shared::Local; }',
+      [],
+    ],
+    [
+      'inside a nested module inheriting the guard on the local module',
+      '#[cfg(test)] mod tests { mod nested { #[cfg(test)] mod shared;\n use shared::Local; } }',
+      [],
+    ],
+    [
       'with an active or possibly active local module',
       '#[cfg(test)] mod shared;\n#[cfg(debug_assertions)]\nuse shared::Local;',
       [],

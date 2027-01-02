@@ -50,16 +50,22 @@ export function resolveCommonJsFile(
   directoryMain?: string,
 ): string | null {
   if (!stem) return null;
-  if (files.has(stem)) return stem;
-  if (files.has(stem + '.js')) return stem + '.js';
-  if (directoryMain) {
-    for (const candidate of [directoryMain, directoryMain + '.js', directoryMain + '/index.js']) {
-      if (files.has(candidate)) return candidate;
-    }
+  const directoryOnly = stem.endsWith('/');
+  const index = stem + (directoryOnly ? 'index' : '/index');
+  const bases = directoryOnly ? [] : [stem];
+  if (directoryMain) bases.push(directoryMain);
+  const indexes = directoryMain ? [directoryMain + '/index', index] : [index];
+  for (const base of bases) {
+    if (files.has(base)) return base;
+    if (files.has(base + '.js')) return base + '.js';
   }
-  if (files.has(stem + '/index.js')) return stem + '/index.js';
-  const source = directoryMain && resolveFile(directoryMain, files, COMMON_JS_SOURCES);
-  return source || resolveFile(stem, files, COMMON_JS_SOURCES);
+  const runtime = indexes.find((base) => files.has(base + '.js'));
+  if (runtime) return runtime + '.js';
+  for (const base of bases.concat(indexes)) {
+    const source = resolveSourceFile(base, files, COMMON_JS_SOURCES);
+    if (source) return source;
+  }
+  return null;
 }
 
 /** Prefer the runtime entry before looking for an unbuilt workspace source. */
@@ -81,12 +87,19 @@ export function resolveJavaScriptFile(stem: string, allFiles: ReadonlySet<string
  * the directory-index form. Nothing here searches: every candidate is derived
  * from the stem the caller already resolved from a declared source.
  */
-export function resolveFile(
+export function resolveFile(stem: string, allFiles: ReadonlySet<string>): string | null {
+  if (!stem) return null;
+  return (
+    resolveSourceFile(stem, allFiles, TS_EXTENSIONS) ??
+    withExtension(stem + '/index', allFiles, TS_EXTENSIONS)
+  );
+}
+
+function resolveSourceFile(
   stem: string,
   allFiles: ReadonlySet<string>,
-  extensions: readonly string[] = TS_EXTENSIONS,
+  extensions: readonly string[],
 ): string | null {
-  if (stem === '') return null;
   if (allFiles.has(stem)) return stem;
 
   const dot = stem.lastIndexOf('.');
@@ -99,11 +112,12 @@ export function resolveFile(
     }
   }
 
+  return withExtension(stem, allFiles, extensions);
+}
+
+function withExtension(stem: string, allFiles: ReadonlySet<string>, extensions: readonly string[]) {
   for (const candidate of extensions) {
     if (allFiles.has(stem + candidate)) return stem + candidate;
-  }
-  for (const candidate of extensions) {
-    if (allFiles.has(`${stem}/index${candidate}`)) return `${stem}/index${candidate}`;
   }
   return null;
 }

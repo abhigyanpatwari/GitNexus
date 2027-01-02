@@ -312,6 +312,33 @@ class Api:
     },
   );
 
+  it('keeps a context-managed client until its exit method clears it', () => {
+    expect(
+      consumers(`import httpx
+class Api:
+    async def __aenter__(self):
+        self.client = httpx.AsyncClient()
+        return self
+    async def read(self):
+        await self.client.get('/active')
+    async def __aexit__(self, *args):
+        await self.client.post('/closing')
+        self.client = None
+        await self.client.get('/closed')
+class Conflicting:
+    def open(self):
+        self.client = httpx.Client()
+    def reset(self):
+        self.client = None
+    def read(self):
+        self.client.get('/ambiguous')
+`),
+    ).toEqual([
+      ['python-httpx', 'GET', '/active'],
+      ['python-httpx', 'POST', '/closing'],
+    ]);
+  });
+
   it('does not infer a client from a later local or conflicting setup methods', () => {
     expect(
       consumers(`import httpx

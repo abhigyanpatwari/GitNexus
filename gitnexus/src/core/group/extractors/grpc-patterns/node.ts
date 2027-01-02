@@ -14,6 +14,7 @@ import {
   bindingOwner,
   bindingScope,
   bindsName,
+  isAssignment,
   nearestBinding,
   staticString,
 } from '../ecmascript-bindings.js';
@@ -351,14 +352,6 @@ function findFirstTypeAnnotationText(node: Parser.SyntaxNode): string | null {
 
 type ModuleBinding = { path: string; credentials: boolean };
 type ModuleScopes = Map<number, ModuleBinding | null>;
-
-function isAssignment(owner: Parser.SyntaxNode): boolean {
-  return (
-    owner.type === 'assignment_expression' ||
-    owner.type === 'augmented_assignment_expression' ||
-    (owner.type === 'for_in_statement' && !owner.childForFieldName('kind'))
-  );
-}
 
 function recordShadows(
   bundle: NodeGrpcPatternBundle,

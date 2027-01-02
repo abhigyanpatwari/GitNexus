@@ -3,6 +3,7 @@ import path from 'node:path';
 import type Parser from 'tree-sitter';
 import type { SyntaxNode } from 'tree-sitter';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
+import { findImplementationSibling } from '../../ingestion/filesystem-walker.js';
 import type { WorkspaceModuleResolver } from '../../ingestion/languages/index.js';
 import {
   decodeIdentifierEscapes,
@@ -12,6 +13,7 @@ import {
   bindingOwner,
   bindingScope,
   bindsName,
+  isAssignment,
   nearestBinding,
   staticString,
 } from './ecmascript-bindings.js';
@@ -207,7 +209,7 @@ function commonJsValue(
   }
   const source = requiredModule(value);
   if (source) {
-    if (nearestBinding(value, localRequireScopes(root)) !== undefined) return [];
+    if (localRequireScopes(root).shadows(value)) return [];
     return [{ name: 'default', source, mode: 'require', wholeModule: true }];
   }
   const name = value.childForFieldName('name')?.text;
@@ -353,7 +355,8 @@ async function resolveDefaultFile(
   commonJs: boolean,
 ): Promise<string | null> {
   if (commonJs && resolver.resolveRequire) {
-    return resolver.resolveRequire(stem, files.sources, await files.directoryMain(stem));
+    const directory = stem.endsWith('/') ? stem.slice(0, -1) : stem;
+    return resolver.resolveRequire(stem, files.sources, await files.directoryMain(directory));
   }
   return resolver.resolveFile(stem, files.sources);
 }
@@ -433,7 +436,8 @@ async function defaultExport(
   };
   const declarations = new Map<string, ResolvedExport>();
   for (let item = pending.pop(); item; item = pending.pop()) {
-    const { file, name, wholeModule, mode } = item;
+    const { name, wholeModule, mode } = item;
+    const file = findImplementationSibling(item.file, files.sources) ?? item.file;
     const key = exportLookupKey(file, item);
     if (visited.has(key)) continue;
     visited.add(key);
@@ -507,30 +511,46 @@ function requiredPropertyName(item: SyntaxNode) {
 
 function localRequireScopes(root: SyntaxNode) {
   const scopes = new Set<number>();
+  const writes: SyntaxNode[] = [];
   for (const node of root.descendantsOfType([
     'identifier',
     'shorthand_property_identifier_pattern',
     'type_identifier',
   ])) {
-    if (decodeIdentifierEscapes(node.text) === 'require' && bindsName(node)) {
-      scopes.add(bindingScope(bindingOwner(node)).id);
-    }
+    if (decodeIdentifierEscapes(node.text) !== 'require' || !bindsName(node)) continue;
+    const owner = bindingOwner(node);
+    if (isAssignment(owner)) writes.push(owner);
+    else scopes.add(bindingScope(owner).id);
   }
-  return scopes;
+  // A write with no local declaration replaces the module's loader. A loop
+  // assigns its target before its body, after evaluating its iterable.
+  const write = writes.find((owner) => nearestBinding(owner, scopes) === undefined);
+  const changedAt =
+    write?.type === 'for_in_statement'
+      ? write.childForFieldName('body')?.startIndex
+      : write?.endIndex;
+  return {
+    shadows(node: SyntaxNode) {
+      return (
+        (changedAt !== undefined && node.startIndex >= changedAt) ||
+        nearestBinding(node, scopes) !== undefined
+      );
+    },
+  };
 }
 
 function* requiredImports(
   root: SyntaxNode,
   variables = root.descendantsOfType('variable_declarator'),
 ): Generator<ImportBinding & { declaredAt: number }> {
-  let scopes: Set<number> | undefined;
+  let scopes: ReturnType<typeof localRequireScopes> | undefined;
   for (const variable of variables) {
     const pattern = variable.childForFieldName('name');
     if (pattern?.type !== 'object_pattern' && pattern?.type !== 'identifier') continue;
     const modulePath = requiredModule(variable.childForFieldName('value'));
     if (!modulePath) continue;
     scopes ??= localRequireScopes(root);
-    if (nearestBinding(variable, scopes) !== undefined) continue;
+    if (scopes.shadows(variable)) continue;
     const declaredAt = variable.startIndex;
     if (pattern.type === 'identifier') {
       yield {
@@ -620,7 +640,8 @@ async function directoryEntry(repoPath: string, stem: string): Promise<string | 
   try {
     const main = JSON.parse(content)?.main;
     if (typeof main === 'string' && main && !path.posix.isAbsolute(main)) {
-      return path.posix.join(stem, main);
+      const entry = path.posix.join(stem, main);
+      return entry.endsWith('/') ? entry.slice(0, -1) : entry;
     }
   } catch {
     return;

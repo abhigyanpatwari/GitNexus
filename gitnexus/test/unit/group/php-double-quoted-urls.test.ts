@@ -167,6 +167,32 @@ new Request('GET', $path);`),
   });
 
   it.each([
+    ['reset();', []],
+    ['indirect();', []],
+    ['replace($f);', []],
+    ["$r='reset'; $r();", []],
+    ["$r='replace'; $r($f);", []],
+    ["$r='noop'; $r();", [['GET', '/api/users']]],
+    ["reset(); $f='noop';", [['GET', '/api/users']]],
+    ['unrelated();', [['GET', '/api/users']]],
+    ['', [['GET', '/api/users']]],
+  ] as const)('checks writes to a callable between assignment and use in %s', (write, expected) => {
+    expect(
+      consumers(`$path='/api/users';
+function changePath() { global $path; $path='/api/orders'; }
+function noop() {}
+function unrelated() { global $other; $other='changePath'; }
+function reset() { global $f; $f='changePath'; }
+function indirect() { reset(); }
+function replace(&$target) { $target='changePath'; }
+$f='noop';
+${write}
+$f();
+new Request('GET', $path);`),
+    ).toEqual(expected);
+  });
+
+  it.each([
     ['global $other, $path;', []],
     ['global $other;', [['GET', '/api/users']]],
   ] as const)('checks the global names used by a function with %s', (declaration, expected) => {

@@ -265,6 +265,19 @@ service LoopB extends LoopA { void b() }`,
     expect(servicesByName.get('UserService')?.[0].methods).toEqual(methods);
   });
 
+  it.each([
+    `cpp_include "include 'x" include 'base.thrift'`,
+    `cpp_include 'include "x' include /* comment */ "base.thrift"`,
+  ])(
+    'keeps a real include following a header containing a partial directive in %s',
+    async (header) => {
+      writeFile('base.thrift', 'service Base { void ping() }');
+      writeFile('client.thrift', header + '\nservice Client extends base.Base { void own() }');
+      const { servicesByName } = await buildThriftContext(tmpDir);
+      expect(servicesByName.get('Client')?.[0].methods).toEqual(['own', 'ping']);
+    },
+  );
+
   it.each([true, false])(
     'respects whether differently cased paths identify the same file (%s)',
     async (same) => {

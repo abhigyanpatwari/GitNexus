@@ -506,6 +506,9 @@ describe('PythonWorkspaceExtractor', () => {
     "install_requires = ['datalib']\nsetup(name='myapp')",
     "if other:\n    opts = {'install_requires':['datalib']}\nsetup(name='myapp', **opts)",
     "deps = ['datalib']\ndeps = []\nsetup(name='myapp', install_requires=deps)",
+    "deps = ['datalib']\ndeps *= 0\nsetup(name='myapp', install_requires=deps)",
+    "deps = ['datalib']\ndef main():\n    setup(name='myapp', install_requires=deps)\ndeps *= 0\nmain()",
+    "deps = ['datalib']\ndeps *= 0\nsetup(name='myapp', install_requires=deps + ['other'])",
     "setup(name='myapp', install_requires=[f'datalib{suffix}>=1', f'{prefix}datalib>=1'])",
     "setup(name='my' f'{suffix}', install_requires=['datalib'])",
     "deps = ['datalib']\ndef main():\n    setup(name='myapp', install_requires=deps)\ndeps = []\nmain()",
@@ -520,6 +523,9 @@ describe('PythonWorkspaceExtractor', () => {
     "base = ['datalib']\nsetup(name='myapp', install_requires=base + ['other'])",
     "base = ['datalib']\ndeps = ['other'] + (base + [])\nbase = []\nsetup(name='myapp', install_requires=deps)",
     "base = ['datalib']\nbase = base + ['other']\nsetup(name='myapp', install_requires=base)",
+    "base = ['datalib']\nbase += ['other']\nsetup(name='myapp', install_requires=base)",
+    "base = ['other']\nbase += ['datalib']\nsetup(name='myapp', install_requires=base)",
+    "base = ['datalib']\nbase *= 0\nbase = ['datalib']\nsetup(name='myapp', install_requires=base)",
   ])('resolves named lists at the point of concatenation in %s', async (source) => {
     expect(await contractsFor('setup.py', source)).toEqual(['datalib::Record']);
   });

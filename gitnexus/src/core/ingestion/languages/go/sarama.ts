@@ -26,7 +26,8 @@ function kafkaImports(root: SyntaxNode) {
       factories.set(prefix + 'NewConsumerGroupFromClient', 'sarama');
     } else if (
       path === 'github.com/confluentinc/confluent-kafka-go/kafka' ||
-      path === 'github.com/confluentinc/confluent-kafka-go/v2/kafka'
+      path === 'github.com/confluentinc/confluent-kafka-go/v2/kafka' ||
+      path === 'gopkg.in/confluentinc/confluent-kafka-go.v1/kafka'
     ) {
       const prefix = alias === '.' ? '' : (alias ?? 'kafka') + '.';
       types.set(prefix + 'Consumer', 'confluent');
@@ -43,6 +44,7 @@ function unwrappedType(node: SyntaxNode | null) {
     node = node.childForFieldName('operand');
   if (node?.type === 'composite_literal') node = node.childForFieldName('type');
   if (node?.type === 'pointer_type') node = node.firstNamedChild;
+  if (node?.type === 'generic_type') node = node.childForFieldName('type');
   return node;
 }
 
@@ -133,9 +135,18 @@ function collectTopicDeclarations(
 
 function goTopicContext(root: SyntaxNode, shared?: TopicDeclarations) {
   const imports = kafkaImports(root);
-  const declarations = shared ?? newTopicDeclarations();
-  if (!shared) collectTopicDeclarations(root, declarations, imports);
-  return { imports, declarations, bindings: new GoRouteBindings(root) };
+  const local = newTopicDeclarations();
+  collectTopicDeclarations(root, local, imports);
+  // A declaration in this file applies whenever this file builds. Siblings
+  // can have a conflicting declaration for another platform.
+  return {
+    imports,
+    bindings: new GoRouteBindings(root),
+    fields: (name: string) =>
+      local.fields.has(name) ? local.fields.get(name) : shared?.fields.get(name),
+    global: (name: string) =>
+      local.globals.has(name) ? local.globals.get(name) : shared?.globals.get(name),
+  };
 }
 
 function isKafkaReceiver(
@@ -146,14 +157,14 @@ function isKafkaReceiver(
   const owner = receiver.childForFieldName('operand') ?? receiver;
   if (owner.type !== 'identifier') return false;
   const field = receiver.childForFieldName('field')?.text;
-  const { declarations, bindings, imports } = context;
+  const { bindings, imports } = context;
   const matches = (evidence: KafkaReceiver | null) => {
     if (!evidence) return false;
     if ('client' in evidence) return !field && evidence.client === client;
-    return !!field && declarations.fields.get(evidence.struct)?.get(field) === client;
+    return !!field && context.fields(evidence.struct)?.get(field) === client;
   };
   const binding = bindings.lookup(owner);
-  if (!binding) return matches(declarations.globals.get(owner.text) ?? null);
+  if (!binding) return matches(context.global(owner.text) ?? null);
   if (binding.type) return matches(receiverEvidence(binding.type, imports, bindings));
   return (
     binding.values.length > 0 &&

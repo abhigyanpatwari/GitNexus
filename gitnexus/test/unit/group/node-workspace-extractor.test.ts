@@ -445,6 +445,8 @@ describe('NodeWorkspaceExtractor', () => {
   it.each([
     ['actual.js', 'service/actual.js'],
     ['./nested', 'service/nested/index.js'],
+    ['nested/', 'service/nested/index.js'],
+    ['nested///', 'service/nested/index.js'],
     ['missing.js', 'service/index.js'],
     ['.', 'service/index.js'],
   ])('resolves a required directory with main %s before its index', async (main, provider) => {
@@ -487,6 +489,32 @@ describe('NodeWorkspaceExtractor', () => {
     });
     expect(links.map((link) => link.providerFile)).toEqual(['service.js']);
   });
+
+  it('treats a require ending in a slash as a directory even beside a JavaScript file', async () => {
+    const links = await linksFor("const Service = require('@myorg/shared');", {
+      'index.js': "module.exports = require('./service/');",
+      'service.js': 'module.exports = class Direct {};',
+      'service/package.json': '{"main":"actual.js"}',
+      'service/actual.js': 'module.exports = class Nested {};',
+    });
+    expect(links.map((link) => link.providerFile)).toEqual(['service/actual.js']);
+  });
+
+  it.each([
+    ['service.ts', 'service.ts'],
+    ['service/index.ts', 'service/nested.ts'],
+  ])(
+    'orders unbuilt sources around the directory main with %s present',
+    async (source, expected) => {
+      const links = await linksFor("const Service = require('@myorg/shared');", {
+        'index.js': "module.exports = require('./service');",
+        [source]: 'class Direct {} export = Direct;',
+        'service/package.json': '{"main":"nested.js"}',
+        'service/nested.ts': 'class Nested {} export = Nested;',
+      });
+      expect(links.map((link) => link.providerFile)).toEqual([expected]);
+    },
+  );
 
   it.each(['package entry', 'forwarder'])(
     'keeps a JSX source fallback for a CommonJS %s without a runtime file',
@@ -727,6 +755,35 @@ describe('NodeWorkspaceExtractor', () => {
     expect(links.map((link) => link.providerFile).sort()).toEqual(['a.ts', 'z.ts']);
   });
 
+  it.each([
+    ['model.d.ts', 'model.ts', 'model.ts'],
+    ['model.d.ts', 'model.tsx', 'model.tsx'],
+    ['model.d.mts', 'model.mts', 'model.mts'],
+    ['model.d.cts', 'model.cts', 'model.cts'],
+    ['model.d.ts', 'model.js', 'model.d.ts'],
+    ['model.d.cts', 'model.ts', 'model.d.cts'],
+  ])('uses the indexed provider for %s beside %s', async (types, source, expected) => {
+    const links = await linksFor(
+      "import type Model from '@myorg/shared';",
+      {
+        ['src/' + types]: 'export default class Model {}',
+        ['src/' + source]: 'export default class Model {}',
+      },
+      { types: './src/' + types },
+    );
+    expect(links.map((link) => link.providerFile)).toEqual(['src/' + expected]);
+  });
+
+  it('follows an indexed implementation instead of a forwarded declaration companion', async () => {
+    const links = await linksFor("import type { Model } from '@myorg/shared';", {
+      'index.ts': "export { Model } from './model.d.ts';",
+      'model.d.ts': 'export class Model {}',
+      'model.ts': "export { Model } from './runtime';",
+      'runtime.ts': 'export class Model {}',
+    });
+    expect(links.map((link) => link.providerFile)).toEqual(['runtime.ts']);
+  });
+
   it('uses the declaration behind a named type export and rejects conflicting star exports', async () => {
     expect(
       await contractsFor(
@@ -763,6 +820,12 @@ describe('NodeWorkspaceExtractor', () => {
     ["import require = require('./mock'); const X = require('@myorg/shared');", false],
     ["import require from './mock'; const X = require('@myorg/shared');", false],
     ["const require = stub; const { Service } = require('@myorg/shared');", false],
+    ["{ require = stub; } const { Service } = require('@myorg/shared');", false],
+    ["{ ({ require } = mocks); } const Service = require('@myorg/shared');", false],
+    ["for (require of mocks) {} const Service = require('@myorg/shared');", false],
+    ["{ let require; require = stub; } const Service = require('@myorg/shared');", true],
+    ["function load(require) { require = stub; } const Service = require('@myorg/shared');", true],
+    ["const Service = require('@myorg/shared'); { require = stub; }", true],
     ["function load(require) {} const X = require('@myorg/shared');", true],
     ["interface T { m(require: string): void } const X = require('@myorg/shared');", true],
     ["declare function f(require: string): void; const X = require('@myorg/shared');", true],

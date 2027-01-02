@@ -40,6 +40,14 @@ export function bindingOwner(node: Parser.SyntaxNode): Parser.SyntaxNode {
   return scope;
 }
 
+export function isAssignment(owner: Parser.SyntaxNode): boolean {
+  return (
+    owner.type === 'assignment_expression' ||
+    owner.type === 'augmented_assignment_expression' ||
+    (owner.type === 'for_in_statement' && !owner.childForFieldName('kind'))
+  );
+}
+
 export function bindingScope(owner: Parser.SyntaxNode): Parser.SyntaxNode {
   let scope = owner;
   const hoisted =

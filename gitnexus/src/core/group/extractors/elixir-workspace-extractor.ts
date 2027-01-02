@@ -119,7 +119,7 @@ function elixirCode(content: string): string {
 
 function collectMixDefinitions(code: string) {
   const definitions = new Map<string, string[]>();
-  const markers = /\bdefp?\s+(\w+)|^[\t ]*(@\w+)\s+(?=\[)|\bdo\b|\bfn\b|\bend\b/gm;
+  const markers = /\bdefp?\s+(\w+)|^[\t ]*(@\w+)[\t ]+|\bdo\b|\bfn\b|\bend\b/gm;
   let current: string | undefined;
   let start = 0;
   let blocks = 0;
@@ -133,10 +133,12 @@ function collectMixDefinitions(code: string) {
   for (const token of code.matchAll(markers)) {
     // A keyword argument (`do:`) has no matching `end`.
     if (token[0] === 'do' && code[token.index + 2] === ':') continue;
+    const bodyStart = token.index + token[0].length;
+    if (token[2] && !'[@'.includes(code[bodyStart])) continue;
     if (token[1] || token[2]) {
       finish(token.index);
       current = token[1] ?? token[2];
-      start = token.index + token[0].length;
+      start = bodyStart;
       blocks = 0;
     } else if (token[0] !== 'end') blocks++;
     else if (--blocks <= 0) finish(token.index);
@@ -191,21 +193,26 @@ function* dependencyLists(code: string): Iterable<[string, number]> {
 
 function mixDependencies(code: string): string[] {
   const deps = new Set<string>();
+  const versionOrOptions = /""|@\w+|\w+\s*:|\[/y;
+  const versionCall = /(?:[A-Z]\w*\.)*[a-z_]\w*[?!]?\s*\(/y;
+  const versionVariable = /(?!(?:true|false|nil)\b)[a-z_]\w*[?!]?(?=\s*[,}])/y;
+  function startsRequirement(source: string, offset: number) {
+    versionOrOptions.lastIndex = offset;
+    versionCall.lastIndex = offset;
+    versionVariable.lastIndex = offset;
+    return (
+      versionOrOptions.test(source) || versionCall.test(source) || versionVariable.test(source)
+    );
+  }
   for (const [source, start] of dependencyLists(code)) {
     let depth = 1;
     const tokens = /\[|\]|\{\s*:(\w+)\s*,\s*/g;
-    const versionOrOptions = /""|@\w+|\w+\s*:|\[/y;
-    const versionCall = /(?:[A-Z]\w*\.)*[a-z_]\w*[?!]?\s*\(/y;
     tokens.lastIndex = start;
     let token;
     while ((token = tokens.exec(source)) !== null) {
       if (token[0] === '[') depth++;
       else if (token[0] === ']') depth--;
-      else if (depth === 1) {
-        versionOrOptions.lastIndex = tokens.lastIndex;
-        versionCall.lastIndex = tokens.lastIndex;
-        if (versionOrOptions.test(source) || versionCall.test(source)) deps.add(token[1]);
-      }
+      else if (depth === 1 && startsRequirement(source, tokens.lastIndex)) deps.add(token[1]);
       if (depth === 0) break;
     }
   }
@@ -291,13 +298,25 @@ function resolveModule(expr: string, aliases: Map<string, string>): string {
 
 // Advance to each reference in order so a nested alias cannot escape its block.
 function aliasScopes(code: string) {
-  const markers = /(?<![\w.:])(?:defp?|do:?|fn|else|end)(?![\w:])|[()[\]{};\n]/g;
+  const markers = /(?<![\w.:])(?:defp?|do:?|fn|case|else|end)(?![\w:])|[()[\]{};\n]/g;
+  const clauseHead = /[^;\n]*?->/y;
   let marker = markers.exec(code);
   let aliases = new Map<string, string>();
-  const parents: Map<string, string>[] = [];
+  const parents: { aliases: Map<string, string>; clauses: boolean }[] = [];
+  const clauseScopes = new Set<number>();
   let inline: { parent: Map<string, string>; depth: number; brackets: number } | undefined;
   let defining = false;
+  function handleClause(index: number) {
+    const parent = parents.at(-1);
+    if (!parent?.clauses) return;
+    // Restore the outer aliases before the pattern as well as the body.
+    // An arrow inside a new fn or do block belongs to the nested scope.
+    clauseHead.lastIndex = index + 1;
+    const head = clauseHead.exec(code);
+    if (head && !/(?<![\w.:])(?:fn|do)(?![\w:])/.test(head[0])) aliases = new Map(parent.aliases);
+  }
   function handleDelimiter(token: string, index: number) {
+    if (token === ';' || token === '\n') handleClause(index);
     if (inline?.depth !== parents.length) return;
     if ('([{'.includes(token)) inline.brackets++;
     else if (')]}'.includes(token)) inline.brackets--;
@@ -324,15 +343,20 @@ function aliasScopes(code: string) {
         aliases = new Map(aliases);
         defining = false;
       }
-    } else if (token === 'else') {
-      // Both branches inherit the enclosing aliases, independently.
-      aliases = new Map(parents.at(-1));
+    } else if (token === 'case') {
+      clauseScopes.add(parents.length);
+    } else handleBlock(token);
+  }
+  function handleBlock(token: string) {
+    if (token === 'else') {
+      aliases = new Map(parents.at(-1)?.aliases);
     } else if (token === 'end') {
-      aliases = parents.pop() ?? aliases;
+      aliases = parents.pop()?.aliases ?? aliases;
       if (inline && parents.length < inline.depth) inline = undefined;
     } else {
       defining = false;
-      parents.push(aliases);
+      const clauses = token === 'fn' || clauseScopes.delete(parents.length);
+      parents.push({ aliases, clauses });
       aliases = new Map(aliases);
     }
   }

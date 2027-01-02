@@ -604,8 +604,12 @@ function recordBinding(
   if (owner?.type !== 'class_definition') return;
   const receiver = target.childForFieldName('object')?.text;
   if (!receiver || receiverRebound(bindings, scope, receiver, target.startIndex)) return;
+  const method = scope.childForFieldName('name')?.text;
+  // Clearing the client at context exit affects later uses in that method,
+  // but does not compete with its initialisation on entry.
+  if (kind === 'placeholder' && (method === '__aexit__' || method === '__exit__')) return;
   const attribute = bindingKey(owner, target.text);
-  if (scope.childForFieldName('name')?.text === '__init__') {
+  if (method === '__init__') {
     bindings.set(attribute, [binding]);
   } else {
     // A unique setup method can also initialise the instance. Keep it separate

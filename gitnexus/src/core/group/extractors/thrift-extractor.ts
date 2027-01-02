@@ -156,9 +156,15 @@ function extractMethods(sanitizedServiceBody: string): string[] {
 
 /** The paths a file includes. `sanitizedContent` has the same length as `content`. */
 function extractIncludes(content: string, sanitizedContent: string): string[] {
-  return [...stripThriftComments(content, true).matchAll(/\binclude\s*(["'])(.+?)\1/g)]
-    .filter((match) => sanitizedContent.startsWith('include', match.index)) // not inside a string
-    .map((match) => path.posix.normalize(match[2]));
+  const withStrings = stripThriftComments(content, true);
+  const pathLiteral = /\s*(["'])(.+?)\1/y;
+  const paths: string[] = [];
+  for (const keyword of sanitizedContent.matchAll(/\binclude\b/g)) {
+    pathLiteral.lastIndex = keyword.index + keyword[0].length;
+    const match = pathLiteral.exec(withStrings);
+    if (match) paths.push(path.posix.normalize(match[2]));
+  }
+  return paths;
 }
 
 // Include ignored and hidden directories, but bound the cost even when

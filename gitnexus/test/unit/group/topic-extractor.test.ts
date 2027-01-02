@@ -561,6 +561,74 @@ producer.send({topic: 'old', ['topic']: 'sent'});`,
       },
     );
 
+    it('uses Python bindings in the block containing each closure call', async () => {
+      writeFile(
+        'app/reader.py',
+        `from kafka import KafkaConsumer
+stale = KafkaConsumer()
+def run():
+    reader.subscribe(['guarded'])
+    stale.subscribe(['outdated'])
+    Factory().subscribe(['factory'])
+if __name__ == '__main__':
+    reader = KafkaConsumer()
+    stale = Events()
+    from kafka import KafkaConsumer as Factory
+    if enabled:
+        result = run()
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::factory',
+        'topic::guarded',
+      ]);
+    });
+
+    it('keeps the Python bindings of sibling invocation blocks separate', async () => {
+      writeFile(
+        'app/reader.py',
+        `from kafka import KafkaConsumer
+inherited = KafkaConsumer()
+def run():
+    reader.subscribe(['second'])
+    inherited.subscribe(['outer'])
+    unrelated.subscribe(['sibling'])
+if condition:
+    inherited = Events()
+    reader = Events()
+    run()
+elif fallback:
+    reader = KafkaConsumer()
+    run()
+else:
+    unrelated = KafkaConsumer()
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual(['topic::outer', 'topic::second']);
+    });
+
+    it('respects Python lambda parameters that shadow Kafka receivers and factories', async () => {
+      writeFile(
+        'app/reader.py',
+        `from kafka import KafkaConsumer
+reader = KafkaConsumer()
+handler = lambda reader: reader.subscribe(['shadowed'])
+factory = lambda KafkaConsumer: KafkaConsumer().subscribe(['mock'])
+outer = lambda event: reader.subscribe(['captured'])
+default = lambda reader=reader.subscribe(['default']): reader
+handler(Events())
+factory(Events)
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::captured',
+        'topic::default',
+      ]);
+    });
+
     it('ignores Python calls inside an uninvoked function or lambda', async () => {
       writeFile(
         'app/reader.py',
@@ -858,6 +926,17 @@ func runOther(c *kafka.Consumer) { c.SubscribeTopics([]string{"other"}, nil) }`,
       expect(rows.map((row) => row.contractId)).toEqual(['topic::live']);
     });
 
+    it('recognizes the versioned Confluent v1 import', async () => {
+      writeFile(
+        'consumer.go',
+        `package app
+import "gopkg.in/confluentinc/confluent-kafka-go.v1/kafka"
+func run(c *kafka.Consumer) { c.SubscribeTopics([]string{"orders"}, nil) }`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId)).toEqual(['topic::orders']);
+    });
+
     it('resolves Sarama dot imports without admitting shadowed types or constructors', async () => {
       writeFile(
         'src/main.go',
@@ -935,6 +1014,71 @@ func run() { client.Consume(ctx, []string{"other-package"}, handler) }`,
         'topic::field',
         'topic::global',
         'topic::subscription',
+      ]);
+    });
+
+    it('checks Kafka fields on instantiated Go receiver types against the declaring struct', async () => {
+      writeFile(
+        'worker.go',
+        `package app
+import "github.com/IBM/sarama"
+import "github.com/confluentinc/confluent-kafka-go/v2/kafka"
+type Worker[T any] struct{ Group sarama.ConsumerGroup; events *kafka.Consumer }
+type Other[T any] struct{ Group Local; events Local }`,
+      );
+      writeFile(
+        'run.go',
+        `package app
+import "example.com/other"
+func (w *Worker[T]) Run(unrelated Other[T]) {
+  w.Group.Consume(ctx, []string{"orders"}, handler)
+  w.events.SubscribeTopics([]string{"events"}, nil)
+  unrelated.Group.Consume(ctx, []string{"local"}, handler)
+  unrelated.events.SubscribeTopics([]string{"notifications"}, nil)
+}
+func start(worker Worker[int], remote other.Worker[int]) {
+  worker.Group.Consume(ctx, []string{"retry"}, handler)
+  remote.Group.Consume(ctx, []string{"remote"}, handler)
+}`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::events',
+        'topic::orders',
+        'topic::retry',
+      ]);
+    });
+
+    it('preserves declarations local to a Go build variant when siblings use the same names', async () => {
+      for (const platform of ['linux', 'darwin']) {
+        writeFile(
+          `worker_${platform}.go`,
+          `package app
+import "github.com/IBM/sarama"
+type Worker struct{ group sarama.ConsumerGroup }
+var client sarama.ConsumerGroup
+func (w *Worker) Run() {
+  w.group.Consume(ctx, []string{"field.${platform}"}, handler)
+  client.Consume(ctx, []string{"global.${platform}"}, handler)
+}`,
+        );
+      }
+      writeFile(
+        'worker_windows.go',
+        `package app
+type Worker struct{ group Local }
+var client Local
+func (w *Worker) Run() {
+  w.group.Consume(ctx, []string{"other"}, handler)
+  client.Consume(ctx, []string{"unrelated"}, handler)
+}`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::field.darwin',
+        'topic::field.linux',
+        'topic::global.darwin',
+        'topic::global.linux',
       ]);
     });
 

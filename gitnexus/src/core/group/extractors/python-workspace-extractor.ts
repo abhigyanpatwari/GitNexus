@@ -142,7 +142,7 @@ function wrapperLocals(scope: SyntaxNode) {
   const locals = new Set(
     params.map((param) => (param.childForFieldName('name') ?? param.firstNamedChild ?? param).text),
   );
-  for (const assignment of scope.descendantsOfType('assignment')) {
+  for (const assignment of scope.descendantsOfType(['assignment', 'augmented_assignment'])) {
     const name = assignment.childForFieldName('left');
     if (name?.type !== 'identifier') continue;
     const owner = assignment.closest(['function_definition', 'class_definition', 'lambda']);
@@ -158,8 +158,9 @@ function collectAssignments(
 ) {
   for (let s = statement.previousNamedSibling; s; s = s.previousNamedSibling) {
     const expr = s.firstNamedChild;
-    if (expr?.type !== 'assignment') continue;
-    const value = expr.childForFieldName('right');
+    if (expr?.type !== 'assignment' && expr?.type !== 'augmented_assignment') continue;
+    // The right operand alone is never the value of an augmented assignment.
+    const value = expr.type === 'augmented_assignment' ? expr : expr.childForFieldName('right');
     const name = expr.childForFieldName('left');
     if (name?.type !== 'identifier' || !value) continue;
     if (!assignments.has(name.text) && !locals?.has(name.text)) assignments.set(name.text, value);
@@ -216,7 +217,7 @@ function* dependencyItems(
       if (assigned) pending.push(assigned);
     } else if (
       node.type === 'parenthesized_expression' ||
-      node.childForFieldName('operator')?.text === '+'
+      ['+', '+='].includes(node.childForFieldName('operator')?.text ?? '')
     ) {
       for (const child of node.namedChildren) pending.push(child);
     }

@@ -224,8 +224,7 @@ const FIXED_CFG = new Map([
   ['true', true],
 ]);
 
-// Compare predicates without choosing a build configuration. A null condition
-// is impossible. Unrelated predicates may overlap, so keep the local shadow.
+// A null condition is impossible. An empty map is unconditionally true.
 function cfgCondition(attributes: string) {
   const required = new Map<string, boolean>();
   for (const attr of attributes.matchAll(/#\s*\[\s*cfg\s*\(([^[\]]*)\)\s*\]/g)) {
@@ -234,8 +233,8 @@ function cfgCondition(attributes: string) {
     const flag = inverse?.[1] ?? predicate;
     const value = FIXED_CFG.get(flag) ?? required.get(flag);
     const enabled = inverse === null;
-    if (value !== undefined && value !== enabled) return null;
-    required.set(flag, enabled);
+    if (value === undefined) required.set(flag, enabled);
+    else if (value !== enabled) return null;
   }
   return required;
 }
@@ -251,22 +250,46 @@ function itemCfg(code: string) {
   return conditions;
 }
 
-function cfgOverlap(left?: ReadonlyMap<string, boolean>, right?: ReadonlyMap<string, boolean>) {
-  if (!left || !right) return true;
+function cfgOverlap(left: ReadonlyMap<string, boolean>, right: ReadonlyMap<string, boolean>) {
   for (const [flag, value] of left) {
     if (right.get(flag) === !value) return false;
   }
   return true;
 }
 
-type Scope = { start: number; end: number; module: number; disabled: boolean };
+function shadowsImport(
+  cfg: ReadonlyMap<string, boolean> | undefined,
+  active: ReadonlyMap<string, boolean> | undefined,
+  seen: Map<string, boolean>,
+) {
+  if (!cfg?.size) return true;
+  // With two unresolved guards, conservatively keep a possible local shadow.
+  if (active?.size) return cfgOverlap(cfg, active);
+  // An unconditional use can still resolve externally unless the local
+  // declarations cover every build, e.g. cfg(test) and cfg(not(test)).
+  if (cfg.size !== 1) return false;
+  const [[flag, value]] = cfg;
+  if (seen.get(flag) === !value) return true;
+  seen.set(flag, value);
+  return false;
+}
+
+type Cfg = ReadonlyMap<string, boolean> | null | undefined;
+type Scope = { start: number; end: number; module: number; cfg: Cfg };
+
+function mergeCfg(parent: Cfg, item: Cfg): Cfg {
+  if (parent === null || item === null) return null;
+  if (!parent?.size) return item;
+  if (!item?.size) return parent;
+  return cfgOverlap(parent, item) ? new Map([...parent, ...item]) : null;
+}
 
 // Ordinary blocks inherit the enclosing module's names. An inline mod
 // starts a fresh namespace, even when the parent has a same-named item.
 function* blockScopes(code: string, conditions: ReturnType<typeof itemCfg>) {
-  const root = { start: 0, end: code.length, module: -1, disabled: false };
+  const root: Scope = { start: 0, end: code.length, module: -1, cfg: undefined };
   const blocks: Scope[] = [];
-  const tokens = /\bmod\s+(?:r#)?([\p{ID_Continue}]+)\s*([;{])|\buse\b|[{}]/gu;
+  const tokens = /\bmod\s+(?:r#)?(\p{ID_Continue}+)\s*([;{])|\buse\b|[{}]/gu;
   for (const token of code.matchAll(tokens)) {
     const [text, name, delimiter] = token;
     if (text === '}') {
@@ -281,7 +304,7 @@ function* blockScopes(code: string, conditions: ReturnType<typeof itemCfg>) {
         start: token.index,
         end: code.length,
         module: name ? token.index : scope.module,
-        disabled: scope.disabled || conditions.get(token.index) === null,
+        cfg: mergeCfg(scope.cfg, conditions.get(token.index)),
       });
     }
   }
@@ -305,20 +328,18 @@ function localModuleScopes(code: string, crates: ReadonlyMap<string, string>) {
     scopes.set(name, list);
   }
   return (name: string, offset: number) => {
-    const active = conditions.get(offset);
     const enclosing = uses.get(offset);
-    return (
-      active === null ||
-      enclosing?.disabled ||
-      scopes
-        .get(name)
-        ?.some(
-          ({ scope, cfg }) =>
-            scope.module === enclosing?.module &&
-            scope.start <= offset &&
-            offset < scope.end &&
-            cfgOverlap(cfg, active),
-        )
+    const active = mergeCfg(enclosing?.cfg, conditions.get(offset));
+    if (active === null) return true;
+    const candidates = scopes.get(name);
+    if (!enclosing || !candidates) return false;
+    const seen = new Map<string, boolean>();
+    return candidates.some(
+      ({ scope, cfg }) =>
+        scope.module === enclosing.module &&
+        scope.start <= offset &&
+        offset < scope.end &&
+        shadowsImport(cfg, active, seen),
     );
   };
 }
