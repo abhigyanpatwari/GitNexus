@@ -77,7 +77,7 @@ import {
   recordCppArgumentCalls,
   recordCppReturnType,
   resetCppArgumentCalls,
-  type CppArgumentType,
+  type CppMovedArgument,
 } from './argument-calls.js';
 import {
   cppIndexOperand,
@@ -2075,13 +2075,14 @@ function movedVariable(node: SyntaxNode): SyntaxNode | undefined {
   return shape.sourceArrayType || shape.pointeeKind ? undefined : args[0];
 }
 
-function movedArgument(node: SyntaxNode): CppArgumentType | undefined {
+function movedArgument(node: SyntaxNode): CppMovedArgument | undefined {
   const variable = movedVariable(node);
   if (!variable) return undefined;
   const type = lookupDeclaredTypeForIdentifier(variable);
   const shape = lookupDeclaredTypeClassForIdentifier(variable);
+  const written = lookupFullTypeSpellingForIdentifier(variable);
   return type && shape.cv !== 'unknown'
-    ? { type, shape: { ...shape, valueCategory: 'rvalue' } }
+    ? { type, shape: { ...shape, valueCategory: 'rvalue' }, written }
     : undefined;
 }
 
@@ -2882,8 +2883,6 @@ const EMPTY_ADL_ARG: CppAdlArgInfo = {
 };
 
 function classifyAdlArg(argNode: SyntaxNode): CppAdlArgInfo {
-  const moved = movedVariable(argNode);
-  if (moved) return classifyAdlArg(moved);
   // Literals and primitive-shaped expressions never have associated namespaces.
   if (
     argNode.type === 'number_literal' ||

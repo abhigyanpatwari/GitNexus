@@ -21,7 +21,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import type { WorkspaceResolutionIndex } from '../../scope-resolution/workspace-index-types.js';
 import { nodeToCapture, sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { addCppAdlResultClasses, clearCppAdlResultClasses, pickCppAdlCandidates } from './adl.js';
+import { pickCppAdlCandidates, setCppAdlResultClasses } from './adl.js';
 import {
   classifyCppParameterType,
   cppCallArguments,
@@ -46,11 +46,16 @@ export interface CppArgumentType {
   readonly shape: ParameterTypeClass;
 }
 
+export interface CppMovedArgument extends CppArgumentType {
+  /** The type as the variable is declared, with its qualifiers. */
+  readonly written: string;
+}
+
 export interface CppArgumentCalls {
   /** For the range of a call, the range of the call supplying each argument. */
   readonly calls: Record<string, readonly (string | null)[]>;
   /** For the range of `std::move(x)`, the type of that variable. */
-  readonly moves: Record<string, CppArgumentType>;
+  readonly moves: Record<string, CppMovedArgument>;
   /** For the range of a function's name, a return type with cv, `*` or `&`. */
   readonly returns: Record<string, string>;
 }
@@ -82,7 +87,7 @@ const nodeKey = (node: SyntaxNode) => sourceRangeKey(nodeToCapture('', node).ran
 export function recordCppArgumentCalls(
   call: SyntaxNode,
   file: string,
-  movedArgument: (arg: SyntaxNode) => CppArgumentType | undefined,
+  movedArgument: (arg: SyntaxNode) => CppMovedArgument | undefined,
 ): void {
   const args = cppCallArguments(call);
   if (!args?.some((arg) => arg.type === 'call_expression')) return;
@@ -510,9 +515,9 @@ function spellingFor(
 
 function argumentShape(result: Result, name: string): ParameterTypeClass {
   const { cv, args, target, declarator } = result;
-  // [expr.type] Only a class keeps the cv of a returned value.
+  // [expr.type] Only a class or a union keeps the cv of a returned value.
   const isScalar = target
-    ? !isClass(target)
+    ? target.type === 'Enum'
     : !isStandardClass(result.name) || STANDARD_ENUM.test(result.name);
   const keepsCv = declarator || !isScalar;
   return {
@@ -523,15 +528,26 @@ function argumentShape(result: Result, name: string): ParameterTypeClass {
 
 /** An unqualified call also looks in the namespaces of its argument's class and
  * of the classes given to it as template arguments. */
-function associate(result: Result, call: ReferenceSite, file: ParsedFile, context: Context) {
-  const names = result.args.match(TYPE_NAME) ?? [];
-  const classes = names.map((name) => classNamed(result.scope, name, context));
-  addCppAdlResultClasses(
-    file.filePath,
-    call,
-    [result.target, ...classes].filter((def) => def !== undefined),
-    context.scopes,
-  );
+function associate(
+  types: readonly (Result | undefined)[],
+  call: ReferenceSite,
+  file: ParsedFile,
+  context: Context,
+) {
+  const classes = types.flatMap((type) => {
+    if (!type) return [];
+    const names = type.args.match(TYPE_NAME) ?? [];
+    return [type.target, ...names.map((name) => classNamed(type.scope, name, context))];
+  });
+  const known = classes.filter((def) => def !== undefined);
+  setCppAdlResultClasses(file.filePath, call, known, context.scopes);
+}
+
+/** `std::move(x)` is a `T&&` for a variable declared as `T`, `T&` or `T&&`. */
+function movedResult({ written }: CppMovedArgument, scope: ScopeId, context: Context): Result {
+  const type = splitWrittenType(written);
+  const declarator = type.declarator.replaceAll('&', '') + '&&';
+  return { ...type, declarator, scope, target: classNamed(scope, type.name, context) };
 }
 
 /** The type of an argument in the spelling that `overloads` are compared by. */
@@ -550,13 +566,13 @@ function comparableType(
 
 interface Argument {
   readonly call?: ReferenceSite;
-  readonly moved?: CppArgumentType;
+  readonly moved?: CppMovedArgument;
 }
 
-/** `std::move(x)` has the type of the variable. A parameter can name the same
- * class through an alias, which overload ranking takes for another class. */
+/** The type of a moved variable by its spelling alone. A parameter can name the
+ * same class through an alias, which overload ranking takes for another class. */
 function movedType(
-  moved: CppArgumentType,
+  moved: CppMovedArgument,
   overloads: readonly SymbolDefinition[],
   index: number,
   context: Context,
@@ -595,18 +611,18 @@ function typeArguments(
   const { argumentTypes, argumentTypeClasses } = site;
   if (!argumentTypes || !argumentTypeClasses) return site;
   const results = inputs.map(({ call }) => call && resultOf(call, file, context));
-  if (!site.explicitReceiver)
-    for (const result of results) if (result) associate(result, site, file, context);
+  const moves = inputs.map(({ moved }) => moved && movedResult(moved, site.inScope, context));
+  if (!site.explicitReceiver) associate([...results, ...moves], site, file, context);
   if (!inputs.some(({ moved }, i) => moved || results[i])) return site;
   const overloads = overloadsOf(site, file, context);
   if (overloads.length < 2) return site;
   const types = inputs.map(({ moved }, i) => {
-    if (moved) return movedType(moved, overloads, i, context);
-    return results[i] && comparableType(results[i], overloads, i, context);
+    const result = moves[i] ?? results[i];
+    const type = result && comparableType(result, overloads, i, context);
+    return type ?? (moved && movedType(moved, overloads, i, context));
   });
   // Its other candidates cannot be compared: keep those of ordinary lookup.
-  if (results.some((result, i) => result && !types[i]))
-    clearCppAdlResultClasses(file.filePath, site, context.scopes);
+  if (results.some((result, i) => result && !types[i])) associate(moves, site, file, context);
   const typed = {
     ...site,
     argumentTypes: argumentTypes.map((type, i) => types[i]?.type ?? type),

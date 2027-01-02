@@ -19,7 +19,8 @@ function facts(source: string, file = 'main.cpp') {
   for (const [key, inputs] of Object.entries(recorded.calls))
     calls[text(key)] = inputs.map((input) => input && text(input));
   const returns = Object.entries(recorded.returns).map(([key, type]) => [text(key), type]);
-  return { calls, returns: Object.fromEntries(returns) };
+  const moves = Object.entries(recorded.moves).map(([key, { written }]) => [text(key), written]);
+  return { calls, returns: Object.fromEntries(returns), moves: Object.fromEntries(moves) };
 }
 
 describe('C++ facts about arguments that are calls', () => {
@@ -59,6 +60,16 @@ describe('C++ facts about arguments that are calls', () => {
     ['ns::Box<int>* f() { return nullptr; }', 'ns::Box<int>*'],
   ])('keeps the complete return type of %s', (source, type) => {
     expect(facts(source)?.returns).toEqual({ f: type });
+  });
+
+  it.each([
+    ['ns::S x', 'ns::S'],
+    ['const ns::S& x', 'const ns::S&'],
+    ['ns::Box<ns::S>* x', 'ns::Box<ns::S>*'],
+  ])('keeps the complete type of a moved variable declared as %s', (parameter, type) => {
+    expect(facts(`void run(${parameter}) { g(std::move(x)); }`)?.moves).toEqual({
+      'std::move(x)': type,
+    });
   });
 
   it('leaves a plain return type to the declaration', () => {

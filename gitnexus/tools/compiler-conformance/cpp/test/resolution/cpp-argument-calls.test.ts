@@ -284,6 +284,88 @@ void namespace_of_nested_enum(drawn::Pen& pen) { use(pen.tip()); }`,
   });
 });
 
+describe('C++ argument calls and the functions found through their class', () => {
+  const files = {
+    'main.cpp': `#include <utility>
+namespace flat {
+struct Point {
+  friend void paint(Point) {}
+  friend void label(Point);
+  void erase(Point);
+};
+void label(Point);
+struct Dot : Point {};
+struct Brush {
+  friend void stroke(Point) {}
+};
+struct Kit {
+  struct Part {};
+  friend void pack(Part) {}
+  Part part();
+};
+Point origin();
+Dot dot();
+void show(Point);
+using Spot = Point;
+void join(Point, Spot);
+void inside() { label(origin()); }
+}
+namespace solid {
+struct Point {};
+void show(Point);
+}
+struct Any {
+  Any(flat::Point);
+  Any(solid::Point);
+};
+void stroke(Any);
+void erase(Any);
+void show(Any);
+void join(int, int);
+void own_friend() { paint(flat::origin()); }
+void friend_of_base() { paint(flat::dot()); }
+void friend_of_outer_class(flat::Kit& kit) { pack(kit.part()); }
+void friend_of_another_class() { stroke(flat::origin()); }
+void member_of_the_class() { erase(flat::origin()); }
+void moved_flat(flat::Point x) { show(std::move(x)); }
+void moved_solid(const solid::Point& x) { show(std::move(x)); }
+void moved_beside_alias(flat::Point x) { join(std::move(x), flat::origin()); }
+union Word {};
+const Word word();
+void write(const Word&);
+void write(Word&&);
+void constant_union() { write(word()); }`,
+  };
+  const result = useFixture('cpp-argument-call-friends', files);
+
+  it.each([
+    ['own_friend', 'paint', 'friend void paint(Point) {}'],
+    ['friend_of_base', 'paint', 'friend void paint(Point) {}'],
+    ['friend_of_outer_class', 'pack', 'friend void pack(Part) {}'],
+    ['inside', 'label', 'void label(Point);'],
+    ['friend_of_another_class', 'stroke', 'void stroke(Any);'],
+    ['member_of_the_class', 'erase', 'void erase(Any);'],
+    ['moved_beside_alias', 'join', 'void join(Point, Spot);'],
+    ['constant_union', 'write', 'void write(const Word&);'],
+  ])('%s calls the %s that C++ finds', (caller, name, declaration) => {
+    expect(selected(result(), files, caller, name)).toEqual([declaration]);
+  });
+
+  it.each([
+    ['moved_flat', 'flat'],
+    ['moved_solid', 'solid'],
+  ])('%s looks in the namespace of the class of the variable', (caller, namespace) => {
+    const calls = getRelationships(result(), 'CALLS').filter(({ source }) => source === caller);
+    const targets = calls.map(({ rel }) => result().graph.getNode(rel.targetId)!.properties);
+    const first = files['main.cpp'].split('\n').indexOf(`namespace ${namespace} {`);
+    expect(targets).toHaveLength(1);
+    expect(targets[0].name).toBe('show');
+    expect(files['main.cpp'].split('\n').indexOf('void show(Point);', first)).toBe(
+      targets[0].startLine,
+    );
+  });
+});
+
 describe('C++ argument calls whose type is not known', () => {
   const files = {
     'main.cpp': `#include <cstdint>

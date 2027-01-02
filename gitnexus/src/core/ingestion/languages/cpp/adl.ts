@@ -544,25 +544,16 @@ type AdlCall = Parameters<typeof pickCppAdlCandidates>[0];
 const callKey = (filePath: string, { name, atRange }: AdlCall) =>
   siteKey(filePath, atRange.startLine, atRange.startCol) + ':' + name;
 
-/** Add the classes in the type returned by an argument that is itself a call,
- * known only once its callee is linked. */
-export function addCppAdlResultClasses(
+/** Set the classes in the types of the arguments that are themselves calls,
+ * known only once their callees are linked. */
+export function setCppAdlResultClasses(
   filePath: string,
   call: AdlCall,
   classes: readonly SymbolDefinition[],
   scopes: ScopeResolutionIndexes,
 ): void {
   const byCall = resultClassesByPass.get(scopes) ?? new Map<string, readonly SymbolDefinition[]>();
-  const key = callKey(filePath, call);
-  resultClassesByPass.set(scopes, byCall.set(key, [...(byCall.get(key) ?? []), ...classes]));
-}
-
-export function clearCppAdlResultClasses(
-  filePath: string,
-  call: AdlCall,
-  scopes: ScopeResolutionIndexes,
-): void {
-  resultClassesByPass.get(scopes)?.delete(callKey(filePath, call));
+  resultClassesByPass.set(scopes, byCall.set(callKey(filePath, call), classes));
 }
 
 /** Mark a call site as ADL-suppressed (function child wrapped in
@@ -756,12 +747,13 @@ export function pickCppAdlCandidates(
       );
     }
   }
+  const resultNamespaces = new Set<string>();
   for (const def of resultClasses) {
     // The map read below has no entry for a union or for an enum of a class.
-    if (def.namespacePrefix) associatedNamespaces.add(def.namespacePrefix);
-    addAssociatedNamespaces(def, scopes, associatedNamespaces);
+    if (def.namespacePrefix) resultNamespaces.add(def.namespacePrefix);
+    addAssociatedNamespaces(def, scopes, resultNamespaces);
   }
-  if (associatedNamespaces.size === 0) return undefined;
+  if (associatedNamespaces.size + resultNamespaces.size === 0) return undefined;
 
   // Gather candidates from the prebuilt index instead of re-scanning every
   // parsed file. For each associated namespace, pull:
@@ -774,8 +766,11 @@ export function pickCppAdlCandidates(
   // shorter than the legacy file-major scan.
   const bySeq = new Map<number, SymbolDefinition>();
   const seenKey = new Set<string>();
-  const collectFrom = (buckets: Map<string, Map<string, SymbolDefinition[]>>): void => {
-    for (const ns of associatedNamespaces) {
+  const collectFrom = (
+    buckets: Map<string, Map<string, SymbolDefinition[]>>,
+    namespaces: ReadonlySet<string>,
+  ): void => {
+    for (const ns of namespaces) {
       const matches = buckets.get(ns)?.get(site.name);
       if (matches === undefined) continue;
       for (const def of matches) {
@@ -789,8 +784,16 @@ export function pickCppAdlCandidates(
       }
     }
   };
-  collectFrom(idx.nsCandidates);
-  collectFrom(idx.friendCandidates);
+  collectFrom(idx.nsCandidates, associatedNamespaces);
+  collectFrom(idx.nsCandidates, resultNamespaces);
+  const friends = friendsOfClasses(resultClasses, site.name, resultNamespaces, scopes, idx);
+  // One that its namespace declares too is the same function.
+  const declared = new Set(
+    friends.length ? [...bySeq.values()].map((def) => parameterKey(def)) : [],
+  );
+  for (const def of friends)
+    if (!declared.has(parameterKey(def))) bySeq.set(idx.seqByNodeId.get(def.nodeId) ?? 0, def);
+  collectFrom(idx.friendCandidates, associatedNamespaces);
   if (bySeq.size === 0) return undefined;
   return collapseCppRedeclarations(
     [...bySeq.entries()].sort((a, b) => a[0] - b[0]).map(([, def]) => def),
@@ -852,6 +855,30 @@ function addAssociatedNamespaces(
     if (nsQName !== undefined) associatedNamespaces.add(nsQName);
   }
 }
+
+/** The friends that the given classes declare. Lookup finds them through their
+ * class only, and never finds its members. */
+function friendsOfClasses(
+  classes: readonly SymbolDefinition[],
+  name: string,
+  namespaces: ReadonlySet<string>,
+  scopes: ScopeResolutionIndexes,
+  idx: AdlCandidateIndex,
+): SymbolDefinition[] {
+  const ids = new Set(
+    classes.flatMap(({ nodeId, ownerId }) => [
+      nodeId,
+      ownerId,
+      ...scopes.methodDispatch.mroFor(nodeId),
+    ]),
+  );
+  return [...namespaces]
+    .flatMap((ns) => idx.friendCandidates.get(ns)?.get(name) ?? [])
+    .filter(({ type, ownerId }) => type === 'Function' && ownerId && ids.has(ownerId));
+}
+
+const parameterKey = (def: SymbolDefinition) =>
+  JSON.stringify([def.namespacePrefix, def.parameterTypes, def.parameterTypeClasses]);
 
 /** Walk upward from a Class scope, finding the innermost enclosing
  *  Namespace scope, and return that namespace's qualified name (dot-
