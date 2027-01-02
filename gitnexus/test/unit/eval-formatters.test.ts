@@ -232,6 +232,52 @@ describe('formatContextResult', () => {
     expect(result).toContain('Calls/imports (1)');
   });
 
+  it('says how many refs it leaves out and when the list was already cut', () => {
+    const refs = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        kind: 'Function',
+        name: `f${i}`,
+        filePath: `src/f${i}.ts`,
+      }));
+    const result = formatContextResult({
+      symbol: { kind: 'Function', name: 'foo', filePath: 'src/a.ts' },
+      incoming: { calls: refs(30), imports: refs(2) },
+      outgoing: { calls: refs(12) },
+      processes: [],
+      truncated: true,
+      truncated_sections: ['incoming'],
+    });
+    expect(result).toContain('Called/imported by (at least 32):');
+    expect(result).toContain('  ... and at least 20 more [calls]\n');
+    expect(result).not.toContain('more [imports]');
+    expect(result).toContain('Calls/imports (12):');
+    expect(result).toContain('  ... and 2 more [calls]');
+  });
+
+  it('says when only the list of typed properties was cut', () => {
+    const typed_properties = Array.from({ length: 30 }, (_, i) => ({
+      kind: 'Property',
+      name: `p${i}`,
+      filePath: 'src/b.ts',
+    }));
+    const context = {
+      symbol: { kind: 'Class', name: 'Foo', filePath: 'src/a.ts' },
+      incoming: {},
+      outgoing: {},
+      processes: [],
+      typed_properties,
+    };
+
+    expect(
+      formatContextResult({
+        ...context,
+        truncated: true,
+        truncated_sections: ['typed_properties'],
+      }),
+    ).toContain('Properties of this type: at least 30');
+    expect(formatContextResult(context)).not.toContain('at least');
+  });
+
   it('formats process participation', () => {
     const result = formatContextResult({
       symbol: { kind: 'Function', name: 'foo', filePath: 'src/a.ts' },
@@ -241,6 +287,39 @@ describe('formatContextResult', () => {
     });
     expect(result).toContain('1 execution flow');
     expect(result).toContain('Auth Flow');
+  });
+
+  it('says when references may be missing', () => {
+    const symbol = { kind: 'Class', name: 'FileStore', filePath: 'src/store.ts', content: 'class' };
+    const result = formatContextResult({
+      symbol,
+      epistemic: 'lower-bound',
+      boundaries: ['Callers through Store are not traced.', 'A file was skipped.'],
+    });
+
+    expect(result).toBe(
+      'Class FileStore → src/store.ts\n\n\n' +
+        '⚠️  Lower bound — references may be missing:\n' +
+        '    • Callers through Store are not traced.\n' +
+        '    • A file was skipped.\n\n' +
+        'Source:\nclass',
+    );
+    expect(formatContextResult({ symbol, epistemic: 'exact' })).not.toContain('Lower bound');
+  });
+
+  it('keeps both the reference cap and the reason some callers cannot be traced', () => {
+    const result = formatContextResult({
+      symbol: { kind: 'Class', name: 'FileStore', filePath: 'src/store.ts' },
+      incoming: { calls: [{ kind: 'Function', name: 'run', filePath: 'src/app.ts' }] },
+      truncated: true,
+      truncated_sections: ['incoming'],
+      epistemic: 'lower-bound',
+      boundaries: ['Callers through Store are not traced.'],
+    });
+
+    expect(result).toContain('Called/imported by (at least 1):');
+    expect(result).toContain('Lower bound — references may be missing:');
+    expect(result).toContain('Callers through Store are not traced.');
   });
 });
 

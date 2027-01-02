@@ -9,7 +9,7 @@ const { scanGrepFiles } = await import('./grep-scan.js');
 
 const port = parentPort;
 const input = workerData as GrepScanInput;
-const out = await scanGrepFiles(input, (partial) => {
-  port.postMessage({ type: 'progress', ...partial });
+const { timedOut } = await scanGrepFiles(input, (hit) => {
+  port.postMessage({ type: 'progress', hit });
 });
-port.postMessage({ type: 'done', ...out });
+port.postMessage({ type: 'done', timedOut });

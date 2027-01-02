@@ -227,6 +227,7 @@ const LBUG_NATIVE = [
   // Real indexing/MCP previews include tracked/untracked edits, file-symlink
   // retargets and staging failures; the helper runs in a separate native process.
   'test/integration/rename-preview-plan.test.ts',
+  'test/integration/rename-interface-by-name.test.ts',
   'test/integration/rename-provider-matrix.test.ts',
   'test/integration/rename-provider-c.test.ts',
   'test/integration/rename-provider-cobol.test.ts',
@@ -281,6 +282,9 @@ const LBUG_NATIVE = [
   'test/integration/query-symbol-integrity.test.ts',
   'test/integration/shape-check-value-keys-e2e.test.ts',
   'test/integration/mcp-index-generation.test.ts',
+  'test/integration/mcp-process-same-name.test.ts',
+  'test/integration/mcp-resource-totals.test.ts',
+  'test/integration/mcp-symbol-kinds.test.ts',
   // A real refresh worker must preserve active readers or report native contention.
   'test/integration/mcp-refresh-index-e2e.test.ts',
   'test/integration/fts-repair-warm-session.test.ts',
@@ -440,6 +444,8 @@ const WORKER_THREADS = [
   'test/integration/cfg/adonis-taint.test.ts',
   'test/integration/function-local-identity.test.ts',
   'test/unit/community-processor.test.ts',
+  'test/unit/grep-scan.test.ts',
+  'test/unit/mcp-read-file-grep.test.ts',
   'test/integration/worker-pool.test.ts',
   'test/integration/worker-pool-admission.test.ts',
   'test/integration/parse-impl-quarantine-cache-skip.test.ts',

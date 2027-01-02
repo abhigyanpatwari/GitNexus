@@ -67,13 +67,13 @@ export function getResourceTemplates(): ResourceTemplate[] {
     {
       uriTemplate: 'gitnexus://repo/{name}/clusters',
       name: 'Repo Modules',
-      description: 'All functional areas (Leiden clusters)',
+      description: 'Top 20 modules with at least five symbols after grouping communities by name',
       mimeType: 'text/yaml',
     },
     {
       uriTemplate: 'gitnexus://repo/{name}/processes',
       name: 'Repo Processes',
-      description: 'All execution flows',
+      description: 'Top 20 execution flows and the full process count',
       mimeType: 'text/yaml',
     },
     {
@@ -91,7 +91,7 @@ export function getResourceTemplates(): ResourceTemplate[] {
     {
       uriTemplate: 'gitnexus://repo/{name}/process/{processName}',
       name: 'Process Trace',
-      description: 'Step-by-step execution trace',
+      description: 'Execution trace by name or ID, with IDs for other flows sharing the name',
       mimeType: 'text/yaml',
     },
     {
@@ -431,18 +431,14 @@ async function getContextResource(backend: LocalBackend, repoName?: string): Pro
   lines.push(
     're_index: Run `npx gitnexus analyze --index-only` in terminal if data is stale ' +
       '(drop --index-only to also refresh AGENTS.md/CLAUDE.md and skills)',
-  );
-  lines.push('');
-  lines.push('resources_available:');
-  lines.push('  - gitnexus://repos: All indexed repositories');
-  lines.push(`  - gitnexus://repo/${context.projectName}/clusters: All functional areas`);
-  lines.push(`  - gitnexus://repo/${context.projectName}/processes: All execution flows`);
-  lines.push(`  - gitnexus://repo/${context.projectName}/cluster/{name}: Module details`);
-  lines.push(`  - gitnexus://repo/${context.projectName}/process/{name}: Process trace`);
-  lines.push(
+    '',
+    'resources_available:',
+    '  - gitnexus://repos: All indexed repositories',
+    `  - gitnexus://repo/${context.projectName}/clusters: Top 20 modules with at least five symbols`,
+    `  - gitnexus://repo/${context.projectName}/processes: Top 20 execution flows`,
+    `  - gitnexus://repo/${context.projectName}/cluster/{name}: Module details`,
+    `  - gitnexus://repo/${context.projectName}/process/{name}: Process trace by name or ID`,
     '  - gitnexus://group/{name}/contracts: Group contract registry (optional ?type=&repo=&unmatchedOnly=)',
-  );
-  lines.push(
     '  - gitnexus://group/{name}/status: Group index / contract staleness — separates a repo absent ' +
       'from the registry (missing, not unresolvable) from one whose entry could not be read ' +
       '(unresolvable + unresolvableReason), and carries unreadableRepos as absent=never recorded / ' +
@@ -457,34 +453,35 @@ async function getContextResource(backend: LocalBackend, repoName?: string): Pro
  */
 async function getClustersResource(backend: LocalBackend, repoName?: string): Promise<string> {
   try {
-    const result = await backend.queryClusters(repoName, 100);
+    const displayLimit = 20;
+    const result = await backend.queryClusters(repoName, displayLimit);
 
     if (!result.clusters || result.clusters.length === 0) {
-      return 'modules: []\n# No functional areas detected. Run: gitnexus analyze';
+      return 'modules: []\ntotal: 0\n# No functional areas detected. Run: gitnexus analyze';
     }
 
-    const displayLimit = 20;
     const lines: string[] = ['modules:'];
     const toShow = result.clusters.slice(0, displayLimit);
 
     for (const cluster of toShow) {
       const label = cluster.heuristicLabel || cluster.label || cluster.id;
-      lines.push(`  - name: "${label}"`);
+      lines.push(`  - name: ${JSON.stringify(label)}`);
       lines.push(`    symbols: ${cluster.symbolCount || 0}`);
       if (cluster.cohesion) {
         lines.push(`    cohesion: ${(cluster.cohesion * 100).toFixed(0)}%`);
       }
     }
 
-    if (result.clusters.length > displayLimit) {
+    lines.push(`total: ${result.total}`);
+    if (result.total > displayLimit) {
       lines.push(
-        `\n# Showing top ${displayLimit} of ${result.clusters.length} modules. Use the query tool for deeper search.`,
+        `\n# Showing top ${displayLimit} of ${result.total} modules. Use the query tool for deeper search.`,
       );
     }
 
     return lines.join('\n');
   } catch (err: any) {
-    return `error: ${err.message}`;
+    return `error: ${JSON.stringify(err.message)}`;
   }
 }
 
@@ -496,7 +493,7 @@ async function getProcessesResource(backend: LocalBackend, repoName?: string): P
     const result = await backend.queryProcesses(repoName, 50);
 
     if (!result.processes || result.processes.length === 0) {
-      return 'processes: []\n# No processes detected. Run: gitnexus analyze';
+      return 'processes: []\ntotal: 0\n# No processes detected. Run: gitnexus analyze';
     }
 
     const displayLimit = 20;
@@ -505,20 +502,21 @@ async function getProcessesResource(backend: LocalBackend, repoName?: string): P
 
     for (const proc of toShow) {
       const label = proc.heuristicLabel || proc.label || proc.id;
-      lines.push(`  - name: "${label}"`);
+      lines.push(`  - name: ${JSON.stringify(label)}`);
       lines.push(`    type: ${proc.processType || 'unknown'}`);
       lines.push(`    steps: ${proc.stepCount || 0}`);
     }
 
-    if (result.processes.length > displayLimit) {
+    lines.push(`total: ${result.total}`);
+    if (result.total > displayLimit) {
       lines.push(
-        `\n# Showing top ${displayLimit} of ${result.processes.length} processes. Use the query tool for deeper search.`,
+        `\n# Showing top ${displayLimit} of ${result.total} processes. Use the query tool for deeper search.`,
       );
     }
 
     return lines.join('\n');
   } catch (err: any) {
-    return `error: ${err.message}`;
+    return `error: ${JSON.stringify(err.message)}`;
   }
 }
 
@@ -633,7 +631,9 @@ async function getClusterDetailResource(
         lines.push(`    file: ${member.filePath}`);
       }
       if (members.length > 20) {
-        lines.push(`  # ... and ${members.length - 20} more`);
+        lines.push(
+          `\n# Showing 20 of ${cluster.symbolCount || members.length} symbols. Use the query tool for deeper search.`,
+        );
       }
     }
 
@@ -662,16 +662,33 @@ async function getProcessDetailResource(
     const steps = result.steps || [];
 
     const lines: string[] = [
-      `name: "${proc.heuristicLabel || proc.label || proc.id}"`,
+      `id: ${JSON.stringify(proc.id)}`,
+      `name: ${JSON.stringify(proc.heuristicLabel || proc.label || proc.id)}`,
       `type: ${proc.processType || 'unknown'}`,
       `step_count: ${proc.stepCount || steps.length}`,
     ];
 
     if (steps.length > 0) {
-      lines.push('');
-      lines.push('trace:');
+      lines.push('', 'trace:');
       for (const step of steps) {
-        lines.push(`  ${step.step}: ${step.name} (${step.filePath})`);
+        const traceValue = `${step.name} (${step.filePath})`;
+        lines.push(`  ${step.step}: ${JSON.stringify(traceValue)}`);
+      }
+    }
+
+    const sameName = result.sameName ?? [];
+    if (sameName.length > 0) {
+      lines.push(
+        '',
+        `same_name_count: ${sameName.length}`,
+        'same_name: # other processes with this name, use the ID instead of the name to read one',
+      );
+      for (const other of sameName) {
+        lines.push(
+          `  - id: ${JSON.stringify(other.id)}`,
+          `    steps: ${other.stepCount}`,
+          `    starts_at: ${JSON.stringify(other.entryPointId)}`,
+        );
       }
     }
 
