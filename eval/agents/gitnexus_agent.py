@@ -311,8 +311,8 @@ def _unwrap_shell(command: str) -> str:
         (
             match
             for match in re.finditer(r"(?<![\w.-])(?:/\S*/)?(?:ba)?sh\s+-[a-z]*c\s+", command)
-                        if _shell_at_command_position(command, match.start())
-            and not _in_shell_comment(command, match.start()):
+            if _shell_at_command_position(command, match.start())
+            and not _in_shell_comment(command, match.start())
             and not _in_shell_quote(command, match.start())
         ),
         None,
