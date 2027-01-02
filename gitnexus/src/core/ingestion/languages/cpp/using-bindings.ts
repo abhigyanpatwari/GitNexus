@@ -190,6 +190,13 @@ export function usingDeclarations(parsed: ParsedFile): readonly CppUsingDeclarat
   return Array.isArray(raw) && raw.every(validUsingDeclaration) ? raw : [];
 }
 
+/** The names in declarations such as "namespace fs = std::filesystem". */
+export function cppNamespaceAliasNames(files: readonly ParsedFile[]): ReadonlySet<string> {
+  return new Set(
+    files.flatMap((file) => usingDeclarations(file).flatMap(({ alias }) => alias ?? [])),
+  );
+}
+
 // Unnamed namespaces contribute a real step to the enclosing scope walk.
 export const CPP_UNNAMED_NAMESPACE = '<unnamed>';
 

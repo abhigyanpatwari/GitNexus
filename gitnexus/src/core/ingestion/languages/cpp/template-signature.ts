@@ -37,10 +37,60 @@ function valueTemplateSlots(def: TemplateFunction, tokens: readonly string[]) {
   if (start === tokens.length) return kinds;
 }
 
-/** Parameter names can differ between a template prototype and its body.
- * Only rebind direct type slots. Keep richer substitution evidence intact. */
+const NAME = /(?<![\p{XID_Continue}#])\p{XID_Start}\p{XID_Continue}*/gu;
+
+/** In Flags::T the name belongs to Flags, and not to the parameter T. */
+function isMemberName(text: string, start: number): boolean {
+  const before = text
+    .slice(0, start)
+    .trimEnd()
+    .replace(/\btemplate$/, '')
+    .trimEnd();
+  return /(?:::|->|(?<!\.)\.)$/.test(before);
+}
+
+// These hold words of our own, such as "value". A parameter can have the same name.
+const OWN_WORDS = new Set([
+  'kind',
+  'cv',
+  'cvLevels',
+  'indirection',
+  'pointerCv',
+  'pointeeKind',
+  'referenceKind',
+  'valueCategory',
+]);
+// Only the keys of these two are names of template parameters.
+const KEYED_BY_PARAMETER = new Set(['paramArgIndex', 'paramUnwraps']);
+
+/** Replace the name of each template parameter by its position. */
+function withPositions(value: unknown, names: readonly string[]): unknown {
+  const positions = new Map(names.map((name, i) => [name, '#' + i]));
+  const rename = (item: unknown, field = ''): unknown => {
+    if (OWN_WORDS.has(field)) return item;
+    if (typeof item === 'string')
+      return item.replace(NAME, (name, start: number) =>
+        isMemberName(item, start) ? name : (positions.get(name) ?? name),
+      );
+    // The token before a name can be the "::" in front of it.
+    if (Array.isArray(item))
+      return item.every((part) => typeof part === 'string')
+        ? rename(item.join('\n'))
+        : item.map((part) => rename(part));
+    if (!item || typeof item !== 'object') return item;
+    const keys = KEYED_BY_PARAMETER.has(field) ? positions : undefined;
+    return Object.fromEntries(
+      Object.entries(item).map(([key, part]) => [keys?.get(key) ?? key, rename(part, key)]),
+    );
+  };
+  return rename(value);
+}
+
+/** Parameter names can differ between a template prototype and its body. */
 export function cppTemplateSignature(def: TemplateFunction, types: readonly string[]) {
   const template = def.templateConstraints as CppConstraintPayload | undefined;
+  // The constraint payload omits unnamed parameters and values such as N in Array<T, N>.
+  const names = def.typeParameters?.map(({ name }) => name) ?? template?.templateParams ?? [];
   const parameters = template?.parameterListTokens
     ? valueTemplateSlots(def, template.parameterListTokens)
     : // The payload has no name for the last parameter of <class T, class = void>.
@@ -55,38 +105,23 @@ export function cppTemplateSignature(def: TemplateFunction, types: readonly stri
     def.typeParameters?.some((p) =>
       Object.keys(p).some((key) => key !== 'name' && key !== 'defaultType'),
     )
-  )
-    return [types, def.parameterTypeClasses, def.typeParameters, template];
-  // The constraint payload lists only type parameters. A validated value
-  // parameter list also has positions for N in Array<T, N>.
-  const names =
-    template.parameterListTokens && def.typeParameters
-      ? def.typeParameters.map((param) => param.name)
-      : template.templateParams;
-  const slots = new Map(names.map((name, i) => [name, i]));
-  const canonical = (token: string) => slots.get(token) ?? token;
-  // In Flags::T the name belongs to Flags, not to the parameter T.
-  const clause = (tokens?: readonly string[]) =>
-    tokens?.map((token, i) => {
-      const before = tokens[tokens[i - 1] === 'template' ? i - 2 : i - 1];
-      return ['::', '.', '->'].includes(before) ? token : canonical(token);
-    });
+  ) {
+    const slots = def.typeParameters?.map((parameter) => ({ ...parameter, name: undefined }));
+    const payload = slots ? { ...template, templateParams: undefined } : template;
+    return withPositions([types, def.parameterTypeClasses, slots, payload], names);
+  }
   // Defaults, including expressions such as Box<T>, can be supplied
   // by a different declaration. The default alone is not a constraint.
-  const { parameters: declared, requirements } = template.expr;
-  const expr = {
-    ...template.expr,
-    defaultType: undefined,
-    parameters: clause(declared),
-    requirements: requirements?.map((item) => ({ ...item, tokens: clause(item.tokens) })),
-  };
-  return [
-    types.map(canonical),
-    def.parameterTypeClasses?.map((shape) => ({ ...shape, base: canonical(shape.base) })),
-    parameters,
-    expr,
-    template.constraintOrder,
-    clause(template.leadingClauseTokens),
-    clause(template.trailingClause?.tokens),
-  ];
+  return withPositions(
+    [
+      types,
+      def.parameterTypeClasses,
+      parameters,
+      { ...template.expr, defaultType: undefined },
+      template.constraintOrder,
+      template.leadingClauseTokens,
+      template.trailingClause?.tokens,
+    ],
+    names,
+  );
 }

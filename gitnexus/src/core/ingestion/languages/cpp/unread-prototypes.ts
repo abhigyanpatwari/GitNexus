@@ -44,7 +44,9 @@ const shapedTypesOf = ({ parameterTypes, parameterTypeClasses }: CppArityInfo) =
     const shape = parameterTypeClasses?.[i];
     const name = typeSpelling(shape?.typeIdentity ?? shape?.base ?? type);
     if (!shape || shape.indirection === 'value') return name + '|';
-    return name + '|' + [shape.cv, shape.indirection, shape.pointerDepth].join(':');
+    const cv = shape.cvLevels?.join('/') ?? shape.cv;
+    const { indirection, pointerDepth, referenceKind } = shape;
+    return name + '|' + [cv, indirection, pointerDepth, referenceKind].join(':');
   });
 
 /** Num can be an alias of int or of const int*, but int and long are two types, and so

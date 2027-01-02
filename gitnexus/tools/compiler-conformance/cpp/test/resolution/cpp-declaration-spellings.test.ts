@@ -241,3 +241,91 @@ template <class T> T make(T value, int) { second(); return value; }`,
     },
     ['item -> first', 'same -> second'],
   ));
+
+it('C++ prototypes behind a macro that take another kind of pointer', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#define API
+using Status = int;
+API Status open(const int** p);
+API Status shut(int* const* p);
+API Status wait(int* p);
+int first(const int** p) { return open(p); }
+int second(int* const* p) { return shut(p); }
+int third(int* p) { return ::wait(p); }
+Status open(int* const* p) { return 0; } // constant level
+Status open(const int** p) { return 1; } // constant number
+Status shut(const int** p) { return 0; } // other
+Status shut(int* const* p) { return 1; } // shut
+Status wait(int*& p) { return 0; } // reference`,
+    },
+    ['first -> constant number', 'second -> shut'],
+  ));
+
+it('C++ templates defined in a header that only its includer completes', () =>
+  assertMarkedCalls(
+    {
+      'vec.hpp': `#pragma once
+namespace v {
+struct Item {
+  void go(); // go
+};
+Item make(); // make
+template <class T> struct Traits {
+  static void name(); // primary
+};
+template <> struct Traits<int> {
+  static void name(); // int
+};
+void log(int); // log
+template <class T> struct Vec { void name(); void item(); void note(); };
+}
+#include "vec_impl.hpp"`,
+      'vec_impl.hpp': `namespace v { inline void log(const char*, int) {} }
+template <class T> void v::Vec<T>::name() { v::Traits<int>::name(); } // Vec::name
+template <class T> void v::Vec<T>::item() { v::make().go(); } // Vec::item
+template <class T> void v::Vec<T>::note() { v::log(1); } // Vec::note`,
+      'main.cpp': '#include "vec.hpp"',
+    },
+    ['Vec::item -> go', 'Vec::item -> make', 'Vec::name -> int', 'Vec::note -> log'],
+  ));
+
+// std::chrono is not the namespace chrono of a header that main.cpp does not include.
+it('C++ namespaces of a library and of another header', () =>
+  assertMarkedCalls(
+    {
+      'clock.hpp': `#pragma once
+namespace chrono {
+struct steady_clock { static int now(); }; // project
+}`,
+      'main.cpp': `#include <chrono>
+using namespace std;
+void standard() { chrono::steady_clock::now(); }`,
+      'other.cpp': `#include "clock.hpp"
+void project() { chrono::steady_clock::now(); }`,
+    },
+    ['project -> project'],
+  ));
+
+// The analyzer does not compute these values. Each can select the specialization.
+it('C++ specializations selected by a value that is not known', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#define TWO 2
+template <int N> struct Number {
+  struct In { static void run(); }; // primary
+};
+template <> struct Number<2> {
+  struct In { static void run(); }; // two
+};
+constexpr int two = 2;
+void literal() { Number<2>::In::run(); }
+void constant() { Number<two>::In::run(); }
+void other() { Number<3>::In::run(); }
+void macro() { Number<TWO>::In::run(); }
+void sum() { Number<1 + 1>::In::run(); }
+void cast() { Number<static_cast<int>(2)>::In::run(); }
+void parentheses() { Number<(2)>::In::run(); }`,
+    },
+    ['constant -> two', 'literal -> two', 'other -> primary'],
+  ));

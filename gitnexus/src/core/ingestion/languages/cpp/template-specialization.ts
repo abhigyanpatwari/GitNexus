@@ -610,6 +610,49 @@ function termsEqual(a: CppTypeTerm, b: CppTypeTerm): boolean {
   }
 }
 
+/** What the declarator or the written name of a type is, without the types inside it. */
+function termHead(term: CppTypeTerm, identityOf: (name: string) => string | undefined) {
+  if (term.kind !== 'named' && term.kind !== 'app') return term.kind;
+  return identityOf(qualifierPrefix(term.qualifier) + term.name);
+}
+
+/** Whether a pattern such as T* certainly does not match an argument such as int.
+ * `identityOf` has no answer for a name that can be an alias. */
+export function excludesCppArgument(
+  pattern: CppTypeTerm,
+  argument: CppTypeTerm,
+  paramNames: ReadonlySet<string>,
+  identityOf: (name: string) => string | undefined,
+): boolean {
+  const head = termHead(argument, identityOf);
+  if (!head) return false;
+  const [cv, argumentCv] = [termTopLevelCv(pattern), termTopLevelCv(argument)];
+  if (pattern.kind === 'named' && !pattern.qualifier && paramNames.has(pattern.name))
+    return !cvSubset(cv, argumentCv);
+  const patternHead = termHead(pattern, identityOf);
+  if (!patternHead) return false;
+  if (patternHead !== head || !cvEqual(cv, argumentCv)) return true;
+  const [parts, others] = [innerTerms(pattern), innerTerms(argument)];
+  return parts.some(
+    (part, i) => others[i] && excludesCppArgument(part, others[i], paramNames, identityOf),
+  );
+}
+
+function innerTerms(term: CppTypeTerm): readonly CppTypeTerm[] {
+  switch (term.kind) {
+    case 'named':
+      return [];
+    case 'app':
+      return term.args;
+    case 'pointer':
+      return [term.pointee];
+    case 'array':
+      return [term.element];
+    default:
+      return [term.target];
+  }
+}
+
 export interface CppUnifyOptions {
   /**
    * Apply function-call `[temp.deduct.call]` top-level parameter/argument
@@ -947,12 +990,15 @@ function specializationArguments(args: readonly string[], kinds: ParameterKinds)
   });
 }
 
-/** sizeof(int) is 4 on LP64 and LLP64 targets. A size_t argument to auto stays a size. */
+/** sizeof(int) is 4 on LP64 and LLP64 targets. For auto, this 4 is a size_t and no int,
+ * so it is written as sizeof(4). */
 function withFixedSizes(terms: readonly CppTypeTerm[], kinds: ParameterKinds) {
   return terms.map((term, i) => {
     const kind = kinds?.[i];
-    if (!kind || kind === 'type' || kind === 'auto' || term.kind !== 'named') return term;
-    return { ...term, name: measuredSize(term.name) };
+    if (!kind || kind === 'type' || term.kind !== 'named') return term;
+    const size = measuredSize(term.name);
+    if (size === term.name) return term;
+    return { ...term, name: kind === 'auto' ? `sizeof(${size})` : size };
   });
 }
 
@@ -973,12 +1019,14 @@ function mayEqualSize(
   if (left.kind !== 'named' || right.kind !== 'named' || left.name === right.name) return false;
   const isSize = (name: string) => name.startsWith('sizeof(');
   const [written, other] = isSize(left.name) ? [left.name, right.name] : [right.name, left.name];
-  if (!isSize(written) || isSize(other)) return isSize(other);
+  const isFixed = (name: string) => /^sizeof\(\d+\)$/.test(name);
+  if (!isSize(written)) return false;
+  if (isSize(other)) return !isFixed(written) || !isFixed(other);
   // The type of the parameter can follow the expression. An unsigned type is as large
   // as the signed one.
   const size = written.split('\0', 1)[0].replace('(unsigned ', '(');
   const number = (isDeduced ? /^([1-9]\d*)u(?:ll?|z)$/ : /^([1-9]\d*)/).exec(other)?.[1];
-  const widths = TARGET_WIDTHS.get(size);
+  const widths = isFixed(size) ? [size.slice('sizeof('.length, -1)] : TARGET_WIDTHS.get(size);
   if (!number || (widths && !widths.includes(number))) return false;
   const known = sizes.get(size) ?? number;
   sizes.set(size, known);

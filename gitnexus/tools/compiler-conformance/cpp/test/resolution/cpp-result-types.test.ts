@@ -291,3 +291,66 @@ void viaOwn(Dog d) { n::own<Dog>(d).run(); }`,
       'viaUnconst -> unconst',
     ],
   ));
+
+// A conversion names the type of its argument first. Two classes can be the result of
+// second(), so it has no known type.
+it('C++ templates of another library with several type arguments', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include <ext/convert.h>
+struct Dog {
+  void run() {} // dog
+};
+struct Cat {
+  void run() {} // cat
+};
+struct Kennel { Dog dog; };
+void converted(Dog dog) { auto cat = ext::convert<Dog, Cat>(dog); cat.run(); }
+void element(Dog* dog) { auto cat = ext::convert<Dog, Cat>(*dog); cat.run(); }
+void member(Kennel kennel) { auto cat = ext::convert<Dog, Cat>(kennel.dog); cat.run(); }
+void found() { auto cat = ext::lookup<int, Cat>(1); cat.run(); }
+void either() { auto pair = ext::second<Dog, Cat>(); pair.run(); }`,
+    },
+    ['converted -> cat', 'element -> cat', 'found -> cat', 'member -> cat'],
+  ));
+
+// get_if() returns a pointer to a const object here. The type of its argument is not
+// known, so the call that depends on it stays open.
+it('C++ pointers into an object of a library type', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include <variant>
+struct Dog {
+  void run() {} // mutable
+  void run() const {} // constant
+  void stop() const {} // stop
+};
+void dog(const std::variant<Dog, int>& value) {
+  auto found = std::get_if<Dog>(&value);
+  found->run();
+  found->stop();
+}`,
+    },
+    ['dog -> stop'],
+  ));
+
+it('C++ overloads with different default results', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include <ext/values.h>
+struct Dog {
+  void run() {} // dog
+};
+struct Cat {
+  void run() {} // cat
+};
+namespace n {
+template <class T = Dog> T* make(int) { return nullptr; } // int
+template <class T = Cat> T* make(float) { return nullptr; } // float
+}
+void number() { n::make(1)->run(); }
+void real() { n::make(1.f)->run(); }
+void unknown() { n::make(ext::value())->run(); }`,
+    },
+    ['number -> dog', 'number -> int', 'real -> cat', 'real -> float'],
+  ));

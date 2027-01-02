@@ -1,5 +1,5 @@
 /** The headers of the C++ standard library without an extension. All others, such as
- * <stdio.h>, have names that C uses too. */
+ * <stdio.h>, have names that C uses too. C++23 added <stdatomic.h>, but no <cstdatomic>. */
 export const CPP_STANDARD_HEADERS: ReadonlySet<string> = new Set([
   'algorithm',
   'any',

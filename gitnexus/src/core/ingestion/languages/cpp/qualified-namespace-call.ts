@@ -59,12 +59,8 @@ import {
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 import type { CppConstraintPayload } from './constraint-extractor.js';
 import { integerId, splitIntegerArgument } from './integer-literal.js';
-import {
-  assumedCppResult,
-  cppTransformedType,
-  withoutCppObjectCv,
-  withoutCppReference,
-} from './assumed-results.js';
+import { assumedCppResult, cppTransformedType } from './assumed-results.js';
+import { decayedCppType } from './type-qualifiers.js';
 import type { cppTypeNameAt } from './member-lookup.js';
 import type { cppFactoryTypeArgument, CppDefaultSource } from './ctad.js';
 import {
@@ -241,6 +237,13 @@ function declaredElsewhere(
   if (!caller) return [];
   const included = cppIncludeClosure(scopes)(caller.filePath);
   return members.filter((def) => !included.has(def.filePath));
+}
+
+function mayTakeArguments(def: SymbolDefinition, site: QualifiedCallsite | undefined) {
+  if (!site) return true;
+  return (
+    cppArityCompatibility(def, site) !== 'incompatible' && !rejectsArguments(def, hooksAt(site))
+  );
 }
 
 /** A system header can supply ::close(fd). A function that no visible file declares
@@ -657,11 +660,10 @@ function classFactoryResult(
   return factoryResult(selected, named.owner, explicit, site, lookup, scopes);
 }
 
-/** An auto function returns a copy. Like a parameter of type T, it drops a
- * reference first and then the const of the object, even if T is const User&. */
+/** An auto function returns a copy, as if the result was passed by value. */
 function copiedResult(type: TypeRef): TypeRef {
-  const object = type.declaredSpelling && withoutCppReference(type.declaredSpelling).trim();
-  return object ? { ...type, declaredSpelling: withoutCppObjectCv(object) } : type;
+  const { declaredSpelling: spelling } = type;
+  return spelling ? { ...type, declaredSpelling: decayedCppType(spelling) } : type;
 }
 
 /** The result of a call ::name() if the global namespace declares no function of that name.
@@ -700,11 +702,11 @@ const isDeducedResult = ({ returnType }: SymbolDefinition) =>
 function assumedResult(
   receiver: string,
   explicit: readonly string[] | undefined,
-  { name, inScope, atRange }: ReferenceSite,
+  site: ReferenceSite,
 ): QualifiedCallee | undefined {
   if (!explicit?.length) return;
-  const qualifiedName = `${receiver}::${name}`;
-  const returnAnnotation = assumedCppResult(receiver, name, explicit[0], inScope, atRange);
+  const qualifiedName = `${receiver}::${site.name}`;
+  const returnAnnotation = assumedCppResult(receiver, site.name, explicit, site);
   if (!returnAnnotation) return;
   return { nodeId: '', filePath: '', type: 'Function', qualifiedName, returnAnnotation };
 }
@@ -795,13 +797,17 @@ function eligibleMemberDeclarations(
       visible?.(def) ??
       (unread.declared.has(def) || declarationVisible(def, callsite, caller, scopes)),
   );
-  const isOnlyVisible = seen.length > 0 || mayNameLibraryFunction(callsite, explicit);
-  const elsewhere = isOnlyVisible ? seen : declaredElsewhere(members, caller, scopes);
+  // If no visible overload takes the arguments, the call names one that is not visible.
+  const isLimited =
+    seen.some((def) => mayTakeArguments(def, callsite)) ||
+    mayNameLibraryFunction(callsite, explicit);
+  const others = isLimited ? [] : members.filter((def) => !seen.includes(def));
+  const known = [...seen, ...declaredElsewhere(others, caller, scopes)];
   // If every declaration is in a file we know, the one before the call is
   // unreadable, as in DECLARE(f). A definition below the call still names it, but
   // not if that declaration is known to have other parameter types.
-  const isOnlyElsewhere = isOnlyVisible || elsewhere.length > 0 || unread.isMissing;
-  const available = isOnlyElsewhere ? elsewhere : members.filter((def) => hasBody(def, scopes));
+  const isKnown = isLimited || known.length > 0 || unread.isMissing;
+  const available = isKnown ? known : members.filter((def) => hasBody(def, scopes));
   const declarations = inheritedTemplateDefaults(available, explicit?.length ?? 0, scopes).filter(
     (def) => acceptsExplicitArguments(def, explicit, callsite, scopes, lookup),
   );
@@ -913,14 +919,14 @@ export function resolveCppQualifiedNamespaceMember(
   return sameResult(selected, viable);
 }
 
-/** The result of a tie is known if all of the overloads return the same type. */
+/** The result of a tie is known if all of the overloads return the same type. A T* of
+ * two templates can still differ by the default of T. */
 function sameResult(
   selected: 'ambiguous' | undefined,
   overloads: readonly SymbolDefinition[],
 ): QualifiedTarget {
   if (!selected) return 'ambiguous';
-  const written = (def: SymbolDefinition) =>
-    JSON.stringify([def.returnType, def.typeParameters?.map((parameter) => parameter.name)]);
+  const written = (def: SymbolDefinition) => JSON.stringify([def.returnType, def.typeParameters]);
   const [first, ...others] = overloads;
   const isKnown = first.returnType && !CPP_PLACEHOLDER_TYPES.has(first.returnType);
   return isKnown && others.every((def) => written(def) === written(first)) ? first : 'ambiguous';
@@ -1013,6 +1019,12 @@ function explicitCall(
   return signatures && { signatures, supplied: explicit };
 }
 
+function hooksAt({ argumentTypeClasses }: QualifiedCallsite) {
+  return argumentTypeClasses
+    ? { ...CPP_NARROWING_HOOKS, argumentTypeClasses }
+    : CPP_NARROWING_HOOKS;
+}
+
 function narrowQualifiedCall(
   allHits: SymbolDefinition[],
   callsite: QualifiedCallsite | undefined,
@@ -1025,9 +1037,7 @@ function narrowQualifiedCall(
 
   // Even a single function may reject a known conversion. Use the same
   // original argument shape for direct calls, aliases and result deduction.
-  const hooks = callsite.argumentTypeClasses
-    ? { ...CPP_NARROWING_HOOKS, argumentTypeClasses: callsite.argumentTypeClasses }
-    : CPP_NARROWING_HOOKS;
+  const hooks = hooksAt(callsite);
   const { candidates: narrowed, unresolved } = explicit
     ? narrowExplicitOverloads(allHits, explicit, callsite, hooks)
     : narrowOverloads(allHits, callsite.arity, callsite.argumentTypes, hooks);

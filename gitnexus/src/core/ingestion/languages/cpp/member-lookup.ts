@@ -79,7 +79,11 @@ import {
   type CppArgumentSite,
   type ResolveArgument,
 } from './base-template-arguments.js';
-import { canonicalCppTypeTerm } from './template-specialization.js';
+import {
+  canonicalCppTypeTerm,
+  excludesCppArgument,
+  specializationPatterns,
+} from './template-specialization.js';
 import { CPP_FUNDAMENTAL_POINTEE, stripCppSpecifiers } from './interpret.js';
 import {
   isCppParameterKind,
@@ -127,6 +131,8 @@ interface EnclosingTemplates {
 }
 
 interface CapturedBaseEdge extends EnclosingTemplates {
+  /** Only if the base has the same name, as in Box<int> : Box<char>. */
+  readonly childArguments?: readonly string[];
   readonly childName: string;
   readonly childQualifiedName?: string;
   readonly baseName: string;
@@ -178,7 +184,7 @@ export interface CppMemberLookupSideChannel {
   readonly constants?: readonly CapturedConstant[];
 }
 
-interface CapturedParameterSlot extends CppParameterSlot {
+interface CapturedParameterSlot extends Omit<CppParameterSlot, 'defaultOwner'> {
   /** A parameter of the body hides a name in the default from the forward declaration. */
   readonly unresolvedDefault?: true;
 }
@@ -200,6 +206,12 @@ interface CapturedTypeName extends CppTemplateFacts {
   /** Only present when trailing defaults permit a shorter argument list. */
   readonly requiredTemplateArity?: number;
 }
+
+/** The same facts, with the defaults of declarations in other files. */
+interface CompletedTypeName extends CapturedTypeName {
+  readonly parameterSlots?: readonly CompletedSlot[];
+}
+type CompletedSlot = CapturedParameterSlot & Pick<CppParameterSlot, 'defaultOwner'>;
 
 const capturedByFile = new Map<string, CppMemberLookupSideChannel>();
 // Captures keep the source spelling for access and virtual inheritance.
@@ -347,9 +359,21 @@ const typeNamesByPosition = new WeakMap<
   Map<string, CapturedTypeName>
 >();
 
+/** Class templates with defaults from another file. The captured facts stay unchanged,
+ * because a later analysis can reuse them with a different header. */
+let completedFacts = new WeakMap<CapturedTypeName, CompletedTypeName>();
+
 /** Share sparse type-name facts between using and alias lookup. A new
  * parse or worker replay replaces the file snapshot and its cache key. */
-export function cppTypeNameAt(file: string, at: Pick<CapturedTypeName, 'startLine' | 'startCol'>) {
+export function cppTypeNameAt(
+  file: string,
+  at: Pick<CapturedTypeName, 'startLine' | 'startCol'>,
+): CompletedTypeName | undefined {
+  const fact = capturedTypeNameAt(file, at);
+  return fact && (completedFacts.get(fact) ?? fact);
+}
+
+function capturedTypeNameAt(file: string, at: Pick<CapturedTypeName, 'startLine' | 'startCol'>) {
   const facts = capturedByFile.get(file);
   if (!facts?.typeNames) return;
   let entries = typeNamesByPosition.get(facts);
@@ -447,7 +471,14 @@ const templateUsingNames = new Set<string>();
 let inheritedLookupCache = new Map<string, CachedInheritedLookup>();
 const possibleBaseNames = new Map<string, Set<string>>();
 const conversionClassIds = new Map<string, string>();
-/** The namespaces of the project, as in "app::detail". */
+/** The complete name behind a name, or an empty one if it is the name of several classes.
+ * A template and its specializations have one path, but several IDs. */
+const conversionClassPaths = new Map<string, string>();
+const primaryTemplateIds = new Map<string, string>();
+/** The names of namespace aliases, as in "namespace fs = std::filesystem". */
+let namespaceAliases: ReadonlySet<string> = new Set();
+const STANDARD_NAMESPACE = /^(?:::)?std(?:::|$)/;
+/** The namespaces of the project, as in "app::detail" and "detail". */
 const namespacePaths = new Set<string>();
 const conversionTemplates = new Map<string, CppTemplateFacts>();
 // The type behind each alias name, or an empty string if it has several.
@@ -472,6 +503,10 @@ interface ConversionParent extends EnclosingTemplates {
   };
 }
 const conversionParents = new Map<string, ConversionParent[]>();
+/** By name, the declarations of a template that derive from another instance of it,
+ * with the bases that they write. */
+const selfDerivedClasses = new Map<string, Map<SymbolDefinition, readonly CapturedBaseEdge[]>>();
+const classSpecializations = new Map<string, SymbolDefinition[]>();
 
 // A named using can select a specialization even if no call spells it.
 // An ordinary base can also fix the parameter types of inherited overloads.
@@ -643,7 +678,7 @@ function instanceArguments(written: readonly string[], info?: CppTemplateFacts) 
   const slots: readonly CapturedParameterSlot[] = info?.parameterSlots ?? [];
   // Binding a list adds its defaults. Without it they are present but unknown.
   for (const slot of slots.slice(args.length)) {
-    if (!slot.defaultType && !slot.unresolvedDefault) break;
+    if (!hasDefault(slot)) break;
     args.push(undefined);
   }
   return args;
@@ -680,13 +715,22 @@ function sameArgumentLists(
   );
 }
 
+/** The ID of the class template with this name, also if it has specializations. */
+function templateIdOf(name: string): string | undefined {
+  const id =
+    conversionClassIds.get(name) || primaryTemplateIds.get(conversionClassPaths.get(name) ?? '');
+  return id && conversionTemplates.has(id) ? id : undefined;
+}
+
+const templateOfClass = (name: string) => conversionTemplates.get(templateIdOf(name) ?? '');
+
 /** The templates around a class from the inside out. Namespaces and ordinary classes in
  * paths such as Outer<1u>::Plain::Inner have no arguments. */
 function enclosingTemplateIds(owner: string): string[] {
   const templates: string[] = [];
   for (let end = owner.lastIndexOf('::'); end > 0; end = owner.lastIndexOf('::', end - 1)) {
-    const id = conversionClassIds.get(owner.slice(0, end));
-    if (id && conversionTemplates.has(id)) templates.push(id);
+    const id = templateIdOf(owner.slice(0, end));
+    if (id) templates.push(id);
   }
   return templates;
 }
@@ -727,19 +771,32 @@ export function cppHasUnknownBase(type: string): boolean {
   );
 }
 
-/** Compare two names of which at most one is a class of the index. A
+function isCppProjectNamespace(path: string): boolean {
+  return namespacePaths.has(path) || path.split('::').some((name) => namespaceAliases.has(name));
+}
+
+/** Whether a member of this scope can be a class of the project with another name. It
+ * comes from a using-declaration, an alias or a base. */
+export function isCppProjectScope(path: string): boolean {
+  return conversionClassIds.has(path) || isCppProjectNamespace(path);
+}
+
+/** Compare the name of a class outside the index with any other class name. A
  * using-declaration or a namespace alias gives one class several names. */
-function sameSpelledClass(left: string, right: string, isIndexed: boolean): boolean | undefined {
-  if (left.includes('>::') || right.includes('>::')) return false;
-  const [a, b] = [left, right].map((name) => {
+function sameSpelledClass(unseen: string, other: string, isIndexed: boolean): boolean | undefined {
+  if (unseen.includes('>::') || other.includes('>::')) return false;
+  const [a, b] = [unseen, other].map((name) => {
     const end = stripTemplateSuffix(name).lastIndexOf('::');
     return { owner: end < 0 ? '' : name.slice(0, end), name: name.slice(end < 0 ? 0 : end + 2) };
   });
   if (a.name !== b.name) return false;
+  // A project namespace without a class of that name can only name another one.
+  if (isCppProjectNamespace(a.owner) && (isIndexed || isCppProjectNamespace(b.owner)))
+    return conversionClassPaths.get(stripTemplateSuffix(a.name)) ? true : undefined;
   // Outside the index "string" only makes sense as std::string.
   if (!isIndexed) return !a.owner || !b.owner || undefined;
-  // A project namespace without a class of that name can only name another one.
-  return namespacePaths.has(a.owner) || namespacePaths.has(b.owner) || undefined;
+  // A project cannot add one of its own classes to std.
+  return STANDARD_NAMESPACE.test(a.owner) && !STANDARD_NAMESPACE.test(b.owner) ? false : undefined;
 }
 
 /** The direct bases with their arguments as written, e.g. "<T>". A base outside the index has no ID. */
@@ -761,18 +818,17 @@ function sameConversionClass(left: string, right: string): boolean | undefined {
   if (!left.includes('::') && !right.includes('::')) return false;
   const a = cppConversionClass(left);
   const b = cppConversionClass(right);
-  const id = conversionClassIds.get(a.name);
-  const other = conversionClassIds.get(b.name);
-  if (!id || !other) {
-    const spelled = sameSpelledClass(left, right, !!id || !!other);
-    // An empty ID is the name of several classes, such as A and n::A.
-    return spelled && (id === '' || other === '') ? undefined : spelled;
+  const path = conversionClassPaths.get(a.name);
+  const other = conversionClassPaths.get(b.name);
+  if (!path || !other) {
+    const [unseen, known] = path ? [right, left] : [left, right];
+    const spelled = sameSpelledClass(unseen, known, !!path || !!other);
+    // An empty path is the name of several classes, such as A and n::A.
+    return spelled && (path === '' || other === '') ? undefined : spelled;
   }
-  if (id !== other) return false;
+  if (path !== other) return false;
   return provenSame([
-    !a.terminal ||
-      !b.terminal ||
-      sameArguments(a.terminal, b.terminal, conversionTemplates.get(id)),
+    !a.terminal || !b.terminal || sameArguments(a.terminal, b.terminal, templateOfClass(a.name)),
     sameInstance(a.name, a.enclosing, b.enclosing),
   ]);
 }
@@ -786,11 +842,53 @@ export function sameCppTemplateInstance(
   const a = left.templateArguments;
   const b = right.templateArguments;
   if (!a || !b || left.base.includes('>::') || right.base.includes('>::')) return false;
-  const id = conversionClassIds.get(left.base);
   return provenSame([
     left.base === right.base || sameConversionClass(left.base, right.base),
-    sameArgumentLists(a, b, id ? conversionTemplates.get(id) : undefined),
+    sameArgumentLists(a, b, templateOfClass(left.base)),
   ]);
+}
+
+/** Whether an instance with these arguments uses this declaration of its template.
+ * Undefined if another declaration can be a better match, or if an argument is unknown. */
+function usesDeclaration(args: readonly string[], def: SymbolDefinition): boolean | undefined {
+  if (!def.templateArguments) return;
+  if (!def.typeParameters?.length) return sameArgumentLists(def.templateArguments, args);
+  const params = new Set(def.typeParameters.map(({ name }) => name));
+  const patterns = specializationPatterns(def.templateArguments, params);
+  const terms = specializationPatterns(args, 'source');
+  const isOther = patterns?.some(
+    (pattern, i) =>
+      terms?.[i] && excludesCppArgument(pattern, terms[i], params, (name) => certainArgument(name)),
+  );
+  return isOther ? false : undefined;
+}
+
+/** Whether Box<int> derives from Box<char>, which only a specialization can say.
+ * Undefined if the index does not know which specialization the argument uses. */
+export function derivesFromCppInstance(
+  argument: ParameterTypeClass,
+  parameter: ParameterTypeClass,
+): boolean | undefined {
+  const declarations = selfDerivedClasses.get(argument.base);
+  const isSameTemplate =
+    !!parameter.templateArguments && sameCppConversionClass(argument.base, parameter.base);
+  if (!declarations || !isSameTemplate) return false;
+  const args = argument.templateArguments ?? [];
+  const uses = (def: SymbolDefinition) => usesDeclaration(args, def);
+  const selected = classSpecializations.get(argument.base)?.find((def) => uses(def) === true);
+  let isPossible = false;
+  const wanted = templateArgumentList(parameter.templateArguments) ?? '';
+  for (const [def, bases] of declarations) {
+    const isArgument = selected ? selected === def : uses(def);
+    if (isArgument === false) continue;
+    const isBase = bases.some(
+      ({ isPublic, templateArguments: list }) =>
+        isPublic && !!list && sameArguments(list, wanted) === true,
+    );
+    if (isArgument && isBase) return true;
+    isPossible = true;
+  }
+  return isPossible ? undefined : false;
 }
 
 /** Whether a parameter such as Box<T, U> takes the argument with any template arguments.
@@ -1193,6 +1291,8 @@ export interface QualifiedBaseTemplate extends EnclosingTemplates {
   /** A using-declaration binds arguments in the introducing class. */
   readonly declaring?: SymbolDefinition;
   readonly candidates?: readonly SymbolDefinition[];
+  /** The match only matters if a specialization can replace the target. */
+  readonly needsSpecialization?: true;
   readonly applied?: BoundTemplate;
 }
 
@@ -1412,6 +1512,38 @@ function canMatchBaseTemplate(
   return !!(classParameterSlots(target).length || target.templateArguments);
 }
 
+/** The ordinary access cache suffices for a single, fixed direct base. */
+function isOnlyFixedBase(
+  receiver: SymbolDefinition,
+  { target, candidates, enclosingArguments }: QualifiedBaseTemplate,
+  written: string | undefined,
+) {
+  const [parent, ...others] = conversionParents.get(receiver.nodeId) ?? [];
+  if (!written || !parent || others.length || enclosingArguments || candidates) return false;
+  const isSame = parent.id === target.nodeId && parent.templateArguments === written;
+  return isSame && CPP_FUNDAMENTAL_POINTEE.test(written.slice(1, -1));
+}
+
+/** A base that no qualifier names, as in a member call on a derived object. */
+function matchesPlainBase(
+  receiver: SymbolDefinition,
+  { target, candidates }: QualifiedBaseTemplate,
+  context: BaseArgumentContext & Pick<TemplatePath, 'initial'>,
+  access: CppAccessContext,
+): CppBaseMatch | undefined {
+  const path = inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, context);
+  if (!path) return;
+  const wanted = path.args?.includes(undefined) ? undefined : path.args;
+  return {
+    ...path,
+    selected:
+      wanted && candidates
+        ? specializedBase(target, candidates, { wanted, ...context }, cppTemplateFacts)
+        : undefined,
+    methods: { ...context, receiver, target, actual: path.args, primary: path.primary },
+  };
+}
+
 /** Keep the access result for the matched specialization. The primary
  * class alone cannot distinguish Base<int> from Base<float>. */
 export function cppMatchesClassTemplate(
@@ -1426,17 +1558,7 @@ export function cppMatchesClassTemplate(
   const { target, qualifier, declaring, candidates, applied, enclosingArguments } = base;
   const written = applied || !qualifier ? undefined : templateArgumentsOf(qualifier);
   if (!canMatchBaseTemplate(base, written)) return;
-  // The ordinary access cache suffices for a single, fixed direct base.
-  const parents = conversionParents.get(receiver.nodeId);
-  if (
-    written &&
-    !enclosingArguments &&
-    !candidates &&
-    parents?.length === 1 &&
-    parents[0].id === target.nodeId &&
-    parents[0].templateArguments === written &&
-    CPP_FUNDAMENTAL_POINTEE.test(written.slice(1, -1))
-  )
+  if (isOnlyFixedBase(receiver, base, written))
     return baseAccess(receiver.nodeId, target.nodeId, access);
   // A written qualifier can already name the partial specialization.
   // Keep the shape of its arguments even without a candidate search.
@@ -1453,15 +1575,7 @@ export function cppMatchesClassTemplate(
     base.receiverType,
   );
   const context = { initial, scopes, argumentsOf, shapes, conversionRankFn };
-  if (qualifier === undefined) {
-    const path = inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, context);
-    return (
-      path && {
-        ...path,
-        methods: { ...context, receiver, target, actual: path.args, primary: path.primary },
-      }
-    );
-  }
+  if (qualifier === undefined) return matchesPlainBase(receiver, base, context, access);
   const wanted = declaring
     ? introducedArguments(receiver, declaring, target, written, context)
     : (applied?.wanted ?? argumentsOf(target, written));
@@ -1629,6 +1743,7 @@ type CachedInheritedLookup =
 export function clearCppMemberLookupState(): void {
   clearCppImplicitObjects();
   capturedByFile.clear();
+  completedFacts = new WeakMap();
   cppBaseAliases.clear();
   classFriendPairs.clear();
   memberFriendClasses.clear();
@@ -1640,12 +1755,17 @@ export function clearCppMemberLookupState(): void {
   possibleBaseNames.clear();
   conversionAliases.clear();
   conversionClassIds.clear();
+  conversionClassPaths.clear();
+  primaryTemplateIds.clear();
   conversionTemplates.clear();
   identityTokens.clear();
   certainArguments.clear();
   pendingConversionTypes.length = 0;
   nestedConversionTypes = new WeakMap();
   conversionParents.clear();
+  selfDerivedClasses.clear();
+  classSpecializations.clear();
+  namespaceAliases = new Set();
   accessibleBaseCache.clear();
   pendingMemberUsings.length = 0;
   memberUsingsByDefId = new Map();
@@ -1941,14 +2061,25 @@ function inheritClassDefaults(forward: SyntaxNode, body: SyntaxNode, facts: Capt
   if (!slots) return facts;
   const earlier = earlierClassSlots(before, slots.length);
   if (earlier?.length !== slots.length) return facts;
-  const parameterSlots = slots.map((slot, i): CapturedParameterSlot => {
+  return withForwardDefaults(facts, slots, earlier, cppNodePosition(forward));
+}
+
+function withForwardDefaults(
+  facts: CapturedTypeName,
+  slots: readonly CompletedSlot[],
+  earlier: readonly CppParameterSlot[],
+  position: SourcePosition,
+  defaultOwner?: SymbolDefinition,
+) {
+  const parameterSlots = slots.map((slot, i): CompletedSlot => {
     const value = earlier[i].defaultType;
     if (slot.defaultType || !value) return slot;
-    const inherited = inheritedClassDefault(value, i, earlier, slots, cppNodePosition(forward));
-    return inherited ? { ...slot, ...inherited } : { ...slot, unresolvedDefault: true };
+    const inherited = inheritedClassDefault(value, i, earlier, slots, position);
+    if (!inherited) return { ...slot, unresolvedDefault: true };
+    return { ...slot, ...inherited, ...(defaultOwner && { defaultOwner }) };
   });
   let required = slots.length;
-  while (required && parameterSlots[required - 1].defaultType) required--;
+  while (required && hasDefault(parameterSlots[required - 1])) required--;
   // A second forward can supply a trailing default. Keep earlier slots
   // even before they change the number of required arguments.
   return {
@@ -1956,6 +2087,27 @@ function inheritClassDefaults(forward: SyntaxNode, body: SyntaxNode, facts: Capt
     parameterSlots,
     requiredTemplateArity: required < slots.length ? required : undefined,
   };
+}
+
+function hasDefault({ defaultType, unresolvedDefault }: CapturedParameterSlot) {
+  return !!defaultType || !!unresolvedDefault;
+}
+
+/** Only a header such as json_fwd.hpp can have the defaults of a class template.
+ * The result is the facts of the class if that declaration adds one. */
+export function addCppForwardDefaults(body: SymbolDefinition, forward: SymbolDefinition) {
+  const at = body.declarationRange;
+  const facts = at && capturedTypeNameAt(body.filePath, at);
+  if (!facts?.templateArity || !forward.declarationRange) return;
+  const slots = classParameterSlots(body);
+  const earlier = classParameterSlots(forward);
+  if (earlier.length !== slots.length) return;
+  if (!slots.some((slot, i) => !hasDefault(slot) && earlier[i].defaultType)) return;
+  const position = forward.declarationRange;
+  const known = completedFacts.get(facts) ?? facts;
+  const completed = withForwardDefaults(known, slots, earlier, position, forward);
+  completedFacts.set(facts, completed);
+  return completed;
 }
 
 // Include forward and out-of-namespace specializations, even if the
@@ -2388,7 +2540,9 @@ export function buildCppMemberLookupMro(
   graph: KnowledgeGraph,
   parsedFiles: readonly ParsedFile[],
   nodeLookup: GraphNodeLookup,
+  aliases: ReadonlySet<string>,
 ): Map<string, string[]> {
+  namespaceAliases = aliases;
   const hierarchy = parsedFiles.map((parsed) => {
     anchorCppMethodDefinitions(parsed, graph, nodeLookup);
     anchorCppTemplateRedeclarations(parsed, nodeLookup);
@@ -2549,6 +2703,21 @@ function boundOverload(
     classes[i] = shape?.typeClass ?? classifyCppParameterType('unknown');
   }
   return { ...method, parameterTypes: types, parameterTypeClasses: classes };
+}
+
+/** For t(T) and a template t(U) of Base<int>, T has a type here but U does not. Ranking
+ * must not prefer t(T) for a character because of that. */
+function withOpenSlots(method: SymbolDefinition): SymbolDefinition {
+  const slots = new Set(method.typeParameters?.map(({ name }) => name));
+  const { parameterTypes: types, parameterTypeClasses: classes } = method;
+  if (!slots.size || !types || !classes?.some(({ base }) => slots.has(base))) return method;
+  return {
+    ...method,
+    parameterTypes: types.map((type, i) => (slots.has(classes[i].base) ? '' : type)),
+    parameterTypeClasses: classes.map((type) =>
+      slots.has(type.base) ? classifyCppParameterType('unknown') : type,
+    ),
+  };
 }
 
 type ExplicitContext = Pick<BoundMethods, 'argumentsOf' | 'shapes' | 'scopes'>;
@@ -2728,11 +2897,13 @@ function chooseBaseOverload(
   );
   const unknown = () => ({ kind: 'unknown' as const, candidateIds: methods.map((m) => m.nodeId) });
   // A lone candidate can be checked directly, even for a nested Box<T>.
-  const ranked = [...methods];
-  for (const [i, method] of methods.entries()) {
-    if (competing && dependent(method))
-      ranked[i] = boundOverload(method, contextFor(method), callsite);
-  }
+  const ranked = competing
+    ? methods.map((method) =>
+        withOpenSlots(
+          dependent(method) ? boundOverload(method, contextFor(method), callsite) : method,
+        ),
+      )
+    : methods;
   const ordinary = choose(ranked);
   const result =
     ordinary?.kind === 'resolved'
@@ -2816,8 +2987,12 @@ export function resolveCppReceiverMember(
   // must not bypass the dependent-base lookup policy (#1634).
   if (ambiguousDependentReceiver(ownerDef, lookup.foundIn, callsite, scopes))
     return { kind: 'ambiguous', candidateIds: lookup.definitions.map((def) => def.nodeId) };
-  const result = choose(lookup.definitions);
-  if (result?.kind !== 'resolved') return result;
+  const replaced = replacedBase(ownerDef, lookup.foundIn, callsite, scopes, uniqueUsingBase);
+  const definitions = replacedMembers(replaced, memberName, model) ?? lookup.definitions;
+  if (!definitions.length)
+    return { kind: 'ambiguous', candidateIds: lookup.definitions.map((def) => def.nodeId) };
+  const result = choose(definitions);
+  if (result?.kind !== 'resolved' || replaced) return result;
   const method = result.definition;
   const foundIn = lookup.foundIn;
   if (lookup.repeatedTemplate) {
@@ -2835,6 +3010,29 @@ export function resolveCppReceiverMember(
   )
     return { kind: 'ambiguous', candidateIds: [method.nodeId] };
   return { ...result, foundIn, usingAccess: entry?.visibility ?? 'public' };
+}
+
+/** The members of D<char> : Base<char> can come from a specialization of Base. */
+function replacedMembers(
+  replaced: SymbolDefinition | undefined,
+  memberName: string,
+  model: SemanticModel,
+) {
+  return replaced && uniqueDefinitions(model.methods.lookupAllByOwner(replaced.nodeId, memberName));
+}
+
+/** The specialization that the receiver inherits instead of the primary template. */
+function replacedBase(
+  receiver: SymbolDefinition,
+  foundIn: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  select: UniqueUsingBase,
+) {
+  const target = scopes.defs.get(foundIn);
+  if (!target?.typeParameters?.length || target.templateArguments) return;
+  const match = select(receiver, { target, needsSpecialization: true }, site, scopes);
+  return match?.selected?.nodeId === foundIn ? undefined : match?.selected;
 }
 
 function hasUniqueMethodObject(
@@ -3418,45 +3616,89 @@ function conversionSpellings(def: SymbolDefinition): Set<string> {
   return new Set([simpleName(def), definitionQualifiedName(def).replaceAll('.', '::')]);
 }
 
+function recordSelfDerivedClass(def: SymbolDefinition, bases: readonly CapturedBaseEdge[] = []) {
+  for (const name of conversionSpellings(def)) {
+    const known = selfDerivedClasses.get(name) ?? new Map<SymbolDefinition, CapturedBaseEdge[]>();
+    known.set(def, [...(known.get(def) ?? []), ...bases]);
+    selfDerivedClasses.set(name, known);
+  }
+}
+
+/** The name of a class without the inline namespaces around it. */
+function withoutInlineNamespaces(path: string, inlineNamespaces: ReadonlySet<string>): string {
+  const parts = path.split('.');
+  let prefix = '';
+  const visible = parts.filter((part, index) => {
+    prefix = prefix ? prefix + '.' + part : part;
+    return index === parts.length - 1 || !inlineNamespaces.has(prefix);
+  });
+  return visible.join('::');
+}
+
+function indexClassTemplate(def: SymbolDefinition, path: string): void {
+  if (!def.typeParameters?.length) return;
+  if (!def.templateArguments) primaryTemplateIds.set(path, def.nodeId);
+  const facts = cppTemplateFacts(def);
+  conversionTemplates.set(def.nodeId, {
+    parameterKinds: facts?.parameterKinds,
+    parameterSlots: facts?.parameterSlots ?? def.typeParameters,
+  });
+}
+
 function indexConversionClasses(
   definitions: Iterable<SymbolDefinition>,
   inlineNamespaces: ReadonlySet<string>,
 ): void {
   conversionClassIds.clear();
+  conversionClassPaths.clear();
+  primaryTemplateIds.clear();
   conversionTemplates.clear();
   conversionParents.clear();
   accessibleBaseCache.clear();
   certainArguments.clear();
+  const partialIds = new Map<string, string>();
+  const partialPaths = new Map<string, string>();
   for (const def of definitions) {
-    if (def.typeParameters?.length) {
-      const facts = cppTemplateFacts(def);
-      conversionTemplates.set(def.nodeId, {
-        parameterKinds: facts?.parameterKinds,
-        parameterSlots: facts?.parameterSlots ?? def.typeParameters,
-      });
-    }
+    const path = definitionQualifiedName(def);
+    indexClassTemplate(def, path);
     const names = conversionSpellings(def);
-    if (inlineNamespaces.size) {
-      const parts = definitionQualifiedName(def).split('.');
-      let prefix = '';
-      const visible = parts.filter((part, index) => {
-        prefix = prefix ? prefix + '.' + part : part;
-        return index === parts.length - 1 || !inlineNamespaces.has(prefix);
-      });
-      if (visible.length !== parts.length) names.add(visible.join('::'));
-    }
+    if (inlineNamespaces.size) names.add(withoutInlineNamespaces(path, inlineNamespaces));
     for (const name of names) {
-      const prior = conversionClassIds.get(name);
-      conversionClassIds.set(name, prior === undefined || prior === def.nodeId ? def.nodeId : '');
+      addClassId(conversionClassIds, name, def.nodeId);
+      addClassId(conversionClassPaths, name, path);
+    }
+    const parts = path.split('.');
+    for (let i = 1; i < parts.length - 1; i++) {
+      addClassId(partialIds, parts.slice(i).join('::'), def.nodeId);
+      addClassId(partialPaths, parts.slice(i).join('::'), path);
     }
   }
+  // Inside namespace lib, detail::In is lib::detail::In.
+  addMissing(conversionClassIds, partialIds);
+  addMissing(conversionClassPaths, partialPaths);
+}
+
+function addMissing(names: Map<string, string>, others: ReadonlyMap<string, string>): void {
+  for (const [name, value] of others) if (!names.has(name)) names.set(name, value);
+}
+
+/** An empty ID is the name of several classes. */
+function addClassId(ids: Map<string, string>, name: string, id: string) {
+  ids.set(name, (ids.get(name) ?? id) === id ? id : '');
 }
 
 function indexNamespacePaths(parsedFiles: readonly ParsedFile[]): void {
+  const prefixes = new Set<string | undefined>();
+  for (const { localDefs } of parsedFiles) {
+    for (const def of localDefs)
+      prefixes.add(def.type === 'Namespace' ? definitionQualifiedName(def) : def.namespacePrefix);
+  }
   namespacePaths.clear();
-  for (const { localDefs } of parsedFiles)
-    for (const { namespacePrefix } of localDefs)
-      if (namespacePrefix) namespacePaths.add(namespacePrefix.replaceAll('.', '::'));
+  for (const prefix of prefixes) {
+    const path = prefix?.split('.') ?? [];
+    // Inside namespace lib, detail::In is lib::detail::In.
+    path.forEach((_, i) => namespacePaths.add(path.slice(i).join('::')));
+  }
 }
 
 /** Record the type behind an alias, or an empty one if its name has several targets. */
@@ -3708,19 +3950,38 @@ function populateResolvedHierarchy(
   indexNamespacePaths(parsedFiles);
   indexCppWorkspaceTypes(parsedFiles);
   inheritedConstructorBases.clear();
-  possibleBaseNames.clear();
-  for (const [id, ancestors] of ancestorsByDefId) {
-    const child = defById.get(id)!;
-    for (const name of conversionSpellings(child)) {
-      const bases = possibleBaseNames.get(name) ?? new Set<string>();
-      for (const ancestor of ancestors)
-        bases.add(definitionQualifiedName(defById.get(ancestor)!).replaceAll('.', '::'));
-      possibleBaseNames.set(name, bases);
-    }
-  }
+  indexSpecializations(defById.values());
+  indexBaseNames(defById);
   inheritedLookupCache = new Map();
 
   attachHierarchyAccess(parsedFiles, classes);
+}
+
+function indexSpecializations(definitions: Iterable<SymbolDefinition>): void {
+  classSpecializations.clear();
+  for (const def of definitions) {
+    if (!def.templateArguments || def.typeParameters?.length) continue;
+    for (const name of conversionSpellings(def)) {
+      const known = classSpecializations.get(name);
+      if (known) known.push(def);
+      else classSpecializations.set(name, [def]);
+    }
+  }
+}
+
+function indexBaseNames(defById: ReadonlyMap<string, SymbolDefinition>): void {
+  possibleBaseNames.clear();
+  selfDerivedClasses.clear();
+  for (const [id, ancestors] of ancestorsByDefId) {
+    const child = defById.get(id)!;
+    const paths = Array.from(ancestors, (base) => definitionQualifiedName(defById.get(base)!));
+    if (paths.includes(definitionQualifiedName(child))) recordSelfDerivedClass(child);
+    for (const name of conversionSpellings(child)) {
+      const bases = possibleBaseNames.get(name) ?? new Set<string>();
+      for (const path of paths) bases.add(path.replaceAll('.', '::'));
+      possibleBaseNames.set(name, bases);
+    }
+  }
 }
 
 /** A friend declaration names one exact class. The conversion index also
@@ -3782,6 +4043,22 @@ function attachHierarchyAccess(
       nextVirtualEdges.add(`${child.nodeId}\0${parent.nodeId}`);
   }
 
+  // The hierarchy has no edge from Tag to itself for Tag<N> : Tag<N - 1>, and a
+  // specialization has the name of its primary template.
+  function addSelfBase(file: string, edge: CapturedBaseEdge) {
+    if (edge.baseName !== edge.childName) return;
+    const path = edge.childQualifiedName ?? edge.childName;
+    const spelling = edge.childArguments?.join();
+    for (const def of defsByFileAndName.get(`${file}\0${path}`) ?? []) {
+      if (
+        definitionQualifiedName(def) === path &&
+        def.templateArguments?.join() === spelling &&
+        matchesCapturedBase(def, edge.baseName, edge.baseQualifiedName)
+      )
+        recordSelfDerivedClass(def, [edge]);
+    }
+  }
+
   // Resolve same-file declarations from the hierarchy's existing index.
   // Only cross-file friends need to wait for include resolution.
   function attachExactFriend(file: string, name: string, hosts: readonly SymbolDefinition[]) {
@@ -3823,6 +4100,7 @@ function attachHierarchyAccess(
       matchingChildren(filePath, item.childName, item.childQualifiedName, defsByFileAndName);
     for (const edge of captured.baseEdges) {
       for (const child of children(edge)) addBase(child, edge);
+      addSelfBase(filePath, edge);
     }
     for (const declaration of captured.memberUsings) {
       for (const child of children(declaration)) pendingMemberUsings.push({ child, declaration });
@@ -3984,6 +4262,9 @@ function captureBaseEdges(
   output: CapturedBaseEdge[],
 ): void {
   const defaultAccess = baseClause.parent?.type === 'struct_specifier' ? 'public' : 'private';
+  const childArguments = extractTemplateArguments(
+    baseClause.parent?.childForFieldName('name')?.text ?? '',
+  );
   let access = defaultAccess;
   let isVirtual = false;
   for (let i = 0; i < baseClause.childCount; i++) {
@@ -4016,6 +4297,7 @@ function captureBaseEdges(
             child.text.startsWith('::'),
           ),
           ...baseArguments(parts),
+          ...(baseName === childName && childArguments && { childArguments }),
           isVirtual,
           isPublic: access === 'public',
           ...(access === 'protected' && { isProtected: true }),

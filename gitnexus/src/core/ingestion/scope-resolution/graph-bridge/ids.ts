@@ -507,7 +507,10 @@ function resolveDefGraphIdUncached(
       const tag = templateConstraintsIdTag(def.templateConstraints);
       const cHit = lookupTagged(tag);
       sharesConstraints = cHit === AMBIGUOUS_POSITION;
-      const hit = sharesConstraints ? lookupTagged(`${tag}#${def.parameterCount}`) : cHit;
+      const hit = sharesConstraints
+        ? lookupTagged(`${tag}#${def.parameterCount}`) ||
+          lookupTagged(`${tag}~${def.parameterTypes?.join(',')}`)
+        : cHit;
       if (hit) return hit;
     }
     if (isOverloadableCallable(def.type)) {

@@ -117,6 +117,13 @@ describe('overloads that share their constraints', () => {
     expect(resolveDefGraphId(file, def, lookup(['T', 'U']))).toBeUndefined();
   });
 
+  it('tells them apart by their parameter types', () => {
+    for (const type of ['T', 'U'])
+      expect(resolveDefGraphId(file, { ...def, parameterTypes: [type] }, lookup(['T', 'U']))).toBe(
+        `Function:${file}:choose#1~${type}`,
+      );
+  });
+
   it('tells them apart by their parameter count', () => {
     const graph = createKnowledgeGraph();
     for (const parameterCount of [1, 0])

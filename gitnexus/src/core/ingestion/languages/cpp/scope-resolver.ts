@@ -111,6 +111,7 @@ import { shadowsCppIndexContainer } from './index-declarations.js';
 import { perFileSet } from '../../utils/per-file-set.js';
 import {
   clearCppUsingDeclarations,
+  cppNamespaceAliasNames,
   populateCppIncludedUsingClaims,
   cppNamespaceName,
   populateCppUsingBindings,
@@ -296,7 +297,8 @@ export const cppScopeResolver: ScopeResolver = {
     return body ? [body] : matched;
   },
 
-  buildMro: buildCppMemberLookupMro,
+  buildMro: (graph, files, nodeLookup) =>
+    buildCppMemberLookupMro(graph, files, nodeLookup, cppNamespaceAliasNames(files)),
 
   // Worker-boundary restore (see `ScopeResolver.applyCaptureSideChannel`).
   // `emitCppScopeCaptures` records per-file ADL call-site arg shapes

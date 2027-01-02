@@ -121,10 +121,18 @@ export class CppNamespaceTypes {
 
   add(node: SyntaxNode, scope: string) {
     if (node.type === 'type_definition') return this.addTypedef(node, scope);
+    if (node.type === 'using_declaration') return this.addUsing(node, scope);
     const alias = node.type === 'alias_declaration';
     if (!alias && !TYPE_TAG.test(node.type)) return;
     const target = alias ? node.childForFieldName('type')?.text : undefined;
     this.declare(node.childForFieldName('name')?.text, scope, node, target);
+  }
+
+  /** "using a::X;" makes X another name of a::X, even if a::X is unknown here. */
+  private addUsing(node: SyntaxNode, scope: string) {
+    const path = node.namedChildren.find(({ type }) => type === 'qualified_identifier')?.text;
+    if (!path || node.children.some(({ type }) => type === 'namespace')) return;
+    this.declare(path.slice(path.lastIndexOf('::') + 2).trim(), scope, node, path);
   }
 
   private addTypedef(node: SyntaxNode, scope: string) {

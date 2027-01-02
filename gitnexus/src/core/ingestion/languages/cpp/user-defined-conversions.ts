@@ -21,6 +21,8 @@ import {
   cppHasUnknownBase,
   cppMayDeriveFrom,
   cppNestedConversionType,
+  definitionQualifiedName,
+  isCppProjectScope,
   recordCppConversionType,
   sameCppConversionClass,
 } from './member-lookup.js';
@@ -34,7 +36,8 @@ import { mentionsBaseParameter } from './template-parameters.js';
 
 const userDefinedConversions = new Map<string, CppConversion[]>();
 const pendingUserDefinedConversions: PendingUserDefinedConversion[] = [];
-const classIdentitiesBySimpleName = new Map<string, Set<string>>();
+/** The complete name of each class, by its simple name and its identity. */
+const classIdentitiesBySimpleName = new Map<string, Map<string, string>>();
 const conversionAliases = new Set<string>();
 // Only deduction can tell which types a template constructor or conversion
 // function accepts. The class of Any(T) or operator T() is listed here.
@@ -121,14 +124,15 @@ function recordDeducedConversion(
 }
 
 function lookupConversionTargets(argType: string, paramType: string): CppConversion[] | undefined {
-  argType = cppConversionClass(argType).name;
-  paramType = cppConversionClass(paramType).name;
-  const exact = userDefinedConversions.get(conversionKey(argType, paramType));
-  if (exact !== undefined) return exact;
-  if (!argType.includes('::')) return undefined;
-  const simpleArgType = argType.split('::').pop() ?? '';
-  if (simpleArgType === '' || isAmbiguousClassName(simpleArgType)) return undefined;
-  return userDefinedConversions.get(conversionKey(simpleArgType, paramType));
+  const source = cppConversionClass(argType).name;
+  const target = cppConversionClass(paramType).name;
+  // The index has the simple and the complete name of a class, but not detail::In.
+  for (const from of [source, uniqueClassName(source)])
+    for (const to of [target, uniqueClassName(target)]) {
+      const found = from && to && userDefinedConversions.get(conversionKey(from, to));
+      if (found) return found;
+    }
+  return undefined;
 }
 
 function constructorAccepts(conversion: CppConversion, arg: ParameterTypeClass): boolean {
@@ -704,8 +708,9 @@ function recordConversionNames(parsed: ParsedFile): void {
 function recordClassIdentity(def: SymbolDefinition): void {
   const simpleName = normalizedSimpleName(def);
   if (simpleName === '') return;
-  const identities = classIdentitiesBySimpleName.get(simpleName) ?? new Set<string>();
-  identities.add(normalizedQualifiedClassName(def));
+  const identities = classIdentitiesBySimpleName.get(simpleName) ?? new Map<string, string>();
+  const completeName = definitionQualifiedName(def);
+  identities.set(normalizedQualifiedClassName(def) + '\0' + completeName, completeName);
   classIdentitiesBySimpleName.set(simpleName, identities);
 }
 
@@ -718,8 +723,25 @@ export function isAmbiguousCppConversionClass(type: string): boolean {
 }
 
 export function hasUniqueCppConversionClass(type: string): boolean {
-  const name = type.split('::').at(-1) ?? '';
-  return classIdentitiesBySimpleName.get(name)?.size === 1;
+  return uniqueClassName(cppConversionClass(type).name) !== undefined;
+}
+
+/** The indexed name of the only class that a written name can denote. A path can leave
+ * out an inline or an enclosing namespace. ext::Path can only be app::Path if the project
+ * declares ext. */
+function uniqueClassName(type: string): string | undefined {
+  const path = type.replace(/^::/, '').split('::');
+  const name = path.at(-1) ?? '';
+  const classes = [...(classIdentitiesBySimpleName.get(name)?.values() ?? [])];
+  if (path.length === 1) return classes.length === 1 ? name : undefined;
+  const [match, ...others] = classes.filter((complete) => {
+    let matched = 0;
+    for (const part of complete.split('.')) if (part === path[matched]) matched++;
+    return matched === path.length;
+  });
+  if (match) return others.length ? undefined : match.replaceAll('.', '::');
+  const isProject = classes.length === 1 && isCppProjectScope(path.slice(0, -1).join('::'));
+  return isProject ? name : undefined;
 }
 
 function normalizedQualifiedClassName(def: SymbolDefinition): string {

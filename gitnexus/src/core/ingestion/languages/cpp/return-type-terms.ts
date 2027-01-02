@@ -115,7 +115,7 @@ function conditionNames(value: string) {
 /** Look up each name where it is written, and collect the ones that stay open. */
 function returnTypeNames(
   owner: SymbolDefinition,
-  conditions: ReadonlySet<string>,
+  conditionsIn: (origin: Parameters<ResolveArgument>[1]) => ReadonlySet<string> | undefined,
   resolve: ResolveArgument,
   open: Set<string>,
 ): ResolveArgument {
@@ -127,7 +127,7 @@ function returnTypeNames(
     const written = origin === owner;
     // The name of !is_integral_v<T> starts with its operator.
     const condition =
-      role === 'template' && written && conditions.has(name.replace(/^[^:_\p{XID_Start}]+/u, ''));
+      role === 'template' && conditionsIn(origin)?.has(name.replace(/^[^:_\p{XID_Start}]+/u, ''));
     const [first, ...rest] = name.split('::');
     const slot = written && slots.get(first);
     if (slot) return [slot, ...rest].join('::');
@@ -205,8 +205,14 @@ export function cppReturnTypeIdentity(
     ...(isValue(i) && { isValue: true as const }),
   }));
   const open = new Set<string>();
-  const conditions = dependent ? conditionNames(value) : new Set<string>();
-  const names = returnTypeNames(owner, conditions, resolve, open);
+  // An alias for enable_if_t has the condition in its own target.
+  const conditionsIn: Parameters<typeof returnTypeNames>[1] = (origin) => {
+    if (!dependent) return;
+    if (origin === owner) return conditionNames(value);
+    const target = origin && 'declaredType' in origin && origin.declaredType;
+    return target ? conditionNames(target) : undefined;
+  };
+  const names = returnTypeNames(owner, conditionsIn, resolve, open);
   const argumentsOf = templateArgumentKeys(definitions, names, facts, shapes);
   const args = argumentsOf(undefined, '<' + value + '>', owner, actual);
   const term = args && argumentTerms(args, shapes, nameOf)?.[0];
@@ -216,7 +222,7 @@ export function cppReturnTypeIdentity(
     return { text: { type: '?' + open, open } };
   }
   const unread = new Set<string>();
-  const written = returnTypeNames(owner, conditions, resolve, unread);
+  const written = returnTypeNames(owner, conditionsIn, resolve, unread);
   const aliasedArguments = templateArgumentKeys(definitions, written, facts, shapes);
   const aliased = (name: string) => {
     const target = aliasedArguments(undefined, '<' + name + '>', owner, actual);

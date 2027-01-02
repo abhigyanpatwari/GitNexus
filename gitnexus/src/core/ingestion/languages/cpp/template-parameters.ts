@@ -197,6 +197,8 @@ export interface CppParameterSlot {
   /** The earlier declaration that supplies the default. Its names are looked
    * up there, even if the completed class sees a nearer declaration. */
   readonly defaultPosition?: SourcePosition;
+  /** Set for one analysis if that declaration is in another file. */
+  readonly defaultOwner?: SymbolDefinition;
   readonly pack?: true;
 }
 

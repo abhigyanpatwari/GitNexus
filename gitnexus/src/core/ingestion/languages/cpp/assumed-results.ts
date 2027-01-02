@@ -1,45 +1,46 @@
-import type { ScopeId, TypeRef } from 'gitnexus-shared';
+import type { ReferenceSite, TypeRef } from 'gitnexus-shared';
 import { withoutTypeComments } from '../../utils/type-parameters.js';
-import { normalizeCppTypeName } from './interpret.js';
+import { combineCppCv } from './implicit-object.js';
+import { CPP_FUNDAMENTAL_POINTEE, normalizeCppTypeName } from './interpret.js';
 import { baseArguments } from './template-parameters.js';
+import {
+  decayedCppType,
+  isCppReference,
+  splitCppObjectCv,
+  withCppObjectCv,
+  withoutCppObjectCv,
+  withoutCppReference,
+} from './type-qualifiers.js';
 import { cppRedefinesTransformation } from './workspace-types.js';
 
-const CV = new Set(['const', 'volatile']);
-
-/** Remove qualifiers of the object itself. The const in "const T*" belongs to the pointee. */
-export function withoutCppObjectCv(type: string, removed: ReadonlySet<string> = CV): string {
-  const words = type.trim().split(/\s+/);
-  let end = words.length;
-  while (CV.has(words[end - 1])) end--;
-  let start = 0;
-  if (!words[end - 1]?.endsWith('*')) while (CV.has(words[start])) start++;
-  return words.filter((word, i) => (i >= start && i < end) || !removed.has(word)).join(' ');
-}
-
-const isReference = (type: string) => type.trimEnd().endsWith('&');
-export function withoutCppReference(type: string): string {
-  let object = type.trimEnd();
-  while (object.endsWith('&')) object = object.slice(0, -1);
-  return object.trimEnd();
-}
-const withoutCvref = (type: string) => withoutCppObjectCv(withoutCppReference(type));
+type Transformation = (type: string) => string;
 
 /** A reference has no qualifiers of its own, so these traits keep it as it is. */
-const unlessReference = (change: (type: string) => string) => (type: string) =>
-  isReference(type) ? type : change(type);
+const unlessReference =
+  (change: Transformation): Transformation =>
+  (type) =>
+    isCppReference(type) ? type : change(type);
 
-type Transformation = (type: string) => string;
+/** Keep only one of the two qualifiers of the object. */
+const withOnly = (kept: 'const' | 'volatile') =>
+  unlessReference((written) => {
+    const { type, cv } = splitCppObjectCv(written);
+    return withCppObjectCv(type, cv.includes(kept) ? kept : 'none');
+  });
+
+const withConst = unlessReference((written) => {
+  const { type, cv } = splitCppObjectCv(written);
+  return withCppObjectCv(type, combineCppCv(cv, 'const'));
+});
+
 const TRANSFORMATIONS = new Map<string, Transformation>([
-  ['decay', withoutCvref],
-  ['remove_cvref', withoutCvref],
-  ['remove_cv', unlessReference((type) => withoutCppObjectCv(type))],
-  ['remove_const', unlessReference((type) => withoutCppObjectCv(type, new Set(['const'])))],
-  ['remove_volatile', unlessReference((type) => withoutCppObjectCv(type, new Set(['volatile'])))],
+  ['decay', decayedCppType],
+  ['remove_cvref', (type) => withoutCppObjectCv(withoutCppReference(type))],
+  ['remove_cv', unlessReference(withoutCppObjectCv)],
+  ['remove_const', withOnly('volatile')],
+  ['remove_volatile', withOnly('const')],
   ['remove_reference', withoutCppReference],
-  [
-    'add_const',
-    unlessReference((type) => (type.endsWith('*') ? type + ' const' : 'const ' + type)),
-  ],
+  ['add_const', withConst],
   ['add_lvalue_reference', (type) => withoutCppReference(type) + '&'],
   ['add_rvalue_reference', unlessReference((type) => type + '&&')],
   ['type_identity', (type) => type],
@@ -66,9 +67,31 @@ export function cppTransformedType(
 }
 
 const RETURNS_POINTER = /^(?:get_if|launder|start_lifetime_as)$/;
+/** The result points into the argument, so it is const if the argument is. */
+const POINTS_INTO_ARGUMENT = /^(?:get_if|start_lifetime_as)$/;
 const RETURNS_ARGUMENT = /^(?:any_cast|bit_cast|clamp|exchange|get|max|min)$/;
 const POINTER = /\*(?:\s*const)?$/;
 const CLASS_NAME = /^(?:::\s*)?\p{XID_Start}[^*&()[\]]*$/u;
+
+type AssumedCall = Pick<ReferenceSite, 'inScope' | 'atRange' | 'argumentTypeClasses'>;
+
+const simpleTypeName = (type: string) =>
+  normalizeCppTypeName(type).split('<', 1)[0].split('::').at(-1);
+
+/** In convert<From, To>(from) only To can be the result. The same order is likely if the
+ * type of the argument is unknown. Any other choice between two classes is a guess. */
+function resultArgument(explicit: readonly string[], { argumentTypeClasses: args }: AssumedCall) {
+  if (explicit.length === 1) return explicit[0];
+  const given = new Set(args?.map(({ base }) => simpleTypeName(base)));
+  const possible = explicit.filter((written) => {
+    const type = written.replace(POINTER, '').trim();
+    if (!CLASS_NAME.test(type) || /^(?:::\s*)?std\s*::/.test(type)) return false;
+    const name = simpleTypeName(type);
+    return !CPP_FUNDAMENTAL_POINTEE.test(name) && !given.has(name);
+  });
+  const isConversion = args?.length === 1 && args[0].base === 'unknown';
+  return possible.length === 1 || isConversion ? possible.at(-1) : undefined;
+}
 
 /** The stored result of ns::cast<Dog>(x) if nothing here declares cast. Most such
  * functions return the type that they name, or a pointer to it. Many names in std
@@ -76,13 +99,15 @@ const CLASS_NAME = /^(?:::\s*)?\p{XID_Start}[^*&()[\]]*$/u;
 export function assumedCppResult(
   namespace: string,
   name: string,
-  argument: string,
-  declaredAtScope: ScopeId,
-  lookupPosition: TypeRef['lookupPosition'],
+  explicit: readonly string[],
+  call: AssumedCall,
 ): TypeRef | undefined {
   const isShared = name.endsWith('_pointer_cast');
   const isKnown = isShared || RETURNS_ARGUMENT.test(name) || RETURNS_POINTER.test(name);
   if (!isKnown && /^(?:::\s*)?std\b/.test(namespace)) return;
+  const argument = isKnown ? explicit[0] : resultArgument(explicit, call);
+  if (!argument) return;
+  const { inScope: declaredAtScope, atRange: lookupPosition } = call;
   const written = withoutTypeComments(argument).trim();
   const star = POINTER.exec(written);
   const className = written
@@ -101,9 +126,15 @@ export function assumedCppResult(
   });
   // A cast of another library returns a pointer that works in the same way.
   if (isShared) return result(`std::shared_ptr<${written}>`);
-  if (RETURNS_POINTER.test(name)) return result(`${written}*`);
+  const source = POINTS_INTO_ARGUMENT.test(name)
+    ? (call.argumentTypeClasses?.[0]?.cv ?? 'unknown')
+    : 'none';
+  const isOpen = source === 'unknown' && !star;
+  if (RETURNS_POINTER.test(name) && !isOpen)
+    return result(`${source.includes('const') ? withConst(written) : written}*`);
   if (star) return result(written);
-  // Without a purpose and a spelling, both "." and "->" reach the class.
-  const { rawName, source } = result(className);
-  return { rawName, declaredAtScope, lookupPosition, source };
+  // Without a purpose and a spelling, both "." and "->" reach the class, and it is
+  // open whether the object is const.
+  const { rawName } = result(className);
+  return { rawName, declaredAtScope, lookupPosition, source: 'return-annotation' };
 }

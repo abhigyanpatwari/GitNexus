@@ -28,7 +28,7 @@ export async function assertMarkedCalls(
     const calls = getRelationships(result, 'CALLS').map(
       ({ rel }) => `${markOf(rel.sourceId)} -> ${markOf(rel.targetId)}`,
     );
-    expect(calls.sort(compareCodeUnits)).toEqual(expected);
+    expect(calls.sort(compareCodeUnits)).toEqual([...expected].sort(compareCodeUnits));
   } finally {
     cleanupTempDirSync(root);
   }

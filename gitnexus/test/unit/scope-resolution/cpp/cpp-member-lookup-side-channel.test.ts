@@ -408,7 +408,7 @@ template<auto M, class U> struct Box {};`,
           cppArrowObject(file, site),
         ]),
     ).toEqual([
-      ['p', true, true],
+      ['p', true, 'none'],
       ['r', false, undefined],
       ['c', true, 'const'],
       ['make()', true, 'result'],

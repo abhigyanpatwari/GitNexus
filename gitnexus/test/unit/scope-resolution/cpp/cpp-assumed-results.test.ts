@@ -1,11 +1,28 @@
 import { describe, expect, it } from 'vitest';
+import type { ParameterTypeClass } from 'gitnexus-shared';
 import {
   assumedCppResult,
   cppTransformedType,
 } from '../../../../src/core/ingestion/languages/cpp/assumed-results.js';
 
-const spelling = (namespace: string, name: string, argument: string) => {
-  const result = assumedCppResult(namespace, name, argument, 'scope', undefined);
+const atRange = { startLine: 1, startCol: 0, endLine: 1, endCol: 9 };
+const resultOf = (
+  namespace: string,
+  name: string,
+  explicit: readonly string[],
+  argument?: Pick<ParameterTypeClass, 'base' | 'cv'>,
+) => {
+  const argumentTypeClasses = argument && [
+    { ...argument, indirection: 'value' as const, pointerDepth: 0 },
+  ];
+  return assumedCppResult(namespace, name, explicit, {
+    inScope: 'scope',
+    atRange,
+    argumentTypeClasses,
+  });
+};
+const spelling = (...call: Parameters<typeof resultOf>) => {
+  const result = resultOf(...call);
   return result && (result.declaredSpelling ?? result.rawName);
 };
 
@@ -26,7 +43,7 @@ describe('C++ type transformations in a return type', () => {
     ['remove_cv', 'const Dog&', 'const Dog&'],
     ['remove_cv', 'const Dog* const', 'const Dog*'],
     ['remove_const', 'const volatile Dog', 'volatile Dog'],
-    ['remove_volatile', 'Dog const volatile', 'Dog const'],
+    ['remove_volatile', 'Dog const volatile', 'const Dog'],
     ['remove_reference', 'const Dog&', 'const Dog'],
     ['add_const', 'Dog*', 'Dog* const'],
     ['add_const', 'Dog&', 'Dog&'],
@@ -54,13 +71,47 @@ describe('C++ results of casts that are declared elsewhere', () => {
   it.each([
     ['std', 'any_cast', 'Dog', 'Dog'],
     ['std', 'any_cast', 'Dog*', 'Dog*'],
-    ['std', 'get_if', 'n::Dog', 'n::Dog*'],
     ['std', 'get_if', 'Dog*', 'Dog**'],
+    ['std', 'launder', 'n::Dog', 'n::Dog*'],
     ['std', 'static_pointer_cast', 'const Dog', 'std::shared_ptr<const Dog>'],
     ['std', 'static_pointer_cast', 'Dog*', 'std::shared_ptr<Dog*>'],
     ['lib', 'make', 'Dog', 'Dog'],
   ])('types %s::%s<%s>() as %s', (namespace, name, argument, expected) => {
-    expect(spelling(namespace, name, argument)).toBe(expected);
+    expect(spelling(namespace, name, [argument])).toBe(expected);
+  });
+
+  it.each([
+    ['none', 'Dog*'],
+    ['const', 'const Dog*'],
+  ] as const)('returns a pointer into an object with cv "%s" as %s', (cv, expected) => {
+    expect(spelling('std', 'get_if', ['Dog'], { base: 'std::variant', cv })).toBe(expected);
+  });
+
+  it('leaves it open whether a pointer into an unknown object is const', () => {
+    const result = resultOf('std', 'get_if', ['n::Dog'], { base: 'unknown', cv: 'unknown' });
+    expect(result?.rawName).toBe('n::Dog');
+    expect(result?.declaredSpelling).toBeUndefined();
+  });
+
+  it.each([
+    [['Dog', 'Cat'], 'Dog', 'Cat'],
+    [['int', 'Cat'], 'int', 'Cat'],
+    [['Cat', 'n::Dog'], 'n::Dog', 'Cat'],
+    // The usual order is convert<From, To>(from).
+    [['Dog', 'Cat'], 'unknown', 'Cat'],
+  ])('takes the result of convert<%j>(%s) from the other argument', (explicit, base, expected) => {
+    expect(spelling('lib', 'convert', explicit, { base, cv: 'none' })).toBe(expected);
+  });
+
+  it.each([0, 2])('does not guess between two classes with %i unknown arguments', (count) => {
+    const argumentTypeClasses = Array.from({ length: count }, () => ({
+      base: 'unknown',
+      cv: 'unknown' as const,
+      indirection: 'value' as const,
+      pointerDepth: 0,
+    }));
+    const call = { inScope: 'scope', atRange, argumentTypeClasses };
+    expect(assumedCppResult('lib', 'convert', ['Dog', 'Cat'], call)).toBeUndefined();
   });
 
   it.each([
@@ -71,6 +122,6 @@ describe('C++ results of casts that are declared elsewhere', () => {
     ['lib', 'make', 'void(int)'],
     ['lib', 'make', '3'],
   ])('leaves %s::%s<%s>() unknown', (namespace, name, argument) => {
-    expect(spelling(namespace, name, argument)).toBeUndefined();
+    expect(spelling(namespace, name, [argument])).toBeUndefined();
   });
 });

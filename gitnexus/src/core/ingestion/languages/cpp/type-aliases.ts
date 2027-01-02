@@ -28,12 +28,7 @@ import {
   withoutTypeComments,
 } from '../../utils/type-parameters.js';
 import { MAX_CPP_TEMPLATE_ARG_LENGTH, normalizeCppTemplateArgType } from './arity-metadata.js';
-import {
-  cppArrowOperators,
-  selectCppArrowOperator,
-  type CppArrowReceiver,
-} from './arrow-operators.js';
-import { withoutCppReference } from './assumed-results.js';
+import { cppArrowOperators, selectCppArrowOperator } from './arrow-operators.js';
 import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
 import {
   combineCppCv,
@@ -52,6 +47,7 @@ import {
   cppIncludeClosure,
   createIncludeClosure,
 } from './include-closure.js';
+import { splitCppObjectCv, withoutCppReference } from './type-qualifiers.js';
 import type { CppDeduction } from './constraint-filter.js';
 import { cppConversionRank } from './conversion-rank.js';
 import { isCppInlineNamespaceScope, splitCppQualifiedCallee } from './inline-namespaces.js';
@@ -64,7 +60,7 @@ import {
   cppStandardWrapper,
   normalizeCppTypeName,
 } from './interpret.js';
-import type { CppParameterKind } from './integer-literal.js';
+import { characterId, splitIntegerArgument, type CppParameterKind } from './integer-literal.js';
 import {
   aliasArgumentCount,
   baseArguments,
@@ -122,6 +118,7 @@ import {
   cppNestedTemplatePath,
   cppTemplateFacts,
   cppTypeNameAt,
+  addCppForwardDefaults,
   cppWrittenBases,
   definitionQualifiedName,
   recordCppBaseAlias,
@@ -716,6 +713,40 @@ function indexClassAliases(scope: Scope, index: AliasIndex): void {
   }
 }
 
+/** The class template that a scope declares, unless it is a specialization. */
+function declaredClassTemplate(scope: Scope, index: AliasIndex) {
+  const fact = scope.kind === 'Class' && cppTypeNameAt(scope.filePath, scope.range);
+  if (!fact || !fact.templateArity || fact.specialization) return [];
+  // A declaration without members has no definition that owns itself.
+  const isSelf = (own: SymbolDefinition) => (own.ownerId ?? own.nodeId) === own.nodeId;
+  const def = scope.ownedDefs.filter((own) => isClassLike(own.type) && isSelf(own)).at(-1);
+  return def ? [{ name: classSpecializationKey(scope, fact.name, index), def, fact }] : [];
+}
+
+/** Combine a class template with the defaults of its declarations in other files. */
+function inheritForwardDefaults(files: readonly ParsedFile[], index: AliasIndex): void {
+  const forwards = new Map<string, SymbolDefinition[]>();
+  const templates = files.flatMap(({ scopes }) =>
+    scopes.flatMap((scope) => declaredClassTemplate(scope, index)),
+  );
+  const bodies = templates.filter(({ fact }) => !fact.templateForward);
+  for (const { name, def, fact } of templates)
+    if (fact.templateForward && fact.requiredTemplateArity !== undefined)
+      forwards.set(name, [...(forwards.get(name) ?? []), def]);
+  if (!forwards.size) return;
+  const includes = cppIncludeClosure(index.scopes);
+  for (const { name, def } of bodies) {
+    const isIncluded = (forward: SymbolDefinition) => includes(def.filePath).has(forward.filePath);
+    const group = forwards.get(name) ?? [];
+    // Another copy of a library can declare the same class with different defaults.
+    const related = group.filter(isIncluded);
+    for (const forward of related.length ? related : group) {
+      const facts = addCppForwardDefaults(def, forward);
+      if (facts?.parameterSlots) registerPositionalClass(index.scopes, def, facts);
+    }
+  }
+}
+
 /** Ordinary lookup for a constraint, which only has the written name of a type. */
 const findTypeAt: Parameters<typeof setCppTypeLookup>[1] = (name, { scope, at }, scopes) => {
   const index = byPass.get(scopes);
@@ -729,6 +760,15 @@ const findTypeAt: Parameters<typeof setCppTypeLookup>[1] = (name, { scope, at },
 };
 
 /** Store identities rather than parsed files, which may be released before dispatch. */
+/** With a specialization Reg<2>, Reg<two> depends on the value of the constant. */
+function hasValueSpecialization({ localDefs }: ParsedFile): boolean {
+  return localDefs.some(
+    (def) =>
+      isClassLike(def.type) &&
+      def.templateArguments?.some((arg) => writtenTypeArgument(arg) === false),
+  );
+}
+
 function indexTypeAliases(
   parsedFiles: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
@@ -736,7 +776,10 @@ function indexTypeAliases(
   isNeeded = false,
 ): AliasIndex | undefined {
   setCppTypeLookup(scopes, findTypeAt);
-  const index = createAliasIndex(scopes, nestedConversions);
+  const index = createAliasIndex(
+    scopes,
+    nestedConversions || parsedFiles.some(hasValueSpecialization),
+  );
   for (const file of parsedFiles) indexFileAliases(file, index);
   if (
     !isNeeded &&
@@ -761,6 +804,7 @@ function indexTypeAliases(
     }
   }
   indexNamespaceDirectives(index);
+  inheritForwardDefaults(parsedFiles, index);
   byPass.set(scopes, index);
   return index;
 }
@@ -1317,11 +1361,28 @@ function enclosingNamespace(
   }
 }
 
-function qualifierScope(owner: SymbolDefinition | ForwardTag, use: Use) {
+/** In B::In, "using B = Box<int>" can name a specialization of Box. */
+function aliasQualifier(alias: SymbolDefinition, from: Scope, use: Use): SymbolDefinition | null {
+  const target = chaseAlias(alias, use);
+  const { declaredIn, indirections, scopes, templateAliases } = use.index;
+  if (!target || indirections.has(alias.nodeId)) return null;
+  const template = templateAliases.get(alias.nodeId);
+  if (!template?.declaredType) return target;
+  const selected = aliasSpecialization({ target, template }, from, use, false);
+  if (selected) return selected.target;
+  // An argument from outside the index, as in Box<std::string>, has only its spelling.
+  const id = declaredIn.get(template.nodeId);
+  const scope = id === undefined ? undefined : scopes.scopeTree.getScope(id);
+  const spelling = normalizeSeparators(template.declaredType);
+  const angle = spelling.indexOf('<');
+  if (!scope || angle < 0 || nestedMemberStart(spelling, angle) >= 0) return target;
+  return qualifiedTemplateOwner(target, spelling, angle, scope, use) ?? target;
+}
+
+function qualifierScope(owner: SymbolDefinition | ForwardTag, from: Scope, use: Use) {
   if ('tag' in owner) return null;
-  const type = isAlias(owner) ? chaseAlias(owner, use) : owner;
-  if (!type || use.index.indirections.has(owner.nodeId)) return null;
-  return classScope(type.nodeId, use.index.scopes);
+  const type = isAlias(owner) ? aliasQualifier(owner, from, use) : owner;
+  return type && classScope(type.nodeId, use.index.scopes);
 }
 
 /** Rejoin the lexical walk at C for an out-of-line A::B::C::f.
@@ -1331,7 +1392,7 @@ function lookupParent(scope: Scope, use: Use) {
   const parent = next === null ? undefined : use.index.scopes.scopeTree.getScope(next);
   if (scope.kind !== 'Function') return parent;
   const owner = detachedClass(scope, parent, use);
-  return owner ? qualifierScope(owner, use) : parent;
+  return owner ? qualifierScope(owner, scope, use) : parent;
 }
 
 function detachedClass(scope: Scope, parent: Scope | undefined, use: Use) {
@@ -1403,7 +1464,7 @@ function qualified(
   from: Scope,
 ): Qualifier {
   if (typeof owner === 'string') return inNamespace(owner, name, use);
-  const scope = qualifierScope(owner, use);
+  const scope = qualifierScope(owner, from, use);
   return (
     scope &&
     classMember(scope, name, use, inCompleteClassContext(scope, from, use.index.scopes), from)
@@ -1483,6 +1544,35 @@ function namespaceOverloads(path: string, member: string, use: Use) {
   };
 }
 
+/** Such a file is compiled on its own. Other files cannot see what it declares. */
+const SOURCE_FILE = /\.(?:c|cc|cpp|cxx|c\+\+|cu)$/i;
+
+/** No visible file declares the qualifier, but a header in the workspace does. An include
+ * did not resolve, or the index has only a specialization of an outside template. A path
+ * that nothing declares, as in absent::detail::Registry<int>, is not detail::Registry. */
+function isDeclaredUnseen(spelling: string, from: Scope, use: Use): boolean {
+  const { members, namespaces, paths, scopes, specializations } = use.index;
+  const included = cppIncludeClosure(scopes)(use.file);
+  const isUnseen = (file: string | undefined) =>
+    file !== undefined && !SOURCE_FILE.test(file) && !included.has(file);
+  const isUnseenTemplate = (path: string) =>
+    specializations.has(path) ||
+    members.get(path)?.all.some((id) => isUnseen(scopes.scopeTree.getScope(id)?.filePath));
+  // After "using namespace std", chrono::steady_clock can be a class of a library even
+  // if a header that this file does not include has one of that name.
+  const isDeclared = (path: string) =>
+    namespaces.get(path)?.all.some(({ file }) => isUnseen(file)) ||
+    (use.templateName && isUnseenTemplate(path));
+  const written = spelling.replace(/^::/, '').replaceAll('::', '.');
+  let scope: Scope | undefined = spelling.startsWith('::') ? undefined : from;
+  while (scope) {
+    const path = paths.get(scope.id);
+    if (path && isDeclared(key(path, written))) return true;
+    scope = scope.parent ? scopes.scopeTree.getScope(scope.parent) : undefined;
+  }
+  return !!isDeclared(written);
+}
+
 /** Resolve a namespace-qualified call in its original lexical context. A
  * canonical path includes unnamed components and is never looked up again
  * relative to the caller. A factory result uses the same lookup as its call. */
@@ -1510,6 +1600,7 @@ export function cppNamespaceAliasCall(
   };
   const path = lookupQualifier(spelling, from, use);
   // Do not retry an out-of-scope qualifier against the workspace by name.
+  if (path === undefined && isDeclaredUnseen(spelling, from, use)) return;
   if (path === null || path === undefined) return null;
   if (typeof path !== 'string') return;
   return namespaceOverloads(path, member, use);
@@ -1562,24 +1653,8 @@ function normalizeSeparators(spelling: string): string {
     .join('::');
 }
 
-/** A using-declaration includes cv in its descriptor. Peel at most one
- * const and one volatile before normalizing separators, so const ::X
- * stays absolute. A typedef may already have cv from its sibling nodes. */
-function splitObjectCv(raw: string) {
-  let type = raw.trim();
-  let cv: CppImplicitObject['cv'] = 'none';
-  for (let i = 0; i < 2; i++) {
-    const token =
-      /^(?:const|volatile)(?=\s|::)/.exec(type) ?? /(?:\s|(?<=>))(?:const|volatile)$/.exec(type);
-    if (!token) break;
-    cv = combineCppCv(cv, token[0].trim() === 'const' ? 'const' : 'volatile');
-    type = (token.index === 0 ? type.slice(token[0].length) : type.slice(0, token.index)).trim();
-  }
-  return { type, cv };
-}
-
 function stripAliasCv(raw: string, id: DefId, index: AliasIndex): string {
-  const { type, cv } = splitObjectCv(raw);
+  const { type, cv } = splitCppObjectCv(raw);
   if (cv !== 'none') index.qualifiers.set(id, combineCppCv(index.qualifiers.get(id) ?? 'none', cv));
   return type;
 }
@@ -1616,7 +1691,8 @@ function classAliasTarget(
       : null;
   }
   if (target.templateArguments) return null;
-  if (!matchesAliasArguments(spelling, angle, templateArityOf(target), scope, use)) return null;
+  const arity = templateArityOf(target);
+  if (arity && !matchesAliasArguments(spelling, angle, arity, scope, use)) return null;
   use.index.templateAliases.set(def.nodeId, def);
   return target;
 }
@@ -1682,7 +1758,9 @@ function nestedAliasTarget(
   const inner = member.indexOf('<');
   const tail = aliasBaseName(member, inner);
   if (tail.startsWith('::') || !TYPE_NAME.test(tail)) return null;
-  let target: Qualifier = nestedOwner(owner, spelling.slice(0, end), angle, scope, use);
+  const outer = spelling.slice(0, end);
+  if (hasOpenValue(owner, outer, angle, scope, use)) return null;
+  let target: Qualifier = qualifiedTemplateOwner(owner, outer, angle, scope, use);
   for (const name of tail.split('::')) {
     if (!target) return null;
     target = qualified(target, name, use, scope);
@@ -1843,7 +1921,7 @@ function decltypeMemberType(argument: string, from: Scope, use: Use): boolean | 
     index: use.index,
   });
   if (!owner) return;
-  const refs = qualifierScope(owner, use)?.bindings.get(member[2]);
+  const refs = qualifierScope(owner, from, use)?.bindings.get(member[2]);
   if (refs?.length) return refs.some(({ def }) => isAlias(def) || isClassLike(def.type));
 }
 
@@ -1920,7 +1998,11 @@ function matchesAliasArguments(
   if (!arity) return false;
   if (arity.lastValid === spelling) return true;
   let independent = true;
+  // In template<Shape T> the captures cannot tell a concept from the type of a value.
+  const mayBeConcept = (kind: AliasArity['kinds'][number] | undefined) =>
+    typeof kind === 'object' && !lookupType(kind.typeName, from, use);
   const count = aliasArgumentCount(spelling, angle, (argument, i, comparison) => {
+    if (mayBeConcept(arity.kinds[i])) return true;
     const needsType = arity.kinds[i] === 'type';
     if (comparison) return !needsType;
     const written = writtenTypeArgument(argument);
@@ -2046,9 +2128,14 @@ export function cppAliasSpecializationMatcher(
   };
   const spelled =
     !missingDefault && !wanted.some(isAliased) && !candidates.some(patternMentionsAlias);
-  if (spelled && !body) return;
+  const kinds = cppTemplateFacts(primary)?.parameterKinds;
+  const namesValue = (arg: string, i: number) =>
+    !!kinds?.[i] && kinds[i] !== 'type' && writtenTypeArgument(arg) === undefined;
+  const hasConstant = !!index.constants && wanted.some(namesValue);
+  if (spelled && !body && !hasConstant) return;
   return (terms: readonly CppTypeTerm[]) => {
-    const bindings = templateBindings(index, { inScope: scopeId });
+    const site = { inScope: scopeId };
+    const bindings = hasConstant ? valueBindings(index, site) : templateBindings(index, site);
     const args = bindings.argumentsOf(primary, terms);
     // Box<std::string> has an argument from outside the project. Without
     // an alias its spelling still decides between the specializations.
@@ -2167,15 +2254,20 @@ function aliasSpecialization(
   // For d.A::f the inheritance walk needs the primary and the substituted
   // arguments. A = Pointer<int> can designate Box<int*>, not Box<int>.
   if (!specs) return { ...binding, applied };
-  const selected = specializedBase(target, specs, applied, cppTemplateFacts);
-  return selected && { ...binding, target: selected };
+  const unread = unreadSpecializations(target, specs, applied, cppTemplateFacts);
+  const readable = specs.filter((spec) => !unread.includes(spec));
+  const selected = specializedBase(target, readable, applied, cppTemplateFacts);
+  // Box<std::string> cannot be the specialization for an argument that is known here.
+  const isKnown = applied.wanted?.every((arg) => arg && (!arg.isValue || isFixedValue(arg.id)));
+  if (!selected || (selected === target && unread.length && !isKnown)) return;
+  return { ...binding, target: selected };
 }
 
 function isAliasVisible(def: SymbolDefinition, target: SymbolDefinition, call: Use): boolean {
   if (def.ownerId && def.ownerId === target.ownerId) return true;
   // A call inside a header can depend on a declaration supplied before
   // the include. Require the same evidence as at the alias declaration.
-  return visible(target.filePath, target.declarationRange, call, def.nodeId !== target.nodeId);
+  return visible(target.filePath, target.declarationRange, call, true);
 }
 
 // Validate explicit arguments and bind defaults in the primary's scope
@@ -3094,7 +3186,12 @@ function visibleSpecializations(
   const name = classSpecializationKey(scope, aliasLeafName(primary.qualifiedName), index);
   const group = index.specializations.get(name);
   if (!group) return;
-  const use = { file, point, index: indexForTranslationUnit(index, file) };
+  const use = {
+    file,
+    point,
+    index: indexForTranslationUnit(index, file),
+    qualifiedHeader: index.includedAt.has(file),
+  };
   const defs: SymbolDefinition[] = [];
   for (const candidate of candidates(group, use)) {
     if (!visible(candidate.file, candidate.at, use)) continue;
@@ -3155,7 +3252,7 @@ export function cppUniqueUsingBase(
   const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
   if (!index || !file) return;
   const candidates = visibleSpecializations(base.target, file, site.atRange, index);
-  if (candidates === null) return;
+  if (candidates === null || (!candidates && base.needsSpecialization)) return;
   return cppMatchesClassTemplate(
     receiver,
     { ...base, candidates, receiverType: cppQualifiedResultAt(site, scopes) },
@@ -3237,7 +3334,9 @@ function qualifiedTemplateOwner(
 ) {
   const target = nestedOwner(def, spelling, angle, from, use);
   if (target) return target;
-  if (isAlias(def) || !matchesAliasArguments(spelling, angle, templateArityOf(def), from, use))
+  // The captures give no arity for a pack, a template template parameter or a constraint.
+  const arity = templateArityOf(def);
+  if (isAlias(def) || (arity && !matchesAliasArguments(spelling, angle, arity, from, use)))
     return null;
   let specs = visibleSpecializations(def, use.file, use.point, use.index);
   if (!specs) return specs === undefined ? def : null;
@@ -3272,16 +3371,39 @@ function qualifiedTemplateOwner(
   return matched === 'ambiguous' ? null : (matched[0] ?? def);
 }
 
+/** The value of N + 1 is unknown here, so Reg<N + 1> can also be the specialization Reg<2>. */
+function hasOpenValue(
+  def: SymbolDefinition,
+  spelling: string,
+  angle: number,
+  from: Scope,
+  use: Use,
+): boolean {
+  const specs = !isAlias(def) && visibleSpecializations(def, use.file, use.point, use.index);
+  if (!specs) return false;
+  const kinds = cppTemplateFacts(def)?.parameterKinds;
+  const site = { inScope: from.id, atRange: use.point };
+  const bound = valueBindings(use.index, site).argumentsOf(def, spelling.slice(angle));
+  return (baseArguments(spelling) ?? []).some((written, i) => {
+    const arg = bound?.[i];
+    const isOpen = arg ? arg.isValue && !isFixedValue(arg.id) : kinds?.[i] !== 'type';
+    return isOpen && !specs.some(({ templateArguments }) => templateArguments?.[i] === written);
+  });
+}
+
+function isFixedValue(id: string): boolean {
+  return !!splitIntegerArgument(id) || !!characterId(id, true) || /^(?:true|false)$/.test(id);
+}
+
 /** Keep all components of N::C::f. Short-name fallback must not bind a
  * different C when the qualifier is a namespace alias or a relative name. */
 function cppQualifiedClassOwner(spelling: string, site: ReferenceSite, index: AliasIndex): Lookup {
   const angle = spelling.indexOf('<');
   const end = nestedMemberStart(spelling, angle);
   const base = aliasBaseName(spelling, angle);
-  if (end < 0 && !base.includes('::')) return;
-  if (!TYPE_NAME.test(base)) return;
+  const isQualified = end >= 0 || base.includes('::');
   const from = index.scopes.scopeTree.getScope(site.inScope);
-  if (!from) return;
+  if (!from || !isQualified || !TYPE_NAME.test(base)) return;
   const use = {
     file: from.filePath,
     point: site.atRange ?? from.range,
@@ -3292,6 +3414,7 @@ function cppQualifiedClassOwner(spelling: string, site: ReferenceSite, index: Al
   let def = lookupQualifier(base, from, use);
   // Namespace functions still use ordinary namespace-member resolution.
   if (typeof def === 'string') return;
+  if (def === undefined && isDeclaredUnseen(base, from, use)) return;
   if (angle >= 0) {
     if (!def || 'tag' in def) return null;
     if (end < 0) return qualifiedTemplateOwner(def, spelling, angle, from, use);
@@ -3385,7 +3508,7 @@ function pointeeCv(spelling: string): CppImplicitObject['cv'] {
   if (!spelling.includes('const') && !spelling.includes('volatile')) return 'none';
   const star = spelling.indexOf('*', spelling.lastIndexOf('>') + 1);
   const object = star < 0 ? spelling.replace(/&{1,2}$/, '') : spelling.slice(0, star);
-  return splitObjectCv(object).cv;
+  return splitCppObjectCv(object).cv;
 }
 
 /** A single built-in arrow consumes one pointer. A star inside a
@@ -3640,11 +3763,11 @@ function passedType(
 function chainedPointee(
   ref: TypeRef,
   target: SymbolDefinition,
-  result: { type: string; isTemporary: boolean; scope: Scope; point: Position },
+  result: { type: string; category: CppImplicitObject['category']; scope: Scope; point: Position },
   index: AliasIndex,
   depth: number,
 ): TypeRef | undefined {
-  const { type: name, cv } = splitObjectCv(result.type);
+  const { type: name, cv } = splitCppObjectCv(result.type);
   const open = name.indexOf('<');
   const leaf = open < 0 ? name : name.slice(0, open);
   const list = name.slice(leaf.length);
@@ -3661,15 +3784,14 @@ function chainedPointee(
     index: indexForTranslationUnit(index, result.scope.filePath),
   });
   if (!owner || 'tag' in owner || isAlias(owner)) return;
-  const object = { isConst: cv.includes('const'), isTemporary: result.isTemporary };
-  return declaredPointee(next, owner, object, index, depth);
+  return declaredPointee(next, owner, { cv, category: result.category }, index, depth);
 }
 
 /** The pointer that an inherited "operator->" returns, if only one base has one. */
 function inheritedPointee(
   ref: TypeRef,
   target: SymbolDefinition,
-  object: CppArrowReceiver,
+  object: CppImplicitObject,
   { index, scope, depth }: { index: AliasIndex; scope: Scope; depth: number },
 ): TypeRef | undefined {
   const found = cppWrittenBases(target.nodeId).flatMap(({ id, templateArguments: list }) => {
@@ -3685,7 +3807,7 @@ function inheritedPointee(
 function declaredPointee(
   ref: TypeRef,
   target: SymbolDefinition,
-  object: CppArrowReceiver,
+  object: CppImplicitObject,
   index: AliasIndex,
   depth = 0,
 ): TypeRef | undefined {
@@ -3697,10 +3819,10 @@ function declaredPointee(
   // A reference to a pointer gives access to the same members as the pointer.
   const written = withoutCppReference(operator.type);
   const type = memberTypeSpelling(written, scope);
-  const isTemporary = operator.type.slice(written.length) !== '&';
+  const category = operator.type.slice(written.length) === '&' ? 'lvalue' : 'rvalue';
   if (!type.endsWith('*'))
-    return chainedPointee(ref, target, { type, isTemporary, scope, point: at }, index, depth + 1);
-  const { type: name, cv } = splitObjectCv(type.slice(0, -1));
+    return chainedPointee(ref, target, { type, category, scope, point: at }, index, depth + 1);
+  const { type: name, cv } = splitCppObjectCv(type.slice(0, -1));
   if (!name || /[*&]/.test(name)) return;
   const slots = classParameterSlots(target);
   const slot = slots.findIndex((parameter) => parameter.name === name);
@@ -3781,21 +3903,19 @@ function returnedPointee(ref: TypeRef, index: AliasIndex, site?: ReferenceSite) 
   const owner = isStandard ? undefined : receiverAlias(ref, index, site, true);
   if (owner?.indirection) return;
   const object = cppArrowObject(file, site);
-  const isExact = object === 'result' || object === 'exact';
-  const isConstObject = () =>
-    object === 'const' || (isExact && pointeeCv(spelling).includes('const'));
+  const objectCv = () =>
+    object === 'result' || object === 'exact' ? pointeeCv(spelling) : (object ?? 'none');
   if (owner) {
     const type = unaliasedType(ref, owner.target, index);
     // A function that returns W& or a variable names an object that stays alive.
     const isTemporary = object === 'result' && !/(?:^|[^&])&$/.test(spelling.trim());
-    return (
-      type && declaredPointee(type, owner.target, { isConst: isConstObject(), isTemporary }, index)
-    );
+    const category = isTemporary ? 'rvalue' : 'lvalue';
+    return type && declaredPointee(type, owner.target, { cv: objectCv(), category }, index);
   }
   const element = wrappedArgument(ref, isStandard, index);
   if (!element) return;
   // In "auto x = get()" the copy is not const, even if get returns a const optional.
-  const isConst = standard?.name === 'optional' && isConstObject();
+  const isConst = standard?.name === 'optional' && objectCv().includes('const');
   return {
     ...(ref.typeArgs?.[0] ?? ref),
     rawName: normalizeCppTypeName(element, { preserveGlobal: true }),

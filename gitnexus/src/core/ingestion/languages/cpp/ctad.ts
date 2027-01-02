@@ -1562,23 +1562,25 @@ function factoryExpressionSpelling(spelling: string) {
 
 // Box<T, Tag> is written in the factory's scope. Its substituted T can
 // belong to the caller even when Tag and T end up with the same spelling.
+// The T*& in Box<T*&> is a type argument and no expression.
 function factoryDefaultRef(
   raw: string,
   spelling: string,
   declared: TypeRef,
   origins: ReadonlyMap<string, TypeRef>,
+  isArgument = false,
 ): TypeRef {
   const normalized = (text: string) => normalizeCppTypeName(text, { preserveGlobal: true });
   const original = normalized(stripReferenceSuffix(raw));
   // The origin supplies the lookup scope, but a default such as U = T*
   // adds indirection to the expression even when T itself is a value.
-  const declaredSpelling = factoryExpressionSpelling(spelling);
+  const declaredSpelling = isArgument ? spelling : factoryExpressionSpelling(spelling);
   const rawName = normalized(declaredSpelling);
   const args = typeApplicationArguments(original);
   if (!args) return { ...(origins.get(original) ?? declared), rawName, declaredSpelling };
   const types = typeApplicationArguments(rawName);
   const typeArgs = args.map((arg, i) =>
-    factoryDefaultRef(arg, types?.[i] ?? arg, declared, origins),
+    factoryDefaultRef(arg, types?.[i] ?? arg, declared, origins, true),
   );
   return { ...declared, rawName, declaredSpelling, typeArgs };
 }

@@ -424,5 +424,107 @@
     "sites": 2,
     "edges": 1,
     "diagnostics": ["ambiguous"]
+  },
+  {
+    "project": "cpp-includer-headers",
+    "families": ["name", "acquire", "open", "log", "write", "emit"],
+    "sites": 8,
+    "edges": 8
+  },
+  {
+    "project": "cpp-forward-defaults",
+    "families": [
+      "push",
+      "size",
+      "make",
+      "capacity",
+      "of",
+      "put",
+      "write",
+      "parse",
+      "dump",
+      "reset",
+      "fill",
+      "spin"
+    ],
+    "sites": 29,
+    "edges": 29
+  },
+  {
+    "project": "cpp-parameter-kinds",
+    "families": ["make", "run", "enter"],
+    "sites": 22,
+    "edges": 22
+  },
+  {
+    "project": "cpp-inherited-specializations",
+    "families": ["go", "over", "only"],
+    "sites": 17,
+    "edges": 17
+  },
+  {
+    "project": "cpp-arrow-qualifiers",
+    "families": ["run"],
+    "sites": 8,
+    "edges": 8
+  },
+  {
+    "project": "cpp-trait-results",
+    "families": ["run"],
+    "sites": 8,
+    "edges": 8
+  },
+  {
+    "project": "cpp-standard-specializations",
+    "families": ["max", "lowest", "length", "compare"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "cpp-class-conversions",
+    "families": [
+      "read",
+      "move",
+      "visit",
+      "accept",
+      "store",
+      "fill",
+      "link",
+      "length",
+      "take",
+      "tag"
+    ],
+    "sites": 14,
+    "edges": 14
+  },
+  {
+    "project": "cpp-size-arguments",
+    "families": ["run"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "cpp-renamed-redeclarations",
+    "families": ["read", "named", "written", "typed", "split", "enabled", "put", "store"],
+    "sites": 11,
+    "edges": 11
+  },
+  {
+    "project": "cpp-instance-conversions",
+    "families": ["link", "read", "enter", "limit", "draw", "show"],
+    "sites": 17,
+    "edges": 17
+  },
+  {
+    "project": "cpp-nested-specializations",
+    "families": ["run"],
+    "sites": 23,
+    "edges": 23
+  },
+  {
+    "project": "cpp-class-names",
+    "families": ["log", "write"],
+    "sites": 9,
+    "edges": 9
   }
 ]

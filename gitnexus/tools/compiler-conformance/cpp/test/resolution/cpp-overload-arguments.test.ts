@@ -258,3 +258,32 @@ void hierarchy() { base(Derived<int>{}); }`,
     },
     ['both -> all boxes', 'defaulted -> one box', 'hierarchy -> derived', 'signals -> signal'],
   ));
+
+// The argument of sized() is an array, which also converts to a pointer. That call stays
+// open.
+it('C++ overloads that take an array by reference', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `template <class T, int N> int length(T (&)[N]) { return N; } // array
+int length(const char* text) { return 0; } // text
+int sized() { int values[3]; return length(values); }
+int literal() { return length("x"); }
+int pointer(const char* text) { return length(text); }`,
+    },
+    ['literal -> text', 'pointer -> text'],
+  ));
+
+// The compiler takes the template for a char, because it needs no conversion. The type
+// of T is not compared here, so that call stays open.
+it('C++ member templates next to a parameter of their class', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `template <class T> struct Base {
+  template <class U> void take(U) {} // any
+  void take(T) {} // own
+};
+void number(Base<int> base) { base.take(1); }
+void character(Base<int> base) { base.take('c'); }`,
+    },
+    ['number -> own'],
+  ));

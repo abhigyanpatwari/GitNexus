@@ -383,11 +383,15 @@ export function templateArgumentKeys(
     if (expanding.has(owner.nodeId) || --remaining < 0) return false;
     expanding.add(owner.nodeId);
     for (let i = args.length; i < params.length; i++) {
-      const { defaultType: fallback, defaultPosition: at } = params[i];
+      const { defaultType: fallback, defaultPosition: at, defaultOwner } = params[i];
+      const resolveDefault: ResolveArgument = (name, from, role) =>
+        resolve(name, defaultOwner ?? from, role);
       const origin = at
         ? { ...owner, nameRange: { ...at, endLine: at.startLine, endCol: at.startCol } }
         : owner;
-      const arg = fallback ? substitute('<' + fallback + '>', origin, args)?.[0] : undefined;
+      const arg = fallback
+        ? substitute('<' + fallback + '>', origin, args, undefined, resolveDefault)?.[0]
+        : undefined;
       args.push(bindValue(owner, info?.parameterKinds?.[i], arg, args));
     }
     expanding.delete(owner.nodeId);

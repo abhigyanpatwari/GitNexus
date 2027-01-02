@@ -11,7 +11,8 @@ export function readCompilerTree(executable, args, { root, file, identify }) {
     cwd: root,
     encoding: 'utf8',
     timeout: 60_000,
-    maxBuffer: 16 * 1024 * 1024,
+    // The tree of <variant> alone takes 38 MB.
+    maxBuffer: 64 * 1024 * 1024,
   });
   if (output.error) throw output.error;
   const bytes = readFileSync(join(root, file));

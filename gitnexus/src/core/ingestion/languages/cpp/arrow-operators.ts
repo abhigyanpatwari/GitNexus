@@ -1,14 +1,19 @@
 import type { SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  cppMethodQualifiers,
+  cppObjectCanBind,
+  cppObjectNoWorse,
+  isCppImplicitObject,
+  type CppImplicitObject,
+} from './implicit-object.js';
 
 /** What "operator->" of a class returns, e.g. "const T*". The qualifiers come first. */
 export interface CppArrowOperator {
   /** Empty if the declaration cannot be read. */
   readonly type: string;
-  /** Declared with a trailing const, so a const object can use it. */
-  readonly onConst: boolean;
-  /** Declared with a trailing & or &&, which restricts the category of the object. */
-  readonly onRef?: '&' | '&&';
+  /** Its trailing const, volatile, & or &&, which decide the objects that can use it. */
+  readonly object: CppImplicitObject;
   readonly startLine: number;
   readonly startCol: number;
 }
@@ -34,11 +39,10 @@ export function cppArrowOperators({
 
 function isArrowOperator(value: unknown): value is CppArrowOperator {
   if (!value || typeof value !== 'object') return false;
-  const { type, onConst, onRef, startLine, startCol } = value as Partial<CppArrowOperator>;
+  const { type, object, startLine, startCol } = value as Partial<CppArrowOperator>;
   return (
     typeof type === 'string' &&
-    typeof onConst === 'boolean' &&
-    (onRef === undefined || onRef === '&' || onRef === '&&') &&
+    isCppImplicitObject(object) &&
     typeof startLine === 'number' &&
     typeof startCol === 'number'
   );
@@ -52,31 +56,17 @@ export function setCppArrowOperators(filePath: string, facts?: CppArrowOperators
     operatorsByFile.set(filePath, facts);
 }
 
-/** The object before an arrow. */
-export interface CppArrowReceiver {
-  readonly isConst: boolean;
-  /** The result of a call, and not an object that has a name or is returned by reference. */
-  readonly isTemporary: boolean;
-}
-
 /** The operator that an arrow on the object calls. */
 export function selectCppArrowOperator(
   operators: readonly CppArrowOperator[],
-  object: CppArrowReceiver,
+  receiver: CppImplicitObject,
 ): CppArrowOperator | undefined {
-  const viable = operators.filter(({ onConst, onRef }) => {
-    if (object.isConst && !onConst) return false;
-    return object.isTemporary ? onRef !== '&' || onConst : onRef !== '&&';
-  });
-  return (
-    viable.find(({ onRef }) => onRef === '&&') ??
-    viable.find(({ onConst }) => onConst === object.isConst) ??
-    viable[0] ??
-    operators[0]
-  );
+  const viable = operators.filter(({ object }) => cppObjectCanBind(object, receiver));
+  const isBetter = ({ object: left }: CppArrowOperator, { object: right }: CppArrowOperator) =>
+    cppObjectNoWorse(left, right, receiver) && !cppObjectNoWorse(right, left, receiver);
+  const best = viable.find((operator) => !viable.some((other) => isBetter(other, operator)));
+  return best ?? operators[0];
 }
-
-const isConst = (node: SyntaxNode) => node.type === 'type_qualifier' && node.text === 'const';
 
 const REFERENCE_DECLARATOR = /^(?:abstract_)?reference_declarator$/;
 
@@ -102,7 +92,7 @@ function trailingType(fn: SyntaxNode) {
 
 function readArrowOperator(name: SyntaxNode): CppArrowOperator {
   const fn = name.parent;
-  const unread = { type: '', onConst: false, startLine: 0, startCol: 0 };
+  const unread = { type: '', object: { cv: 'none' as const }, startLine: 0, startCol: 0 };
   if (fn?.type !== 'function_declarator') return unread;
   let member = fn.parent;
   let suffix = '';
@@ -120,11 +110,9 @@ function readArrowOperator(name: SyntaxNode): CppArrowOperator {
   const cv = qualifiers.flatMap(({ text }) =>
     /^(?:const|volatile)$/.test(text) ? text + ' ' : [],
   );
-  const ref = fn.children.find((node) => node.type === 'ref_qualifier')?.text;
   return {
     type: isRead ? cv.join('') + type.text + result.suffix : '',
-    onConst: fn.children.some(isConst),
-    ...((ref === '&' || ref === '&&') && { onRef: ref }),
+    object: cppMethodQualifiers(fn),
     startLine: row + 1,
     startCol: column,
   };

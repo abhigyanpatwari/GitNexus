@@ -30,7 +30,7 @@ export interface CppMethodObject extends CppImplicitObject {
 /** The object before an arrow can be a wrapper with its own operator->. A "const auto"
  * variable is const. The result of a call is const if the function says so, and so is
  * a decltype(auto) variable, which has exactly the type of its initializer. */
-export type CppArrowObject = true | 'const' | 'result' | 'exact';
+export type CppArrowObject = KnownCv | 'result' | 'exact';
 
 export type CppFieldAccess = 'restricted' | 'mutable' | 'independent';
 
@@ -52,15 +52,22 @@ export function clearCppImplicitObjects(): void {
   factsByFile.clear();
 }
 
+const CV_VALUES: readonly KnownCv[] = ['none', 'const', 'volatile', 'const volatile'];
+
+/** The cv and the category of a captured object have known values. */
+export function isCppImplicitObject(object: Partial<CppImplicitObject> | undefined): boolean {
+  return (
+    !!object &&
+    CV_VALUES.some((cv) => cv === object.cv) &&
+    [undefined, 'rvalue', 'lvalue'].includes(object.category)
+  );
+}
+
 function isObjectTable(value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   return Object.values(value).every(
     (object) =>
-      object &&
-      ['none', 'const', 'volatile', 'const volatile'].includes(object.cv) &&
-      (object.category === undefined ||
-        object.category === 'rvalue' ||
-        object.category === 'lvalue') &&
+      isCppImplicitObject(object) &&
       (object.isConversionFunction === undefined || object.isConversionFunction === true) &&
       (object.conditionalExplicit === undefined || object.conditionalExplicit === true) &&
       (object.restrictedAccess === undefined || object.restrictedAccess === true) &&
@@ -81,7 +88,7 @@ function validSiteValues(sites: unknown, allowed: readonly unknown[]): boolean {
 }
 
 function validArrowSites(sites: unknown): boolean {
-  return validSiteValues(sites, [true, 'const', 'result', 'exact'] satisfies CppArrowObject[]);
+  return validSiteValues(sites, [...CV_VALUES, 'result', 'exact'] satisfies CppArrowObject[]);
 }
 
 export function setCppImplicitObjects(file: string, facts?: CppImplicitObjectFacts): void {

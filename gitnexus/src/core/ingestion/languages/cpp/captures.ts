@@ -1295,8 +1295,7 @@ function arrowObject(receiver: SyntaxNode, declarator?: SyntaxNode): CppArrowObj
   // decltype(auto) keeps the exact type of the result, and auto copies it.
   const type = declarator?.parent?.childForFieldName('type')?.text.replaceAll(/\s/g, '');
   if (type === 'decltype(auto)') return 'exact';
-  const auto = declarator && classifyAutoObject(declarator);
-  return auto?.cv.includes('const') ? 'const' : true;
+  return (declarator && classifyAutoObject(declarator)?.cv) || 'none';
 }
 
 /** A named by-value auto variable is an lvalue. Its initializer determines
