@@ -122,19 +122,15 @@ const IMPORT_EQUALS_SPEC: PatternSpec<Record<string, never>> = {
   query: `(import_require_clause (identifier) @name source: (string) @source)`,
 };
 
-// Variables and parameters, which can have the same name as a module.
-const LOCAL_SPECS: PatternSpec<Record<string, never>>[] = [
-  { meta: {}, query: `(variable_declarator name: (identifier) @local)` },
-  { meta: {}, query: `(arrow_function parameter: (identifier) @local)` },
+// Every plain name in the file, and the nodes in which such a name gets a new meaning:
+// a variable, a parameter, a part of a destructuring pattern, a function, a loop, an import or
+// an assignment.
+const NAME_SPECS: PatternSpec<Record<string, never>>[] = [
+  { meta: {}, query: `(identifier) @name` },
+  { meta: {}, query: `(shorthand_property_identifier_pattern) @name` },
 ];
-const JAVASCRIPT_PARAMETER_SPEC: PatternSpec<Record<string, never>> = {
-  meta: {},
-  query: `(formal_parameters (identifier) @local)`,
-};
-const TYPESCRIPT_PARAMETER_SPEC: PatternSpec<Record<string, never>> = {
-  meta: {},
-  query: `(required_parameter pattern: (identifier) @local)`,
-};
+const DECLARATION_RE =
+  /declarator$|parameters?$|pattern$|^arrow_function$|^function|^(?:assignment_expression|for_in_statement|catch_clause|import_specifier)$/;
 
 // Detect whether the file uses `loadPackageDefinition` (gRPC dynamic
 // proto loader). Matches either a bare call or an `obj.loadPackageDefinition(...)`
@@ -175,12 +171,11 @@ interface NodeGrpcPatternBundle {
   newSimpleCtor: CompiledPatterns<Record<string, never>>;
   newQualifiedCtor: CompiledPatterns<Record<string, never>>;
   modules: CompiledPatterns<Record<string, never>>;
-  locals: CompiledPatterns<Record<string, never>>;
+  names: CompiledPatterns<Record<string, never>>;
   loadPackageDefinition: CompiledPatterns<Record<string, never>>;
 }
 
 function compileBundle(language: Parser.Language, name: string): NodeGrpcPatternBundle {
-  const isJavaScript = language === JavaScript;
   const mk = (
     spec: PatternSpec<Record<string, never>> | PatternSpec<Record<string, never>>[],
     suffix: string,
@@ -196,11 +191,11 @@ function compileBundle(language: Parser.Language, name: string): NodeGrpcPattern
     getService: mk(GET_SERVICE_SPEC, 'get-service'),
     newSimpleCtor: mk(NEW_SIMPLE_CTOR_SPEC, 'new-simple-ctor'),
     newQualifiedCtor: mk(NEW_QUALIFIED_CTOR_SPEC, 'new-qualified-ctor'),
-    modules: mk(isJavaScript ? MODULE_SPECS : [...MODULE_SPECS, IMPORT_EQUALS_SPEC], 'modules'),
-    locals: mk(
-      [...LOCAL_SPECS, isJavaScript ? JAVASCRIPT_PARAMETER_SPEC : TYPESCRIPT_PARAMETER_SPEC],
-      'locals',
+    modules: mk(
+      language === JavaScript ? MODULE_SPECS : [...MODULE_SPECS, IMPORT_EQUALS_SPEC],
+      'modules',
     ),
+    names: mk(NAME_SPECS, 'names'),
     loadPackageDefinition: mk(LOAD_PACKAGE_DEFINITION_SPECS, 'load-package-definition'),
   };
 }
@@ -287,14 +282,21 @@ function moduleSources(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): Map<st
   for (const { captures } of runCompiledPatterns(bundle.modules, tree)) {
     if (!captures.name || !captures.source) continue;
     const name = captures.name.text;
-    if ((sources.get(name) ?? captures.source.text) !== captures.source.text) ambiguous.add(name);
-    sources.set(name, captures.source.text);
+    const source = unquoteLiteral(captures.source.text) ?? '';
+    if ((sources.get(name) ?? source) !== source) ambiguous.add(name);
+    sources.set(name, source);
     moduleNodes.add(captures.name.startIndex);
   }
-  for (const { captures } of runCompiledPatterns(bundle.locals, tree)) {
-    if (captures.local && !moduleNodes.has(captures.local.startIndex)) {
-      ambiguous.add(captures.local.text);
-    }
+  for (const { captures } of runCompiledPatterns(bundle.names, tree)) {
+    const node = captures.name;
+    if (!node?.parent || !sources.has(node.text) || moduleNodes.has(node.startIndex)) continue;
+    // `const copy = services` uses the name, it does not declare it
+    const value =
+      node.parent.type === 'variable_declarator'
+        ? node.parent.childForFieldName('value')
+        : node.parent.childForFieldName('right');
+    const isValue = value?.startIndex === node.startIndex;
+    if (DECLARATION_RE.test(node.parent.type) && !isValue) ambiguous.add(node.text);
   }
   for (const name of ambiguous) sources.delete(name);
   return sources;

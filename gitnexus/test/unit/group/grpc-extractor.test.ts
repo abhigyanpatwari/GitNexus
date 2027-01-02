@@ -987,6 +987,44 @@ new rest.UserServiceClient('localhost:2', { credentials: 'include' });`,
       },
     );
 
+    it.each([
+      ['ts', 'function one(services?: Rest) {}'],
+      ['ts', 'function one(services: Rest = rest) {}'],
+      ['js', 'function one(services = rest) {}'],
+      ['js', 'function one(first, ...services) {}'],
+      ['js', 'const { services } = rest;'],
+      ['js', 'const { api: services } = rest;'],
+      ['js', 'const [services] = rest;'],
+      ['js', 'for (const services of rest) {}'],
+      ['js', 'services = rest;'],
+      ['js', 'function services() {}'],
+      ['js', "import { rest as services } from './rest';"],
+      ['js', 'try {} catch (services) {}'],
+    ])('does not guess when the module name is declared again (.%s, %s)', async (ext, line) => {
+      writeFile(
+        `src/client.${ext}`,
+        `import * as services from './auth_grpc_pb';\n${line}\nnew services.AuthServiceClient(1);`,
+      );
+
+      expect(await extractor.extract(null, tmpDir, makeRepo(tmpDir))).toEqual([]);
+    });
+
+    it('accepts other uses of the module name', async () => {
+      writeFile(
+        'src/client.js',
+        `import * as services from './auth_grpc_pb';
+const copy = services;
+this.copy = services;
+function one() { const services = require("./auth_grpc_pb"); }
+register(services, services.Login);
+new services.AuthServiceClient(1);`,
+      );
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+      expect(contracts.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
+    });
+
     it('finds a service loaded at runtime that is created without brackets', async () => {
       writeFile(
         'src/client.js',
