@@ -823,6 +823,63 @@ export class AuthController {
       expect(providers[0].confidence).toBe(0.8);
     });
 
+    it.each(['ts', 'tsx', 'js'])(
+      'takes the names a NestJS gRPC decorator leaves out from the handler and its class (.%s)',
+      async (extension) => {
+        writeFile(
+          `src/hero.controller.${extension}`,
+          `@Controller()
+export class HeroService {
+  @GrpcMethod('HeroService', 'FindOne')
+  one() {}
+
+  @GrpcMethod('OtherService')
+  // comment
+  @UseGuards(AuthGuard)
+  async findMany() {}
+
+  @GrpcMethod()
+  removeOne() {}
+
+  @UseGuards(AuthGuard) @GrpcStreamMethod('HeroService', 'Watch')
+  watchAll() {}
+
+  @GrpcStreamCall('HeroService')
+  upload() {}
+
+  // Names that are not static
+  @GrpcMethod(SERVICE_NAME, 'A')
+  a() {}
+  @GrpcMethod('HeroService', METHOD_NAME)
+  b() {}
+  @GrpcMethod(SERVICE_NAME)
+  c() {}
+  @GrpcMethod('HeroService')
+  [computed]() {}
+  @GrpcMethod(\`\${prefix}Service\`)
+  f() {}
+  @MessagePattern('HeroService')
+  d() {}
+}
+
+export default class {
+  @GrpcMethod()
+  e() {}
+}`,
+        );
+
+        const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+        expect(contracts.map((c) => `${c.role} ${c.contractId}`).sort()).toEqual([
+          'provider grpc::HeroService/FindOne',
+          'provider grpc::HeroService/RemoveOne',
+          'provider grpc::HeroService/Upload',
+          'provider grpc::HeroService/Watch',
+          'provider grpc::OtherService/FindMany',
+        ]);
+      },
+    );
+
     it('test_extract_ts_grpc_client_decorator_returns_consumer', async () => {
       writeFile(
         'proto/auth.proto',

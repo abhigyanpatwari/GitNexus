@@ -13,7 +13,8 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
 
 /**
  * Node.js / TypeScript gRPC plugin family. Detects:
- *   - Provider: NestJS `@GrpcMethod('Service', 'Method')` decorators
+ *   - Provider: NestJS `@GrpcMethod('Service', 'Method')`, `@GrpcStreamMethod`
+ *     and `@GrpcStreamCall` decorators; both arguments are optional
  *   - Consumer: NestJS `@GrpcClient(...) readonly x!: XxxServiceClient`
  *   - Consumer: `client.getService<X>('AuthService')`
  *   - Consumer: `new XxxServiceClient(...)` (generated client constructor)
@@ -28,16 +29,14 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
 const SERVICE_CLIENT_RE = /^(\w+Service)Client$/;
 const CAPITALIZED_SERVICE_RE = /^[A-Z]\w+$/;
 
-// @GrpcMethod('Service', 'Method')
+// @GrpcMethod('Service', 'Method'), @GrpcMethod('Service'), @GrpcMethod()
 const GRPC_METHOD_SPEC: PatternSpec<Record<string, never>> = {
   meta: {},
   query: `
     (decorator
       (call_expression
-        function: (identifier) @dec (#eq? @dec "GrpcMethod")
-        arguments: (arguments
-          . [(string) (template_string)] @service
-          . [(string) (template_string)] @method)))
+        function: (identifier) @dec (#match? @dec "^Grpc(Method|StreamMethod|StreamCall)$")
+        arguments: (arguments) @args)) @decorator
   `,
 };
 
@@ -147,6 +146,46 @@ const JAVASCRIPT_BUNDLE = compileBundle(JavaScript, 'javascript-grpc');
 const TYPESCRIPT_BUNDLE = compileBundle(TypeScript.typescript, 'typescript-grpc');
 const TSX_BUNDLE = compileBundle(TypeScript.tsx, 'tsx-grpc');
 
+/** The text of a string without `${...}`, or null for any other expression. */
+function staticString(node: Parser.SyntaxNode): string | null {
+  const isStatic =
+    node.type === 'string' ||
+    (node.type === 'template_string' &&
+      !node.namedChildren.some((child) => child.type === 'template_substitution'));
+  return isStatic ? unquoteLiteral(node.text) : null;
+}
+
+/**
+ * The service and method of a `@GrpcMethod(...)` decorator. As in NestJS, the
+ * class name stands in for a missing service, and the handler name with a
+ * capital first letter for a missing method. Null when a name is not static.
+ */
+function resolveGrpcMethodNames(
+  decoratorNode: Parser.SyntaxNode,
+  argsNode: Parser.SyntaxNode,
+): { service: string; method: string } | null {
+  const [serviceArg, methodArg] = argsNode.namedChildren.filter((arg) => arg.type !== 'comment');
+
+  // JavaScript puts the decorator inside the method, TypeScript in front of it.
+  let handler: Parser.SyntaxNode | null = decoratorNode.parent;
+  if (handler?.type !== 'method_definition') {
+    handler = decoratorNode.nextNamedSibling;
+    while (handler?.type === 'decorator' || handler?.type === 'comment') {
+      handler = handler.nextNamedSibling;
+    }
+  }
+  const nameNode = handler?.type === 'method_definition' ? handler.childForFieldName('name') : null;
+  const handlerName = nameNode?.type === 'property_identifier' ? nameNode.text : '';
+
+  const service = serviceArg
+    ? staticString(serviceArg)
+    : handler?.parent?.parent?.childForFieldName('name')?.text;
+  const method = methodArg
+    ? staticString(methodArg)
+    : handlerName.charAt(0).toUpperCase() + handlerName.slice(1);
+  return service && method ? { service, method } : null;
+}
+
 /**
  * Given a `@GrpcClient(...)` decorator node, find the type annotation
  * text of the field it decorates (e.g. `AuthServiceClient`).
@@ -216,14 +255,13 @@ function findFirstTypeAnnotationText(node: Parser.SyntaxNode): string | null {
 function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetection[] {
   const out: GrpcDetection[] = [];
 
-  // ─── Provider: @GrpcMethod('Service', 'Method') ──────────────────
+  // ─── Provider: @GrpcMethod, @GrpcStreamMethod, @GrpcStreamCall ────
   for (const match of runCompiledPatterns(bundle.grpcMethod, tree)) {
-    const svcNode = match.captures.service;
-    const methodNode = match.captures.method;
-    if (!svcNode || !methodNode) continue;
-    const svc = unquoteLiteral(svcNode.text);
-    const mth = unquoteLiteral(methodNode.text);
-    if (!svc || !mth) continue;
+    const { decorator, args } = match.captures;
+    if (!decorator || !args) continue;
+    const names = resolveGrpcMethodNames(decorator, args);
+    if (!names) continue;
+    const { service: svc, method: mth } = names;
     out.push({
       role: 'provider',
       serviceName: svc,
