@@ -169,6 +169,9 @@ def _after_shell_command(arguments: str) -> str:
 
 def _in_shell_comment(command: str, end: int) -> bool:
     """Return whether *end* falls after an unquoted shell comment marker."""
+    if re.search(r"\$\([^)]*(?:^|[;\n]\s*)#", command[:end], re.M):
+        return True
+    """Return whether *end* falls after an unquoted shell comment marker."""
     single = double = escaped = comment = False
     word_start = True
     for char in command[:end]:
@@ -289,7 +292,17 @@ def _in_shell_quote(command: str, end: int) -> bool:
             continue
         word_start = False
         index += 1
-    return (single or double) and substitution_depth == 0 and not substitution_backtick
+    if substitution_depth:
+        return substitution_single or substitution_double
+    return (single or double) and not substitution_backtick
+
+
+def _shell_at_command_position(command: str, start: int) -> bool:
+    """Only treat shell wrappers as commands, not search operands such as "grep bash -c"."""
+    prefix = command[:start]
+    segment = re.split(r"[;&|()\n]", prefix)[-1]
+    segment = segment.rsplit("$(", 1)[-1]
+    return not segment.strip()
 
 
 def _unwrap_shell(command: str) -> str:
@@ -298,7 +311,8 @@ def _unwrap_shell(command: str) -> str:
         (
             match
             for match in re.finditer(r"(?<![\w.-])(?:/\S*/)?(?:ba)?sh\s+-[a-z]*c\s+", command)
-            if not _in_shell_comment(command, match.start())
+                        if _shell_at_command_position(command, match.start())
+            and not _in_shell_comment(command, match.start()):
             and not _in_shell_quote(command, match.start())
         ),
         None,
