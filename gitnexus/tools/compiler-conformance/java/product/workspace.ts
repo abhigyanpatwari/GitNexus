@@ -662,18 +662,24 @@ dependencies {
       await writeFile('lib/pom.xml', pomTemplate('com.acme', artifactId));
       await writeFile(
         'lib/src/main/java/Token.java',
-        `package ${packageName};\npublic class Token { public static class Claims {} public static int MAX; }\n`,
+        `package ${packageName};\npublic class Token { public static class Claims {} }\n`,
+      );
+      // A direct import of Token must not mask a lost static import.
+      await writeFile(
+        'lib/src/main/java/Limits.java',
+        `package ${packageName};\npublic class Limits { public static int MAX; }\n`,
       );
       await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', [`com.acme:${artifactId}`]));
       await writeFile(
         'app/src/main/java/A.java',
-        `package com.acme.app;\nimport ${packageName}.Token;\nimport ${packageName}.Token.Claims;\nimport static ${packageName}.Token.MAX;\nimport ${packageName}.Missing;\nclass A {}\n`,
+        `package com.acme.app;\nimport ${packageName}.Token;\nimport ${packageName}.Token.Claims;\nimport static ${packageName}.Limits.MAX;\nimport ${packageName}.Missing;\nclass A {}\n`,
       );
 
       const result = await extractNamed(['lib', 'app']);
 
       assert.deepEqual(result.links.map((link) => link.contract).sort(compareCodeUnits), [
         `${artifactId}::Claims`,
+        `${artifactId}::Limits`,
         `${artifactId}::Token`,
       ]);
     });

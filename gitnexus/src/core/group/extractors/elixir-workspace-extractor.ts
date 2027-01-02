@@ -235,20 +235,32 @@ function resolveModule(expr: string, aliases: Map<string, string>): string {
   return (aliases.get(root) ?? root) + expr.slice(root.length);
 }
 
-// Alias scope starts at the declaration and ends with its lexical block.
+// Advance to each reference in order so a nested alias cannot escape its block.
+function aliasScopes(code: string) {
+  const markers = /(?<![\w.:])(?:do|fn|end)\b(?!:)/g;
+  let marker = markers.exec(code);
+  let aliases = new Map<string, string>();
+  const parents: Map<string, string>[] = [];
+  return (position: number) => {
+    while (marker && marker.index < position) {
+      if (marker[0] === 'end') aliases = parents.pop() ?? aliases;
+      else {
+        parents.push(aliases);
+        aliases = new Map(aliases);
+      }
+      marker = markers.exec(code);
+    }
+    return aliases;
+  };
+}
+
 // Capture a full module path so a suffix is never a new root.
 function* referencedModules(code: string): Iterable<string> {
-  const refs =
-    /(?<![\w.:])(?:do|fn|end)\b(?!:)|(?<![\w.])([A-Z]\w*(?:\.[A-Z]\w*)*(?:\.\{[^}]+\})?)/g;
+  const refs = /(?<![\w.])([A-Z]\w*(?:\.[A-Z]\w*)*(?:\.\{[^}]+\})?)/g;
   const asName = /\s*,\s*as:\s*([A-Z]\w*)/y;
-  const scopes = [new Map<string, string>()];
+  const scopeAt = aliasScopes(code);
   for (const match of code.matchAll(refs)) {
-    const aliases = scopes[scopes.length - 1];
-    if (!match[1]) {
-      if (match[0] !== 'end') scopes.push(new Map(aliases));
-      else if (scopes.length > 1) scopes.pop();
-      continue;
-    }
+    const aliases = scopeAt(match.index);
     const before = code.slice(Math.max(0, match.index - 64), match.index);
     if (/\b(?:defmodule\s+|as:\s*)$/.test(before)) continue;
     const declared = /\balias\s+$/.test(before);

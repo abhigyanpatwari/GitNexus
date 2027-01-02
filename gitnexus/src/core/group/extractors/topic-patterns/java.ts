@@ -12,7 +12,7 @@ function decodeTopic(literal: SyntaxNode): string | null {
       if (escape === '\\') return match;
       if (escape === "'") return "'";
       if (escape === 's') return ' ';
-      return `\\u${Number.parseInt(escape, 8).toString(16).padStart(4, '0')}`;
+      return String.raw`\u${Number.parseInt(escape, 8).toString(16).padStart(4, '0')}`;
     },
   );
   try {

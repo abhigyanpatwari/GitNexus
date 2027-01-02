@@ -1410,7 +1410,10 @@ function mergeConsumers(
   // A legacy edge can summarize several resolved callers. Only keep its
   // file-level fallback when the source cannot account for the request.
   const resolved = graph.filter(
-    (c) => c.symbolUid || String(c.meta.fetchReason).includes('|site:') || !callers.has(group(c)),
+    (c) =>
+      c.symbolUid ||
+      (typeof c.meta.fetchReason === 'string' && c.meta.fetchReason.includes('|site:')) ||
+      !callers.has(group(c)),
   );
   return supplement(resolved, source, (c) => JSON.stringify([group(c), c.symbolUid]));
 }
