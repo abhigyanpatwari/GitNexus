@@ -849,6 +849,8 @@ export class HeroService {
 
   @GrpcMethod('HeroService')
   'quoted'() {}
+  @GrpcMethod('HeroService')
+  ['bracketed']() {}
 
   // Names that are not static
   @GrpcMethod(SERVICE_NAME, 'A')
@@ -861,6 +863,8 @@ export class HeroService {
   [computed]() {}
   @GrpcMethod(\`\${prefix}Service\`)
   f() {}
+  @GrpcMethod('Hero\\x53ervice')
+  g() {}
   @MessagePattern('HeroService')
   d() {}
 }
@@ -874,6 +878,7 @@ export default class {
         const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
 
         expect(contracts.map((c) => `${c.role} ${c.contractId}`).sort()).toEqual([
+          'provider grpc::HeroService/Bracketed',
           'provider grpc::HeroService/FindOne',
           'provider grpc::HeroService/Quoted',
           'provider grpc::HeroService/RemoveOne',

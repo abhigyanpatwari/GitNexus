@@ -146,12 +146,13 @@ const JAVASCRIPT_BUNDLE = compileBundle(JavaScript, 'javascript-grpc');
 const TYPESCRIPT_BUNDLE = compileBundle(TypeScript.typescript, 'typescript-grpc');
 const TSX_BUNDLE = compileBundle(TypeScript.tsx, 'tsx-grpc');
 
-/** The text of a string without `${...}`, or null for any other expression. */
+/** The text of a string without `${...}` and escapes, or null for any other expression. */
 function staticString(node: Parser.SyntaxNode): string | null {
   const isStatic =
-    node.type === 'string' ||
-    (node.type === 'template_string' &&
-      !node.namedChildren.some((child) => child.type === 'template_substitution'));
+    (node.type === 'string' || node.type === 'template_string') &&
+    !node.namedChildren.some(
+      (child) => child.type === 'template_substitution' || child.type === 'escape_sequence',
+    );
   return isStatic ? unquoteLiteral(node.text) : null;
 }
 
@@ -174,7 +175,9 @@ function resolveGrpcMethodNames(
       handler = handler.nextNamedSibling;
     }
   }
-  const nameNode = handler?.type === 'method_definition' ? handler.childForFieldName('name') : null;
+  let nameNode = handler?.type === 'method_definition' ? handler.childForFieldName('name') : null;
+  // `['findOne']() {}`
+  if (nameNode?.type === 'computed_property_name') nameNode = nameNode.firstNamedChild;
   const handlerName =
     nameNode?.type === 'property_identifier' ? nameNode.text : nameNode && staticString(nameNode);
 
