@@ -38,6 +38,7 @@ import {
   type KotlinResolveContext,
 } from './index.js';
 import { dropWideningCasts } from './casts.js';
+import { bindKotlinLambdaReceivers, KOTLIN_UNKNOWN_THIS } from './lambda-receivers.js';
 import { clearCompanionScopes } from './companion-scopes.js';
 import { kotlinImportedOverloads } from './import-target.js';
 import {
@@ -217,6 +218,8 @@ export const kotlinScopeResolver: ScopeResolver = {
   resolveReceiverChainOwner: resolveKotlinNestedReceiver,
   receiverCallSite: kotlinCompanionReceiver,
   resolveExternalReceiverMember: resolveKotlinExternalMember,
+  // Shared lookup would otherwise take `this` for the class around the lambda.
+  suppressReceiverLookup: (type) => type.rawName === KOTLIN_UNKNOWN_THIS,
   resolveUnqualifiedCall: (site, scopes, model) =>
     resolveKotlinClassifierFactory(site, scopes) ?? resolveKotlinFreeCall(site, scopes, model),
 
@@ -469,7 +472,11 @@ function bindLoopElements(
 // The producer's return annotation and local class imports are now linked.
 // Change only the loop variable's block-local binding. The function and
 // ordinary assignments still denote the collection.
-function populateKotlinRangeBindings(files: readonly ParsedFile[], scopes: ScopeResolutionIndexes) {
+function populateKotlinRangeBindings(
+  files: readonly ParsedFile[],
+  scopes: ScopeResolutionIndexes,
+  { model }: Parameters<NonNullable<ScopeResolver['populateRangeBindings']>>[2],
+) {
   const elementOf = loopElementResolver(scopes);
   const bindArguments = bindKotlinLoopArguments(scopes);
   for (const file of files) {
@@ -490,4 +497,6 @@ function populateKotlinRangeBindings(files: readonly ParsedFile[], scopes: Scope
       }
     }
   }
+  // Loop variables and smart casts can be receivers, so these come last.
+  for (const file of files) bindKotlinLambdaReceivers(file, scopes, model);
 }

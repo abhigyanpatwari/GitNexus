@@ -43,6 +43,12 @@ import {
   kotlinSmartCastStatement,
   smartCastKey,
 } from './casts.js';
+import {
+  captureKotlinLambdaReceiver,
+  kotlinScopeFunctionCalls,
+  type KotlinLambdaReceiver,
+  type KotlinScopeFunctionCall,
+} from './lambda-receivers.js';
 import { collectKotlinNameClaims } from './lexical-bindings.js';
 import { markCompanionScope } from './companion-scopes.js';
 import {
@@ -55,6 +61,7 @@ import {
   setKotlinLiteralReceivers,
   setKotlinSafeCalls,
   setKotlinSmartCasts,
+  setKotlinLambdaReceivers,
   setKotlinClassAnnotationFacts,
   setKotlinSpringAopFacts,
   setKotlinSpringConditionalFacts,
@@ -83,6 +90,7 @@ import {
   recordKotlinIndexFact,
   type KotlinIndexFacts,
 } from './index-operand.js';
+import type { ElementIndexEvidence } from '../../utils/call-analysis.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { captureKotlinSpringAopFacts, type KotlinSpringAopFact } from './spring-aop.js';
 import {
@@ -246,6 +254,8 @@ export function emitKotlinScopeCaptures(
     typedLoopVariables,
     argumentTypes: new Map(),
     smartCasts: [],
+    lambdaReceivers: [],
+    indexOperand: indexFacts.evidence,
   };
   const out: CaptureMatch[] = [
     ...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes, scopeNodes, binderTypes),
@@ -706,6 +716,7 @@ export function emitKotlinScopeCaptures(
     memberExtensions,
   );
   setKotlinSmartCasts(filePath, binderTypes.smartCasts);
+  setKotlinLambdaReceivers(filePath, binderTypes.lambdaReceivers);
   setKotlinLiteralReceivers(filePath, literalReceivers);
   setKotlinSafeCalls(filePath, safeCalls);
   setKotlinArgumentCalls(filePath, argumentCalls, namedArgumentTypes, receiverCalls);
@@ -988,6 +999,9 @@ interface KotlinBinderTypes {
   readonly lambdas: CaptureMatch[];
   readonly typedLoopVariables: Set<number>;
   readonly argumentTypes: Map<number, string>;
+  /** One fact per scope function, an outer lambda before the ones inside it. */
+  readonly lambdaReceivers: KotlinLambdaReceiver[];
+  readonly indexOperand: ElementIndexEvidence;
   /** Keys of the smart casts emitted for this file. */
   readonly smartCasts: string[];
 }
@@ -1385,20 +1399,12 @@ const KOTLIN_ELEMENT_TYPE_LAMBDAS = new Set([
   'distinctBy',
 ]);
 
-/** Stdlib scope functions whose lambda receives the RECEIVER itself as
- *  `it` (or as `this` for `apply`/`run`/`with`). For the binding-
- *  existence guarantee we treat both forms the same way — `it` binds
- *  to the receiver type; `apply`/`run`/`with` callers see free calls
- *  inside the body which fall through to free-call resolution against
- *  the enclosing scope (no `this`-aware dispatch yet — follow-up). */
+/** Stdlib functions whose lambda receives the RECEIVER itself as `it`. */
 const KOTLIN_SCOPE_FUNCTION_LAMBDAS = new Set(['let', 'also', 'takeIf', 'takeUnless', 'use']);
 
-/** `apply`, `run`, `with` expose the receiver as `this` rather than
- *  `it`. We still synthesize an `it` binding because the lambda may
- *  reference the receiver elsewhere — but the more common usage
- *  (`user.apply { save() }`) goes through free-call resolution on the
- *  body, not through `it`. Including these here keeps the binding
- *  scope correct without claiming we resolve `this`-form correctly. */
+/** `apply`, `run`, `with` expose the receiver as `this`, see
+ *  lambda-receivers.ts. Only a project function of that name can have an
+ *  `it`; linking removes the binding when the call is the standard one. */
 const KOTLIN_THIS_RECEIVER_LAMBDAS = new Set(['apply', 'run', 'with']);
 
 /** Walk up from `lambdaNode` to the enclosing `call_expression` and
@@ -1425,8 +1431,7 @@ function inferKotlinLambdaReceiverType(
   if (callee === undefined) return null;
 
   if (callee.type === 'simple_identifier') {
-    // `with(receiver) { ... }` — argument is the receiver. Not yet
-    // wired through; defer to follow-up.
+    // `with(receiver) { ... }` has no `it`; lambda-receivers.ts binds its `this`.
     return null;
   }
 
@@ -1776,6 +1781,16 @@ function synthesizeKotlinLocalAssignmentBindings(
   binderTypes: KotlinBinderTypes,
 ): CaptureMatch[] {
   const out: CaptureMatch[] = [];
+  const scopeCalls = kotlinScopeFunctionCalls(rootNode);
+  const receivers = new Map<number, KotlinLambdaReceiver>();
+  const readReceiver = (call: KotlinScopeFunctionCall, localTypes: KotlinLocals) =>
+    captureKotlinLambdaReceiver(
+      call,
+      (value) =>
+        inferKotlinValueType(value, localTypes, returnTypes, context.classMembers)?.rawType,
+      (callee) => returnTypes.common.get(callee) === null,
+      binderTypes.indexOperand,
+    );
   const context = {
     classMembers: collectKotlinClassMembers(rootNode),
     returnTypes,
@@ -1804,10 +1819,18 @@ function synthesizeKotlinLocalAssignmentBindings(
         bindings.expire(node.startPosition);
         if (node.type === 'as_expression')
           captureKotlinSmartCast(node, bindings, assigned, binderTypes.smartCasts, out);
-        else captureKotlinParameters(node, bindings, context);
+        else {
+          // Read before the lambda's own parameters hide the names around it.
+          const call = scopeCalls.get(node.id);
+          if (call) receivers.set(node.id, readReceiver(call, bindings.localTypes));
+          captureKotlinParameters(node, bindings, context);
+        }
       }
     }
   }
+  // Property initializers and init blocks are outside every function.
+  for (const [lambda, call] of scopeCalls)
+    binderTypes.lambdaReceivers.push(receivers.get(lambda) ?? readReceiver(call, new Map()));
   return out;
 }
 

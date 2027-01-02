@@ -114,6 +114,20 @@ function importedExtensions(site: ReferenceSite, name: string, scopes: ScopeReso
   return wildcardExtensions.get(scopes.bindingAugmentations)?.get(id)?.get(name);
 }
 
+/** Every extension the call could mean, whatever its receiver. */
+export function visibleKotlinExtensions(
+  site: ReferenceSite,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition[] {
+  return [
+    ...visibleExtensions(site, name, scopes),
+    ...(importedExtensions(site, name, scopes) ?? []).map(({ def }) => def),
+  ]
+    .filter((def) => extensionReceiver(def, scopes))
+    .concat(memberExtensions(site, name, scopes));
+}
+
 function visibleExtensions(site: ReferenceSite, name: string, scopes: ScopeResolutionIndexes) {
   return findAllCallableBindingsInScope(site.inScope, name, scopes, {
     position: site.atRange,
@@ -1007,6 +1021,45 @@ function nestedConstructor(
     return { ...def, namespacePrefix: pkg.packageName };
 }
 
+// Inside `with(dog) { bark() }` the lambda's receiver comes before every receiver
+// around the lambda. Only a local function comes before it.
+function lambdaReceiverCall(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  const tree = scopes.scopeTree;
+  for (let at = tree.getScope(site.inScope); at?.kind === 'Block'; at = tree.getParent(at.id)) {
+    const receiver = at.typeBindings.get('this');
+    if (!receiver?.rawName) continue;
+    const { definition: owner, key } = kotlinTypeOwner(receiver, scopes);
+    const nullableOnly = receiver.declaredSpelling?.endsWith('?') === true;
+    const hidden = (method: SymbolDefinition) =>
+      isKotlinStaticOnly(method) ||
+      (method.isExported === false && !insideClass(site, method.ownerId, scopes));
+    let result: ReceiverMemberResolution | undefined;
+    if (!owner) result = builtInExtension(key, site, scopes, nullableOnly, receiver);
+    else if (nullableOnly) result = selectExtension(owner, site.name, site, scopes, true, hidden);
+    else
+      result = soleCandidate(
+        resolveKotlinMember(owner, site.name, site, scopes, model, hidden),
+        scopes,
+      );
+    if (result && result.kind !== 'inapplicable') return result;
+  }
+}
+
+function insideClass(
+  site: ReferenceSite,
+  ownerId: string | undefined,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const tree = scopes.scopeTree;
+  for (let at = tree.getScope(site.inScope); at; at = tree.getParent(at.id))
+    if (at.kind === 'Class' && at.ownedDefs.some((def) => def.nodeId === ownerId)) return true;
+  return false;
+}
+
 export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifiedCall']> = (
   site,
   scopes,
@@ -1015,6 +1068,10 @@ export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifie
   const { claim, skippedLocal } = kotlinCallClaim(site, scopes);
   const nested = nestedConstructor(claim, site, scopes);
   if (nested) return { kind: 'resolved', definition: nested };
+  if (!claim.scope || claim.scope.kind === 'Module' || claim.scope.kind === 'Class') {
+    const received = lambdaReceiverCall(site, scopes, model);
+    if (received) return received;
+  }
   const ownMethod =
     claim.scope?.kind === 'Class' && claim.bindings.every(({ def }) => def.type === 'Method');
   const lexical = !ownMethod && claim.scope && claim.scope.kind !== 'Module';
