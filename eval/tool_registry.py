@@ -14,6 +14,17 @@ class ToolScriptSpec:
     header: str | None = None
 
 
+# Shell function for the tool scripts: print a string as JSON, with quotes around it.
+JSON_STRING_FUNCTION = r'''json_string() {
+  local text="$1"
+  text="${text//\\/\\\\}"
+  text="${text//\"/\\\"}"
+  text="${text//$'\n'/\\n}"
+  text="${text//$'\r'/\\r}"
+  text="${text//$'\t'/\\t}"
+  printf '"%s"' "$text"
+}'''
+
 TOOL_METRIC_KEYS: Tuple[str, ...] = ("query", "context", "impact", "cypher", "overview")
 
 TOOL_SPECS: Dict[str, ToolScriptSpec] = {
@@ -23,9 +34,9 @@ TOOL_SPECS: Dict[str, ToolScriptSpec] = {
         endpoint="/tool/query",
         payload_builder=r'''query="$1"; task_ctx="${2:-}"; goal="${3:-}"
 [ -z "$query" ] && echo "Usage: gitnexus-query <query> [task_context] [goal]" && exit 1
-payload="{\"query\": \"$query\""
-[ -n "$task_ctx" ] && payload="$payload, \"task_context\": \"$task_ctx\""
-[ -n "$goal" ] && payload="$payload, \"goal\": \"$goal\""
+payload="{\"query\": $(json_string "$query")"
+[ -n "$task_ctx" ] && payload="$payload, \"task_context\": $(json_string "$task_ctx")"
+[ -n "$goal" ] && payload="$payload, \"goal\": $(json_string "$goal")"
 payload="$payload}"''',
         fallback='cd /testbed && npx gitnexus query "$query" 2>&1',
     ),
@@ -35,8 +46,8 @@ payload="$payload}"''',
         endpoint="/tool/context",
         payload_builder=r'''name="$1"; file_path="${2:-}"
 [ -z "$name" ] && echo "Usage: gitnexus-context <symbol_name> [file_path]" && exit 1
-payload="{\"name\": \"$name\""
-[ -n "$file_path" ] && payload="$payload, \"file_path\": \"$file_path\""
+payload="{\"name\": $(json_string "$name")"
+[ -n "$file_path" ] && payload="$payload, \"file_path\": $(json_string "$file_path")"
 payload="$payload}"''',
         fallback='cd /testbed && npx gitnexus context "$name" 2>&1',
     ),
@@ -46,7 +57,7 @@ payload="$payload}"''',
         endpoint="/tool/impact",
         payload_builder=r'''target="$1"; direction="${2:-upstream}"
 [ -z "$target" ] && echo "Usage: gitnexus-impact <symbol_name> [upstream|downstream]" && exit 1
-payload="{\"target\": \"$target\", \"direction\": \"$direction\"}"''',
+payload="{\"target\": $(json_string "$target"), \"direction\": $(json_string "$direction")}"''',
         fallback='cd /testbed && npx gitnexus impact "$target" --direction "$direction" 2>&1',
     ),
     "cypher": ToolScriptSpec(
@@ -55,7 +66,7 @@ payload="{\"target\": \"$target\", \"direction\": \"$direction\"}"''',
         endpoint="/tool/cypher",
         payload_builder=r'''query="$1"
 [ -z "$query" ] && echo "Usage: gitnexus-cypher <cypher_query>" && exit 1
-payload="{\"query\": \"$query\"}"''',
+payload="{\"query\": $(json_string "$query")}"''',
         fallback='cd /testbed && npx gitnexus cypher "$query" 2>&1',
     ),
     "overview": ToolScriptSpec(

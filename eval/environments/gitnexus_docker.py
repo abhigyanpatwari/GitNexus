@@ -32,7 +32,7 @@ from constants import (
     EVAL_SERVER_HEALTH_TIMEOUT_SECONDS,
 )
 from minisweagent.environments.docker import DockerEnvironment
-from tool_registry import TOOL_SPECS, ToolScriptSpec
+from tool_registry import JSON_STRING_FUNCTION, TOOL_SPECS, ToolScriptSpec
 from utils.errors import is_debug_enabled, log_safe_exception
 
 logger = logging.getLogger("gitnexus_docker")
@@ -222,6 +222,7 @@ class GitNexusDockerEnvironment(DockerEnvironment):
         if spec.endpoint:
             lines.append(f'PORT="${{GITNEXUS_EVAL_PORT:-{port}}}"')
             lines.append(f'HOST="${{GITNEXUS_EVAL_HOST:-{host}}}"')
+            lines.append(JSON_STRING_FUNCTION)
 
         if spec.header:
             lines.append(spec.header.strip())
