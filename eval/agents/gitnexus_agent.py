@@ -209,9 +209,18 @@ def _in_shell_quote(command: str, end: int) -> bool:
     word_start = True
     substitution_depth = 0
     substitution_single = substitution_double = substitution_escaped = False
+    substitution_backtick = False
     index = 0
     while index < end:
         char = command[index]
+        if substitution_backtick:
+            if char == "\\":
+                index += 2
+                continue
+            if char == "`":
+                substitution_backtick = False
+            index += 1
+            continue
         if substitution_depth:
             if substitution_escaped:
                 substitution_escaped = False
@@ -261,6 +270,10 @@ def _in_shell_quote(command: str, end: int) -> bool:
             word_start = False
             index += 1
             continue
+        if char == "`" and not single:
+            substitution_backtick = True
+            index += 1
+            continue
         if char == "$" and not single and command.startswith("$(", index):
             substitution_depth = 1
             substitution_single = substitution_double = substitution_escaped = False
@@ -276,7 +289,7 @@ def _in_shell_quote(command: str, end: int) -> bool:
             continue
         word_start = False
         index += 1
-    return (single or double) and substitution_depth == 0
+    return (single or double) and substitution_depth == 0 and not substitution_backtick
 
 
 def _unwrap_shell(command: str) -> str:
@@ -500,6 +513,7 @@ class GitNexusMetrics:
             "augmentation_time_seconds": round(self.augmentation_time, 2),
             "index_time_seconds": round(self.index_time, 2),
         }
+  
   
   
   
