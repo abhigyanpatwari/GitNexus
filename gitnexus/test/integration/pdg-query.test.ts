@@ -494,6 +494,11 @@ withTestLbugDB(
       await block('BasicBlock:pkg/busy.ts:1:0:1', 'pkg/busy.ts', 3, 'e();');
       await cdg('BasicBlock:pkg/busy.ts:1:0:0', 'BasicBlock:pkg/busy.ts:1:0:1');
 
+      // (5) A file whose block IDs start with the block prefix of another one.
+      await block('BasicBlock:busy.ts:backup.ts:1:0:0', 'busy.ts:backup.ts', 2, 'if (w)');
+      await block('BasicBlock:busy.ts:backup.ts:1:0:1', 'busy.ts:backup.ts', 3, 'f();');
+      await cdg('BasicBlock:busy.ts:backup.ts:1:0:0', 'BasicBlock:busy.ts:backup.ts:1:0:1');
+
       vi.mocked(listRegisteredRepos).mockResolvedValue([
         {
           name: 'gaps-repo',
@@ -501,7 +506,7 @@ withTestLbugDB(
           storagePath: handle.tmpHandle.dbPath,
           indexedAt: new Date().toISOString(),
           lastCommit: 'gap001',
-          stats: { files: 5, nodes: 14, communities: 0, processes: 0 },
+          stats: { files: 6, nodes: 16, communities: 0, processes: 0 },
         },
       ]);
       const backend = new LocalBackend();

@@ -447,6 +447,47 @@ describe('graph and SemanticModel rename', () => {
     );
   });
 
+  const variableTarget = (file: string) => ({
+    id: `Variable:${file}:target`,
+    label: 'Variable' as const,
+    properties: { name: 'target', filePath: file, startLine: 0, endLine: 0 },
+  });
+
+  it.each([
+    ['model.ts', 'export let target = 1, other = 2, [renamed] = [3];\n'],
+    ['model.js', 'let target = 1, other = 2, [renamed] = [3];\n'],
+    ['model.ts', 'export let target = 1;\nexport const { renamed } = { renamed: 3 };\n'],
+    ['model.ts', 'export let target = 1;\nconst { key: [renamed = 2] } = { key: [3] };\n'],
+    ['model.ts', 'export let target = 1;\n{\n  var [...renamed] = [3];\n}\n'],
+  ])('refuses a name destructured in the same scope of %s: %s', async (file, source) => {
+    const nodes = await fixture(file, source);
+    nodes[1] = variableTarget(file);
+    await expectBlockedPreviewAndApply(
+      file,
+      source,
+      { uid: nodes[1].id, name: 'target', kind: 'Variable', filePath: file, startLine: 1 },
+      nodes,
+      'name_collision',
+      'renamed',
+    );
+  });
+
+  it('renames beside a name destructured in another scope and a destructured key', async () => {
+    const file = 'model.ts';
+    const rest =
+      'export function other() {\n  const [renamed] = [3];\n  return renamed;\n}\nexport const { renamed: key } = { renamed: 3 };\n';
+    const nodes = await fixture(file, `export let target = 1;\n${rest}`);
+    nodes[1] = variableTarget(file);
+    await expectSupportedPreviewAndApply(
+      file,
+      `export let target = 1;\n${rest}`,
+      { uid: nodes[1].id, name: 'target', kind: 'Variable', filePath: file, startLine: 1 },
+      nodes,
+      `export let renamed = 1;\n${rest}`,
+      'renamed',
+    );
+  });
+
   it('renames a provider-proven verbatim type reference', async () => {
     const file = 'model.cs';
     const source = 'class Target {}\nclass Use { @Target value; }\n';

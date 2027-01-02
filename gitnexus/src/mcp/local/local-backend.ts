@@ -7173,14 +7173,16 @@ export class LocalBackend {
     early?: Record<string, unknown>;
   }> {
     const folderError = { error: `'${target}' is a folder. Pass a file path or a symbol.` };
-    const fileLike = await looksLikeFilePath(target);
+    // `File:` hides a name that is recognized as a whole, such as `Rakefile`.
+    const isFileUid = target.startsWith('File:');
+    const fileLike = isFileUid || (await looksLikeFilePath(target));
     if (fileLike) {
       const { path: file, match } = repoRelativeHint(target.replace(/^File:/, ''), (absolutePath) =>
         pathInsideRepo(repo.repoPath, absolutePath),
       );
       // An absolute path and a file UID name one file; any other path may also be
       // the end of a longer one.
-      const exactFile = match === 'exact' || target.startsWith('File:');
+      const exactFile = match === 'exact' || isFileUid;
       const pathClause = (node: string) =>
         exactFile
           ? `${node}.filePath = $targetPath`
@@ -7202,8 +7204,9 @@ export class LocalBackend {
           return { anchorClause: '', queryParams: {}, anchor: { file }, early: folderError };
         }
         return {
-          anchorClause: `(a.id STARTS WITH $idPrefix OR ${pathClause('a')})`,
-          queryParams: { idPrefix: `BasicBlock:${file}:`, ...pathParams },
+          // Not the block ID: `BasicBlock:run.ts:` also starts the blocks of `run.ts:backup.ts`.
+          anchorClause: `(${pathClause('a')})`,
+          queryParams: pathParams,
           anchor: { file },
           exactFile,
         };
