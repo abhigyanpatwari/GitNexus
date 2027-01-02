@@ -19,6 +19,8 @@ const flow = (id: string, name: string, file: string): string[] => [
   `MATCH (f:Function {id: 'Function:${file}:run'}), (p:Process {id: '${id}'}) CREATE (f)-[:CodeRelation {type: 'STEP_IN_PROCESS', confidence: 1.0, reason: '', step: 1}]->(p)`,
 ];
 
+const MANY = Array.from({ length: 25 }, (_, i) => `proc_many_${i + 10}`);
+
 withTestLbugDB(
   'mcp-process-same-name',
   (handle) => {
@@ -42,6 +44,7 @@ withTestLbugDB(
 
       expect(detail).toContain('  1: run (a.ts)');
       expect(load(detail)).toMatchObject({
+        id: 'proc_a',
         same_name_count: 1,
         same_name: [{ id: 'proc_b', steps: 1, starts_at: 'Function:b.ts:run' }],
       });
@@ -53,6 +56,12 @@ withTestLbugDB(
       expect(detail).toContain('name: "Run → Save"');
       expect(detail).toContain('  1: run (b.ts)');
       expect(detail).not.toContain('a.ts');
+    });
+
+    it('lists every process with a name that many share', async () => {
+      const detail = load(await read('Run → Many')) as { id: string; same_name: { id: string }[] };
+
+      expect([detail.id, ...detail.same_name.map(({ id }) => id)]).toEqual(MANY);
     });
 
     it('adds no note to a unique name', async () => {
@@ -67,6 +76,7 @@ withTestLbugDB(
       ...flow('proc_a', 'Run → Save', 'a.ts'),
       ...flow('proc_b', 'Run → Save', 'b.ts'),
       ...flow('proc_c', 'Run → Load', 'c.ts'),
+      ...MANY.flatMap((id) => flow(id, 'Run → Many', `${id}.ts`)),
     ],
     poolAdapter: true,
   },

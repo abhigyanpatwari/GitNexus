@@ -662,6 +662,7 @@ async function getProcessDetailResource(
     const steps = result.steps || [];
 
     const lines: string[] = [
+      `id: ${JSON.stringify(proc.id)}`,
       `name: "${proc.heuristicLabel || proc.label || proc.id}"`,
       `type: ${proc.processType || 'unknown'}`,
       `step_count: ${proc.stepCount || steps.length}`,
@@ -682,7 +683,7 @@ async function getProcessDetailResource(
         `same_name_count: ${sameName.length}`,
         'same_name: # other processes with this name, use the ID instead of the name to read one',
       );
-      for (const other of sameName.slice(0, 20)) {
+      for (const other of sameName) {
         lines.push(
           `  - id: ${JSON.stringify(other.id)}`,
           `    steps: ${other.stepCount}`,
