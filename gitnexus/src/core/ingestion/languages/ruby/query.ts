@@ -281,6 +281,28 @@ const RUBY_SCOPE_QUERY = `
 (body_statement
   (identifier) @reference.name) @reference.call.free
 
+;; The other bodies that hold statements: a brace block, a branch or loop
+;; body, \`begin\`, \`ensure\`, \`BEGIN\` / \`END\` and a group in parentheses. An
+;; endless method (\`def size = count\`) and a modifier (\`count if ready\`) have
+;; their one statement as the body.
+
+(block_body (identifier) @reference.name @reference.call.free)
+(then (identifier) @reference.name @reference.call.free)
+(else (identifier) @reference.name @reference.call.free)
+(do (identifier) @reference.name @reference.call.free)
+(begin (identifier) @reference.name @reference.call.free)
+(ensure (identifier) @reference.name @reference.call.free)
+(begin_block (identifier) @reference.name @reference.call.free)
+(end_block (identifier) @reference.name @reference.call.free)
+(parenthesized_statements (identifier) @reference.name @reference.call.free)
+(method body: (identifier) @reference.name @reference.call.free)
+(singleton_method body: (identifier) @reference.name @reference.call.free)
+(if_modifier body: (identifier) @reference.name @reference.call.free)
+(unless_modifier body: (identifier) @reference.name @reference.call.free)
+(while_modifier body: (identifier) @reference.name @reference.call.free)
+(until_modifier body: (identifier) @reference.name @reference.call.free)
+(rescue_modifier body: (identifier) @reference.name @reference.call.free)
+
 ;; ── References — member calls (with receiver): obj.method() ──────────────
 
 (call

@@ -1137,14 +1137,29 @@ function rubyBoundReadIds(
  * method call and the `@reference.call.free` capture must not be emitted.
  * The first call for a file indexes every read of it (`rubyBoundReadIds`);
  * each call after that is a set lookup. Exported for the unit tests that pin
- * the ordering rule on parsed trees, including default-expression shapes the
- * statement pattern never captures, and the cost of the check.
+ * the ordering rule on parsed trees, including shapes the statement patterns
+ * do not capture, and the cost of the check.
  */
 export function rubyBareNameIsLocalRead(
   identifier: SyntaxNode,
   cache: Map<number, RubyScopeBindings>,
 ): boolean {
   return rubyBoundReadIds(identifier.tree.rootNode, cache).has(identifier.id);
+}
+
+/**
+ * `it` and `_1` … `_9` in a block that declares no parameters are the values
+ * the block receives, although the grammar parses them as plain identifiers.
+ */
+function rubyReadsImplicitParameter(identifier: SyntaxNode): boolean {
+  if (!/^(?:it|_[1-9])$/.test(identifier.text)) return false;
+  for (let node = identifier.parent; node !== null; node = node.parent) {
+    if (RUBY_CLOSED_LOCAL_SCOPES.has(node.type)) return false;
+    if (node.type !== 'block' && node.type !== 'do_block') continue;
+    const owner = node.parent?.type === 'lambda' ? node.parent : node;
+    return owner.childForFieldName('parameters') === null;
+  }
+  return false;
 }
 
 export function emitRubyScopeCaptures(
@@ -1354,16 +1369,20 @@ export function emitRubyScopeCaptures(
 
     // A bare identifier statement that names a parameter or an earlier-bound
     // local is a variable read, not a call (RUBY-04; see the section above).
-    // Only the paren-less form is in question — the pattern anchors
-    // `@reference.call.free` on the `body_statement` and `@reference.name` on
-    // the bare `identifier`; a `call` anchor (`target()`, `target arg`,
-    // `self.target`) is a call whatever is bound.
+    // Only the paren-less form is in question — the patterns anchor
+    // `@reference.call.free` on the `body_statement` or on the `identifier`,
+    // and `@reference.name` on the bare `identifier`; a `call` anchor
+    // (`target()`, `target arg`, `self.target`) is a call whatever is bound.
     if (
       grouped['@reference.call.free'] !== undefined &&
-      nodeIfType(nodeMap['@reference.call.free'], 'body_statement') !== null
+      nodeIfType(nodeMap['@reference.call.free'], 'body_statement', 'identifier') !== null
     ) {
       const bare = nodeIfType(nodeMap['@reference.name'], 'identifier');
-      if (bare !== null && rubyBareNameIsLocalRead(bare, bareReadBindings)) continue;
+      if (
+        bare !== null &&
+        (rubyBareNameIsLocalRead(bare, bareReadBindings) || rubyReadsImplicitParameter(bare))
+      )
+        continue;
     }
 
     // Intercept heritage calls (include/extend/prepend) — encode as

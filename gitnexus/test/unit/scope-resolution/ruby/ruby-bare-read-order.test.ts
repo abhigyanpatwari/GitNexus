@@ -11,12 +11,9 @@
  *   def earlier(target = nil, x = …target…) → reads the parameter
  *   def selfname(target = …target…)         → reads the nil local
  *
- * The helper is pinned DIRECTLY on parsed trees here because the statement
- * pattern `(body_statement (identifier))` reaches a default expression only
- * through a `do` block or lambda body nested in it: `x = begin; target; end`
- * is never captured, so no edge can be lost or gained for that spelling and
- * the rule is unobservable through the graph. The `do`-block spelling IS
- * captured, and the integration test pins its edges. Each "later" case here
+ * The helper is pinned DIRECTLY on parsed trees here, which also covers the
+ * shapes the statement patterns do not capture. The integration test pins the
+ * edges of the captured ones. Each "later" case here
  * flips with the position check removed (`boundAt < readStart` → `true`).
  *
  * The rest of the file pins where a name binds: header expressions bind the
@@ -378,8 +375,8 @@ describe('Ruby bare read: where a parameter or local binds (RUBY-04)', () => {
     expect(readsLocal('def run(v)\n  v => target\n  target\nend\n')).toBe(true);
   });
 
-  it('the statement pattern never captures a `begin … end` default, so that spelling has no edge either way', () => {
-    expect(captured('def run(x = begin; target; end, target: nil)\n  x\nend\n')).toBe(false);
+  it('a `begin … end` inside a default is captured, and only the later-parameter read survives as a call', () => {
+    expect(captured('def run(x = begin; target; end, target: nil)\n  x\nend\n')).toBe(true);
     expect(captured('def run(target = nil, x = begin; target; end)\n  x\nend\n')).toBe(false);
   });
 
