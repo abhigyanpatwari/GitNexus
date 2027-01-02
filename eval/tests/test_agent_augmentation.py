@@ -274,7 +274,7 @@ def test_shell_sequences_and_nested_wrappers_are_safe(command, expected):
     [
         ("bash -c 'bash -c \"rg needle src\"'", "needle"),
         ("echo \"$(rg needle src)\"", "needle"),
-        ("echo \"\`rg needle src\`\"", "needle"),
+                                ("echo \"`rg needle src`\"", "needle"),
         ("sh -c 'echo ok' > /tmp/out && rg needle src", "needle"),
     ],
 )
