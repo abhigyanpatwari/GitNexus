@@ -93,6 +93,9 @@ const LBUG_DB_TESTS = [
   // Shared sibling store (#3352): each file runs real analyses and opens
   // the resulting LadybugDB graphs.
   'test/integration/shared-store-analyze.test.ts',
+  // Cross-branch embedding reuse (#3631): real analyses over two
+  // branch slots, opening sibling LadybugDB graphs read-only.
+  'test/integration/cross-branch-embedding-reuse.test.ts',
   'test/integration/parse-cache-identity-lifecycle.test.ts',
   'test/integration/parse-cache-identity-package.test.ts',
   'test/integration/shared-store-seed.test.ts',
