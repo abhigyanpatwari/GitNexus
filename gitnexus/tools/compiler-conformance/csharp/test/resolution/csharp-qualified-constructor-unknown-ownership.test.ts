@@ -153,8 +153,8 @@ const excludedSources = {
 
 // The project file lists its own sources, and imported props add Shared/Widget.cs from outside the
 // project. That file and the referenced Lib both declare Lib.Widget; the compiled source wins over
-// the reference (CS0436 warning) and the program prints Shared/Widget.cs. Main records no target
-// for the two same-named types, and this head must not pick the referenced one.
+// the reference (CS0436 warning) and the program prints Shared/Widget.cs. Evaluating the imported
+// Compile item records that compiled source and must not pick the referenced one.
 const shadowedSources = {
   'P/Directory.Build.props': `<Project>
   <ItemGroup><Compile Include="$(MSBuildThisFileDirectory)../Shared/Widget.cs" /></ItemGroup>
@@ -234,27 +234,27 @@ describe('C# qualified constructors keep their edge when project ownership is un
     expect(calls.targetsOf('Method:App/Probe.cs:Probe.Bound#0')).toEqual([widget]);
   });
 
-  it('records the same edges as main when props leave a file out of the compilation', () => {
+  it('does not bind a file that imported props leave out of the compilation', () => {
     const real = 'Constructor:App/Own.cs:Real.Real#1';
     const ghost = 'Constructor:App/Skipped.cs:Ghost.Ghost#1';
     expect(rejected.declarations.has(real) && rejected.declarations.has(ghost)).toBe(true);
     expect(rejected.targetsOf('Method:App/Own.cs:Probe.Bound#0')).toEqual([real]);
-    // The compiler rejects this call (CS0234); main also links the name, and so does this head.
-    expect(rejected.targetsOf('Method:App/Own.cs:Probe.Rejected#0')).toEqual([ghost]);
+    // The compiler rejects this call (CS0234) because Skipped.cs is not compiled.
+    expect(rejected.targetsOf('Method:App/Own.cs:Probe.Rejected#0')).toEqual([]);
   });
 
-  it('does not bind a file that imported props leave out of the compilation', () => {
+  it('binds the referenced type when imported props leave the local copy out', () => {
     const skipped = 'Constructor:App/Skipped.cs:Widget.Widget#1';
     const real = 'Constructor:Lib/Widget.cs:Widget.Widget#1';
     expect(excluded.declarations.has(skipped) && excluded.declarations.has(real)).toBe(true);
-    expect(excluded.targetsOf('Method:App/Probe.cs:Probe.Bound#0')).toEqual([]);
+    expect(excluded.targetsOf('Method:App/Probe.cs:Probe.Bound#0')).toEqual([real]);
   });
 
-  it('does not bind a referenced type that an imported Compile item shadows', () => {
+  it('binds the compiled imported type that shadows a referenced project type', () => {
     const local = 'Constructor:Shared/Widget.cs:Widget.Widget#1';
     const referenced = 'Constructor:Lib/Widget.cs:Widget.Widget#1';
     expect(shadowed.declarations.has(local) && shadowed.declarations.has(referenced)).toBe(true);
-    expect(shadowed.targetsOf('Method:P/Probe.cs:Probe.Bound#0')).toEqual([]);
+    expect(shadowed.targetsOf('Method:P/Probe.cs:Probe.Bound#0')).toEqual([local]);
   });
 
   it('binds through a project reference the depth-capped scan never found', () => {

@@ -829,6 +829,83 @@ describe('loadCsharpResolutionConfig — one-pass namespace scan (#1881)', () =>
     }
   });
 
+  it('keeps the #1881 using gate engaged when a project file is omitted from the scan', async () => {
+    const oversized = `<Project Sdk="Microsoft.NET.Sdk">\n<!--${'x'.repeat(4 * 1024 * 1024 + 64)}-->\n</Project>\n`;
+    const files = {
+      'P1/P1.csproj': oversized,
+      'P1/Use.cs': 'using Ghost.Models;\npublic class Use { }\n',
+      'P2/P2.csproj': oversized,
+      'P2/Models/Item.cs': 'namespace Other.Models { public class Item {} }\n',
+    };
+    const root = await makeTempRepo(files);
+    try {
+      const config = await loadCsharpResolutionConfig(root);
+      expect(config.namespaces?.truncated).toBe(false);
+      expect(config.csharpConfigs).toEqual([]);
+      const target = resolveCsharpImportTarget(
+        { kind: 'namespace', localName: '_', importedName: '_', targetRaw: 'Ghost.Models' },
+        {
+          fromFile: 'P1/Use.cs',
+          allFilePaths: new Set(Object.keys(files).filter((name) => name.endsWith('.cs'))),
+          csharpConfigs: config.csharpConfigs,
+          namespaces: config.namespaces,
+        },
+      );
+      expect(target).toBeNull();
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('still resolves a declared namespace using when the project file is omitted', async () => {
+    const oversized = `<Project Sdk="Microsoft.NET.Sdk">\n<!--${'x'.repeat(4 * 1024 * 1024 + 64)}-->\n<PropertyGroup><RootNamespace>Acme.App</RootNamespace></PropertyGroup>\n</Project>\n`;
+    const files = {
+      'App/App.csproj': oversized,
+      'App/Models/Widget.cs': 'namespace Acme.App.Models { public class Widget {} }\n',
+      'App/Use.cs': 'using Acme.App.Models;\npublic class Use { public Widget W; }\n',
+    };
+    const root = await makeTempRepo(files);
+    try {
+      const config = await loadCsharpResolutionConfig(root);
+      expect(config.namespaces?.truncated).toBe(false);
+      expect(
+        resolveCsharpImportTarget(
+          {
+            kind: 'namespace',
+            localName: '_',
+            importedName: '_',
+            targetRaw: 'Acme.App.Models',
+          },
+          {
+            fromFile: 'App/Use.cs',
+            allFilePaths: new Set(Object.keys(files).filter((name) => name.endsWith('.cs'))),
+            csharpConfigs: config.csharpConfigs,
+            namespaces: config.namespaces,
+          },
+        ),
+      ).toBe('App/Models/Widget.cs');
+      expect(config.namespaces?.rootNamespaces?.has('Acme.App')).toBe(true);
+      expect(
+        resolveCsharpImportTarget(
+          {
+            kind: 'namespace',
+            localName: '_',
+            importedName: '_',
+            targetRaw: 'Acme.App',
+          },
+          {
+            fromFile: 'App/Use.cs',
+            allFilePaths: new Set(Object.keys(files).filter((name) => name.endsWith('.cs'))),
+            csharpConfigs: config.csharpConfigs,
+            namespaces: config.namespaces,
+          },
+        ),
+      ).not.toBeNull();
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('falls back to the filename root only when <RootNamespace> is genuinely absent (Codex F4 control)', async () => {
     // A genuine read-to-EOF absence still synthesizes the filename root, so a
     // .csproj without RootNamespace is unchanged — the fix only avoids guessing

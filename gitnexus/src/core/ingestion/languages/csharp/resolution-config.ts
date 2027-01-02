@@ -66,6 +66,8 @@ export async function loadCsharpResolutionConfig(
       scan.configs,
       scan.projectScanTruncated,
       scan.sources,
+      scan.omittedProjects,
+      scan.truncated,
     ),
   };
 }

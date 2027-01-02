@@ -841,7 +841,9 @@ class CsharpConstructorNames {
   >();
   private readonly genericTypeNames = new WeakMap<Compilation, Set<string>>();
   /** A file whose project membership is unknown may declare any type a lookup misses. */
-  private readonly unknownMembership: boolean;
+  private unknownMembership: boolean;
+  /** True when some file's owners() result is undefined, so a miss cannot be trusted. */
+  private unknownFileOwners = false;
   private inheritance?: ReturnType<typeof inheritedTypeNames>;
 
   constructor(
@@ -868,7 +870,10 @@ class CsharpConstructorNames {
           this.topLevelTypes.add(scope.def.nodeId);
       }
       const owners = this.ownersOf(file.filePath);
-      if (!owners) this.unknownMembership = true;
+      if (!owners) {
+        this.unknownMembership = true;
+        this.unknownFileOwners = true;
+      }
       for (const owner of owners ?? []) this.add(owner, scopes, file);
     }
     this.sourcesUnknown ||= this.unknownMembership;
@@ -1118,12 +1123,44 @@ class CsharpConstructorNames {
 
   private knownOwners(file: string): readonly Project[] | undefined {
     const owners = this.ownersOf(file);
-    if (
-      !owners?.length ||
-      owners.some((owner) => owner !== undefined && this.projects?.inputsUnknown(owner))
-    )
+    if (!owners?.length) return undefined;
+    if (owners.some((owner) => owner !== undefined && this.projects?.inputsUnknown(owner))) {
+      // An unreadable manifest still leaves same-project sources visible. Other unknown
+      // inputs can add a referenced type, so those lookups defer.
+      if (
+        owners.every(
+          (owner) =>
+            owner === undefined || this.projects?.inputsUnreadableOnly?.(owner) === true,
+        )
+      )
+        return owners;
       return undefined;
+    }
     return owners;
+  }
+
+  private unreadableCompilation(owners: readonly Project[]): boolean {
+    return owners.every(
+      (owner) => owner !== undefined && this.projects?.inputsUnreadableOnly?.(owner) === true,
+    );
+  }
+
+  /** Provisional membership from an unread manifest cannot prove a constructor target. */
+  private ownedByUnreadableProject(filePath: string): boolean {
+    const owners = this.ownersOf(filePath);
+    if (!owners) return this.projects?.unreadableOnly === true;
+    return owners.some(
+      (owner) => owner !== undefined && this.projects?.projectUnreadable?.(owner) === true,
+    );
+  }
+
+  private bindsUnreadableProject(
+    declarations: readonly (readonly SymbolDefinition[])[] | null | undefined,
+  ): boolean {
+    return (
+      declarations?.some((group) => group.some((def) => this.ownedByUnreadableProject(def.filePath))) ===
+      true
+    );
   }
 
   /**
@@ -1141,6 +1178,19 @@ class CsharpConstructorNames {
   ): QualifiedConstructorResult | undefined {
     const written = writtenCsharpTypePath(raw);
     const bare = !written.alias && !written.rooted && !written.path.includes('.');
+    const fileOwners = this.ownersOf(start.file);
+    if (!fileOwners?.length) {
+      // An unreadable candidate makes membership unknown. Refuse the constructor
+      // rather than deferring into ordinary lookup, which would pool projects.
+      if (this.projects?.unreadableOnly) return [];
+      return undefined;
+    }
+    if (
+      fileOwners.some(
+        (owner) => owner !== undefined && this.projects?.projectUnreadable?.(owner) === true,
+      )
+    )
+      return [];
     const owners = this.knownOwners(start.file);
     if (!owners) return undefined;
     const selectConstructor =
@@ -1156,12 +1206,25 @@ class CsharpConstructorNames {
     if (call) {
       // Qualified nested types bind their overload in each compilation even without a static import.
       const construction = this.staticConstruction(raw, start, owners, call);
-      if (construction || bare) return construction;
+      if (construction || bare) {
+        if (
+          construction &&
+          'resolution' in construction &&
+          construction.resolution.kind === 'resolved' &&
+          (this.ownedByUnreadableProject(construction.resolution.definition.filePath) ||
+            construction.additionalTargets?.some((def) =>
+              this.ownedByUnreadableProject(def.filePath),
+            ))
+        )
+          return [];
+        return construction;
+      }
     }
     const declarations = this.declaredTargets(raw, start, owners, bare);
     // Missing ownership information defers to ordinary lookup. An ambiguous
     // name is a definitive refusal and cannot fall back to an unrelated type.
     if (declarations === undefined) return undefined;
+    if (this.bindsUnreadableProject(declarations)) return [];
     return declarations ?? [];
   }
 
@@ -1231,7 +1294,22 @@ class CsharpConstructorNames {
       if (bare && !bound?.viaStaticImport) return undefined;
       if (bound?.types) types.set(bound.types.map((def) => def.nodeId).join('|'), bound.types);
     }
-    return types.size === 0 && this.unknownMembership ? undefined : [...types.values()];
+    if (types.size === 0) {
+      const callerKnown = owners.every(
+        (owner) => owner === undefined || this.projects?.inputsUnknown(owner) !== true,
+      );
+      if (this.unreadableCompilation(owners)) return [];
+      if (
+        !this.unknownFileOwners &&
+        callerKnown &&
+        (this.projects?.opaque !== true || this.projects.unreadableOnly === true)
+      )
+        return [];
+      if (this.unknownMembership) return undefined;
+    }
+    const declarations = [...types.values()];
+    if (this.bindsUnreadableProject(declarations)) return [];
+    return declarations;
   }
 
   /** A constructed list is invariant. Give its argument a declaration identity
