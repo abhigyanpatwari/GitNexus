@@ -27,7 +27,7 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  * `Parser.Query` is not portable across grammar objects.
  */
 
-const GRPC_CREDENTIALS_RE = /\.\s*create(?:Insecure|Ssl)\s*\(/;
+const GRPC_CREDENTIALS_RE = /credentials\s*\.\s*create(?:Insecure|Ssl)\s*\(/i;
 const SERVICE_CLIENT_RE = /^(\w+Service)Client$/;
 const CAPITALIZED_SERVICE_RE = /^[A-Z]\w+$/;
 
@@ -294,12 +294,12 @@ function moduleSources(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): Map<st
   for (const { captures } of runCompiledPatterns(bundle.names, tree)) {
     const node = captures.name;
     if (!node?.parent || !sources.has(node.text) || moduleNodes.has(node.startIndex)) continue;
-    // `const copy = services` and `() => services` use the name, they do not declare it
-    const value =
-      node.parent.type === 'variable_declarator'
-        ? node.parent.childForFieldName('value')
-        : (node.parent.childForFieldName('right') ?? node.parent.childForFieldName('body'));
-    const isValue = value?.startIndex === node.startIndex;
+    // `const copy = services`, `(api = services) => 1` and `() => services` use the name, they do
+    // not declare it. In `{ api: services }` the value is the new name.
+    const fields = node.parent.type === 'pair_pattern' ? [] : ['value', 'right', 'body'];
+    const isValue = fields.some(
+      (field) => node.parent?.childForFieldName(field)?.startIndex === node.startIndex,
+    );
     if (DECLARATION_RE.test(node.parent.type) && !isValue) ambiguous.add(node.text);
   }
   for (const name of ambiguous) sources.delete(name);

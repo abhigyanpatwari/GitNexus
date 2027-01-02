@@ -978,7 +978,7 @@ function two() { const api = require('./auth_grpc_pb'); }`,
 import * as auth from './generated/auth';
 import * as rest from './rest';
 new auth.AuthServiceClient('localhost:1', grpc.credentials.createInsecure());
-new rest.UserServiceClient('localhost:2', { credentials: 'include', createSsl: true });`,
+new rest.UserServiceClient('localhost:2', { credentials: 'include', ssl: helper.createSsl() });`,
         );
 
         const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
@@ -1014,13 +1014,14 @@ new rest.UserServiceClient('localhost:2', { credentials: 'include', createSsl: t
       expect(await extractor.extract(null, tmpDir, makeRepo(tmpDir))).toEqual([]);
     });
 
-    it('accepts other uses of the module name', async () => {
+    it.each(['ts', 'js'])('accepts other uses of the module name (.%s)', async (extension) => {
       writeFile(
-        'src/client.js',
+        `src/client.${extension}`,
         `import * as services from './auth_grpc_pb';
 const copy = services;
 this.copy = services;
 const getServices = () => services;
+function makeClient(api = services) {}
 class Login extends services.Login {}
 function one() { const services = require("./auth_grpc_pb"); }
 register(services, services.Login);
