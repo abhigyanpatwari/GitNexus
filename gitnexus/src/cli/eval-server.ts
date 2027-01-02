@@ -664,6 +664,21 @@ export function formatContextResult(result: any): string {
   lines.push(`${sym.kind} ${sym.name} → ${sym.filePath}${loc}`);
   lines.push('');
 
+  // The backend can have cut a list already, so its length is only a minimum.
+  const total = (count: number, section: string) =>
+    result.truncated_sections?.includes(section) ? `at least ${count}` : count;
+  type Reference = { kind: string; name: string; filePath: string };
+  const pushRefs = (groups: Record<string, Reference[]>, arrow: string, section: string) => {
+    for (const [relType, refs] of Object.entries(groups)) {
+      for (const ref of refs.slice(0, 10)) {
+        lines.push(`  ${arrow} [${relType}] ${ref.kind} ${ref.name} → ${ref.filePath}`);
+      }
+      if (refs.length > 10) {
+        lines.push(`  ... and ${total(refs.length - 10, section)} more [${relType}]`);
+      }
+    }
+  };
+
   // Incoming refs (who calls/imports/extends this)
   const incoming = result.incoming || {};
   const incomingCount = Object.values(incoming).reduce(
@@ -671,12 +686,8 @@ export function formatContextResult(result: any): string {
     0,
   ) as number;
   if (incomingCount > 0) {
-    lines.push(`Called/imported by (${incomingCount}):`);
-    for (const [relType, refs] of Object.entries(incoming)) {
-      for (const ref of (refs as any[]).slice(0, 10)) {
-        lines.push(`  ← [${relType}] ${ref.kind} ${ref.name} → ${ref.filePath}`);
-      }
-    }
+    lines.push(`Called/imported by (${total(incomingCount, 'incoming')}):`);
+    pushRefs(incoming, '←', 'incoming');
     lines.push('');
   }
 
@@ -687,13 +698,17 @@ export function formatContextResult(result: any): string {
     0,
   ) as number;
   if (outgoingCount > 0) {
-    lines.push(`Calls/imports (${outgoingCount}):`);
-    for (const [relType, refs] of Object.entries(outgoing)) {
-      for (const ref of (refs as any[]).slice(0, 10)) {
-        lines.push(`  → [${relType}] ${ref.kind} ${ref.name} → ${ref.filePath}`);
-      }
-    }
+    lines.push(`Calls/imports (${total(outgoingCount, 'outgoing')}):`);
+    pushRefs(outgoing, '→', 'outgoing');
     lines.push('');
+  }
+
+  if (result.truncated_sections?.includes('typed_properties')) {
+    const count = result.typed_properties?.length ?? 0;
+    lines.push(
+      `Properties of this type: ${total(count, 'typed_properties')} (not listed here)`,
+      '',
+    );
   }
 
   // Processes
@@ -705,10 +720,14 @@ export function formatContextResult(result: any): string {
     }
   }
 
+  // As in formatImpactResult: a short or empty list must not read as complete.
+  if (result.epistemic === 'lower-bound') {
+    lines.push('', '⚠️  Lower bound — references may be missing:');
+    for (const b of result.boundaries || []) lines.push(`    • ${b}`);
+  }
+
   if (sym.content) {
-    lines.push('');
-    lines.push(`Source:`);
-    lines.push(sym.content);
+    lines.push('', 'Source:', sym.content);
   }
 
   return lines.join('\n').trim();
@@ -1179,7 +1198,7 @@ function formatToolResult(toolName: string, result: any): string {
 export function getNextStepHint(toolName: string, result?: any): string {
   switch (toolName) {
     case 'query':
-      return '\n---\nNext: Pick a symbol above and run gitnexus-context "<name>" to see all its callers, callees, and execution flows.';
+      return '\n---\nNext: Pick a symbol above and run gitnexus-context "<name>" to see the callers, callees, and execution flows found in the index.';
 
     case 'context':
       return '\n---\nNext: To check what breaks if you change this, run gitnexus-impact "<name>" upstream';

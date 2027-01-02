@@ -933,7 +933,7 @@ Ranges are 0-based and inclusive. Whole files default to ${READ_FILE_DEFAULT_MAX
     name: 'grep',
     description: `Search working tree lines in indexed files with retained content, including edits since analysis. Use graph tools first (query/context/cypher), then grep for empty or ambiguous results or unindexed literals.
 
-Defaults to case-insensitive regex. No branch selector. Hits use 1-based lines. Read with read_file({path, startLine: hit.line - 1, endLine: hit.line - 1}) or inspect a symbol with context({name}). For timedOut: true, narrow fileFilter or pattern. Code "source-unavailable" means full source is unavailable.`,
+Defaults to case-insensitive regex. No branch selector. Hits use 1-based lines. Read with read_file({path, startLine: hit.line - 1, endLine: hit.line - 1}) or inspect a symbol with context({name}). For timedOut: true, narrow fileFilter or pattern; for truncated: true, more lines match than limit. Code "source-unavailable" means full source is unavailable.`,
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: 'object',
