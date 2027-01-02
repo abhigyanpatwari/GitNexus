@@ -16,6 +16,8 @@ import { phpFileToRouteURL } from '../../src/core/ingestion/route-extractors/php
 import {
   extractMiddlewareChain,
   extractNextjsMiddlewareConfig,
+  findNextjsMiddlewareFiles,
+  selectNextjsMiddleware,
   middlewareMatcherMatchesRoute,
 } from '../../src/core/ingestion/route-extractors/middleware.js';
 import {
@@ -818,6 +820,119 @@ describe('extractNextjsMiddlewareConfig', () => {
     const result = extractNextjsMiddlewareConfig(content);
     expect(result).toBeDefined();
     expect(result!.exportedName).toBe('middleware');
+  });
+
+  it.each([
+    ['a function', 'export function proxy(request) {}'],
+    ['an async function', 'export async function proxy(request) {}'],
+    ['a const', 'export const proxy = (request) => {};'],
+    ['a const with a type', 'export const proxy: NextProxy = (request) => {};'],
+    ['a default function', 'export default function proxy(request) {}'],
+    ['a default function without a name', 'export default function (request) {}'],
+    ['a default arrow', 'export default (request) => {};'],
+    ['a default async arrow', 'export default async (request) => {};'],
+    ['a default arrow without parentheses', 'export default request => {};'],
+    ['a default async arrow without parentheses', 'export default async request => {};'],
+    [
+      'a default arrow with types',
+      'export default async ({ nextUrl }: NextRequest): Promise<Response> => {};',
+    ],
+  ])('reads %s exported from a Next.js 16 proxy file', (_form, content) => {
+    expect(extractNextjsMiddlewareConfig(content, 'proxy')).toEqual({
+      matchers: [],
+      exportedName: 'proxy',
+      wrappedFunctions: [],
+    });
+  });
+
+  it('extracts the functions a proxy is composed of', () => {
+    const content = `
+      export const proxy = chain([withAuth, withI18n]);
+      export const config = { matcher: ['/api/:path*'] };
+    `;
+    expect(extractNextjsMiddlewareConfig(content, 'proxy')).toEqual({
+      matchers: ['/api/:path*'],
+      exportedName: 'proxy',
+      wrappedFunctions: ['withAuth', 'withI18n'],
+    });
+  });
+
+  it('ignores a typed middleware list, which other frameworks export too', () => {
+    const content = 'export const middleware: RequestHandler[] = [];';
+    expect(extractNextjsMiddlewareConfig(content)).toBeUndefined();
+  });
+
+  it('finds nothing in a proxy file that exports no proxy', () => {
+    const content = `export const proxyTable = { '/api': 'http://localhost:3000' };`;
+    expect(extractNextjsMiddlewareConfig(content, 'proxy')).toBeUndefined();
+  });
+});
+
+describe('findNextjsMiddlewareFiles', () => {
+  it.each([
+    ['proxy.ts', 'app/api/orders/route.ts'],
+    ['proxy.js', 'pages/api/orders.js'],
+    ['src/proxy.ts', 'src/app/api/orders/route.ts'],
+    ['src/proxy.jsx', 'src/pages/api/orders.jsx'],
+  ])('finds %s next to %s', (file, routeFile) => {
+    expect(findNextjsMiddlewareFiles([file, routeFile], [routeFile])).toEqual([
+      { path: file, convention: 'proxy' },
+    ]);
+  });
+
+  it('finds middleware files with or without a Next.js route', () => {
+    const files = ['middleware.ts', 'src/middleware.js', 'lib/middleware.ts'];
+    expect(findNextjsMiddlewareFiles(files, [])).toEqual([
+      { path: 'middleware.ts', convention: 'middleware' },
+      { path: 'src/middleware.js', convention: 'middleware' },
+    ]);
+  });
+
+  it.each([
+    ['the repository has no Next.js route', ['src/proxy.ts'], []],
+    ['the Next.js app is in another folder', ['src/proxy.ts'], ['web/app/api/orders/route.ts']],
+    ['the file is deeper in the app', ['src/lib/proxy.ts'], ['src/app/api/orders/route.ts']],
+  ])('ignores a proxy file when %s', (_reason, files, routeFiles) => {
+    expect(findNextjsMiddlewareFiles(files, routeFiles)).toEqual([]);
+  });
+});
+
+describe('selectNextjsMiddleware', () => {
+  const nextjsMiddleware = 'export function middleware(request) {}';
+  const expressMiddleware = 'export const middleware: RequestHandler[] = [];';
+  const nextjsProxy = 'export function proxy(request) {}';
+  const devServerProxy = "export const proxyTable = { '/api': 'http://localhost:3000' };";
+
+  it.each([
+    [
+      'the middleware of a project that has a proxy file too',
+      { 'src/middleware.ts': nextjsMiddleware, 'src/proxy.ts': nextjsProxy },
+      ['src/middleware.ts'],
+    ],
+    [
+      'the proxy when the middleware file next to it is not for Next.js',
+      { 'src/middleware.ts': expressMiddleware, 'src/proxy.ts': nextjsProxy },
+      ['src/proxy.ts'],
+    ],
+    [
+      'the proxy when a middleware file outside the project is not for Next.js',
+      { 'middleware.ts': expressMiddleware, 'src/proxy.ts': nextjsProxy },
+      ['src/proxy.ts'],
+    ],
+    [
+      'the proxy of one project and the middleware of another',
+      { 'middleware.ts': nextjsMiddleware, 'src/proxy.ts': nextjsProxy },
+      ['middleware.ts', 'src/proxy.ts'],
+    ],
+    [
+      'nothing when neither file exports one',
+      { 'src/middleware.ts': expressMiddleware, 'src/proxy.ts': devServerProxy },
+      [],
+    ],
+  ])('picks %s', (_reason, sources, expected) => {
+    const contents = new Map(Object.entries(sources));
+    const files = findNextjsMiddlewareFiles([...contents.keys()], ['src/app/api/orders/route.ts']);
+    expect(selectNextjsMiddleware(files, contents).map((file) => file.path)).toEqual(expected);
   });
 });
 

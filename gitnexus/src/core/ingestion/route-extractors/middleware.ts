@@ -3,6 +3,8 @@
  * Detects wrapper patterns like: export const POST = withA(withB(withC(handler)))
  */
 
+import { posix } from 'node:path';
+
 /** Keywords that terminate middleware chain walking (not wrapper function names) */
 /** Names that are composition wrappers, not middleware functions themselves. */
 const COMPOSER_NAMES = new Set(['middleware', 'default', 'chain', 'compose']);
@@ -72,8 +74,44 @@ export function extractMiddlewareChain(
 }
 
 // ---------------------------------------------------------------------------
-// Next.js project-level middleware.ts extraction
+// Next.js project-level middleware.ts / proxy.ts extraction
 // ---------------------------------------------------------------------------
+
+/** Next.js 16 renamed `middleware` to `proxy`, both the file and the function it exports. */
+export type NextjsMiddlewareConvention = 'middleware' | 'proxy';
+
+export interface NextjsMiddlewareFile {
+  path: string;
+  convention: NextjsMiddlewareConvention;
+}
+
+/**
+ * Find the project-level middleware files among the repository's paths.
+ *
+ * `proxy` is a common name outside Next.js, so a proxy file counts only next to
+ * the `app` or `pages` folder of a Next.js route, which is where Next.js looks
+ * for it.
+ */
+export function findNextjsMiddlewareFiles(
+  paths: readonly string[],
+  nextjsRouteFiles: readonly string[],
+): NextjsMiddlewareFile[] {
+  const files: NextjsMiddlewareFile[] = [];
+  for (const path of paths) {
+    const match = /^(src\/)?(middleware|proxy)\.[jt]sx?$/.exec(path);
+    if (!match) continue;
+    if (match[2] === 'middleware') {
+      files.push({ path, convention: 'middleware' });
+      continue;
+    }
+    const root = match[1] ?? '';
+    const isNextToRoutes = nextjsRouteFiles.some(
+      (file) => file.startsWith(`${root}app/`) || file.startsWith(`${root}pages/`),
+    );
+    if (isNextToRoutes) files.push({ path, convention: 'proxy' });
+  }
+  return files;
+}
 
 export interface NextjsMiddlewareConfig {
   matchers: string[];
@@ -81,13 +119,47 @@ export interface NextjsMiddlewareConfig {
   wrappedFunctions: string[];
 }
 
+/** The name of the function a middleware file exports, or undefined when it exports none. */
+function findExportedName(
+  content: string,
+  convention: NextjsMiddlewareConvention,
+): string | undefined {
+  const isNamedMw = new RegExp(String.raw`export\s+(?:async\s+)?function\s+${convention}\b`).test(
+    content,
+  );
+  // Express and others export typed `middleware` lists too, so only `proxy` may carry a type.
+  const isConstMw =
+    convention === 'proxy'
+      ? /export\s+const\s+proxy\s*[:=]/.test(content)
+      : /export\s+const\s+middleware\s*=/.test(content);
+  const isDefaultArrowProxy =
+    convention === 'proxy' && /export\s+default\s+(?:async\s*)?(?:\(|\w+\s*=>)/.test(content);
+  if (isNamedMw || isConstMw || isDefaultArrowProxy) return convention;
+
+  const defaultFunctionMatch = /export\s+default\s+(?:async\s+)?function(?:\s+(\w+))?/.exec(
+    content,
+  );
+  if (defaultFunctionMatch) return defaultFunctionMatch[1] ?? convention;
+  return /export\s+default\s+(?!function\b)(\w+)/.exec(content)?.[1];
+}
+
+/** The wrappers of `export default withA(withB(handler))`, outermost first. */
+function findDefaultExportWrappers(content: string): string[] {
+  const match = /export\s+default\s+(\w+)\s*\(/.exec(content);
+  if (!match || match[1] === 'function' || match[1] === 'async') return [];
+  return [match[1], ...walkNestedWrappers(content, match.index + match[0].length)];
+}
+
 /**
- * Parse a Next.js project-level middleware.ts file and extract:
+ * Parse a Next.js project-level middleware.ts or proxy.ts file and extract:
  * - config.matcher patterns (string or string[])
  * - the exported middleware function name
  * - wrapper composition (e.g. chain([withAuth, withI18n]))
  */
-export function extractNextjsMiddlewareConfig(content: string): NextjsMiddlewareConfig | undefined {
+export function extractNextjsMiddlewareConfig(
+  content: string,
+  convention: NextjsMiddlewareConvention = 'middleware',
+): NextjsMiddlewareConfig | undefined {
   const matchers: string[] = [];
   const matcherArrayRe = /config\s*=\s*\{[^}]*matcher\s*:\s*\[([^\]]*)\]/s;
   const matcherStringRe = /config\s*=\s*\{[^}]*matcher\s*:\s*(['"`])([^'"`]+)\1/s;
@@ -106,21 +178,8 @@ export function extractNextjsMiddlewareConfig(content: string): NextjsMiddleware
     }
   }
 
-  let exportedName = 'middleware';
-  const isNamedMw = /export\s+(?:async\s+)?function\s+middleware\b/.test(content);
-  const isConstMw = /export\s+const\s+middleware\s*=/.test(content);
-  const defaultFunctionMatch = /export\s+default\s+(?:async\s+)?function(?:\s+(\w+))?/.exec(
-    content,
-  );
-  const defaultIdentifierMatch = /export\s+default\s+(?!function\b)(\w+)/.exec(content);
-
-  if (!isNamedMw && !isConstMw) {
-    if (defaultFunctionMatch) {
-      exportedName = defaultFunctionMatch[1] ?? 'middleware';
-    } else if (defaultIdentifierMatch) {
-      exportedName = defaultIdentifierMatch[1];
-    }
-  }
+  const foundName = findExportedName(content, convention);
+  const exportedName = foundName ?? convention;
 
   // --- wrapper composition ---
   const wrappedFunctions: string[] = [];
@@ -135,26 +194,47 @@ export function extractNextjsMiddlewareConfig(content: string): NextjsMiddleware
     wrappedFunctions.push(...fns);
   }
   // Pattern: export default withA(withB(handler))
-  const wrapperRe = /export\s+default\s+(\w+)\s*\(/;
-  const wrapperMatch = wrapperRe.exec(content);
-  if (wrapperMatch && wrappedFunctions.length === 0) {
-    const name = wrapperMatch[1];
-    if (name !== 'function' && name !== 'async') {
-      wrappedFunctions.push(name);
-      wrappedFunctions.push(
-        ...walkNestedWrappers(content, wrapperMatch.index + wrapperMatch[0].length),
-      );
-    }
+  if (wrappedFunctions.length === 0) {
+    wrappedFunctions.push(...findDefaultExportWrappers(content));
   }
 
-  if (!COMPOSER_NAMES.has(exportedName) && !wrappedFunctions.includes(exportedName)) {
+  if (
+    exportedName !== convention &&
+    !COMPOSER_NAMES.has(exportedName) &&
+    !wrappedFunctions.includes(exportedName)
+  ) {
     wrappedFunctions.unshift(exportedName);
   }
 
-  const hasExport = isNamedMw || isConstMw || !!defaultFunctionMatch || !!defaultIdentifierMatch;
-  if (!hasExport && matchers.length === 0 && wrappedFunctions.length === 0) return undefined;
+  if (foundName === undefined && matchers.length === 0 && wrappedFunctions.length === 0) {
+    return undefined;
+  }
 
   return { matchers, exportedName, wrappedFunctions };
+}
+
+/**
+ * Keep the files that export a Next.js middleware or proxy, with what they export.
+ *
+ * Next.js 16 refuses to build a project with both, so a proxy file next to a
+ * Next.js middleware is something else. A middleware file of another framework
+ * exports neither and leaves the proxy alone.
+ */
+export function selectNextjsMiddleware(
+  files: readonly NextjsMiddlewareFile[],
+  contents: ReadonlyMap<string, string>,
+): (NextjsMiddlewareFile & { config: NextjsMiddlewareConfig })[] {
+  const exporting = files.flatMap((file) => {
+    const config = extractNextjsMiddlewareConfig(contents.get(file.path) ?? '', file.convention);
+    return config ? [{ ...file, config }] : [];
+  });
+  const isMiddleware = (file: NextjsMiddlewareFile) => file.convention === 'middleware';
+  const middlewareFolders = new Set(
+    exporting.filter(isMiddleware).map((file) => posix.dirname(file.path)),
+  );
+  return exporting.filter(
+    (file) => isMiddleware(file) || !middlewareFolders.has(posix.dirname(file.path)),
+  );
 }
 
 /** Pre-compiled matcher for efficient per-route testing. */

@@ -31,7 +31,8 @@ import {
 } from '../route-extractors/response-shapes.js';
 import {
   extractMiddlewareChain,
-  extractNextjsMiddlewareConfig,
+  findNextjsMiddlewareFiles,
+  selectNextjsMiddleware,
   compileMatcher,
   compiledMatcherMatchesRoute,
 } from '../route-extractors/middleware.js';
@@ -691,24 +692,21 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
       }
     }
 
-    // ── Link Next.js project-level middleware.ts to routes ──
+    // ── Link Next.js project-level middleware.ts / proxy.ts to routes ──
     if (routeRegistry.size > 0) {
-      const middlewareCandidates = allPaths.filter(
-        (p) =>
-          p === 'middleware.ts' ||
-          p === 'middleware.js' ||
-          p === 'middleware.tsx' ||
-          p === 'middleware.jsx' ||
-          p === 'src/middleware.ts' ||
-          p === 'src/middleware.js' ||
-          p === 'src/middleware.tsx' ||
-          p === 'src/middleware.jsx',
-      );
+      const nextjsRouteFiles = [...routeRegistry.values()]
+        .filter((entry) => entry.source === 'nextjs-filesystem-route')
+        .map((entry) => entry.filePath);
+      const middlewareCandidates = findNextjsMiddlewareFiles(allPaths, nextjsRouteFiles);
       if (middlewareCandidates.length > 0) {
-        const mwContents = await readFileContents(ctx.repoPath, middlewareCandidates);
-        for (const [mwPath, mwContent] of mwContents) {
-          const config = extractNextjsMiddlewareConfig(mwContent);
-          if (!config) continue;
+        const mwContents = await readFileContents(
+          ctx.repoPath,
+          middlewareCandidates.map((file) => file.path),
+        );
+        for (const { path: mwPath, config } of selectNextjsMiddleware(
+          middlewareCandidates,
+          mwContents,
+        )) {
           const mwLabel =
             config.wrappedFunctions.length > 0 ? config.wrappedFunctions : [config.exportedName];
 
