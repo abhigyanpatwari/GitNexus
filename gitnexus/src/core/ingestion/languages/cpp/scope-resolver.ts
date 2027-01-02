@@ -95,6 +95,7 @@ import {
   cppQualifiedTypeLookupSpelling,
 } from './using-bindings.js';
 import { clearCppCtadState, populateCppCtadBindings } from './ctad.js';
+import { clearCppMacroExpansionState, refineCppImportedReferences } from './macro-expansion.js';
 import { matchCppTemplateSpecializations } from './template-specialization.js';
 
 /** A pointee worth binding: a bare identifier, not `T**`, `T[]`, `A::B` or a
@@ -159,6 +160,7 @@ export const cppScopeResolver: ScopeResolver = {
     clearCppMemberLookupState();
     clearCppUsingDeclarations();
     clearCppCtadState();
+    clearCppMacroExpansionState();
     return loadCFamilyResolutionConfig(repoPath, CPP_HEADER_EXTENSIONS);
   },
 
@@ -248,7 +250,8 @@ export const cppScopeResolver: ScopeResolver = {
     populateCppUserDefinedConversions(parsed);
   },
 
-  refineImportedReferences: refineCppImportedCallbacks,
+  refineImportedReferences: (files, scopes, fileContents) =>
+    refineCppImportedReferences(files, scopes, fileContents, refineCppImportedCallbacks),
   resolveDependentReferences: resolveCppAliasReceivers,
 
   populateWorkspaceReferences: (parsedFiles, context) => {
