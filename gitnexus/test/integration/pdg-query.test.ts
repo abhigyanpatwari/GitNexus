@@ -130,6 +130,14 @@ withTestLbugDB(
         expect(result.error).toMatch(/not found/i);
       });
 
+      it('an unknown file target is an error, not an empty result', async () => {
+        const result = await backend.callTool('pdg_query', {
+          mode: 'controls',
+          target: 'src/no-such-file.ts',
+        });
+        expect(result).toEqual({ error: "File or symbol 'src/no-such-file.ts' not found" });
+      });
+
       it('a call with no arguments returns a clean validation error, not a crash (#2188)', async () => {
         // An MCP client may send {"name":"pdg_query"} with no `arguments` field;
         // the dispatch then hands `params: undefined` to the impl. It must

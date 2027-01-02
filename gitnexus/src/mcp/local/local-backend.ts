@@ -7155,19 +7155,31 @@ export class LocalBackend {
     anchorClause: string;
     queryParams: Record<string, unknown>;
     anchor: { file: string; symbol?: string; startLine?: number; endLine?: number };
+    symbolId?: string;
     early?: Record<string, unknown>;
   }> {
-    if (await looksLikeFilePath(target)) {
-      return {
-        anchorClause:
-          '(a.id STARTS WITH $idPrefix OR a.filePath = $targetPath OR a.filePath ENDS WITH $targetSuffix)',
-        queryParams: {
-          idPrefix: `BasicBlock:${target}:`,
-          targetPath: target,
-          targetSuffix: `/${target}`,
-        },
-        anchor: { file: target },
-      };
+    const fileLike = await looksLikeFilePath(target);
+    if (fileLike) {
+      const { path: file } = repoRelativeHint(target.replace(/^File:/, ''), (absolutePath) =>
+        pathInsideRepo(repo.repoPath, absolutePath),
+      );
+      const pathParams = { targetPath: file, targetSuffix: pathSuffixOf(file) };
+      // A symbol UID holds a path too, and a mistyped path matches no block. Either
+      // would read as "no findings", so anchor only on a file the index knows.
+      // determinism: probe — existence only; the id is not read.
+      const known = await executeParameterized(
+        repo.lbugPath,
+        `MATCH (n) WHERE n.filePath = $targetPath OR n.filePath ENDS WITH $targetSuffix RETURN n.id AS id LIMIT 1`,
+        pathParams,
+      );
+      if (known.length > 0) {
+        return {
+          anchorClause:
+            '(a.id STARTS WITH $idPrefix OR a.filePath = $targetPath OR a.filePath ENDS WITH $targetSuffix)',
+          queryParams: { idPrefix: `BasicBlock:${file}:`, ...pathParams },
+          anchor: { file },
+        };
+      }
     }
     const outcome = await this.resolveSymbolCandidates(repo, { name: target }, {});
     if (outcome.kind === 'not_found') {
@@ -7175,7 +7187,7 @@ export class LocalBackend {
         anchorClause: '',
         queryParams: {},
         anchor: { file: '' },
-        early: { error: `Symbol '${target}' not found` },
+        early: { error: `${fileLike ? 'File or symbol' : 'Symbol'} '${target}' not found` },
       };
     }
     if (outcome.kind === 'ambiguous') {
@@ -7186,7 +7198,7 @@ export class LocalBackend {
         anchor: { file: '' },
         early: {
           status: 'ambiguous',
-          message: `Found ${atLeast}${outcome.total} symbols matching '${target}'${showing}. Re-call ${toolName} with the file path, or disambiguate via context() first.`,
+          message: `Found ${atLeast}${outcome.total} symbols matching '${target}'${showing}. Re-call ${toolName} with the uid of a candidate or the file path.`,
           ...fields,
           candidates: outcome.candidates.map((c) => ({
             uid: c.id,
@@ -7200,6 +7212,14 @@ export class LocalBackend {
       };
     }
     const sym = outcome.symbol;
+    if (sym.id.startsWith('Folder:')) {
+      return {
+        anchorClause: '',
+        queryParams: {},
+        anchor: { file: sym.filePath },
+        early: { error: `'${target}' is a folder. Pass a file path or a symbol.` },
+      };
+    }
     const resolved = await resolvePdgBlockAnchor(repo.lbugPath, sym, executeParameterized);
     if ('error' in resolved) {
       return { anchorClause: '', queryParams: {}, anchor: { file: sym.filePath }, early: resolved };
@@ -7213,6 +7233,7 @@ export class LocalBackend {
         startLine: toDisplayLine(sym.startLine),
         endLine: toDisplayLine(sym.endLine),
       },
+      symbolId: sym.id,
     };
   }
 
@@ -7300,6 +7321,7 @@ export class LocalBackend {
     let anchorClause = '';
     let queryParams: Record<string, unknown> = {};
     let anchor: { file: string; symbol?: string; startLine?: number; endLine?: number } | undefined;
+    let anchorSymbolId: string | undefined;
 
     // Bounded by construction: the BasicBlock→BasicBlock partition holds only
     // the sparse pdg layers, TAINTED rows are per-function-capped at analyze
@@ -7341,6 +7363,7 @@ export class LocalBackend {
       anchorClause = resolved.anchorClause;
       queryParams = resolved.queryParams;
       anchor = resolved.anchor;
+      anchorSymbolId = resolved.symbolId;
     }
 
     const { rows, totalFindings } = await runAnchoredQuery();
@@ -7351,15 +7374,15 @@ export class LocalBackend {
     // surface for interprocedural flows (TAINT_PATH stays out of
     // VALID_RELATION_TYPES + the web schema, like TAINTED). File-anchored:
     // filter on the source function's file; symbol-anchored: either endpoint
-    // matches the symbol name; anchorless: all (bounded by LIMIT). Computed
+    // is the symbol; anchorless: all (bounded by LIMIT). Computed
     // BEFORE the no-taint early returns — a repo with ONLY cross-function
     // findings (no intra-procedural TAINTED rows) must not look empty.
     const runInterprocQuery = async (): Promise<{ findings: any[]; total: number }> => {
       const where: string[] = [`r.type = 'TAINT_PATH'`];
       const p: Record<string, unknown> = {};
-      if (anchor?.symbol) {
-        where.push('(a.name = $ipSym OR b.name = $ipSym)');
-        p.ipSym = anchor.symbol;
+      if (anchorSymbolId) {
+        where.push('(a.id = $ipSym OR b.id = $ipSym)');
+        p.ipSym = anchorSymbolId;
       } else if (anchor?.file) {
         // Match EITHER endpoint's file — a cross-function flow anchored on the
         // SINK's file (b) is as relevant as one anchored on the source's (a).

@@ -26,7 +26,7 @@ import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { listRegisteredRepos, loadMeta } from '../../src/storage/repo-manager.js';
 import { withTestLbugDB } from '../helpers/test-indexed-db.js';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
-import { decodeTaintPath } from '../../src/core/ingestion/taint/path-codec.js';
+import { decodeTaintPath, encodeTaintPath } from '../../src/core/ingestion/taint/path-codec.js';
 
 vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/storage/repo-manager.js')>();
@@ -208,6 +208,16 @@ withTestLbugDB(
         const result = await backend.callTool('explain', { target: 'nonexistentTaintFn999' });
         expect(result).toHaveProperty('error');
         expect(result.error).toMatch(/not found/i);
+      });
+
+      it('a file path rooted in the checkout finds the indexed file', async () => {
+        const byName = await backend.callTool('explain', { target: 'vuln.ts' });
+        expect(await backend.callTool('explain', { target: './vuln.ts' })).toEqual(byName);
+      });
+
+      it('an unknown file target is an error, not a result without findings', async () => {
+        const result = await backend.callTool('explain', { target: 'src/no-such-file.ts' });
+        expect(result).toEqual({ error: "File or symbol 'src/no-such-file.ts' not found" });
       });
 
       it('a dotted symbol name resolves as a symbol, not a silent file miss', async () => {
@@ -774,6 +784,104 @@ withTestLbugDB(
           indexedAt: new Date().toISOString(),
           lastCommit: 'aw0001',
           stats: { files: 1, nodes: 5, communities: 0, processes: 0 },
+        },
+      ]);
+      const backend = new LocalBackend();
+      await backend.init();
+      (handle as any)._backend = backend;
+    },
+  },
+);
+
+// ─── Block 5: a symbol UID as the target ─────────────────────────────
+
+const LOAD_A = 'Function:src/a/load.ts:load';
+const LOAD_B = 'Function:src/b/load.ts:load';
+
+withTestLbugDB(
+  'taint-explain-uid',
+  (handle) => {
+    describe('explain with a symbol UID', () => {
+      let backend: LocalBackend;
+      beforeAll(() => {
+        backend = (handle as typeof handle & { _backend: LocalBackend })._backend;
+      });
+
+      it('returns only the findings of that symbol when two share the name', async () => {
+        const ambiguous = await backend.callTool('explain', { target: 'load' });
+        expect(ambiguous.status).toBe('ambiguous');
+        expect(ambiguous.candidates.map((c: { uid: string }) => c.uid)).toEqual([LOAD_A, LOAD_B]);
+
+        for (const [uid, file, sink] of [
+          [LOAD_A, 'src/a/load.ts', 'sinkA'],
+          [LOAD_B, 'src/b/load.ts', 'sinkB'],
+        ]) {
+          const result = await backend.callTool('explain', { target: uid });
+          expect(result.anchor).toEqual({ file, symbol: 'load', startLine: 1, endLine: 3 });
+          expect(result.totalFindings).toBe(1);
+          expect(result.findings[0].sink.function).toBe(sink);
+        }
+      });
+
+      it('returns the cross-function findings of a file by its UID and by its path', async () => {
+        const byPath = await backend.callTool('explain', { target: 'src/a/load.ts' });
+        expect(byPath.totalFindings).toBe(1);
+        expect(await backend.callTool('explain', { target: 'File:src/a/load.ts' })).toEqual(byPath);
+      });
+
+      it('reports a folder as an error, not as a result without findings', async () => {
+        for (const target of ['a', 'Folder:src/a']) {
+          const result = await backend.callTool('explain', { target });
+          expect(result).toEqual({
+            error: `'${target}' is a folder. Pass a file path or a symbol.`,
+          });
+        }
+      });
+    });
+  },
+  {
+    poolAdapter: true,
+    afterSetup: async (handle) => {
+      const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+      const fn = (id: string, name: string, filePath: string, startLine: number) =>
+        adapter.executePrepared(
+          `CREATE (:Function {id: $id, name: $name, filePath: $filePath, startLine: $startLine, endLine: $endLine})`,
+          { id, name, filePath, startLine, endLine: startLine + 2 },
+        );
+      for (const [uid, file, sink] of [
+        [LOAD_A, 'src/a/load.ts', 'sinkA'],
+        [LOAD_B, 'src/b/load.ts', 'sinkB'],
+      ]) {
+        await fn(uid, 'load', file, 0);
+        await fn(`Function:${file}:${sink}`, sink, file, 10);
+        await adapter.executePrepared(
+          `MATCH (a:Function {id: $src}), (b:Function {id: $dst})
+           CREATE (a)-[:CodeRelation {type: 'TAINT_PATH', confidence: 0.6, reason: $reason, step: 0}]->(b)`,
+          {
+            src: uid,
+            dst: `Function:${file}:${sink}`,
+            reason: encodeTaintPath(
+              [
+                { variable: 'load', line: 0 },
+                { variable: sink, line: 10 },
+              ],
+              { kind: 'command-injection' },
+            ).reason,
+          },
+        );
+      }
+      await adapter.executePrepared(
+        `CREATE (:Folder {id: 'Folder:src/a', name: 'a', filePath: 'src/a'})`,
+        {},
+      );
+      vi.mocked(listRegisteredRepos).mockResolvedValue([
+        {
+          name: 'uid-repo',
+          path: '/uid/repo',
+          storagePath: handle.tmpHandle.dbPath,
+          indexedAt: new Date().toISOString(),
+          lastCommit: 'uid0001',
+          stats: { files: 2, nodes: 4, communities: 0, processes: 0 },
         },
       ]);
       const backend = new LocalBackend();
