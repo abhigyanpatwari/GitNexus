@@ -327,6 +327,19 @@ describe('getNextStepHint (via tool call response)', () => {
   });
 });
 
+describe('getNextStepHint resource addresses', () => {
+  it.each([
+    ['context', 'processes'],
+    ['impact', 'processes'],
+    ['detect_changes', 'process/{name}'],
+    ['cypher', 'schema'],
+  ])('encodes the repository in the hint of %s', (tool, resource) => {
+    const hint = getNextStepHint(tool, { repo: 'org/app' });
+    expect(hint).toContain(`READ gitnexus://repo/org%2Fapp/${resource}`);
+    expect(getNextStepHint(tool, {})).toContain(`READ gitnexus://repo/{name}/${resource}`);
+  });
+});
+
 describe('getNextStepHint rename', () => {
   const apply =
     'rename({symbol_uid: "Method:src/a.ts:A.run#0", new_name: "go", dry_run: false, plan_token: "<plan_token from this preview>", repo: "demo"})';
@@ -908,6 +921,29 @@ describe('prompt registration', () => {
         'detect_impact',
         'generate_map',
       ]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it.each([
+    [{ repo: 'org/app' }, 'org%2Fapp'],
+    [undefined, '{name}'],
+  ])('generate_map with %j lists the addresses of %s', async (args, repo) => {
+    const server = createMCPServer(createMockBackend());
+    const client = new Client({ name: 'prompt-test-client', version: '0.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+    try {
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      const { messages } = await client.getPrompt({ name: 'generate_map', arguments: args });
+      const text = messages[0].content.type === 'text' ? messages[0].content.text : '';
+      expect(text.match(/gitnexus:\/\/[^`]+/g)).toEqual(
+        ['context', 'clusters', 'processes', 'process/{name}'].map(
+          (resource) => `gitnexus://repo/${repo}/${resource}`,
+        ),
+      );
     } finally {
       await client.close();
       await server.close();
