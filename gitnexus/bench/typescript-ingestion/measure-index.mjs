@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { runBenchmarkTool } from '../lib/benchmark-tools.mjs';
 import { fingerprintIds } from '../lib/identity-guard.mjs';
+import { revParse } from './revision.mjs';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const { values } = parseArgs({
@@ -23,11 +24,6 @@ assert.ok(
   'usage: node bench/typescript-ingestion/measure-index.mjs --ref SHA [--root BUILT-PACKAGE]',
 );
 const root = path.resolve(values.root);
-const revParse = (cwd, ref) =>
-  runBenchmarkTool('git', ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], {
-    cwd,
-    encoding: 'utf8',
-  }).trim();
 const sourceCommit = revParse(repository, values.ref);
 const archive = runBenchmarkTool(
   'git',
