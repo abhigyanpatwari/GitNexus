@@ -27,6 +27,10 @@ const AUGMENT_SEED_DATA = [
       `CREATE (n:Function {id: 'a:login-${i}', name: 'loginPartial${i}', filePath: 'src/login-partial-${i}.ts', startLine: 1, endLine: 2, isExported: true, content: 'partial login match ${i}', description: 'login partial'})`,
   ),
 
+  `CREATE (n:Function {id: 'func:id$', name: 'id$', filePath: 'src/rx.ts', startLine: 1, endLine: 2, isExported: true, content: '', description: ''})`,
+  `CREATE (n:Function {id: 'func:db$Proxy', name: 'db$Proxy', filePath: 'src/rx.ts', startLine: 5, endLine: 6, isExported: true, content: '', description: ''})`,
+  `CREATE (n:Function {id: 'func:Credentials$Proxy', name: 'Credentials$Proxy', filePath: 'src/rx.ts', startLine: 3, endLine: 4, isExported: true, content: '', description: ''})`,
+
   // Class / Method / Interface nodes
   `CREATE (n:Class {id: 'class:AuthService', name: 'AuthService', filePath: 'src/auth.ts', startLine: 30, endLine: 60, isExported: true, content: 'class AuthService handles authentication', description: 'auth service'})`,
   `CREATE (n:Method {id: 'method:AuthService.login', name: 'loginMethod', filePath: 'src/auth.ts', startLine: 35, endLine: 50, isExported: false, content: 'method login in AuthService', description: 'login method'})`,
@@ -106,6 +110,50 @@ withTestLbugDB(
         const lines = (await augment(['login failed', 'hash'], handle.dbPath)).split('\n');
         expect(lines).toContain('hash (src/utils.ts)');
         expect(lines).not.toContain('login (src/auth.ts)');
+      });
+
+      it.each([
+        ['validate\\(', ['validate']],
+        ['validate()', ['validate']],
+        [String.raw`\.validate\(`, ['validate']],
+        [String.raw`^\s*validate$`, ['validate']],
+        [String.raw`\bvalidate\b|\bhash\b`, ['hash', 'validate']],
+        [String.raw`\b(?:validate|hash)\b`, ['hash', 'validate']],
+        [String.raw`validate\|hash`, ['hash', 'validate']],
+        // A name that looks like a regex
+        ['id$', ['id$']],
+        // The start of such a name
+        ['db$', ['db$Proxy']],
+        // Names that are too short
+        [String.raw`\bid\b`, []],
+        ['id|db', []],
+        // Parts of a name, and phrases
+        ['validate.*', []],
+        ['validate[A-Z]', []],
+        ['(pre|validate)Input', []],
+        ['pre(Input|validate)', []],
+        ['hash failed|validate', []],
+      ])('reads the names in the regex %s', async (pattern, names) => {
+        const lines = (await augment(pattern, handle.dbPath)).split('\n');
+        const found = lines.filter((line) => line.endsWith(')') && !line.startsWith(' '));
+        expect(found.map((line) => line.split(' ')[0]).sort()).toEqual(names);
+      });
+
+      it('reads Credentials$ as a regex although another name contains that text', async () => {
+        expect(await augment('Credentials$', handle.dbPath)).toContain('Credentials (src/auth.ts)');
+      });
+
+      it('counts a repeated alternative once', async () => {
+        const lines = (await augment('validate|validate|validate|hash', handle.dbPath)).split('\n');
+        expect(lines.filter((line) => line === 'validate (src/auth.ts)')).toHaveLength(1);
+        expect(lines).toContain('hash (src/utils.ts)');
+      });
+
+      it('looks up every pattern before more alternatives of the first one', async () => {
+        const result = await augment(['validate|hash|login', 'AuthService'], handle.dbPath);
+        expect(result).toContain('validate (src/auth.ts)');
+        expect(result).toContain('hash (src/utils.ts)');
+        expect(result).toContain('AuthService (src/auth.ts)');
       });
 
       it('returns empty string for a non-matching pattern', async () => {
