@@ -69,6 +69,12 @@ import type {
 import type { ElementAccessRoute } from './scope-resolution/contract/scope-resolver.js';
 import type { SemanticModel } from './model/semantic-model.js';
 
+/** A package declaration may only apply to a subset of the importing files. */
+export interface WorkspacePackage {
+  readonly name: string;
+  readonly availableTo: (source: string, filePath: string) => boolean;
+}
+
 /**
  * A declared router-framework equivalence: values of type `type` reached
  * through `importPath` are the `framework`'s router root. Framework names are
@@ -581,12 +587,14 @@ interface LanguageProviderConfig {
   readonly workspaceFormat?: (fileName: string) => 'gomod' | 'jvm' | 'cargo' | null;
 
   /** Importable package declared by a workspace source, if any. */
-  readonly readWorkspacePackage?: (source: string, filePath: string) => string | null;
+  readonly readWorkspacePackage?: (source: string, filePath: string) => WorkspacePackage | null;
 
-  /** Source imports used to link projects in a workspace manifest. */
+  /** Source imports used to link projects in a workspace manifest. Providers that
+   * return qualified member uses may also report the corresponding declarations. */
   readonly readWorkspaceImports?: (
     source: string,
     filePath: string,
+    onImport?: (importPath: string, alias?: string) => void,
   ) => readonly { readonly name: string; readonly isStatic: boolean }[];
 
   // ── Enclosing owner resolution ─────────────────────────────────

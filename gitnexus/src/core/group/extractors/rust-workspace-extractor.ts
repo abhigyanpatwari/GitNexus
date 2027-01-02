@@ -138,7 +138,7 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
     //   use crate_name::module::{Type1, Type2};
     // An unfinished declaration ends before the next one, so it can't hide it.
     const useRegex =
-      /(?:^|(?<=;))[\t ]*use\s+(\w+)::((?:[\p{ID_Continue}\t\r :{},*#]|\n(?!use\s))+);/gmu;
+      /(?:^|(?<=;))[\t ]*use\s+(\w+)::((?:[\p{ID_Continue}\t\r :{},*#]|\n(?![\t ]*use\s))+);/gmu;
     let match;
     while ((match = useRegex.exec(content)) !== null) {
       const crateName = match[1];
@@ -147,10 +147,8 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
 
       const importPath = match[2].trim();
 
-      // Only the leaves name imported symbols, even for nested groups.
-      for (const item of importPath.split(/[{},]/)) {
-        const symbolName = extractSymbolName(item.split(/\s+as\s+/, 1)[0]);
-        if (symbolName && isTypeName(symbolName)) {
+      for (const symbolName of importedNames(importPath)) {
+        if (isTypeName(symbolName)) {
           results.push({ crateName: originalCrateName, symbolName, filePath: relFile });
         }
       }
@@ -194,6 +192,22 @@ function blockCommentEnd(source: string, start: number): number {
     depth += match[0] === '/*' ? 1 : -1;
   }
   return mark.lastIndex;
+}
+
+/** Track each enclosing group so that Color::{self, Red} imports Color and Red. */
+function* importedNames(path: string): Iterable<string> {
+  const parents: string[] = [];
+  for (const item of path.matchAll(/([^,{}]*)([,{}]|$)/g)) {
+    const [, part, delimiter] = item;
+    const name = part.split(/\bas\b/, 1)[0].trim();
+    if (delimiter === '{') {
+      parents.push(extractSymbolName(name.replace(/::$/, '')) ?? '');
+      continue;
+    }
+    const symbol = name === 'self' ? parents.at(-1) : extractSymbolName(name);
+    if (symbol) yield symbol;
+    if (delimiter === '}') parents.pop();
+  }
 }
 
 /** Extract the final symbol name from a path like `module::submod::TypeName`. */

@@ -364,6 +364,16 @@ describe('PythonWorkspaceExtractor', () => {
       '[project]\nname = "myapp"\ndependencies = ["datalib[postgres]>=1.0"]\n',
     ],
     [
+      'setup.py, aliased setup and prefixed string literals',
+      'setup.py',
+      "from setuptools import setup as configure\nconfigure(name=u'myapp', install_requires=[r'datalib>=1.0'])\n",
+    ],
+    [
+      'setup.py, module alias',
+      'setup.py',
+      "import setuptools as st\nst.setup(name='myapp', install_requires=[u'datalib>=1.0'])\n",
+    ],
+    [
       'setup.py, extras on an earlier entry',
       'setup.py',
       "from setuptools import setup\nsetup(\n    name='myapp',\n    install_requires=['uvicorn[standard]>=0.30', 'datalib>=1.0'],\n)\n",

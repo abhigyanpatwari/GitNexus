@@ -1,0 +1,143 @@
+import { describe, expect, it } from 'vitest';
+import Parser from 'tree-sitter';
+import Python from 'tree-sitter-python';
+import { PYTHON_HTTP_PLUGIN } from '../../../src/core/group/extractors/http-patterns/python.js';
+
+const parser = new Parser();
+parser.setLanguage(Python);
+
+const consumers = (code: string) =>
+  PYTHON_HTTP_PLUGIN.scan(parser.parse(code))
+    .filter((d) => d.role === 'consumer')
+    .map((d) => [d.framework, d.method, d.path]);
+
+describe('Python HTTP sessions and clients', () => {
+  it.each([
+    [
+      'a requests session in a variable',
+      'import requests\ndef f():\n    s = requests.Session()\n    s.put("/api/users")\n',
+      ['python-requests', 'PUT', '/api/users'],
+    ],
+    [
+      'the older requests.session()',
+      'import requests\ndef f():\n    s = requests.session()\n    s.get("/api/users")\n',
+      ['python-requests', 'GET', '/api/users'],
+    ],
+    [
+      'a requests session in a with block',
+      'import requests\ndef f():\n    with requests.Session() as s:\n        s.get("/api/users")\n',
+      ['python-requests', 'GET', '/api/users'],
+    ],
+    [
+      'an imported Session with another name',
+      'from requests import Session as Http\ndef f():\n    s = Http()\n    s.request("DELETE", "/api/users")\n',
+      ['python-requests', 'DELETE', '/api/users'],
+    ],
+    [
+      'a requests session in an attribute',
+      'import requests as rq\nclass C:\n    def __init__(self):\n        self.http = rq.Session()\n    def f(self):\n        self.http.post("/api/users")\n',
+      ['python-requests', 'POST', '/api/users'],
+    ],
+    [
+      'an aiohttp session',
+      'import aiohttp\nasync def f():\n    async with aiohttp.ClientSession() as s:\n        async with s.get("/api/users") as r:\n            return await r.json()\n',
+      ['python-aiohttp', 'GET', '/api/users'],
+    ],
+    [
+      'an imported aiohttp ClientSession',
+      'from aiohttp import ClientSession\nasync def f():\n    s = ClientSession()\n    await s.patch("/api/users")\n',
+      ['python-aiohttp', 'PATCH', '/api/users'],
+    ],
+    [
+      'a synchronous httpx client',
+      'import httpx\ndef f():\n    with httpx.Client() as c:\n        c.get("/api/users")\n',
+      ['python-httpx', 'GET', '/api/users'],
+    ],
+    [
+      'an asynchronous httpx client',
+      'import httpx\nasync def f():\n    async with httpx.AsyncClient() as c:\n        await c.get("/api/users")\n',
+      ['python-httpx', 'GET', '/api/users'],
+    ],
+  ])('finds the request of %s', (_label, code, expected) => {
+    expect(consumers(code)).toEqual([expected]);
+  });
+
+  it.each([
+    [
+      'the class of another library',
+      'from sqlalchemy.orm import Session\ndef f():\n    s = Session()\n    s.get("/api/users")\n',
+    ],
+    [
+      'a class of the wrong library',
+      'import requests\ndef f():\n    s = requests.ClientSession()\n    s.get("/api/users")\n',
+    ],
+    [
+      'a library with a similar name',
+      'from my_pkg.requests import Session\ndef f():\n    s = Session()\n    s.get("/api/users")\n',
+    ],
+    [
+      'a session of another function',
+      'import requests\ndef f():\n    s = requests.Session()\ndef g(s):\n    s.get("/api/users")\n',
+    ],
+    [
+      'a name that is assigned again',
+      'from requests import Session\ndef f():\n    Session = make_fake()\n    s = Session()\n    s.get("/api/users")\n',
+    ],
+  ])('skips %s', (_label, code) => {
+    expect(consumers(code)).toEqual([]);
+  });
+
+  it('resolves client imports in the scope of each constructor', () => {
+    expect(
+      consumers(`import httpx as web
+async def load():
+    async with web.AsyncClient() as c:
+        await c.get("/visited")
+def send():
+    import requests as web
+    s = web.Session()
+    s.post("/sent")
+def other():
+    s = web.Session()
+    s.get("/not-requests")
+`),
+    ).toEqual([
+      ['python-httpx', 'GET', '/visited'],
+      ['python-requests', 'POST', '/sent'],
+    ]);
+  });
+  it('tracks client assignments up to the call site', () => {
+    expect(
+      consumers(`import requests
+import httpx
+def f():
+    s = {}
+    s.get("/before")
+    s = requests.Session()
+    s.get("/valid")
+    s = {}
+    s.get("/after")
+    s = httpx.Client()
+    s.get("/again")
+`),
+    ).toEqual([
+      ['python-requests', 'GET', '/valid'],
+      ['python-httpx', 'GET', '/again'],
+    ]);
+  });
+  it('does not treat a request body as a positional URL', () => {
+    expect(
+      consumers(`import requests
+s = requests.Session()
+s.request("POST", target, None, "/body")
+s.request("POST", "/orders", None, "/other")
+requests.request("GET", path, "/params")
+`),
+    ).toEqual([['python-requests', 'POST', '/orders']]);
+  });
+  it('includes imports of requests factories in the consumer prefilter', () => {
+    expect(PYTHON_HTTP_PLUGIN.hasConsumerSignals?.('from requests import Session as Http')).toBe(
+      true,
+    );
+  });
+});

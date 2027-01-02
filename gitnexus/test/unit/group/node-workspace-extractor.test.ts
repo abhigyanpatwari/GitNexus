@@ -283,13 +283,19 @@ describe('NodeWorkspaceExtractor', () => {
     expect(result.links.every((l) => l.contract === '@org/shared::Schema')).toBe(true);
   });
 
-  async function contractsFor(appSource: string): Promise<string[]> {
-    await writeFile('lib/package.json', JSON.stringify({ name: '@myorg/shared' }));
+  async function contractsFor(
+    appSource: string,
+    files: Record<string, string> = {
+      'index.ts': 'export default interface User {}\nexport class Account {}\n',
+    },
+    manifest: Record<string, unknown> = {},
+  ): Promise<string[]> {
+    await writeFile('lib/package.json', JSON.stringify({ name: '@myorg/shared', ...manifest }));
     await writeFile(
       'app/package.json',
       JSON.stringify({ name: '@myorg/api', dependencies: { '@myorg/shared': 'workspace:*' } }),
     );
-    await writeFile('lib/index.ts', 'export default interface User {}\nexport class Account {}\n');
+    for (const [file, content] of Object.entries(files)) await writeFile(`lib/${file}`, content);
     await writeFile('app/src/main.ts', appSource);
     const result = await extractNodeWorkspaceLinks(
       { lib: '@myorg/shared', app: '@myorg/api' },
@@ -316,8 +322,98 @@ describe('NodeWorkspaceExtractor', () => {
       "import Local, {type Account} from '@myorg/shared';\n",
       ['Account', 'User'],
     ],
+    [
+      'a dollar-prefixed default and named import',
+      "import $default, { Account } from '@myorg/shared';",
+      ['Account', 'User'],
+    ],
+    ['a named default binding', "import type {default as Local} from '@myorg/shared';", ['User']],
+    [
+      'an aliased destructured require',
+      "const {Account: A} = require('@myorg/shared');",
+      ['Account'],
+    ],
+    ['commented imports', "/*\nimport type {Ghost} from '@myorg/shared';\n*/", []],
+    ['a computed module path', 'const {Ghost} = require(`@myorg/shared/${name}`);', []],
     ['a type-only default import', "import type User from '@myorg/shared';\n", ['User']],
   ])('links %s', async (_name, source, symbols) => {
     expect(await contractsFor(source)).toEqual(symbols.map((s) => `@myorg/shared::${s}`));
+  });
+
+  it('honors conditional package exports and excludes undeclared subpaths', async () => {
+    const links = await contractsFor(
+      `import Local from '@myorg/shared';
+       import type Model from '@myorg/shared';
+       const { default: Legacy } = require('@myorg/shared');
+       import Feature from '@myorg/shared/feature';
+       import More from '@myorg/shared/ui/more';
+       import Hidden from '@myorg/shared/hidden';`,
+      {
+        'index.ts': 'export default class Wrong {}',
+        'hidden.ts': 'export default class Hidden {}',
+        'src/Button.ts': 'export default class Button {}',
+        'src/types.ts': 'export default interface Props {}',
+        'src/legacy.js': 'export default class LegacyButton {}',
+        'src/Feature.ts': 'export default function Switch() {}',
+        'src/views/more.tsx': 'export default class MoreButton {}',
+      },
+      {
+        main: './index.ts',
+        exports: {
+          '.': { types: './src/types.ts', require: './src/legacy.js', import: './src/Button.ts' },
+          './feature': { default: './src/Feature.js' },
+          './ui/*': './src/views/*.tsx',
+        },
+      },
+    );
+    expect(links).toEqual(
+      ['Button', 'LegacyButton', 'MoreButton', 'Props', 'Switch'].map(
+        (name) => `@myorg/shared::${name}`,
+      ),
+    );
+  });
+
+  it.each([
+    { exports: './src/Button.ts' },
+    { exports: { '.': './src/Button.ts' } },
+    { exports: { import: ['./dist/Button.js', './src/Button.ts'] } },
+  ])('uses the declared root entry in %j', async (manifest) => {
+    const links = await contractsFor(
+      "import Local from '@myorg/shared';",
+      { 'src/Button.ts': 'class Button {} export { Button as default };' },
+      manifest,
+    );
+    expect(links).toEqual(['@myorg/shared::Button']);
+  });
+
+  it('follows relative default and named re-exports to their original declarations', async () => {
+    const links = await contractsFor(
+      "import Local from '@myorg/shared';\nimport Other from '@myorg/shared/other';",
+      {
+        'src/index.ts': "export { default } from './widgets';",
+        'src/widgets/index.ts': "export { Button as default } from '../Button.js';",
+        'src/Button.ts': "export { Control as Button } from './controls';",
+        'src/controls.ts': 'export class Control {}',
+        'src/other.ts': "export { default } from './OtherComponent';",
+        'src/OtherComponent.tsx': 'export default class Widget {}',
+      },
+    );
+    expect(links).toEqual(['@myorg/shared::Control', '@myorg/shared::Widget']);
+  });
+
+  it('does not guess names across cycles, missing re-exports or private entry points', async () => {
+    const links = await contractsFor(
+      `import Root from '@myorg/shared';
+       import Cycle from '@myorg/shared/cycle';
+       import Missing from '@myorg/shared/missing';`,
+      {
+        'index.ts': 'export default class Root {}',
+        'a.ts': "export { Item as default } from './b';",
+        'b.ts': "export { default as Item } from './a';",
+        'missing.ts': "export { Missing as default } from './absent';",
+      },
+      { exports: { './cycle': './a.ts', './missing': './missing.ts' } },
+    );
+    expect(links).toEqual([]);
   });
 });

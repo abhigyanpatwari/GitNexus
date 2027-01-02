@@ -616,6 +616,20 @@ dependencies {
     ]);
   });
 
+  it('matches the full generated class name for a static member import', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'Foo'));
+    await writeFile('app/pom.xml', pomTemplate('com.app', 'app', ['com.acme:Foo']));
+    await writeFile(
+      'app/src/main/java/App.java',
+      'import static com.acme.Foo.VALUE;\nclass App {}',
+    );
+    const result = await extractNamed(['lib', 'app']);
+    assert.deepEqual(
+      result.links.map((link) => [link.from, link.to, link.contract]),
+      [['lib', 'app', 'Foo::Foo']],
+    );
+  });
+
   it('links static member types and the owners of static fields and wildcard imports', async () => {
     const root = path.resolve(
       import.meta.dirname,

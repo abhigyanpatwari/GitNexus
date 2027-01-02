@@ -896,6 +896,20 @@ export default class {
       },
     );
 
+    it('uses runtime identifiers for inferred RPCs and written identifiers for symbols', async () => {
+      writeFile(
+        'src/hero.controller.ts',
+        String.raw`class \u0048eroService {
+  @GrpcMethod()
+  \u{66}indOne() {}
+}`,
+      );
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.map((c) => [c.contractId, c.symbolRef.name])).toEqual([
+        ['grpc::HeroService/FindOne', String.raw`\u0048eroService.\u{66}indOne`],
+      ]);
+    });
+
     it('test_extract_ts_grpc_client_decorator_returns_consumer', async () => {
       writeFile(
         'proto/auth.proto',
@@ -1079,6 +1093,9 @@ new rest.OrderServiceClient('credentials.createSsl()' /* credentials.createInsec
       ['js', 'const { services } = rest;'],
       ['js', 'const { api: services } = rest;'],
       ['js', 'const [services] = rest;'],
+      ['js', 'function one() { if (ready) { var { services } = rest; } USE }'],
+      ['ts', 'function one() { { var { api: [services] } = rest; } USE }'],
+      ['js', 'function one() { for (var { services } of rest) {} USE }'],
       ['js', 'for (const services of rest) { USE }'],
       ['js', 'services = rest;'],
       ['js', 'services &&= rest;'],
@@ -1095,6 +1112,23 @@ new rest.OrderServiceClient('credentials.createSsl()' /* credentials.createInsec
       writeFile(`src/client.${ext}`, `import * as services from './auth_grpc_pb';\n${body}`);
 
       expect(await extractor.extract(null, tmpDir, makeRepo(tmpDir))).toEqual([]);
+    });
+
+    it.each([
+      ['{ services = rest; }', []],
+      ['if (ready) { services &&= rest; }', []],
+      ['{ ({ services } = rest); }', []],
+      ['for (services of rest) {}', []],
+      ['{ let services; services = rest; }', ['grpc::AuthService/*']],
+      ['function update(services) { services = rest; }', ['grpc::AuthService/*']],
+      ['function update() { services = rest; var services; }', ['grpc::AuthService/*']],
+    ])('applies writes to the nearest variable binding in %s', async (body, expected) => {
+      writeFile(
+        'src/client.js',
+        `let services = require('./auth_grpc_pb');\n${body}\nnew services.AuthServiceClient(1);`,
+      );
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.map((c) => c.contractId)).toEqual(expected);
     });
 
     it.each(['ts', 'js'])('accepts other uses of the module name (.%s)', async (extension) => {

@@ -21,27 +21,80 @@ interface ImportedModule {
   filePath: string;
 }
 
-// Mask quoted text before looking for comments, delimiters or module references.
+// Quoted text and comments do not declare dependencies. Keep executable
+// interpolation bodies, including calls in nested strings and map literals.
+
+function quotedEnd(text: string, start: number, quote: string): number {
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === '\\') i++;
+    else if (text[i] === quote || text.startsWith('#{', i)) return i;
+  }
+  return text.length;
+}
+
 function elixirCode(content: string): string {
-  return content.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#[^\n]*/g, (token) =>
-    token.startsWith('#') ? '' : '""',
-  );
+  let result = '';
+  const stack: string[] = [];
+  for (let i = 0; i < content.length; i++) {
+    const c = content[i];
+    if (c === '#') {
+      const newline = content.indexOf('\n', i);
+      if (newline === -1) break;
+      i = newline;
+      result += '\n';
+      continue;
+    }
+    const resumed = c === '}' ? stack.pop() : undefined;
+    const quote = resumed || c;
+    if (quote !== '"' && quote !== "'") {
+      if (c === '{' && stack.length) stack.push('');
+      result += c;
+      continue;
+    }
+    result += resumed ? ' ' : '""';
+    i = quotedEnd(content, i + 1, quote);
+    if (content[i] === '#') {
+      stack.push(quote);
+      i++;
+      result += ' ';
+    }
+  }
+  return result;
+}
+
+function* dependencyLists(code: string): Iterable<number> {
+  for (const list of code.matchAll(/\bdeps\s*:\s*\[/g)) yield list.index + list[0].length;
+  // A deps function can concatenate lists or bind them to local variables.
+  // Bound the scan at the next definition so project and release settings stay out.
+  const markers = /\bdefp?\s+(\w+)|\[|\]|\bend\b/g;
+  let inside = false;
+  let depth = 0;
+  for (const marker of code.matchAll(markers)) {
+    if (marker[1] || marker[0] === 'end') {
+      inside = marker[1] === 'deps';
+      depth = 0;
+    } else if (inside && marker[0] === '[') {
+      if (depth === 0) yield marker.index + 1;
+      depth++;
+    } else if (depth > 0) depth--;
+  }
 }
 
 function mixDependencies(code: string): string[] {
   const deps = new Set<string>();
-  // Only literal dependency lists, inline in project/0 or returned by deps/0.
-  const lists = /\b(?:deps\s*:|defp?\s+deps\b\s*(?:\(\s*\))?\s*,?\s*do\b\s*:?)\s*\[/g;
-  for (const list of code.matchAll(lists)) {
+  for (const start of dependencyLists(code)) {
     let depth = 1;
-    const start = list.index + list[0].length;
-    const tokens = /\[|\]|\{\s*:(\w+)\s*,\s*(?=""|@\w+|\w+\s*:|\[)/g;
+    const tokens = /\[|\]|\{\s*:(\w+)\s*,\s*/g;
+    const versionOrOptions = /""|@\w+|\w+\s*:|\[/y;
     tokens.lastIndex = start;
     let token;
     while ((token = tokens.exec(code)) !== null) {
       if (token[0] === '[') depth++;
       else if (token[0] === ']') depth--;
-      else if (depth === 1) deps.add(token[1]);
+      else if (depth === 1) {
+        versionOrOptions.lastIndex = tokens.lastIndex;
+        if (versionOrOptions.test(code)) deps.add(token[1]);
+      }
       if (depth === 0) break;
     }
   }
@@ -113,10 +166,10 @@ async function scanElixirImports(
     const code = elixirCode(content);
     // Capture the whole path once, so Auth.Token inside Acme.Auth.Token
     // cannot also be attributed to a separate Auth dependency.
-    const refs = /(?<![\w.])([A-Z]\w*(?:\.[A-Z]\w+)*(?:\.\{[^}]+\})?)/g;
+    const refs = /(?<![\w.])([A-Z]\w*(?:\.[A-Z]\w*)*(?:\.\{[^}]+\})?)/g;
     for (const match of code.matchAll(refs)) {
       if (/\bdefmodule\s+$/.test(code.slice(Math.max(0, match.index - 32), match.index))) continue;
-      for (const mod of expandAlias(match[1])) {
+      for (const mod of expandAlias(match[1].replace(/^Elixir\./, ''))) {
         const app = matchModuleToApp(mod, knownApps);
         if (app) results.push({ ...app, moduleName: mod, filePath: relFile });
       }

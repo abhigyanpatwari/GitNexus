@@ -99,7 +99,7 @@ export const goProvider = defineLanguage({
   rename: goRenameProvider,
   id: SupportedLanguages.Go,
   extensions: ['.go'],
-  workspaceFormat: (name) => (name.endsWith('_test.go') ? null : 'gomod'),
+  workspaceFormat: (name) => (name.endsWith('.go') && !name.endsWith('_test.go') ? 'gomod' : null),
   // Package members resolve without imports. Include internal/external test
   // packages conservatively for invalidation, including when a file is gone.
   readWorkspacePackage,

@@ -922,7 +922,7 @@ function gorillaMethods(call: Parser.SyntaxNode): string[] | null {
 const HTTP_CLIENT_METHOD_TO_HTTP: Record<string, string> = {
   Get: 'GET',
   Post: 'POST',
-  Head: 'GET', // HEAD has no body semantics we care about — treat as GET for contract matching
+  Head: 'HEAD',
 };
 
 const HTTP_CLIENT_PATTERNS = compilePatterns({
@@ -1095,6 +1095,8 @@ export const GO_HTTP_PLUGIN: HttpLanguagePlugin = {
           role: 'provider',
           framework: 'go-stdlib',
           method,
+          // Only ServeMux gives GET registrations implicit HEAD coverage.
+          ...(router.serveMux && method === 'GET' ? { acceptsHead: true } : {}),
           path: joinRoutePath(router.prefix, route.path),
           confidence: 0.8,
           ...handlerDetection(handler, declaredNames),

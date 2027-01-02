@@ -282,7 +282,7 @@ interface ResolvedSymbol {
 }
 
 /**
- * The innermost Function/Method whose `[startLine, endLine]` span contains
+ * The innermost callable (including constructors) whose `[startLine, endLine]` span contains
  * `line` — i.e. the symbol the HTTP call lives inside. For a consumer this is
  * the function making the `fetch`; for an inline-arrow provider it is the
  * handler arrow itself. Returns null when nothing encloses the line (e.g. a
@@ -310,7 +310,7 @@ function resolveContainingSymbol(
     let bestSpan = Number.POSITIVE_INFINITY;
     for (const r of rows) {
       const labels = JSON.stringify(r.labels ?? r[5] ?? '');
-      if (!['Function', 'Method', 'CodeElement'].some((l) => labels.includes(l))) continue;
+      if (!SYMBOL_LABEL_ORDER.some((l) => labels.includes(l))) continue;
       const start = Number(r.startLine ?? r[3]);
       const end = Number(r.endLine ?? r[4]);
       if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
@@ -1258,6 +1258,7 @@ export class HttpRouteExtractor implements ContractExtractor {
           pathSegments: pathNorm.split('/').filter(Boolean),
           extractionStrategy: resolved ? 'source_scan_resolved' : 'source_scan',
           framework: d.framework,
+          ...(d.acceptsHead ? { acceptsHead: true } : {}),
         },
       });
     }
@@ -1385,12 +1386,17 @@ export class HttpRouteExtractor implements ContractExtractor {
       c.role === 'provider'
         ? c.contractId
         : JSON.stringify([c.contractId, c.symbolRef.filePath, c.symbolUid]);
-    const seen = new Set(graphContracts.map(key));
+    const seen = new Map(graphContracts.map((contract) => [key(contract), contract]));
     const out = [...graphContracts];
     for (const contract of sourceContracts) {
       const id = key(contract);
-      if (seen.has(id)) continue;
-      seen.add(id);
+      const existing = seen.get(id);
+      if (existing) {
+        // A graph edge records the verb but not the router's implicit HEAD support.
+        if (contract.meta.acceptsHead === true) existing.meta.acceptsHead = true;
+        continue;
+      }
+      seen.set(id, contract);
       out.push(contract);
     }
     return out;

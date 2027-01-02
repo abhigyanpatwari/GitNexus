@@ -21,6 +21,114 @@ describe('GoWorkspaceExtractor', () => {
     await fs.writeFile(absPath, content, 'utf-8');
   }
 
+  async function contractsFor(files: Record<string, string>) {
+    await writeFile('lib/go.mod', 'module org/lib\n');
+    await writeFile('app/go.mod', 'module org/app\nrequire org/lib v1.0.0\n');
+    for (const [file, source] of Object.entries(files)) await writeFile(file, source);
+    const result = await extractGoWorkspaceLinks(
+      { lib: 'lib', app: 'app' },
+      new Map(['lib', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
+    );
+    return result.links.map((link) => link.contract).sort();
+  }
+
+  it('selects package names separately for each importing file’s build constraints', async () => {
+    const contracts = await contractsFor({
+      'lib/lib_linux.go': 'package lib\ntype Native struct{}\n',
+      'lib/lib_windows.go': 'package winlib\ntype Windows struct{}\n',
+      'app/a_linux.go': `package main
+import (
+  "org/lib"
+  "other/winlib"
+)
+var _ lib.Native
+var _ winlib.External
+`,
+      'app/b.go': `//go:build windows
+
+package main
+import (
+  "org/lib"
+  "other/lib"
+)
+var _ winlib.Windows
+var _ lib.Other
+`,
+    });
+    expect(contracts).toEqual(['org/lib::Native', 'org/lib::Windows']);
+  });
+
+  it('keeps incompatible package names out of the import-path fallback', async () => {
+    const contracts = await contractsFor({
+      'lib/tag.go': '//go:build premium\n\npackage lib\n',
+      'app/main.go': '//go:build !premium\n\npackage main\nimport "org/lib"\nvar _ lib.Other\n',
+    });
+    expect(contracts).toEqual([]);
+  });
+
+  it('reads import declarations without treating block comments or strings as imports', async () => {
+    const contracts = await contractsFor({
+      'lib/lib.go': 'package lib\ntype Schema struct{}\n',
+      'app/main.go': `package main
+/*
+import "org/lib"
+*/
+import (
+  /* duplicate
+  "org/lib"
+  */
+  "org/lib"
+)
+const doc = \`
+import "org/lib"
+\`
+var _ lib.Schema
+`,
+    });
+    expect(contracts).toEqual(['org/lib::Schema']);
+  });
+
+  it('keeps imported result types visible until the function body begins', async () => {
+    const contracts = await contractsFor({
+      'lib/lib.go': 'package json\ntype RawMessage []byte\n',
+      'app/main.go': `package main
+import "org/lib"
+func f(json struct{ Field int }) json.RawMessage {
+  _ = json.Field
+  return nil
+}
+`,
+    });
+    expect(contracts).toEqual(['org/lib::RawMessage']);
+  });
+
+  it('ends both kinds of switch initializer bindings at the end of their switch', async () => {
+    const contracts = await contractsFor({
+      'lib/lib.go': 'package json\nfunc Marshal() {}\nfunc Unmarshal() {}\n',
+      'app/main.go': `package main
+import "org/lib"
+func f(value struct{ Field int }, x any) {
+  switch json := value; { default: _ = json.Field }
+  json.Marshal()
+  switch json := value; x.(type) { default: _ = json.Field }
+  json.Unmarshal()
+}
+`,
+    });
+    expect(contracts).toEqual(['org/lib::Marshal', 'org/lib::Unmarshal']);
+  });
+
+  it('ignores uppercase extensions and test files on both sides of the link', async () => {
+    const contracts = await contractsFor({
+      'lib/lib.go': 'package lib\n',
+      'lib/wrong.GO': 'package wrong\n',
+      'app/main.go': 'package main\nimport "org/lib"\nvar _ lib.Real\nvar _ wrong.Ghost\n',
+      'app/example.GO': 'package main\nimport "org/lib"\nvar _ lib.Upper\n',
+      'app/example_test.go': 'package main\nimport "org/lib"\nvar _ lib.Test\n',
+    });
+    expect(contracts).toEqual(['org/lib::Real']);
+  });
+
   it('discovers cross-module type usage via require', async () => {
     await writeFile('models/go.mod', 'module github.com/org/models\n\ngo 1.21\n');
     await writeFile('models/schema.go', 'package models\n\ntype Schema struct {}\n');

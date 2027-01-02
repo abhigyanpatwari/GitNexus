@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import Parser from 'tree-sitter';
 import PHP from 'tree-sitter-php';
+import { extractRouteUriArg } from '../../../src/core/ingestion/route-extractors/laravel.js';
 import { PHP_HTTP_PLUGIN } from '../../../src/core/group/extractors/http-patterns/php.js';
 import { normalizeConsumerPath } from '../../../src/core/group/extractors/http-route-extractor.js';
 
@@ -53,5 +54,14 @@ describe('PHP consumers with a double-quoted URL', () => {
   it('gives the same result for both kinds of quotes', () => {
     const double = '$client->delete("/api/users/me");';
     expect(consumers(double)).toEqual(consumers(double.replaceAll('"', "'")));
+  });
+
+  it('uses the same UTF-8 path on both sides of a Laravel route', () => {
+    const path = String.raw`"/caf\xC3\xA9"`;
+    const tree = parser.parse(`Route::get(${path}, handler);`);
+    const args = tree.rootNode.descendantsOfType('arguments')[0];
+    const provider = extractRouteUriArg(args);
+    expect(provider).toBe('/café');
+    expect(consumers(`Http::get(${path});`)).toEqual([['GET', provider]]);
   });
 });

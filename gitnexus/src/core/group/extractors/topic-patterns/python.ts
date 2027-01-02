@@ -20,7 +20,7 @@ const STATIC_STRING = '(string (string_start) . (string_content) . (string_end))
  *
  * Every query MUST bind `@value` to the topic literal node.
  */
-const PYTHON_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
+const PYTHON_TOPIC_SPEC: LanguagePatterns<Omit<TopicMeta, 'decode'>> = {
   name: 'python-topic',
   language: Python,
   patterns: [

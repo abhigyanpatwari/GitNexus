@@ -9,7 +9,10 @@ import {
   type LanguagePatterns,
   type PatternSpec,
 } from '../tree-sitter-scanner.js';
-import { decodeStringLiteral } from '../../../ingestion/utils/ecmascript-literals.js';
+import {
+  decodeIdentifierEscapes,
+  decodeStringLiteral,
+} from '../../../ingestion/utils/ecmascript-literals.js';
 import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
 
 /**
@@ -215,6 +218,12 @@ function staticString(node: Parser.SyntaxNode): string | null {
   return decodeStringLiteral(node.text);
 }
 
+function inferredRpcName(name: string | null, identifier: boolean): string | null {
+  if (!name) return null;
+  const key = identifier ? decodeIdentifierEscapes(name) : name;
+  return key.charAt(0).toUpperCase() + key.slice(1);
+}
+
 /**
  * The service and method of a `@GrpcMethod(...)` decorator. As in NestJS, the
  * class name stands in for a missing service, and the handler name with a
@@ -241,12 +250,15 @@ function resolveGrpcMethodNames(
     nameNode?.type === 'property_identifier' ? nameNode.text : nameNode && staticString(nameNode);
 
   const className = handler?.parent?.parent?.childForFieldName('name')?.text;
+  // Match the runtime names Nest sees, retaining written spellings for graph symbols.
   const service =
-    serviceArg && serviceArg.type !== 'undefined' ? staticString(serviceArg) : className;
+    serviceArg && serviceArg.type !== 'undefined'
+      ? staticString(serviceArg)
+      : className && decodeIdentifierEscapes(className);
   const method =
     methodArg && methodArg.type !== 'undefined'
       ? staticString(methodArg)
-      : handlerName && handlerName.charAt(0).toUpperCase() + handlerName.slice(1);
+      : inferredRpcName(handlerName, nameNode?.type === 'property_identifier');
   if (!service || !method) return null;
   const symbol =
     className && handlerName
@@ -325,10 +337,17 @@ const FUNCTION_SCOPE =
   /^(?:function_declaration|function_expression|generator_function_declaration|generator_function|method_definition|arrow_function)$/;
 const BLOCK_SCOPE = /^(?:statement_block|for_in_statement|for_statement|catch_clause|switch_body)$/;
 
-function bindingScope(node: Parser.SyntaxNode): Parser.SyntaxNode {
+function bindingOwner(node: Parser.SyntaxNode): Parser.SyntaxNode {
   let scope = node.parent ?? node;
+  while (scope.type.endsWith('_pattern') && scope.parent) scope = scope.parent;
+  return scope;
+}
+
+function bindingScope(owner: Parser.SyntaxNode): Parser.SyntaxNode {
+  let scope = owner;
   const hoisted =
-    scope.type === 'variable_declarator' && scope.parent?.type === 'variable_declaration';
+    (scope.type === 'variable_declarator' && scope.parent?.type === 'variable_declaration') ||
+    (scope.type === 'for_in_statement' && scope.childForFieldName('kind')?.type === 'var');
   if (scope.type === 'function_declaration' || scope.type === 'generator_function_declaration') {
     scope = scope.parent ?? scope;
   }
@@ -354,35 +373,68 @@ function bindsName(node: Parser.SyntaxNode): boolean {
   );
 }
 
+type ModuleScopes = Map<number, string | null>;
+
+function nearestBinding(node: Parser.SyntaxNode, scopes: ModuleScopes) {
+  for (let scope = node.parent; scope; scope = scope.parent) {
+    if (scopes.has(scope.id)) return scope.id;
+  }
+  return undefined;
+}
+
+function isAssignment(owner: Parser.SyntaxNode): boolean {
+  return (
+    owner.type === 'assignment_expression' ||
+    owner.type === 'augmented_assignment_expression' ||
+    (owner.type === 'for_in_statement' && !owner.childForFieldName('kind'))
+  );
+}
+
+function recordShadows(
+  bundle: NodeGrpcPatternBundle,
+  tree: Parser.Tree,
+  bindings: ReadonlyMap<string, ModuleScopes>,
+  moduleNodes: ReadonlySet<number>,
+) {
+  const writes: { node: Parser.SyntaxNode; scopes: ModuleScopes }[] = [];
+  for (const { captures } of runCompiledPatterns(bundle.names, tree)) {
+    const node = captures.name;
+    if (!node || moduleNodes.has(node.id) || !bindsName(node)) continue;
+    const scopes = bindings.get(node.text);
+    if (!scopes) continue;
+    const owner = bindingOwner(node);
+    if (isAssignment(owner)) writes.push({ node, scopes });
+    else scopes.set(bindingScope(owner).id, null);
+  }
+  // A write changes the nearest existing binding. Collect all declarations first,
+  // including hoisted locals that appear later in source order.
+  for (const { node, scopes } of writes) {
+    const id = nearestBinding(node, scopes);
+    if (id !== undefined) scopes.set(id, null);
+  }
+}
+
 // Resolve each receiver at its use site. Only a declaration in an enclosing
 // lexical scope can hide an imported module. Conflicting bindings are unknown.
 function moduleSources(bundle: NodeGrpcPatternBundle, tree: Parser.Tree) {
-  const bindings = new Map<string, Map<number, string | null>>();
+  const bindings = new Map<string, ModuleScopes>();
   const moduleNodes = new Set<number>();
   for (const { captures } of runCompiledPatterns(bundle.modules, tree)) {
     const { name, source } = captures;
     if (!name || !source) continue;
     const scopes = bindings.get(name.text) ?? new Map<number, string | null>();
-    const id = bindingScope(name).id;
+    const id = bindingScope(bindingOwner(name)).id;
     const path = staticString(source);
     scopes.set(id, scopes.has(id) && scopes.get(id) !== path ? null : path);
     bindings.set(name.text, scopes);
     moduleNodes.add(name.id);
   }
-  if (bindings.size) {
-    for (const { captures } of runCompiledPatterns(bundle.names, tree)) {
-      const node = captures.name;
-      if (!node || moduleNodes.has(node.id) || !bindsName(node)) continue;
-      bindings.get(node.text)?.set(bindingScope(node).id, null);
-    }
-  }
+  if (bindings.size) recordShadows(bundle, tree, bindings, moduleNodes);
   return (receiver: Parser.SyntaxNode): string | null => {
     const scopes = bindings.get(receiver.text);
     if (!scopes) return null;
-    for (let scope = receiver.parent; scope; scope = scope.parent) {
-      if (scopes.has(scope.id)) return scopes.get(scope.id) ?? null;
-    }
-    return null;
+    const id = nearestBinding(receiver, scopes);
+    return id === undefined ? null : (scopes.get(id) ?? null);
   };
 }
 

@@ -176,11 +176,15 @@ function findParentService(
   const matching = includes.filter((entry) => path.posix.basename(entry) === fileName);
   // An existing relative include shadows all search folders, even when
   // ignored, unreadable, or missing the service in question.
-  const relative = new Set(
-    matching
-      .map((entry) => path.posix.join(path.posix.dirname(childPath), entry))
-      .filter((file) => !file.startsWith('../') && existsSync(path.join(repoPath, file))),
-  );
+  const paths = matching.map((entry) => path.posix.join(path.posix.dirname(childPath), entry));
+  // An include outside the checkout may shadow any -I candidate. Do not probe
+  // external files or guess that a local file with the same suffix is its target.
+  if (
+    paths.some((file) => file.startsWith('../')) ||
+    matching.some((entry) => path.posix.isAbsolute(entry))
+  )
+    return undefined;
+  const relative = new Set(paths.filter((file) => existsSync(path.join(repoPath, file))));
   if (relative.size > 0) {
     return relative.size === 1
       ? candidates.find((info) => relative.has(info.thriftPath))
@@ -228,6 +232,22 @@ function makeContract(
   };
 }
 
+function inheritServiceMethods(direct: ReadonlyMap<ThriftServiceInfo, ThriftServiceInfo>) {
+  // Read only declarations while walking a chain. An earlier expansion
+  // must not cause all of its ancestors to be copied again at every step.
+  const declared = new Map([...direct.keys()].map((info) => [info, info.methods]));
+  for (const service of direct.keys()) {
+    const ancestors = new Set([service]);
+    const methods = new Set<string>();
+    for (const info of ancestors) {
+      for (const method of declared.get(info) ?? info.methods) methods.add(method);
+      const parent = direct.get(info);
+      if (parent) ancestors.add(parent);
+    }
+    service.methods = [...methods];
+  }
+}
+
 export async function buildThriftContext(repoPath: string): Promise<ThriftContext> {
   const thriftIgnoreFilter = await createIgnoreFilter(repoPath);
   const thriftFiles = await glob('**/*.thrift', {
@@ -273,19 +293,7 @@ export async function buildThriftContext(repoPath: string): Promise<ThriftContex
     if (found) direct.set(child, found);
   }
 
-  // Read only declarations while walking a chain. An earlier expansion
-  // must not cause all of its ancestors to be copied again at every step.
-  const declared = new Map([...direct.keys()].map((info) => [info, info.methods]));
-  for (const service of direct.keys()) {
-    const ancestors = new Set([service]);
-    const methods = new Set<string>();
-    for (const info of ancestors) {
-      for (const method of declared.get(info) ?? info.methods) methods.add(method);
-      const parent = direct.get(info);
-      if (parent) ancestors.add(parent);
-    }
-    service.methods = [...methods];
-  }
+  inheritServiceMethods(direct);
 
   return { namespacesByThrift, servicesByName };
 }

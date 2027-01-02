@@ -237,6 +237,23 @@
           "topicName": "order-exchange",
           "extractionStrategy": "tree_sitter"
         }
+      },
+      {
+        "contractId": "topic::orders-${region}-#{zone}",
+        "type": "topic",
+        "role": "provider",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/Publisher.java",
+          "name": "rabbitTemplate.convertAndSend"
+        },
+        "symbolName": "rabbitTemplate.convertAndSend",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "rabbitmq",
+          "topicName": "orders-${region}-#{zone}",
+          "extractionStrategy": "tree_sitter"
+        }
       }
     ]
   },

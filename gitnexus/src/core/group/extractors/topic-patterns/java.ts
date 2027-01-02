@@ -1,16 +1,23 @@
+import type { SyntaxNode } from 'tree-sitter';
 import Java from 'tree-sitter-java';
 import { compilePatterns, type LanguagePatterns } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
 
 // JSON and ordinary Java string literals share the Unicode and control
 // escapes. Decline unsupported Java-only escapes instead of emitting raw text.
-function decodeTopic(literal: string): string | null {
+function decodeTopic(literal: SyntaxNode): string | null {
   try {
-    const name: unknown = JSON.parse(literal);
-    return typeof name === 'string' && !/[$#]\{/.test(name) ? name : null;
+    const name: unknown = JSON.parse(literal.text);
+    return typeof name === 'string' ? name : null;
   } catch {
     return null;
   }
+}
+
+// Spring resolves expressions in listener annotations. Producer arguments are literal values.
+function listenerTopic(literal: SyntaxNode): string | null {
+  const name = decodeTopic(literal);
+  return name && /[$#]\{/.test(name) ? null : name;
 }
 
 /**
@@ -30,7 +37,7 @@ const JAVA_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
   patterns: [
     {
       meta: {
-        decode: decodeTopic,
+        decode: listenerTopic,
         role: 'consumer',
         broker: 'kafka',
         confidence: 0.8,
@@ -50,7 +57,7 @@ const JAVA_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
     },
     {
       meta: {
-        decode: decodeTopic,
+        decode: listenerTopic,
         role: 'consumer',
         broker: 'rabbitmq',
         confidence: 0.8,

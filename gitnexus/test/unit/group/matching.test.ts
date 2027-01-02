@@ -86,10 +86,35 @@ describe('runExactMatch', () => {
       meta: { broker: 'kafka' },
     };
     const kafka = { ...provider, meta: { broker: 'kafka' } };
-    const result = runExactMatch([provider, kafka, consumer]);
+    const contracts = [provider, kafka, consumer];
+    const result = runExactMatch(contracts);
     expect(result.matched).toHaveLength(1);
     expect(result.unmatched).toEqual([provider]);
-    expect(runExactMatch([provider, { ...consumer, meta: {} }]).matched).toHaveLength(1);
+    expect(findLinkedContracts(contracts, result.matched)).toEqual(new Set([kafka, consumer]));
+
+    const legacy = [provider, kafka, { ...consumer, meta: {} }];
+    const { matched } = runExactMatch(legacy);
+    expect(matched).toHaveLength(2);
+    // Sync coalesces links with the same endpoints and contract id.
+    expect(findLinkedContracts(legacy, matched.slice(0, 1))).toEqual(new Set(legacy));
+  });
+
+  it('checks the provider broker for consumers with the same name-only endpoint', () => {
+    const provider: StoredContract = {
+      ...makeContract('topic::Orders', 'provider', 'orders'),
+      type: 'topic',
+      meta: { broker: 'kafka' },
+    };
+    const consumer: StoredContract = {
+      ...makeContract('topic::orders', 'consumer', 'billing'),
+      symbolUid: '',
+      type: 'topic',
+      meta: { broker: 'kafka' },
+    };
+    const other = { ...consumer, meta: { broker: 'nats' } };
+    const contracts = [provider, consumer, other];
+    const { matched } = runExactMatch(contracts);
+    expect(findLinkedContracts(contracts, matched)).toEqual(new Set([provider, consumer]));
   });
 
   it('matches provider and consumer with same contract ID', () => {
@@ -107,6 +132,7 @@ describe('runExactMatch', () => {
     expect(matched[0].from.repo).toBe('frontend');
     expect(matched[0].to.repo).toBe('backend');
     expect(unmatched).toHaveLength(0);
+    expect(findLinkedContracts(contracts, matched)).toEqual(new Set(contracts));
   });
 
   it('handles multiple consumers for one provider', () => {

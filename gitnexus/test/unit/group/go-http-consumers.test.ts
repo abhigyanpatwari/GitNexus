@@ -33,6 +33,8 @@ describe('Go net/http request consumers', () => {
     ['http.NewRequest("PUT", "/api/users", body)', 'PUT'],
     ['http.NewRequest("put", "/api/users", body)', 'PUT'],
     ['http.NewRequest(http.MethodPatch, "/api/users", body)', 'PATCH'],
+    ['http.NewRequest(http.MethodHead, "/api/users", nil)', 'HEAD'],
+    ['http.Head("/api/users")', 'HEAD'],
     ['http.NewRequest(/* verb */ "PUT", "/api/users", body)', 'PUT'],
     ['http.NewRequest("PUT", `/api/users`, body)', 'PUT'],
     ['http.NewRequestWithContext(ctx, "DELETE", "/api/users", nil)', 'DELETE'],

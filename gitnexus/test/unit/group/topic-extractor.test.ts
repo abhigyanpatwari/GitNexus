@@ -397,6 +397,32 @@ producer.send('payment.processed', value=msg)`,
   describe('consumers that list several topics', () => {
     const cases: [string, string, string, string][] = [
       [
+        'Go consumer group with escaped names',
+        'app/main.go',
+        String.raw`package app
+func run(){ group.Consume(ctx, []string{"order\u002eplaced", "order\056paid"}, handler) }`,
+        'kafka',
+      ],
+      [
+        'Go GroupTopics with escaped names',
+        'app/main.go',
+        String.raw`package app
+var cfg = kafka.ReaderConfig{GroupTopics: []string{"order\x2eplaced", "order\U0000002epaid"}}`,
+        'kafka',
+      ],
+      [
+        'Python subscription with escaped names',
+        'app/consumer.py',
+        String.raw`consumer.subscribe(topics=['order\x2eplaced', 'order\u002epaid'])`,
+        'kafka',
+      ],
+      [
+        'KafkaConsumer with escaped names',
+        'app/consumer.py',
+        String.raw`consumer = KafkaConsumer('order\056placed', f'order\u002epaid')`,
+        'kafka',
+      ],
+      [
         'quoted JavaScript keys and escaped literals',
         'src/consumer.js',
         "consumer.subscribe({'topics': ['order\\u002eplaced', `order\\u002epaid`]});",
@@ -467,6 +493,21 @@ var r = kafka.NewReader(kafka.ReaderConfig{GroupID: "billing", GroupTopics: []st
       ]);
     });
 
+    it.each(['js', 'ts', 'tsx'])('compares the whole decoded KafkaJS key in %s', async (ext) => {
+      writeFile(
+        `src/consumer.${ext}`,
+        String.raw`consumer.subscribe({'topics\u0049d': ['billing'], 'top\u0069cs': ['orders']});
+consumer.subscribe({"top\x69c": "payments", "topic\x49d": "ignored"});
+producer.send({"\u0074opic": "placed", "prefix\u002etopic": "skipped"});`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::orders',
+        'topic::payments',
+        'topic::placed',
+      ]);
+    });
+
     it('keeps subscriptions to the same name on different brokers', async () => {
       writeFile(
         'src/listeners.ts',
@@ -477,16 +518,20 @@ var r = kafka.NewReader(kafka.ReaderConfig{GroupID: "billing", GroupTopics: []st
     });
 
     it('does not emit Confluent subscription patterns as exact topic names', async () => {
-      writeFile('orders.py', `consumer.subscribe(['^orders.*','orders.paid'])`);
+      writeFile(
+        'orders.py',
+        String.raw`consumer.subscribe(['^orders.*', '\x5eorders.*', 'orders\u002epaid', r'raw\x2epaid'])`,
+      );
       writeFile(
         'workers.go',
-        `package app
-func run(){ c.SubscribeTopics([]string{"^orders.*","orders.shipped"},nil) }`,
+        'package app\nfunc run(){ c.SubscribeTopics([]string{"^orders.*","\\x5eorders.*","orders\\x2eshipped",`raw\\x2eshipped`},nil) }',
       );
       const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
       expect(rows.map((row) => row.contractId).sort()).toEqual([
         'topic::orders.paid',
         'topic::orders.shipped',
+        'topic::raw\\x2epaid',
+        'topic::raw\\x2eshipped',
       ]);
     });
 

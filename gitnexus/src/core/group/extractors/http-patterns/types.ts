@@ -28,6 +28,8 @@ export interface HttpDetection {
   framework: string;
   /** HTTP method in upper case (`'GET'`, `'POST'`, ...). */
   method: string;
+  /** A GET registration that also handles HEAD unless a HEAD handler takes precedence. */
+  acceptsHead?: boolean;
   /** Raw path literal as seen in source (template placeholders intact). */
   path: string;
   /**

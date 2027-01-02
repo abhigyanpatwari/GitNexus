@@ -15,7 +15,7 @@ function kafkaStruct(
   type: string,
   role: TopicMeta['role'],
   group = false,
-): PatternSpec<TopicMeta> {
+): PatternSpec<Omit<TopicMeta, 'decode'>> {
   const names = type === 'ProducerMessage' || group ? type : `(${type}|${type}Config)`;
   const field = group ? 'GroupTopics' : 'Topic';
   const value = group
@@ -59,7 +59,7 @@ function kafkaStruct(
  * Every query MUST bind `@value` to the topic literal node.
  * A comment is a node in the argument list too, so the list queries skip it.
  */
-const GO_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
+const GO_TOPIC_SPEC: LanguagePatterns<Omit<TopicMeta, 'decode'>> = {
   name: 'go-topic',
   language: Go,
   patterns: [

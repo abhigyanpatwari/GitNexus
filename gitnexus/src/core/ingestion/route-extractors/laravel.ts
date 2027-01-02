@@ -369,15 +369,14 @@ export function readInterpolatedPath(node: SyntaxNode): string | null {
 /** Literal value of a PHP string node; `null` when it interpolates. */
 export function readPhpString(node: SyntaxNode | null | undefined): string | null {
   if (!node) return null;
-  if (node.type === 'encapsed_string' && !encapsedStringIsFullyLiteral(node)) return null;
-  if (node.type === 'string' || node.type === 'encapsed_string') {
-    const doubleQuoted = node.type === 'encapsed_string';
+  if (node.type === 'encapsed_string') {
+    return encapsedStringIsFullyLiteral(node) ? readInterpolatedPath(node) : null;
+  }
+  if (node.type === 'string') {
     let out = '';
     for (const child of node.children ?? []) {
       if (child.type === 'string_content') out += child.text;
-      else if (child.type === 'escape_sequence') {
-        out += decodePhpEscapeSequence(child.text, doubleQuoted);
-      }
+      else if (child.type === 'escape_sequence') out += decodePhpEscapeSequence(child.text, false);
     }
     return out;
   }

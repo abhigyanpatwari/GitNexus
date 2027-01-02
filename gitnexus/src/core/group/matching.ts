@@ -142,33 +142,23 @@ function providerKeys(contractId: string): string[] {
   return [id, ...shorter];
 }
 
+function httpMatchingKeys(id: string, index: Map<string, StoredContract[]>): string[] {
+  const [, method, ...segments] = id.split('::');
+  const path = segments.join('::');
+  if (method === '*') {
+    return [...index.keys()].filter((key) => key.startsWith('http::') && key.endsWith(`::${path}`));
+  }
+  const keys = [id, `http::*::${path}`].filter((key) => index.has(key));
+  // ServeMux GET accepts HEAD. Other routers may deliberately treat them separately.
+  const get = `http::GET::${path}`;
+  if (method === 'HEAD' && index.get(get)?.some((provider) => provider.meta.acceptsHead === true))
+    keys.push(get);
+  return keys;
+}
+
 function findMatchingKeys(contractId: string, index: Map<string, StoredContract[]>): string[] {
   const normalized = normalizeContractId(contractId);
-
-  if (normalized.startsWith('http::')) {
-    const rest = normalized.substring('http::'.length);
-    const sepIdx = rest.indexOf('::');
-    const method = sepIdx >= 0 ? rest.substring(0, sepIdx) : '';
-    const pathPart = sepIdx >= 0 ? rest.substring(sepIdx + 2) : rest;
-    const matches: string[] = [];
-    if (method === '*') {
-      // Wildcard consumer: match a provider of any method on this path.
-      for (const key of index.keys()) {
-        if (key.startsWith('http::') && key.endsWith(`::${pathPart}`)) {
-          matches.push(key);
-        }
-      }
-      return matches;
-    }
-    // Specific consumer: match an exact-method provider OR a method-agnostic
-    // (`*`) provider on the same path — symmetric to the wildcard-consumer case,
-    // so a `POST /x` consumer still matches a method-agnostic (e.g. Django)
-    // provider for `/x`.
-    if (index.has(normalized)) matches.push(normalized);
-    const wildcardKey = `http::*::${pathPart}`;
-    if (index.has(wildcardKey)) matches.push(wildcardKey);
-    return matches;
-  }
+  if (normalized.startsWith('http::')) return httpMatchingKeys(normalized, index);
 
   if (index.has(normalized)) return [normalized];
 
@@ -288,6 +278,20 @@ function matchedLink(
   };
 }
 
+function preferExplicitHead(providers: StoredContract[]): StoredContract[] {
+  const boundary = (p: StoredContract) => JSON.stringify([p.repo, p.service]);
+  const explicit = new Set(
+    providers
+      .filter((p) => normalizeContractId(p.contractId).startsWith('http::HEAD::'))
+      .map(boundary),
+  );
+  return providers.filter(
+    (p) =>
+      !normalizeContractId(p.contractId).startsWith('http::GET::') ||
+      (p.meta.acceptsHead === true && !explicit.has(boundary(p))),
+  );
+}
+
 // An explicit declaration names a path verbatim. For inferred includes,
 // try the literal path before a unique include-directory alias.
 function exactProviders(
@@ -299,6 +303,11 @@ function exactProviders(
     .filter(
       (provider) => isAllowedProvider(consumer, provider) && crossesBoundary(consumer, provider),
     );
+  if (
+    consumer.type === 'http' &&
+    normalizeContractId(consumer.contractId).startsWith('http::HEAD::')
+  )
+    return preferExplicitHead(providers);
   if (consumer.type !== 'include') return providers;
   const path = normalizeContractId(consumer.contractId);
   const exact = providers.filter((provider) => normalizeContractId(provider.contractId) === path);
@@ -355,6 +364,70 @@ export interface RegistryLink extends CrossLink {
   alsoMatchedExactly?: true;
 }
 
+// Sync can coalesce several broker matches into a single link. Recover the
+// candidates at each endpoint from the registry, then apply the same broker
+// check used by the exact pass. Only the consumer id is stored verbatim.
+function topicEndpointLookup(contracts: StoredContract[]) {
+  const index = new Map<string, StoredContract[]>();
+  const key = (role: ContractRole, end: CrossLinkEndpoint, id: string) =>
+    JSON.stringify([symbolKey(role, end), role === 'provider' ? normalizeContractId(id) : id]);
+  for (const contract of contracts) {
+    if (contract.type !== 'topic') continue;
+    const id = key(contract.role, contract, contract.contractId);
+    const rows = index.get(id) ?? [];
+    rows.push(contract);
+    index.set(id, rows);
+  }
+  return (role: ContractRole, end: CrossLinkEndpoint, id: string) => {
+    const rows = index.get(key(role, end, id)) ?? [];
+    if (!end.symbolUid) return rows;
+    // A name-only twin can have gained a UID during link deduplication.
+    const twins = index.get(key(role, { ...end, symbolUid: '' }, id));
+    return twins ? rows.concat(twins) : rows;
+  };
+}
+
+function recordTopicLink(
+  lookup: ReturnType<typeof topicEndpointLookup>,
+  { from, to, contractId }: CrossLink,
+  linked: Set<StoredContract>,
+): void {
+  const consumers = lookup('consumer', from, contractId);
+  const providers = lookup('provider', to, contractId);
+  // A partial registry can be missing the opposite endpoint altogether.
+  for (const consumer of consumers) {
+    if (!providers.length || providers.some((p) => isAllowedProvider(consumer, p)))
+      linked.add(consumer);
+  }
+  for (const provider of providers) {
+    if (!consumers.length || consumers.some((c) => isAllowedProvider(c, provider)))
+      linked.add(provider);
+  }
+}
+
+function recordLinkEnds(
+  { from, to, contractId, matchType, alsoMatchedExactly }: RegistryLink,
+  manifestEnds: Set<string>,
+  idsBySymbol: Map<string, Set<string>>,
+): void {
+  for (const [role, end] of [
+    ['consumer', from],
+    ['provider', to],
+  ] as const) {
+    if (matchType === 'manifest') {
+      manifestEnds.add(JSON.stringify([role, end.repo, contractId]));
+      if (role === 'consumer' || alsoMatchedExactly !== true) continue;
+    }
+    // Deduping links can give an end the uid of a twin that had only a name,
+    // so the name has to find it as well.
+    for (const uid of new Set([end.symbolUid, ''])) {
+      const key = symbolKey(role, { ...end, symbolUid: uid });
+      const ids = idsBySymbol.get(key) ?? new Set();
+      idsBySymbol.set(key, ids.add(contractId));
+    }
+  }
+}
+
 /**
  * The contracts at both ends of `links`.
  *
@@ -374,24 +447,15 @@ export function findLinkedContracts(
   links: RegistryLink[],
 ): Set<StoredContract> {
   const manifestEnds = new Set<string>();
-  // Sets, because every consumer of a shared topic has a link to every provider.
+  const linkedTopics = new Set<StoredContract>();
+  let topicLookup: ReturnType<typeof topicEndpointLookup> | undefined;
   const idsBySymbol = new Map<string, Set<string>>();
-  for (const { from, to, contractId, matchType, alsoMatchedExactly } of links) {
-    for (const [role, end] of [
-      ['consumer', from],
-      ['provider', to],
-    ] as const) {
-      if (matchType === 'manifest') {
-        manifestEnds.add(JSON.stringify([role, end.repo, contractId]));
-        if (role === 'consumer' || alsoMatchedExactly !== true) continue;
-      }
-      // Deduping links can give an end the uid of a twin that had only a name,
-      // so the name has to find it as well.
-      for (const uid of new Set([end.symbolUid, ''])) {
-        const key = symbolKey(role, { ...end, symbolUid: uid });
-        const ids = idsBySymbol.get(key) ?? new Set();
-        idsBySymbol.set(key, ids.add(contractId));
-      }
+  for (const link of links) {
+    if (link.type === 'topic' && link.matchType === 'exact') {
+      topicLookup ??= topicEndpointLookup(contracts);
+      recordTopicLink(topicLookup, link, linkedTopics);
+    } else {
+      recordLinkEnds(link, manifestEnds, idsBySymbol);
     }
   }
 
@@ -402,6 +466,7 @@ export function findLinkedContracts(
       if (contract.meta.source === 'manifest' && contract.meta.providerUnreadable === true) {
         return false;
       }
+      if (linkedTopics.has(contract)) return true;
       if (manifestEnds.has(JSON.stringify([role, repo, contractId]))) return true;
       const ids = idsBySymbol.get(symbolKey(role, contract));
       if (!ids) return false;

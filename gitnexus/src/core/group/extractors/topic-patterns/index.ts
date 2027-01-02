@@ -1,4 +1,6 @@
 import * as path from 'node:path';
+import { pythonRouteStringLiteral } from '../../../ingestion/languages/python/string-literal.js';
+import { stringLiteral as goStringLiteral } from '../../../ingestion/route-extractors/go-shared.js';
 import type { CompiledPatterns } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
 import { JAVA_TOPIC_PROVIDER } from './java.js';
@@ -12,6 +14,17 @@ import {
 
 export type { TopicMeta, Broker } from './types.js';
 
+/** Bind a language's literal reader once when every pattern uses the same decoder. */
+function withDecoder(
+  provider: CompiledPatterns<Omit<TopicMeta, 'decode'>>,
+  decode: TopicMeta['decode'],
+): CompiledPatterns<TopicMeta> {
+  return {
+    ...provider,
+    patterns: provider.patterns.map(({ query, meta }) => ({ query, meta: { ...meta, decode } })),
+  };
+}
+
 /**
  * File-extension → compiled-plugin registry for topic extraction. The
  * top-level orchestrator (`topic-extractor.ts`) looks up the plugin for
@@ -24,8 +37,8 @@ export type { TopicMeta, Broker } from './types.js';
  */
 const REGISTRY: Record<string, CompiledPatterns<TopicMeta>> = {
   '.java': JAVA_TOPIC_PROVIDER,
-  '.go': GO_TOPIC_PROVIDER,
-  '.py': PYTHON_TOPIC_PROVIDER,
+  '.go': withDecoder(GO_TOPIC_PROVIDER, goStringLiteral),
+  '.py': withDecoder(PYTHON_TOPIC_PROVIDER, pythonRouteStringLiteral),
   '.js': JAVASCRIPT_TOPIC_PROVIDER,
   '.jsx': JAVASCRIPT_TOPIC_PROVIDER,
   '.ts': TYPESCRIPT_TOPIC_PROVIDER,

@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
+import type { ClassExtractor } from '../../ingestion/class-types.js';
 import type { SyntaxNode } from 'tree-sitter';
 import { ParseTimeoutError, parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import type { CypherExecutor } from '../contract-extractor.js';
@@ -366,6 +367,19 @@ function isTestSource(file: string): boolean {
   );
 }
 
+async function indexWorkspaceTypes(repoPath: string) {
+  const files = new Map<string, string[]>();
+  for (const file of await findJavaFiles(repoPath)) {
+    const absPath = path.join(repoPath, file);
+    for (const type of await typeNamesOf(absPath)) {
+      const paths = files.get(type) ?? [];
+      paths.push(absPath);
+      files.set(type, paths);
+    }
+  }
+  return files;
+}
+
 /** Whether a repository declares a type, top-level or member, with this qualified name.
  * Parse only files that can declare a name of the import. */
 function workspaceMemberTypeLookup() {
@@ -373,30 +387,19 @@ function workspaceMemberTypeLookup() {
   const typesByFile = new Map<string, Set<string>>();
   const releaseTrees = createTreeReleaser();
   return async (repoPath: string, imported: string, allowTests = false): Promise<boolean> => {
-    let files = sources.get(repoPath);
-    if (!files) {
-      files = new Map();
-      for (const file of await findJavaFiles(repoPath)) {
-        const absPath = path.join(repoPath, file);
-        for (const type of await typeNamesOf(absPath)) {
-          const paths = files.get(type) ?? [];
-          paths.push(absPath);
-          files.set(type, paths);
-        }
+    const files = sources.get(repoPath) ?? (await indexWorkspaceTypes(repoPath));
+    sources.set(repoPath, files);
+    // Include the enclosing type for member declarations.
+    const candidates = new Set(imported.split('.').flatMap((name) => files.get(name) ?? []));
+    for (const file of candidates) {
+      if (!allowTests && isTestSource(path.relative(repoPath, file))) continue;
+      let types = typesByFile.get(file);
+      if (!types) {
+        await releaseTrees();
+        types = await readJavaMemberTypes(file);
+        typesByFile.set(file, types);
       }
-      sources.set(repoPath, files);
-    }
-    for (const owner of imported.split('.')) {
-      for (const file of files.get(owner) ?? []) {
-        if (!allowTests && isTestSource(path.relative(repoPath, file))) continue;
-        let types = typesByFile.get(file);
-        if (!types) {
-          await releaseTrees();
-          types = await readJavaMemberTypes(file);
-          typesByFile.set(file, types);
-        }
-        if (types.has(imported)) return true;
-      }
+      if (types.has(imported)) return true;
     }
     return false;
   };
@@ -440,6 +443,11 @@ async function readJavaMemberTypes(file: string): Promise<Set<string>> {
     if (error instanceof ParseTimeoutError) return names;
     throw error;
   }
+  return declaredTypes(root, extractor);
+}
+
+function declaredTypes(root: SyntaxNode, extractor: ClassExtractor): Set<string> {
+  const names = new Set<string>();
   const pending = [root];
   while (pending.length) {
     const node = pending.pop();
@@ -488,10 +496,9 @@ async function scanJavaImports(
     importedName: string,
     testSource: boolean,
   ): Promise<JavaProjectMeta | undefined> {
-    const type = importedName;
-    if (!type.includes('.')) return undefined;
-    const key = `${testSource}:${type}`;
-    if (!owners.has(key)) owners.set(key, await resolveOwner(type, testSource));
+    if (!importedName.includes('.')) return undefined;
+    const key = `${testSource}:${importedName}`;
+    if (!owners.has(key)) owners.set(key, await resolveOwner(importedName, testSource));
     return owners.get(key);
   }
 
@@ -507,7 +514,9 @@ async function scanJavaImports(
       owner = dep;
     }
     if (owner) return owner;
-    const candidates = dependencies.filter((dep) => type.startsWith(dep.basePackage + '.'));
+    const candidates = dependencies.filter(
+      (dep) => type === dep.basePackage || type.startsWith(dep.basePackage + '.'),
+    );
     return candidates.length === 1 ? candidates[0] : undefined;
   }
 

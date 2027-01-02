@@ -265,6 +265,16 @@ service LoopB extends LoopA { void b() }`,
     expect(servicesByName.get('UserService')?.[0].methods).toEqual(methods);
   });
 
+  it('does not replace an external include with an unrelated in-repo service', async () => {
+    writeFile('base.thrift', 'service Base { void external() }');
+    writeFile('repo/base.thrift', 'service Base { void wrong() }');
+    writeFile(
+      'repo/client.thrift',
+      'include "../base.thrift"\nservice Client extends base.Base { void own() }',
+    );
+    const { servicesByName } = await buildThriftContext(path.join(tmpDir, 'repo'));
+    expect(servicesByName.get('Client')?.[0].methods).toEqual(['own']);
+  });
   it('does not replace an ignored local include with an unrelated file', async () => {
     writeFile('.gitnexusignore', 'idl/base.thrift\n');
     writeFile('idl/base.thrift', 'service Base { void ping() }');

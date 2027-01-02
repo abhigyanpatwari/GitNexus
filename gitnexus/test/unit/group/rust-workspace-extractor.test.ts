@@ -365,6 +365,16 @@ describe('RustWorkspaceExtractor', () => {
       'use shared::{\n model::{Foo as F, Bar},\n Repo,\n};\n',
       ['Bar', 'Foo', 'Repo'],
     ],
+    [
+      'with self below an enum',
+      'use shared::{Color::{self as Hue, Red}, Other::{Blue}};',
+      ['Blue', 'Color', 'Red'],
+    ],
+    [
+      'after an unfinished indented import',
+      'use other::{\n   Thing,\n   use shared::Foo;',
+      ['Foo'],
+    ],
     ['on the same line as another import', 'use shared::Foo; use shared::Bar;', ['Bar', 'Foo']],
     ['through a module with a non-ASCII name', 'use shared::módulo::Foo;\n', ['Foo']],
     [

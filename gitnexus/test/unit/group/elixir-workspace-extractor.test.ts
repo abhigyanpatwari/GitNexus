@@ -392,4 +392,27 @@ describe('ElixirWorkspaceExtractor', () => {
       ['acme_auth', 'Acme.Auth'],
     ]);
   });
+
+  it.each([
+    'defp deps, do: common() ++ [{:auth, path: "../auth"}]',
+    'def deps do\n    chosen = [{:auth, "1"}]\n    chosen\n  end',
+  ])('keeps dependencies in %s and executable interpolations', async (definition) => {
+    await writeFile('auth/mix.exs', '[app: :auth]');
+    await writeFile(
+      'web/mix.exs',
+      `defmodule Web.MixProject do\n def project, do: [app: :web, deps: deps()]\n  ${definition}\nend`,
+    );
+    await writeFile(
+      'web/lib/login.ex',
+      `defmodule Web.Login do
+  def call, do: "Auth.Hidden #{Auth.Token.issue()} #{Elixir.Auth.User.name()}"
+  def ignored, do: "\\#{Auth.Skipped.fetch()}"
+end`,
+    );
+    const result = await extractElixirWorkspaceLinks(
+      { auth: 'auth', web: 'web' },
+      new Map(['auth', 'web'].map((n) => [n, path.join(tmpDir, n)])),
+    );
+    expect(result.links.map((l) => l.contract).sort()).toEqual(['Auth.Token', 'Auth.User']);
+  });
 });

@@ -15,7 +15,7 @@ import Parser from 'tree-sitter';
 import Go from 'tree-sitter-go';
 import { GO_HTTP_PLUGIN } from '../../../src/core/group/extractors/http-patterns/go.js';
 import { HttpRouteExtractor } from '../../../src/core/group/extractors/http-route-extractor.js';
-import { runExactMatch } from '../../../src/core/group/matching.js';
+import { findLinkedContracts, runExactMatch } from '../../../src/core/group/matching.js';
 import type { RepoHandle, StoredContract } from '../../../src/core/group/types.js';
 
 const parser = new Parser();
@@ -214,6 +214,85 @@ describe('Go net/http provider ↔ fetch() consumer pairing', () => {
     path: id,
     repoPath,
     storagePath: path.join(repoPath, '.gitnexus'),
+  });
+
+  it('matches HEAD to ServeMux GET only in the absence of an explicit HEAD route', async () => {
+    const extractor = new HttpRouteExtractor();
+    async function scan(repo: string, source: string): Promise<StoredContract[]> {
+      const dir = path.join(tmpDir, repo);
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'main.go'), source);
+      const contracts = await extractor.extract(null, dir, repoHandle(dir, repo));
+      return contracts.map((contract) => ({ ...contract, repo }));
+    }
+    const providers = await scan(
+      'backend',
+      `package main
+import (
+  "net/http"
+  "github.com/gorilla/mux"
+)
+func routes() {
+  m := http.NewServeMux()
+  m.HandleFunc("GET /items", items)
+  m.HandleFunc("GET /users", users)
+  m.HandleFunc("HEAD /users", usersHead)
+  m.HandleFunc("HEAD /status", status)
+  g := mux.NewRouter()
+  g.HandleFunc("/orders", orders).Methods("GET")
+}
+`,
+    );
+    const clients = await scan(
+      'client',
+      `package main
+import "net/http"
+func send() {
+  http.NewRequest(http.MethodHead, "/items", nil)
+  http.Head("/users")
+  http.Get("/status")
+  http.NewRequest("HEAD", "/orders", nil)
+}
+`,
+    );
+    const all = [...providers, ...clients];
+    const { matched } = runExactMatch(all);
+    expect(matched.map((link) => [link.contractId, link.to.symbolRef.name]).sort()).toEqual([
+      ['http::HEAD::/items', 'items'],
+      ['http::HEAD::/users', 'usersHead'],
+    ]);
+    const linked = findLinkedContracts(all, matched);
+    expect(
+      providers
+        .filter((p) => linked.has(p))
+        .map((p) => p.symbolName)
+        .sort(),
+    ).toEqual(['items', 'usersHead']);
+  });
+
+  it('preserves implicit HEAD support when a graph route supplies the handler', async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, 'main.go'),
+      'package main\nimport "net/http"\nfunc routes() { http.HandleFunc("GET /items", items) }\n',
+    );
+    const contracts = await new HttpRouteExtractor().extract(
+      async (query) =>
+        query.includes('HANDLES_ROUTE')
+          ? [
+              {
+                filePath: 'main.go',
+                routePath: '/items',
+                routeMethod: 'GET',
+                handlerSymbolId: 'items-id',
+              },
+            ]
+          : [],
+      tmpDir,
+      repoHandle(tmpDir, 'backend'),
+    );
+    expect(contracts).toMatchObject([
+      { contractId: 'http::GET::/items', symbolUid: 'items-id', meta: { acceptsHead: true } },
+    ]);
   });
 
   it('links consumers of every verb to a method-agnostic ServeMux route', async () => {

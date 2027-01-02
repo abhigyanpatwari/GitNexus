@@ -1,3 +1,4 @@
+import type { SyntaxNode } from 'tree-sitter';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { parse as parseToml } from 'smol-toml';
@@ -85,6 +86,23 @@ function parsePyproject(
   return { name: project.name, importName: toPythonImportName(project.name), deps: [...deps] };
 }
 
+function setupNames(root: SyntaxNode): Set<string> {
+  const names = new Set(['setup', 'setuptools.setup']);
+  for (const node of root.descendantsOfType('aliased_import')) {
+    const imported = node.childForFieldName('name')?.text;
+    const alias = node.childForFieldName('alias')?.text;
+    if (!alias) continue;
+    if (node.parent?.type === 'import_statement' && imported === 'setuptools')
+      names.add(`${alias}.setup`);
+    if (
+      node.parent?.childForFieldName('module_name')?.text === 'setuptools' &&
+      imported === 'setup'
+    )
+      names.add(alias);
+  }
+  return names;
+}
+
 function parseSetupPy(
   content: string,
 ): { name: string; importName: string; deps: string[] } | null {
@@ -95,16 +113,17 @@ function parseSetupPy(
     if (error instanceof ParseTimeoutError) return null;
     throw error;
   }
+  const names = setupNames(tree.rootNode);
   const setup = tree.rootNode.descendantsOfType('call').find((call) => {
     const fn = call.childForFieldName('function')?.text;
-    return fn === 'setup' || fn === 'setuptools.setup';
+    return fn !== undefined && names.has(fn);
   });
   const args = setup?.childForFieldName('arguments')?.namedChildren ?? [];
   const argument = (key: string) =>
     args
       .find((arg) => arg.type === 'keyword_argument' && arg.childForFieldName('name')?.text === key)
       ?.childForFieldName('value');
-  const literal = (text: string) => /^(['"]{3}|['"])([\s\S]*)\1$/.exec(text)?.[2].trim();
+  const literal = (text: string) => /^[rRuU]?(['"]{3}|['"])([\s\S]*)\1$/.exec(text)?.[2].trim();
   const name = literal(argument('name')?.text ?? '');
   if (!name) return null;
   const deps = new Set<string>();

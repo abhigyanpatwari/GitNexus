@@ -5321,14 +5321,21 @@ async def standalone():
   });
 
   describe('consumer extraction — graph-first (Strategy A)', () => {
-    it.each([false, true])(
-      'loads a constructor-owned request with per-file fallback %s',
-      async (fallback) => {
+    it.each([
+      [false, false],
+      [true, false],
+      [false, true],
+      [true, true],
+    ])(
+      'loads a constructor-owned request with per-file fallback %s and literal URL %s',
+      async (fallback, literal) => {
         const filePath = 'client.js';
         const uid = 'Constructor:client.js:Client.constructor';
         fs.writeFileSync(
           path.join(tmpDir, filePath),
-          "const API = '/api';\nexport class Client { constructor() { this.ready = fetch(`${API}/users`); } }",
+          literal
+            ? "export class Client { constructor() { this.ready = fetch('/api/users'); } }"
+            : "const API = '/api';\nexport class Client { constructor() { this.ready = fetch(`${API}/users`); } }",
         );
         const rows = async (query: string) => {
           if (query.includes("'FETCHES'"))
@@ -5339,7 +5346,9 @@ async def standalone():
                 routeId: 'Route:GET /api/users',
                 routePath: '/api/users',
                 // The ingestion writes a site only for a request linked under its base.
-                fetchReason: `fetch-url-match|via:${uid}|site:2:51:GET:${uid}|base:API=/api`,
+                fetchReason: literal
+                  ? `fetch-url-match|via:${uid}|site:1:51:GET:${uid}`
+                  : `fetch-url-match|via:${uid}|site:2:51:GET:${uid}|base:API=/api`,
               },
             ];
           if (fallback && query.includes('UNWIND $filePaths'))
@@ -5350,15 +5359,19 @@ async def standalone():
                   uid,
                   filePath,
                   name: 'constructor',
-                  startLine: 0,
-                  endLine: 0,
+                  startLine: literal ? 0 : 1,
+                  endLine: literal ? 0 : 1,
                   labels: ['Constructor'],
                 },
               ]
             : [];
         };
         const contracts = await extractor.extract(rows, tmpDir, makeRepo(tmpDir));
-        expect(contracts.find((c) => c.role === 'consumer')).toMatchObject({
+        const consumers = contracts.filter((c) => c.role === 'consumer');
+        // The base-prefixed graph URL and the written /users URL are distinct paths.
+        expect(consumers.filter((c) => c.contractId === 'http::GET::/api/users')).toHaveLength(1);
+        expect(consumers.every((c) => c.symbolUid === uid)).toBe(true);
+        expect(consumers[0]).toMatchObject({
           contractId: 'http::GET::/api/users',
           symbolName: 'constructor',
           symbolUid: uid,

@@ -7,7 +7,7 @@ import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js
 import type { ExtractedContract, RepoHandle } from '../types.js';
 import { readSafe } from './fs-utils.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
-import { scanFile, unquoteLiteral } from './tree-sitter-scanner.js';
+import { scanFile } from './tree-sitter-scanner.js';
 import {
   TOPIC_SCAN_GLOB,
   getProviderForFile,
@@ -23,9 +23,10 @@ import {
  * Flow per file:
  *   1. `getProviderForFile(rel)` → compiled plugin (or `undefined` if the
  *      file's extension isn't registered, in which case we skip it).
- *   2. `scanFile(parser, provider, content)` → list of `{meta, valueText}`
+ *   2. `scanFile(parser, provider, content)` → list of `{meta, captures}`
  *      pairs, one per matched literal.
- *   3. `unquoteLiteral(valueText)` → the raw topic string.
+ *   3. `meta.decode(captures.value, captures)` → the static topic name
+ *      under that language's escape rules. Skip subscription regexes after decoding.
  *   4. `makeContract(topic, meta, relPath)` → `ExtractedContract`.
  *
  * Adding a new language is a one-file edit in `topic-patterns/index.ts`.
@@ -97,9 +98,7 @@ export class TopicExtractor implements ContractExtractor {
       for (const match of matches) {
         const valueNode = match.captures.value;
         if (!valueNode) continue;
-        if (valueNode.namedChildren.some((child) => child.type === 'template_substitution'))
-          continue;
-        const topicName = (match.meta.decode ?? unquoteLiteral)(valueNode.text);
+        const topicName = match.meta.decode(valueNode, match.captures);
         if (!topicName || (match.meta.allowsRegex && topicName.startsWith('^'))) continue;
         out.push(makeContract(topicName, match.meta, rel));
       }
@@ -112,7 +111,7 @@ export class TopicExtractor implements ContractExtractor {
     const seen = new Set<string>();
     const out: ExtractedContract[] = [];
     for (const c of items) {
-      const k = `${c.contractId}|${c.role}|${c.meta.broker}|${c.symbolRef.filePath}`;
+      const k = JSON.stringify([c.contractId, c.role, c.meta.broker, c.symbolRef.filePath]);
       if (seen.has(k)) continue;
       seen.add(k);
       out.push(c);

@@ -1,4 +1,8 @@
-import { decodeStringLiteral } from '../../../ingestion/utils/ecmascript-literals.js';
+import type { SyntaxNode } from 'tree-sitter';
+import {
+  decodeStringLiteral,
+  prototypePropertyKey,
+} from '../../../ingestion/utils/ecmascript-literals.js';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
 import {
@@ -7,6 +11,12 @@ import {
   type PatternSpec,
 } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
+
+function staticTopic(value: SyntaxNode): string | null {
+  if (value.hasError || value.namedChildren.some((part) => part.type === 'template_substitution'))
+    return null;
+  return decodeStringLiteral(value.text);
+}
 
 /**
  * Node.js / TypeScript topic extraction patterns.
@@ -33,7 +43,14 @@ function kafkaTopic(role: TopicMeta['role'], key: 'topic' | 'topics'): PatternSp
   const literal = '[(string) (template_string)] @value';
   const value = key === 'topics' ? `(array ${literal})` : literal;
   return {
-    meta: { role, broker: 'kafka', confidence: 0.8, symbolName: `${object}.${property}` },
+    meta: {
+      role,
+      broker: 'kafka',
+      confidence: 0.8,
+      symbolName: `${object}.${property}`,
+      decode: (node, captures) =>
+        prototypePropertyKey(captures.key.text) === key ? staticTopic(node) : null,
+    },
     query: `
       (call_expression
         function: (member_expression
@@ -42,7 +59,7 @@ function kafkaTopic(role: TopicMeta['role'], key: 'topic' | 'topics'): PatternSp
         arguments: (arguments
           (object
             (pair
-              key: [(property_identifier) @key (string (string_fragment) @key)] (#eq? @key "${key}")
+              key: [(property_identifier) (string)] @key
               value: ${value}))))
     `,
   };
@@ -54,6 +71,7 @@ const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
   kafkaTopic('consumer', 'topics'),
   {
     meta: {
+      decode: staticTopic,
       role: 'consumer',
       broker: 'rabbitmq',
       confidence: 0.8,
@@ -69,6 +87,7 @@ const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
   },
   {
     meta: {
+      decode: staticTopic,
       role: 'provider',
       broker: 'rabbitmq',
       confidence: 0.8,
@@ -84,6 +103,7 @@ const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
   },
   {
     meta: {
+      decode: staticTopic,
       role: 'provider',
       broker: 'rabbitmq',
       confidence: 0.8,
@@ -99,6 +119,7 @@ const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
   },
   {
     meta: {
+      decode: staticTopic,
       role: 'consumer',
       broker: 'nats',
       confidence: 0.8,
@@ -114,6 +135,7 @@ const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
   },
   {
     meta: {
+      decode: staticTopic,
       role: 'provider',
       broker: 'nats',
       confidence: 0.8,
@@ -129,27 +151,22 @@ const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
   },
 ];
 
-const decodedPatterns = NODE_TOPIC_PATTERNS.map(({ query, meta }) => ({
-  query,
-  meta: { ...meta, decode: decodeStringLiteral },
-}));
-
 const JAVASCRIPT_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
   name: 'javascript-topic',
   language: JavaScript,
-  patterns: decodedPatterns,
+  patterns: NODE_TOPIC_PATTERNS,
 };
 
 const TYPESCRIPT_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
   name: 'typescript-topic',
   language: TypeScript.typescript,
-  patterns: decodedPatterns,
+  patterns: NODE_TOPIC_PATTERNS,
 };
 
 const TSX_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
   name: 'tsx-topic',
   language: TypeScript.tsx,
-  patterns: decodedPatterns,
+  patterns: NODE_TOPIC_PATTERNS,
 };
 
 export const JAVASCRIPT_TOPIC_PROVIDER = compilePatterns(JAVASCRIPT_TOPIC_SPEC);
