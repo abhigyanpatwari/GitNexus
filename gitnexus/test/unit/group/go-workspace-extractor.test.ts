@@ -256,6 +256,27 @@ describe('GoWorkspaceExtractor', () => {
     expect(result.links.map((link) => link.contract)).toEqual(['org/lib/v2::Config']);
   });
 
+  it.each(['"other/tools"', '"other/tools/v3"', 'tools "other/kit"'])(
+    'does not take the types of %s for types of a package with a tools file',
+    async (otherImport) => {
+      await writeFile('lib/go.mod', 'module org/lib\n');
+      await writeFile('lib/a_tools.go', '//go:build tools\n\npackage tools\n');
+      await writeFile('lib/lib.go', 'package lib\n');
+      await writeFile('app/go.mod', 'module org/app\n\nrequire org/lib v1.0.0\n');
+      await writeFile(
+        'app/a.go',
+        `package main\n\nimport (\n\t"org/lib"\n\t${otherImport}\n)\n\nvar a lib.Config\nvar b tools.Hammer\n`,
+      );
+
+      const result = await extractGoWorkspaceLinks(
+        { lib: 'lib', app: 'app' },
+        new Map(['lib', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
+      );
+
+      expect(result.links.map((link) => link.contract)).toEqual(['org/lib::Config']);
+    },
+  );
+
   it('finds types through the name of the import', async () => {
     await writeFile('shared/go.mod', 'module github.com/org/shared\n\ngo 1.21\n');
     await writeFile('shared/config.go', 'package shared\n\ntype Config struct {}\n');

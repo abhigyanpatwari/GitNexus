@@ -116,7 +116,9 @@ async function scanGoImports(
       continue;
     }
 
-    for (const { importPath, alias } of extractImports(content)) {
+    const imports = extractImports(content);
+    for (const goImport of imports) {
+      const { importPath, alias } = goImport;
       const matchedModule = findMatchingModule(importPath, knownModules);
       if (!matchedModule) continue;
 
@@ -129,6 +131,12 @@ async function scanGoImports(
         names = await readPackageNames(packageDir);
         if (names.length === 0) names = [importPath.split('/').pop() ?? ''];
         packageNames.set(importPath, names);
+      }
+
+      // In one file a name belongs to one import, so a name of another import is not this package
+      if (names.length > 1) {
+        const otherNames = new Set(imports.filter((other) => other !== goImport).map(importName));
+        names = names.filter((name) => !otherNames.has(name));
       }
 
       const symbols = extractUsedTypes(content, names);
@@ -170,6 +178,17 @@ function extractImports(content: string): GoImport[] {
 
   // `import _ "path"` and `import . "path"` give no name to search for
   return imports.filter(({ alias }) => alias !== '_' && alias !== '.');
+}
+
+/** The name an import most likely has in its file: `lib` for `org/lib/v2`. */
+function importName({ importPath, alias }: GoImport): string | undefined {
+  return (
+    alias ??
+    importPath
+      .replace(/\/v\d+$/, '')
+      .split('/')
+      .pop()
+  );
 }
 
 /** The module an import belongs to: `org/lib/v2`, not `org/lib`, for `org/lib/v2/types`. */
