@@ -33,7 +33,8 @@ import type { HttpDetection, HttpLanguagePlugin, RepoContext } from './types.js'
  *   - Django `path("route/", view)` provider calls
  *   - `requests.get/post/...("url")` consumer calls
  *   - Generic `requests.request("METHOD", "url")` consumer calls
- *   - `httpx.AsyncClient` instances calling `.get/.post/...("url")`, including
+ *   - `requests.Session`, `aiohttp.ClientSession`, `httpx.Client` and
+ *     `httpx.AsyncClient` instances calling `.get/.post/...("url")`, including
  *     aliased imports such as `import httpx as hx`,
  *     `from httpx import AsyncClient`, and
  *     `from httpx import AsyncClient as HttpxAsyncClient`.
@@ -541,12 +542,19 @@ function buildLocalStringMap(tree: Parser.Tree): Map<string, string> {
   return map;
 }
 
-// ─── Consumer: httpx.AsyncClient assignments ────────────────────────
+/** Modules with an HTTP client, and the names in them that create one. */
+const HTTP_CLIENT_FACTORIES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['httpx', new Set(['AsyncClient', 'Client'])],
+  ['requests', new Set(['Session', 'session'])],
+  ['aiohttp', new Set(['ClientSession'])],
+]);
+
+// ─── Consumer: HTTP client assignments (see HTTP_CLIENT_FACTORIES) ───
 // Module-scope clients are only matched
 // at module scope; calls inside functions require a function/class-local tracked
 // client to avoid false positives from same-name local variables.
-const HTTPX_MODULE_IMPORT_PATTERNS = compilePatterns({
-  name: 'python-httpx-module-imports',
+const HTTP_CLIENT_MODULE_IMPORT_PATTERNS = compilePatterns({
+  name: 'python-http-client-module-imports',
   language: Python,
   patterns: [
     {
@@ -561,8 +569,8 @@ const HTTPX_MODULE_IMPORT_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
-const HTTPX_ASYNC_CLIENT_IMPORT_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-imports',
+const HTTP_CLIENT_IMPORT_PATTERNS = compilePatterns({
+  name: 'python-http-client-imports',
   language: Python,
   patterns: [
     {
@@ -586,8 +594,8 @@ const HTTPX_ASYNC_CLIENT_IMPORT_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
-const HTTPX_ASYNC_CLIENT_ASSIGN_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-assign',
+const HTTP_CLIENT_ASSIGN_PATTERNS = compilePatterns({
+  name: 'python-http-client-assign',
   language: Python,
   patterns: [
     {
@@ -604,8 +612,8 @@ const HTTPX_ASYNC_CLIENT_ASSIGN_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
-const HTTPX_ASYNC_CLIENT_DIRECT_ASSIGN_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-direct-assign',
+const HTTP_CLIENT_DIRECT_ASSIGN_PATTERNS = compilePatterns({
+  name: 'python-http-client-direct-assign',
   language: Python,
   patterns: [
     {
@@ -620,9 +628,9 @@ const HTTPX_ASYNC_CLIENT_DIRECT_ASSIGN_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
-// ─── Consumer: async with httpx.AsyncClient() as client ──────────────
-const HTTPX_ASYNC_CLIENT_WITH_ALIAS_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-with-alias',
+// ─── Consumer: (async) with httpx.AsyncClient() as client ────────────
+const HTTP_CLIENT_WITH_ALIAS_PATTERNS = compilePatterns({
+  name: 'python-http-client-with-alias',
   language: Python,
   patterns: [
     {
@@ -639,8 +647,8 @@ const HTTPX_ASYNC_CLIENT_WITH_ALIAS_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
-const HTTPX_ASYNC_CLIENT_DIRECT_WITH_ALIAS_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-direct-with-alias',
+const HTTP_CLIENT_DIRECT_WITH_ALIAS_PATTERNS = compilePatterns({
+  name: 'python-http-client-direct-with-alias',
   language: Python,
   patterns: [
     {
@@ -710,39 +718,42 @@ function shadowScopeKey(node: Parser.SyntaxNode | null): string | null {
   return passedThroughClass ? null : 'module';
 }
 
-function collectHttpxImportAliases(tree: Parser.Tree): {
-  moduleAliases: Set<string>;
-  asyncClientAliases: Set<string>;
+/** Local names of the client modules, and of their imported factories, with the module of each. */
+function collectHttpClientImportAliases(tree: Parser.Tree): {
+  moduleAliases: Map<string, string>;
+  factoryAliases: Map<string, string>;
 } {
-  const moduleAliases = new Set<string>(['httpx']);
-  const asyncClientAliases = new Set<string>();
+  const moduleAliases = new Map([...HTTP_CLIENT_FACTORIES.keys()].map((name) => [name, name]));
+  const factoryAliases = new Map<string, string>();
 
   // The @module capture is a single identifier inside a `dotted_name`, so for
   // `import package.httpx as hx` the pattern would match the inner `httpx`
   // segment. Check the full `dotted_name` text via `parent` to anchor the match.
-  for (const match of runCompiledPatterns(HTTPX_MODULE_IMPORT_PATTERNS, tree)) {
-    const moduleNode = match.captures.module;
+  for (const match of runCompiledPatterns(HTTP_CLIENT_MODULE_IMPORT_PATTERNS, tree)) {
+    const moduleName = match.captures.module?.parent?.text ?? '';
     const aliasNode = match.captures.alias;
-    if (moduleNode?.parent?.text === 'httpx' && aliasNode) moduleAliases.add(aliasNode.text);
+    if (HTTP_CLIENT_FACTORIES.has(moduleName) && aliasNode) {
+      moduleAliases.set(aliasNode.text, moduleName);
+    }
   }
 
-  for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_IMPORT_PATTERNS, tree)) {
-    const moduleNode = match.captures.module;
+  for (const match of runCompiledPatterns(HTTP_CLIENT_IMPORT_PATTERNS, tree)) {
+    const moduleName = match.captures.module?.parent?.text ?? '';
     const classNode = match.captures.client_class;
-    if (moduleNode?.parent?.text !== 'httpx' || classNode?.text !== 'AsyncClient') continue;
-    asyncClientAliases.add(match.captures.alias?.text ?? classNode.text);
+    if (!classNode || !HTTP_CLIENT_FACTORIES.get(moduleName)?.has(classNode.text)) continue;
+    factoryAliases.set(match.captures.alias?.text ?? classNode.text, moduleName);
   }
 
-  return { moduleAliases, asyncClientAliases };
+  return { moduleAliases, factoryAliases };
 }
 
 // Tracks local rebindings (`AsyncClient = ...`, `hx = ...`) that shadow an
 // imported alias. We treat the whole enclosing scope (module, class, or
 // function) as shadowed for that alias name, so subsequent constructions in
-// that scope are not falsely detected as httpx consumers. Covers bare-identifier
+// that scope are not falsely detected as HTTP consumers. Covers bare-identifier
 // targets and the common tuple / list destructuring shapes.
 const ALIAS_SHADOW_PATTERNS = compilePatterns({
-  name: 'python-httpx-alias-shadow',
+  name: 'python-http-client-alias-shadow',
   language: Python,
   patterns: [
     {
@@ -766,7 +777,7 @@ const ALIAS_SHADOW_PATTERNS = compilePatterns({
 
 function collectAliasShadowScopes(
   tree: Parser.Tree,
-  aliases: Set<string>,
+  aliases: ReadonlySet<string>,
 ): Map<string, Set<string>> {
   const shadowed = new Map<string, Set<string>>();
   if (aliases.size === 0) return shadowed;
@@ -803,74 +814,80 @@ function isAliasShadowed(
   return scopes.has('module');
 }
 
-function collectHttpxAsyncClients(tree: Parser.Tree): Map<string, Set<string>> {
-  const clients = new Map<string, Set<string>>();
-  const { moduleAliases, asyncClientAliases } = collectHttpxImportAliases(tree);
-  // Module aliases (`hx`) and AsyncClient aliases (`AsyncClient`,
+/** The module of each HTTP client, by the client's text and its scope. */
+function collectHttpClients(tree: Parser.Tree): Map<string, Map<string, string>> {
+  const clients = new Map<string, Map<string, string>>();
+  const { moduleAliases, factoryAliases } = collectHttpClientImportAliases(tree);
+  // Module aliases (`hx`) and factory aliases (`AsyncClient`,
   // `HttpxAsyncClient`) share disjoint name spaces, so one shadow map keyed by
   // alias name serves both lookups and we only walk the tree for rebinds once.
   const shadowed = collectAliasShadowScopes(
     tree,
-    new Set([...moduleAliases, ...asyncClientAliases]),
+    new Set([...moduleAliases.keys(), ...factoryAliases.keys()]),
   );
 
-  const addClient = (clientNode: Parser.SyntaxNode | undefined) => {
+  const addClient = (clientNode: Parser.SyntaxNode | undefined, moduleName: string) => {
     if (!clientNode) return;
     const scopeKey = trackedClientScopeKey(clientNode);
     const clientText = clientNode.text;
-    const scopes = clients.get(clientText) ?? new Set<string>();
-    scopes.add(scopeKey);
+    const scopes = clients.get(clientText) ?? new Map<string, string>();
+    scopes.set(scopeKey, moduleName);
     clients.set(clientText, scopes);
   };
 
-  for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_ASSIGN_PATTERNS, tree)) {
+  for (const match of runCompiledPatterns(HTTP_CLIENT_ASSIGN_PATTERNS, tree)) {
     const moduleNode = match.captures.module;
     const classNode = match.captures.client_class;
     if (!moduleNode || !classNode) continue;
-    if (!moduleAliases.has(moduleNode.text) || classNode.text !== 'AsyncClient') continue;
+    const moduleName = moduleAliases.get(moduleNode.text);
+    if (!moduleName || !HTTP_CLIENT_FACTORIES.get(moduleName)?.has(classNode.text)) continue;
     if (isAliasShadowed(shadowed, moduleNode.text, moduleNode)) continue;
-    addClient(match.captures.client);
+    addClient(match.captures.client, moduleName);
   }
 
-  for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_DIRECT_ASSIGN_PATTERNS, tree)) {
+  for (const match of runCompiledPatterns(HTTP_CLIENT_DIRECT_ASSIGN_PATTERNS, tree)) {
     const classNode = match.captures.client_class;
-    if (!classNode || !asyncClientAliases.has(classNode.text)) continue;
+    const moduleName = classNode && factoryAliases.get(classNode.text);
+    if (!moduleName) continue;
     if (isAliasShadowed(shadowed, classNode.text, classNode)) continue;
-    addClient(match.captures.client);
+    addClient(match.captures.client, moduleName);
   }
 
-  for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_WITH_ALIAS_PATTERNS, tree)) {
+  for (const match of runCompiledPatterns(HTTP_CLIENT_WITH_ALIAS_PATTERNS, tree)) {
     const moduleNode = match.captures.module;
     const classNode = match.captures.client_class;
     if (!moduleNode || !classNode) continue;
-    if (!moduleAliases.has(moduleNode.text) || classNode.text !== 'AsyncClient') continue;
+    const moduleName = moduleAliases.get(moduleNode.text);
+    if (!moduleName || !HTTP_CLIENT_FACTORIES.get(moduleName)?.has(classNode.text)) continue;
     if (isAliasShadowed(shadowed, moduleNode.text, moduleNode)) continue;
-    addClient(match.captures.client);
+    addClient(match.captures.client, moduleName);
   }
 
-  for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_DIRECT_WITH_ALIAS_PATTERNS, tree)) {
+  for (const match of runCompiledPatterns(HTTP_CLIENT_DIRECT_WITH_ALIAS_PATTERNS, tree)) {
     const classNode = match.captures.client_class;
-    if (!classNode || !asyncClientAliases.has(classNode.text)) continue;
+    const moduleName = classNode && factoryAliases.get(classNode.text);
+    if (!moduleName) continue;
     if (isAliasShadowed(shadowed, classNode.text, classNode)) continue;
-    addClient(match.captures.client);
+    addClient(match.captures.client, moduleName);
   }
 
   return clients;
 }
 
-function hasTrackedHttpxAsyncClient(
-  clients: Map<string, Set<string>>,
+/** The module of the HTTP client that a call is made on, if it is one. */
+function trackedHttpClientModule(
+  clients: Map<string, Map<string, string>>,
   clientNode: Parser.SyntaxNode,
-): boolean {
+): string | undefined {
   const scopes = clients.get(clientNode.text);
-  if (!scopes) return false;
-
-  return callScopeKeys(clientNode).some((scopeKey) => scopes.has(scopeKey));
+  return callScopeKeys(clientNode)
+    .map((scopeKey) => scopes?.get(scopeKey))
+    .find((moduleName) => moduleName !== undefined);
 }
 
-// ─── Consumer: httpx AsyncClient .get/.post/...("url") ──────────────
-const HTTPX_ASYNC_CLIENT_VERB_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-verb',
+// ─── Consumer: HTTP client .get/.post/...("url") ────────────────────
+const HTTP_CLIENT_VERB_PATTERNS = compilePatterns({
+  name: 'python-http-client-verb',
   language: Python,
   patterns: [
     {
@@ -886,9 +903,9 @@ const HTTPX_ASYNC_CLIENT_VERB_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
-// ─── Consumer: httpx AsyncClient .request("METHOD", "url") ─────────
-const HTTPX_ASYNC_CLIENT_GENERIC_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-generic',
+// ─── Consumer: HTTP client .request("METHOD", "url") ───────────────
+const HTTP_CLIENT_GENERIC_PATTERNS = compilePatterns({
+  name: 'python-http-client-generic',
   language: Python,
   patterns: [
     {
@@ -1246,7 +1263,7 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
   },
   scan(tree, repoContext, fileRel) {
     const out: HttpDetection[] = [];
-    const httpxAsyncClients = collectHttpxAsyncClients(tree);
+    const httpClients = collectHttpClients(tree);
     const ctx = repoContext as PythonRepoContext | undefined;
     // Local-binding → { declared name, module } for the file's `from … import …`
     // statements, so an imperatively-registered handler (Flask `view_func`) that
@@ -1481,18 +1498,19 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
       });
     }
 
-    // Consumers: httpx.AsyncClient.<verb>("url")
-    for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_VERB_PATTERNS, tree)) {
+    // Consumers: <HTTP client>.<verb>("url")
+    for (const match of runCompiledPatterns(HTTP_CLIENT_VERB_PATTERNS, tree)) {
       const clientNode = match.captures.client;
       const methodNode = match.captures.method;
       const pathNode = match.captures.path;
       if (!clientNode || !methodNode || !pathNode) continue;
-      if (!hasTrackedHttpxAsyncClient(httpxAsyncClients, clientNode)) continue;
+      const clientModule = trackedHttpClientModule(httpClients, clientNode);
+      if (!clientModule) continue;
       const path = pythonUrlLiteral(pathNode);
       if (path === null) continue;
       out.push({
         role: 'consumer',
-        framework: 'python-httpx',
+        framework: `python-${clientModule}`,
         method: methodNode.text.toUpperCase(),
         path,
         name: null,
@@ -1501,19 +1519,20 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
       });
     }
 
-    // Consumers: httpx.AsyncClient.request("METHOD", "url")
-    for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_GENERIC_PATTERNS, tree)) {
+    // Consumers: <HTTP client>.request("METHOD", "url")
+    for (const match of runCompiledPatterns(HTTP_CLIENT_GENERIC_PATTERNS, tree)) {
       const clientNode = match.captures.client;
       const methodNode = match.captures.http_method;
       const pathNode = match.captures.path;
       if (!clientNode || !methodNode || !pathNode) continue;
-      if (!hasTrackedHttpxAsyncClient(httpxAsyncClients, clientNode)) continue;
+      const clientModule = trackedHttpClientModule(httpClients, clientNode);
+      if (!clientModule) continue;
       const methodRaw = unquoteLiteral(methodNode.text);
       const path = pythonUrlLiteral(pathNode);
       if (methodRaw === null || path === null) continue;
       out.push({
         role: 'consumer',
-        framework: 'python-httpx',
+        framework: `python-${clientModule}`,
         method: methodRaw.toUpperCase(),
         path,
         name: null,
