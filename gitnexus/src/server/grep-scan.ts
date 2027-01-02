@@ -71,6 +71,10 @@ export async function scanGrepFiles(
       regex.lastIndex = 0;
       if (regex.test(lines[i])) {
         results.push({ filePath, line: i + 1, text: lines[i].trim().slice(0, 200) });
+        // The MCP tool asks for one hit more than it returns. If the search for
+        // that last one runs into the deadline, the hits before it must survive.
+        if (results.length === input.limit - 1)
+          onProgress?.({ results: results.slice(), timedOut });
       }
     }
     onProgress?.({ results: results.slice(), timedOut });

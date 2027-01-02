@@ -65,6 +65,7 @@ import { queryConvexDispatchMetadata } from './convex-metadata.js';
 import { isValidQueryParams } from '../../core/lbug/query-params.js';
 import { toDisplayLine } from './line-display.js';
 import { shapeQueryProcessAttaches } from './query-process-attaches.js';
+import { getNodeLabel } from '../../core/lbug/rel-pair-routing.js';
 import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug/query-batch.js';
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import {
@@ -108,7 +109,7 @@ import {
   listUntrackedPaths,
 } from '../../storage/git.js';
 import { realpathSync } from 'fs';
-import { parseGrepQuery, GREP_TIME_BUDGET_MS } from '../../server/grep-params.js';
+import { parseGrepQuery, GREP_MAX_LIMIT, GREP_TIME_BUDGET_MS } from '../../server/grep-params.js';
 import { runGrepScanInWorker } from '../../server/grep-scan.js';
 import {
   listRegisteredRepos,
@@ -152,6 +153,7 @@ import {
 import {
   EMBEDDING_TABLE_NAME,
   EMBEDDING_INDEX_NAME,
+  NODE_TABLES,
   embeddingDimsMismatch,
 } from '../../core/lbug/schema.js';
 import { getExactScanLimit } from '../../core/platform/capabilities.js';
@@ -416,6 +418,17 @@ function nonBlankUid(value: unknown): string | undefined {
   return typeof value === 'string' ? value.trim() || undefined : undefined;
 }
 
+/**
+ * The kind of a symbol as the tools show it. `resolveSymbolCandidates` leaves it empty for
+ * labels that `enrichCandidateLabels` does not query, such as Struct or Macro. The node ID
+ * starts with the label, so it fills the gap without a change to the resolution itself.
+ */
+function shownKind({ id, type }: { id: string; type: string }): string {
+  if (type) return type;
+  const label = getNodeLabel(id);
+  return (NODE_TABLES as readonly string[]).includes(label) ? label : '';
+}
+
 function assertSymbolRowIdentity(row: unknown): void {
   assertQueryIdentity(row, 'id', 0, [
     ['name', 1],
@@ -429,6 +442,9 @@ function symbolRowName(row: { name?: unknown; 1?: unknown }): string {
   const name = row.name ?? row[1];
   return typeof name === 'string' ? name : '';
 }
+
+/** Rows per `context` window. Each query asks for one more, to see if it was cut. */
+const CONTEXT_REF_LIMIT = 30;
 
 function assertContextRefs(rows: unknown[]): void {
   for (const row of rows) {
@@ -6517,7 +6533,7 @@ export class LocalBackend {
         candidates: outcome.candidates.map((c) => ({
           uid: c.id,
           name: c.name,
-          kind: c.type,
+          kind: shownKind(c),
           filePath: c.filePath,
           line: toDisplayLine(c.startLine),
           score: Number(c.score.toFixed(2)),
@@ -6537,6 +6553,11 @@ export class LocalBackend {
       ? `(n:\`${referenceLabel}\` {id: $symId})`
       : '(n {id: $symId})';
 
+    const truncatedSections = new Set<string>();
+    const cutWindow = (rows: unknown[], section: string): void => {
+      if (rows.splice(CONTEXT_REF_LIMIT).length > 0) truncatedSections.add(section);
+    };
+
     // Categorized incoming refs.
     // Collapse repeated call sites in each query before LIMIT: the response
     // lists symbol references, and duplicates must not crowd out other symbols.
@@ -6547,11 +6568,11 @@ export class LocalBackend {
     // category order, so any category whose alphabetical predecessors already
     // total 30 is dropped in 100% of runs: a symbol with {ACCESSES:3, CALLS:35,
     // USES:1, HAS_METHOD:1} came back as {ACCESSES:3, CALLS:27} — HAS_METHOD
-    // (which names the owning class) and USES simply gone, and categorize()
-    // below emits whatever buckets it is handed with no truncation flag, so the
-    // loss is silent. Leading with `uid` (a node primary key) is still a total
-    // order and still deterministic, but it spreads the window across
-    // categories the way the unordered scan incidentally did.
+    // (which names the owning class) and USES simply gone. `truncated_sections`
+    // says that the list was cut, but not which categories are missing. Leading
+    // with `uid` (a node primary key) is still a total order and still
+    // deterministic, but it spreads the window across categories the way the
+    // unordered scan incidentally did.
     const [incomingRows, incomingAdvisedRows] = await Promise.all([
       executeParameterized(
         repo.lbugPath,
@@ -6561,7 +6582,7 @@ export class LocalBackend {
         AND (r.type <> 'MEMBER_OF' OR labels(n) <> 'Community')
       RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
       ORDER BY uid, relType
-      LIMIT 30
+      LIMIT ${CONTEXT_REF_LIMIT + 1}
     `,
         { symId },
       ),
@@ -6577,13 +6598,15 @@ export class LocalBackend {
       MATCH (caller)-[r:CodeRelation {type: 'ADVISED_BY'}]->${referenceAnchor}
       RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
       ORDER BY uid
-      LIMIT 30
+      LIMIT ${CONTEXT_REF_LIMIT + 1}
     `,
         { symId },
       ),
     ]);
     assertContextRefs(incomingRows);
     assertContextRefs(incomingAdvisedRows);
+    cutWindow(incomingRows, 'incoming');
+    cutWindow(incomingAdvisedRows, 'incoming');
     incomingRows.push(...incomingAdvisedRows);
     let typedPropertyRows: any[] = [];
 
@@ -6633,7 +6656,7 @@ export class LocalBackend {
             WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'USES', 'ACCESSES']
             RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
-            LIMIT 30
+            LIMIT ${CONTEXT_REF_LIMIT + 1}
           `,
               { symId },
             ),
@@ -6646,7 +6669,7 @@ export class LocalBackend {
             WHERE r.type IN ['CALLS', 'IMPORTS']
             RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
-            LIMIT 30
+            LIMIT ${CONTEXT_REF_LIMIT + 1}
           `,
               { symId },
             ),
@@ -6661,7 +6684,7 @@ export class LocalBackend {
             WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'USES', 'ACCESSES']
             RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
-            LIMIT 30
+            LIMIT ${CONTEXT_REF_LIMIT + 1}
           `,
               {
                 name: sym.name,
@@ -6679,7 +6702,7 @@ export class LocalBackend {
             RETURN p.id AS uid, p.name AS name, p.filePath AS filePath, labels(p) AS kind,
                    p.declaredType AS declaredType
             ORDER BY uid
-            LIMIT 30
+            LIMIT ${CONTEXT_REF_LIMIT + 1}
           `,
               {
                 name: sym.name,
@@ -6691,6 +6714,10 @@ export class LocalBackend {
         assertContextRefs(ctorIncoming);
         assertContextRefs(fileIncoming);
         assertContextRefs(typedPropertyIncoming);
+        cutWindow(ctorIncoming, 'incoming');
+        cutWindow(fileIncoming, 'incoming');
+        cutWindow(typedPropertyIncoming, 'incoming');
+        cutWindow(typedProperties, 'typed_properties');
         for (const row of typedProperties) {
           assertQueryIdentity(row, 'uid', 0, [
             ['name', 1],
@@ -6730,7 +6757,7 @@ export class LocalBackend {
         AND (r.type <> 'MEMBER_OF' OR labels(target) <> 'Community')
       RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target) AS kind
       ORDER BY uid, relType
-      LIMIT 30
+      LIMIT ${CONTEXT_REF_LIMIT + 1}
     `,
         { symId },
       ),
@@ -6740,13 +6767,15 @@ export class LocalBackend {
       MATCH ${referenceAnchor}-[r:CodeRelation {type: 'ADVISED_BY'}]->(target)
       RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target) AS kind
       ORDER BY uid
-      LIMIT 30
+      LIMIT ${CONTEXT_REF_LIMIT + 1}
     `,
         { symId },
       ),
     ]);
     assertContextRefs(outgoingRows);
     assertContextRefs(outgoingAdvisedRows);
+    cutWindow(outgoingRows, 'outgoing');
+    cutWindow(outgoingAdvisedRows, 'outgoing');
     outgoingRows.push(...outgoingAdvisedRows);
 
     // Process participation.
@@ -6847,7 +6876,10 @@ export class LocalBackend {
     };
 
     // Method/Function/Constructor enrichment: fetch method-specific properties
-    const symKind = isClassLike ? resolvedLabel || 'Class' : sym.type || sym[2];
+    // `resolvedLabel` is '' for a single candidate. `enrichCandidateLabels` has
+    // already put its real label into `sym.type`, so an interface stays an
+    // Interface here: rename compares this kind with the label of the node.
+    const symKind = isClassLike ? resolvedLabel || sym.type || 'Class' : sym.type || sym[2];
     const isMethodLike =
       symKind === 'Method' || symKind === 'Function' || symKind === 'Constructor';
 
@@ -6857,13 +6889,13 @@ export class LocalBackend {
     // at result assembly. (It cannot start earlier — `symKind` is only computed
     // on this line, after the incoming/outgoing round-trips.)
     //
-    // #1858 review F3 — pass an interface-preserving type, NOT `symKind`.
-    // `symKind` collapses a single-resolved Interface to 'Class' (resolvedLabel
-    // is '' on the single-candidate path), which would skip computeEpistemicBoundary's
-    // `symType === 'Interface'` self-boundary branch and under-report a leaf
-    // interface as 'exact'. `enrichCandidateLabels` runs BEFORE the single-candidate
-    // early return and patches `sym.type` from '' to 'Interface' (LadybugDB returns
-    // '' for labels()[0] on Interface/Class), so `sym.type` is the reliable signal
+    // #1858 review F3 — pass an interface-preserving type. A single-resolved
+    // Interface taken for a 'Class' (resolvedLabel is '' on the single-candidate
+    // path) would skip computeEpistemicBoundary's `symType === 'Interface'`
+    // self-boundary branch and under-report a leaf interface as 'exact'.
+    // `enrichCandidateLabels` runs BEFORE the single-candidate early return and
+    // patches `sym.type` from '' to 'Interface' (LadybugDB returns '' for
+    // labels()[0] on Interface/Class), so `sym.type` is the reliable signal
     // here — mirroring impact()'s `resolvedLabel || symbol.type` derivation. Do not
     // "fix" enrichment ordering; F3 depends on enrichment-before-early-return.
     const epistemicSymType = (resolvedLabel || sym.type || symKind || '') as string;
@@ -6941,7 +6973,7 @@ export class LocalBackend {
       symbol: {
         uid: sym.id || sym[0],
         name: sym.name || sym[1],
-        kind: symKind,
+        kind: symKind || shownKind(sym),
         filePath: sym.filePath || sym[3],
         startLine: toDisplayLine(sym.startLine ?? sym[4]),
         endLine: toDisplayLine(sym.endLine ?? sym[5]),
@@ -6951,6 +6983,9 @@ export class LocalBackend {
         ...(aopMetadata ? { aop: aopMetadata } : {}),
       },
       ...epistemic,
+      ...(truncatedSections.size > 0
+        ? { truncated: true, truncated_sections: [...truncatedSections] }
+        : {}),
       incoming: categorize(incomingRows),
       outgoing: categorize(outgoingRows),
       ...(chain ? { chain } : {}),
@@ -7193,7 +7228,7 @@ export class LocalBackend {
           candidates: outcome.candidates.map((c) => ({
             uid: c.id,
             name: c.name,
-            kind: c.type,
+            kind: shownKind(c),
             filePath: c.filePath,
             line: toDisplayLine(c.startLine),
             score: Number(c.score.toFixed(2)),
@@ -9101,7 +9136,7 @@ export class LocalBackend {
           candidates: shown.map((c) => ({
             uid: c.id,
             name: c.name,
-            kind: c.type,
+            kind: shownKind(c),
             filePath: c.filePath,
             line: toDisplayLine(c.startLine),
             score: Number(c.score.toFixed(2)),
@@ -9177,7 +9212,7 @@ export class LocalBackend {
           return {
             uid: c.id,
             name: c.name,
-            kind: c.type,
+            kind: shownKind(c),
             filePath: c.filePath,
             line: toDisplayLine(c.startLine),
             score: Number(c.score.toFixed(2)),
@@ -11018,7 +11053,7 @@ export class LocalBackend {
       target: {
         id: symId,
         name: sym.name || sym[1],
-        type: isFileTarget ? symType || 'File' : symType,
+        type: symType || shownKind({ id: symId, type: '' }),
         filePath: sym.filePath || sym[2],
         ...(beanMetadata ? { bean: beanMetadata } : {}),
         ...(aopMetadata ? { aop: aopMetadata } : {}),
@@ -11140,6 +11175,12 @@ export class LocalBackend {
           logQueryError('impact:per-symbol-process-chunk', e);
         }
       }
+    }
+
+    // The engine returns these rows in any order, and the same call answered with
+    // the processes of a symbol swapped. Sort here, as the BFS does (#2787).
+    for (const list of perSymbolProcesses.values()) {
+      list.sort((x, y) => compareCodeUnits(x.id, y.id));
     }
 
     // Attach processes field to each paginated item.
@@ -11884,18 +11925,29 @@ export class LocalBackend {
       filePaths: containedPaths,
       pattern: parsed.regex.source,
       flags: parsed.regex.flags,
-      limit: parsed.limit,
+      // One hit more than asked for tells a cut list from a complete one.
+      limit: parsed.limit + 1,
       deadlineMs: Date.now() + GREP_TIME_BUDGET_MS,
     });
+    const truncated = results.length > parsed.limit;
     return {
-      results,
+      results: results.slice(0, parsed.limit),
+      ...(truncated ? { truncated: true as const } : {}),
       ...(timedOut ? { timedOut: true as const } : {}),
       ...(timedOut
         ? {
             suggestion:
               'Wall-clock budget expired — re-issue narrower (fileFilter or a tighter pattern).',
           }
-        : {}),
+        : truncated
+          ? {
+              // At the cap a higher limit is clamped back, so only narrowing helps.
+              suggestion:
+                parsed.limit < GREP_MAX_LIMIT
+                  ? `More lines match — re-issue with a higher limit (max ${GREP_MAX_LIMIT}) or narrower (fileFilter or a tighter pattern).`
+                  : 'More lines match — re-issue narrower (fileFilter or a tighter pattern).',
+            }
+          : {}),
     };
   }
 
@@ -12259,20 +12311,20 @@ export class LocalBackend {
   /**
    * Query clusters (communities) directly from graph.
    * Used by getClustersResource — avoids legacy overview() dispatch.
+   * Reads every community: one cluster can consist of many small ones, and the
+   * sums and the total must include them.
    */
-  async queryClusters(repoName?: string, limit = 100): Promise<{ clusters: any[] }> {
+  async queryClusters(repoName?: string, limit = 100): Promise<{ clusters: any[]; total: number }> {
     const repo = await this.resolveRepo(repoName);
     await this.ensureInitialized(repo);
 
     try {
-      const rawLimit = Math.max(limit * 5, 200);
       const clusters = await executeQuery(
         repo.lbugPath,
         `
         MATCH (c:Community)
         RETURN c.id AS id, c.label AS label, c.heuristicLabel AS heuristicLabel, c.cohesion AS cohesion, c.symbolCount AS symbolCount
         ORDER BY c.symbolCount DESC, c.id
-        LIMIT ${rawLimit}
       `,
       );
       const rawClusters = clusters.map((c: any) => ({
@@ -12282,9 +12334,10 @@ export class LocalBackend {
         cohesion: c.cohesion || c[3],
         symbolCount: c.symbolCount || c[4],
       }));
-      return { clusters: this.aggregateClusters(rawClusters).slice(0, limit) };
+      const aggregated = this.aggregateClusters(rawClusters);
+      return { clusters: aggregated.slice(0, limit), total: aggregated.length };
     } catch {
-      return { clusters: [] };
+      return { clusters: [], total: 0 };
     }
   }
 
@@ -12292,7 +12345,10 @@ export class LocalBackend {
    * Query processes directly from graph.
    * Used by getProcessesResource — avoids legacy overview() dispatch.
    */
-  async queryProcesses(repoName?: string, limit = 50): Promise<{ processes: any[] }> {
+  async queryProcesses(
+    repoName?: string,
+    limit = 50,
+  ): Promise<{ processes: any[]; total: number }> {
     const repo = await this.resolveRepo(repoName);
     await this.ensureInitialized(repo);
 
@@ -12301,7 +12357,9 @@ export class LocalBackend {
         repo.lbugPath,
         `
         MATCH (p:Process)
-        RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount
+        WITH count(p) AS total
+        MATCH (p:Process)
+        RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount, total
         ORDER BY p.stepCount DESC, p.id
         LIMIT ${limit}
       `,
@@ -12314,9 +12372,10 @@ export class LocalBackend {
           processType: p.processType || p[3],
           stepCount: p.stepCount || p[4],
         })),
+        total: Number(processes[0]?.total ?? 0),
       };
     } catch {
-      return { processes: [] };
+      return { processes: [], total: 0 };
     }
   }
 
@@ -12386,7 +12445,8 @@ export class LocalBackend {
 
   /**
    * Query process detail (steps) directly from graph.
-   * Used by getProcessDetailResource.
+   * Used by getProcessDetailResource. Several processes can share a name: the first
+   * one is returned, and `sameName` lists the others, which can be read by their ID.
    */
   async queryProcessDetail(name: string, repoName?: string): Promise<any> {
     const repo = await this.resolveRepo(repoName);
@@ -12396,16 +12456,15 @@ export class LocalBackend {
       repo.lbugPath,
       `
       MATCH (p:Process)
-      WHERE p.label = $processName OR p.heuristicLabel = $processName
-      RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount
+      WHERE p.id = $processName OR p.label = $processName OR p.heuristicLabel = $processName
+      RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount, p.entryPointId AS entryPointId
       ORDER BY id
-      LIMIT 1
     `,
       { processName: name },
     );
     if (processes.length === 0) return { error: `Process '${name}' not found` };
 
-    const proc = processes[0];
+    const [proc, ...others] = processes;
     const procId = proc.id || proc[0];
     const steps = await executeParameterized(
       repo.lbugPath,
@@ -12430,6 +12489,11 @@ export class LocalBackend {
         name: s.name || s[0],
         type: s.type || s[1],
         filePath: s.filePath || s[2],
+      })),
+      sameName: others.map((p: any) => ({
+        id: p.id || p[0],
+        stepCount: p.stepCount || p[4],
+        entryPointId: p.entryPointId || p[5],
       })),
     };
   }

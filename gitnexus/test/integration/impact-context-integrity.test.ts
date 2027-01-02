@@ -417,9 +417,17 @@ it('keeps native context references when the resolved label is unavailable', asy
     await registerRepo(temp.dbPath, meta, { name: REPO });
     backend = new LocalBackend();
     expect(await backend.init()).toBe(true);
+    const resolve = vi.spyOn(
+      backend as unknown as {
+        resolveSymbolCandidates: () => Promise<{ symbol: { type: string } }>;
+      },
+      'resolveSymbolCandidates',
+    );
     const result = await backend.callTool('context', { repo: REPO, uid: target });
     expect(result.error).toBeUndefined();
-    expect(VALID_NODE_LABELS.has(result.symbol.kind)).toBe(false);
+    const resolved = await resolve.mock.results[0].value;
+    expect(VALID_NODE_LABELS.has(resolved.symbol.type)).toBe(false);
+    expect(result.symbol.kind).toBe('Property');
     expect(result.incoming.calls.map((ref: ContextRef) => ref.uid)).toEqual([caller]);
     expect(result.outgoing.calls.map((ref: ContextRef) => ref.uid)).toEqual([caller]);
   } finally {

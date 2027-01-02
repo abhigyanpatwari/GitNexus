@@ -167,6 +167,32 @@ describe('LocalBackend read_file and grep', () => {
     expect(dot.content).toBe('dotfile\n');
   });
 
+  it('says when limit cut the hits, and only then', async () => {
+    const lines = Array.from({ length: 201 }, (_, i) => `needle ${i + 1}`);
+    await fs.writeFile(path.join(root, 'src', 'many.ts'), lines.join('\n'), 'utf-8');
+    vi.mocked(executeQuery).mockResolvedValue([{ filePath: 'src/many.ts' }]);
+
+    const cut = await grep({ pattern: 'needle 2', limit: 2 });
+    expect(cut.results.map((hit: { line: number }) => hit.line)).toEqual([2, 20]);
+    expect(cut).toMatchObject({
+      truncated: true,
+      suggestion: expect.stringContaining('higher limit (max 200)'),
+    });
+    // The cap itself is cut too: 201 lines match, 200 are returned.
+    const most = await grep({ pattern: 'needle', limit: 500 });
+    expect(most.results).toHaveLength(200);
+    expect(most.truncated).toBe(true);
+    // A higher limit would be clamped back to the cap, so it is not advised.
+    expect(most.suggestion).toContain('re-issue narrower');
+    expect(most.suggestion).not.toContain('higher limit');
+
+    // As many hits as the limit allows is a complete list.
+    const whole = await grep({ pattern: 'needle 20[01]$', limit: 2 });
+    expect(whole.results).toHaveLength(2);
+    expect(whole.truncated).toBeUndefined();
+    expect(whole.suggestion).toBeUndefined();
+  });
+
   it('does not grep through a symlink that leaves the checkout', async () => {
     if (!symlinks) return;
     vi.mocked(executeQuery).mockResolvedValue([

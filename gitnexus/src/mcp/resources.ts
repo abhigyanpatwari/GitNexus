@@ -476,9 +476,9 @@ async function getClustersResource(backend: LocalBackend, repoName?: string): Pr
       }
     }
 
-    if (result.clusters.length > displayLimit) {
+    if (result.total > displayLimit) {
       lines.push(
-        `\n# Showing top ${displayLimit} of ${result.clusters.length} modules. Use the query tool for deeper search.`,
+        `\n# Showing top ${displayLimit} of ${result.total} modules. Use the query tool for deeper search.`,
       );
     }
 
@@ -510,9 +510,9 @@ async function getProcessesResource(backend: LocalBackend, repoName?: string): P
       lines.push(`    steps: ${proc.stepCount || 0}`);
     }
 
-    if (result.processes.length > displayLimit) {
+    if (result.total > displayLimit) {
       lines.push(
-        `\n# Showing top ${displayLimit} of ${result.processes.length} processes. Use the query tool for deeper search.`,
+        `\n# Showing top ${displayLimit} of ${result.total} processes. Use the query tool for deeper search.`,
       );
     }
 
@@ -633,7 +633,9 @@ async function getClusterDetailResource(
         lines.push(`    file: ${member.filePath}`);
       }
       if (members.length > 20) {
-        lines.push(`  # ... and ${members.length - 20} more`);
+        lines.push(
+          `\n# Showing 20 of ${cluster.symbolCount || members.length} symbols. Use the query tool for deeper search.`,
+        );
       }
     }
 
@@ -662,6 +664,7 @@ async function getProcessDetailResource(
     const steps = result.steps || [];
 
     const lines: string[] = [
+      `id: ${JSON.stringify(proc.id)}`,
       `name: "${proc.heuristicLabel || proc.label || proc.id}"`,
       `type: ${proc.processType || 'unknown'}`,
       `step_count: ${proc.stepCount || steps.length}`,
@@ -672,6 +675,22 @@ async function getProcessDetailResource(
       lines.push('trace:');
       for (const step of steps) {
         lines.push(`  ${step.step}: ${step.name} (${step.filePath})`);
+      }
+    }
+
+    const sameName = result.sameName ?? [];
+    if (sameName.length > 0) {
+      lines.push(
+        '',
+        `same_name_count: ${sameName.length}`,
+        'same_name: # other processes with this name, use the ID instead of the name to read one',
+      );
+      for (const other of sameName) {
+        lines.push(
+          `  - id: ${JSON.stringify(other.id)}`,
+          `    steps: ${other.stepCount}`,
+          `    starts_at: ${JSON.stringify(other.entryPointId)}`,
+        );
       }
     }
 
