@@ -705,6 +705,13 @@ export function formatContextResult(result: any): string {
     }
   }
 
+  // As in formatImpactResult: a short or empty list must not read as complete.
+  if (result.epistemic === 'lower-bound') {
+    lines.push('');
+    lines.push('⚠️  Lower bound — references may be missing:');
+    for (const b of result.boundaries || []) lines.push(`    • ${b}`);
+  }
+
   if (sym.content) {
     lines.push('');
     lines.push(`Source:`);
