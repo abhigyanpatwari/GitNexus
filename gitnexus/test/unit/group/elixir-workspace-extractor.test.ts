@@ -55,6 +55,32 @@ describe('ElixirWorkspaceExtractor', () => {
     });
   });
 
+  it.each([
+    ['{:auth, github: "acme/auth"}', 1],
+    ['{:auth, github: "acme/auth", branch: "main"}', 1],
+    ['{:auth, "~> 1.0", organization: "acme"}', 1],
+    ['{:auth, "~> 1.0", only: [:dev, :test], runtime: false}', 1],
+    ['{:auth, "~> 1.0", [hex: :acme_auth]}', 1],
+    ['{\n  :auth,\n  ">= 1.0.0",\n  override: true\n}', 1],
+    ['{:plug, "~> 1.0"}, {:auth, "~> 1.0"}', 1],
+    ['# {:auth, github: "acme/auth"}', 0],
+    ['{:auth_client, "~> 1.0"}', 0],
+  ])('reads the dependency %j', async (dependency, links) => {
+    await writeFile('auth/mix.exs', 'defmodule Auth.MixProject do\n  [app: :auth]\nend\n');
+    await writeFile(
+      'web/mix.exs',
+      `defmodule Web.MixProject do\n  [app: :web]\n  [\n${dependency}\n  ]\nend\n`,
+    );
+    await writeFile('web/lib/login.ex', 'defmodule Web.Login do\n  alias Auth.Token\nend\n');
+
+    const result = await extractElixirWorkspaceLinks(
+      { auth: 'auth', web: 'web' },
+      new Map(['auth', 'web'].map((repo) => [repo, path.join(tmpDir, repo)])),
+    );
+
+    expect(result.links).toHaveLength(links);
+  });
+
   it('handles grouped alias (alias MyApp.{ModA, ModB})', async () => {
     await writeFile(
       'shared/mix.exs',

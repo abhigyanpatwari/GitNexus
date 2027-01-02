@@ -19,6 +19,13 @@ interface ImportedModule {
   filePath: string;
 }
 
+function stripCommentLines(content: string): string {
+  return content
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('#'))
+    .join('\n');
+}
+
 async function parseMixExs(
   repoPath: string,
 ): Promise<{ appName: string; modulePrefix: string; deps: string[] } | null> {
@@ -43,11 +50,9 @@ async function parseMixExs(
 
   const deps: string[] = [];
 
-  // {:dep_name, "~> 1.0"} or {:dep_name, in_umbrella: true}
-  // {:dep_name, git: "..."} or {:dep_name, path: "..."}
-  const depMatches = content.matchAll(
-    /\{:(\w+)\s*,\s*(?:"[^"]*"|~[^}]*|[^}]*(?:in_umbrella|path|git)\s*:[^}]*)\}/g,
-  );
+  // {:dep_name, "~> 1.0"}, {:dep_name, github: "org/repo"}, {:dep_name, "~> 1.0", only: :dev}, ...
+  // The caller only keeps names of other repositories in the group, so the options do not matter.
+  const depMatches = stripCommentLines(content).matchAll(/\{\s*:(\w+)\s*,/g);
   for (const m of depMatches) {
     deps.push(m[1]);
   }
@@ -88,11 +93,8 @@ async function scanElixirImports(
     }
 
     // Direct module reference: MyApp.Module.func() or MyApp.Module
-    // Strip comment lines and string literals to avoid false positives
-    const codeOnly = content
-      .split('\n')
-      .filter((line) => !line.trimStart().startsWith('#'))
-      .join('\n');
+    // Strip comment lines to avoid false positives
+    const codeOnly = stripCommentLines(content);
     for (const [prefix, appName] of knownApps) {
       const refRegex = new RegExp(
         `\\b(${escapeRegex(prefix)}\\.[A-Z][A-Za-z0-9]*(?:\\.[A-Z][A-Za-z0-9]*)*)`,
