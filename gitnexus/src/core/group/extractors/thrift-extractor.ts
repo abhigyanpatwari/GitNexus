@@ -193,10 +193,16 @@ function extractMethods(sanitizedServiceBody: string): string[] {
   return methods;
 }
 
+/** The paths in the `include` lines of a file. */
+function extractIncludes(content: string): string[] {
+  return [...content.matchAll(/^\s*include\s+["']([^"']+)["']/gm)].map((match) => match[1]);
+}
+
 /** The service a name after `extends` stands for, or undefined when it is missing or ambiguous. */
 function findParentService(
   parent: string,
   childPath: string,
+  includes: string[],
   servicesByName: ThriftContext['servicesByName'],
 ): ThriftServiceInfo | undefined {
   const dot = parent.lastIndexOf('.');
@@ -204,10 +210,14 @@ function findParentService(
   if (dot === -1) return candidates.find((info) => info.thriftPath === childPath);
 
   const fileName = `${parent.slice(0, dot)}.thrift`;
-  const included = candidates.filter((info) => path.posix.basename(info.thriftPath) === fileName);
-  if (included.length === 1) return included[0];
-  const siblingPath = path.posix.join(path.posix.dirname(childPath), fileName);
-  return included.find((info) => info.thriftPath === siblingPath);
+  const include = includes.find((entry) => path.posix.basename(entry) === fileName);
+  if (!include) return undefined;
+  const relative = path.posix.join(path.posix.dirname(childPath), include);
+  const exact = candidates.find((info) => info.thriftPath === relative);
+  if (exact) return exact;
+  // The compiler also searches the folders of its `-I` option, which are unknown here.
+  const searched = candidates.filter((info) => `/${info.thriftPath}`.endsWith(`/${include}`));
+  return searched.length === 1 ? searched[0] : undefined;
 }
 
 function thriftSourceScanSymbolUid(
@@ -255,6 +265,7 @@ export async function buildThriftContext(repoPath: string): Promise<ThriftContex
   const namespacesByThrift = new Map<string, string>();
   const servicesByName = new Map<string, ThriftServiceInfo[]>();
   const parents = new Map<ThriftServiceInfo, string>();
+  const includesByThrift = new Map<string, string[]>();
 
   for (const rel of thriftFiles) {
     const thriftPath = normalizeThriftPath(rel);
@@ -264,6 +275,7 @@ export async function buildThriftContext(repoPath: string): Promise<ThriftContex
     const sanitized = stripThriftCommentsAndStrings(content);
     const namespace = extractNamespace(sanitized);
     namespacesByThrift.set(thriftPath, namespace);
+    includesByThrift.set(thriftPath, extractIncludes(content));
 
     for (const block of extractServiceBlocks(sanitized)) {
       const methods = extractMethods(block.body);
@@ -284,7 +296,8 @@ export async function buildThriftContext(repoPath: string): Promise<ThriftContex
     const ancestors = new Set([service]);
     for (const info of ancestors) {
       const parent = parents.get(info);
-      const found = parent && findParentService(parent, info.thriftPath, servicesByName);
+      const includes = includesByThrift.get(info.thriftPath) ?? [];
+      const found = parent && findParentService(parent, info.thriftPath, includes, servicesByName);
       if (found) ancestors.add(found);
     }
     service.methods = [...new Set([...ancestors].flatMap((info) => info.methods))];

@@ -196,8 +196,9 @@ service OrderService {
       'idl/base.thrift',
       'namespace java demo.base\ninclude "shared/core.thrift"\nservice Base extends core.Core { string ping() }',
     );
-    // Another base.thrift, which user.thrift does not include
+    // Files with the same names, which are not included
     writeFile('old/base.thrift', 'namespace java demo.old\nservice Base { void removed() }');
+    writeFile('idl/core.thrift', 'namespace java demo.old\nservice Core { void removed() }');
     writeFile(
       'idl/user.thrift',
       `namespace java demo.user
@@ -226,6 +227,23 @@ service LoopB extends LoopA { void b() }`,
       'user.LoopB/b',
       'user.LoopB/a',
     ]);
+  });
+
+  it.each([
+    ['found through a search folder of the compiler', 'common/base.thrift', ['own', 'ping']],
+    ['included from two possible folders', 'base.thrift', ['own']],
+    ['not in the repository', 'missing/base.thrift', ['own']],
+  ])('handles a base service that is %s', async (_, include, methods) => {
+    writeFile('idl/common/base.thrift', 'service Base { string ping() }');
+    writeFile('other/base.thrift', 'service Base { void removed() }');
+    writeFile(
+      'services/user.thrift',
+      `include "${include}"\nservice UserService extends base.Base { void own() }`,
+    );
+
+    const { servicesByName } = await buildThriftContext(tmpDir);
+
+    expect(servicesByName.get('UserService')?.[0].methods).toEqual(methods);
   });
 
   it('test_extract_thrift_malformed_unclosed_service_is_skipped', async () => {
