@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { readSafe, readSafeBounded } from '../../../src/core/group/extractors/fs-utils.js';
+import { findWorkspaceFiles } from '../../../src/core/group/extractors/workspace-files.js';
 import { cleanupTempDir } from '../../helpers/test-db.js';
 
 const tempDirs: string[] = [];
@@ -12,6 +13,30 @@ describe('group extractor readSafe', () => {
     await Promise.all(tempDirs.splice(0).map((dir) => cleanupTempDir(dir)));
   });
 
+  it.skipIf(process.platform === 'win32')(
+    'keeps in-repo source symlinks and skips directories, ignored and external targets',
+    async () => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-workspace-links-'));
+      tempDirs.push(root);
+      const repo = path.join(root, 'repo');
+      await fs.mkdir(repo);
+      await fs.writeFile(path.join(repo, 'source.txt'), 'class Config {}');
+      await fs.writeFile(path.join(repo, 'skip.txt'), 'ignored');
+      await fs.writeFile(path.join(repo, '.gitnexusignore'), 'skip.txt\n');
+      await fs.writeFile(path.join(root, 'other.txt'), 'external');
+      for (const [name, target] of [
+        ['included', 'source.txt'],
+        ['gone', 'missing'],
+        ['dir', '.'],
+        ['out', '../other.txt'],
+        ['ignored', 'skip.txt'],
+      ])
+        await fs.symlink(target, path.join(repo, name + '.ts'));
+      expect(await findWorkspaceFiles(repo, (name) => name.endsWith('.ts'))).toEqual([
+        'included.ts',
+      ]);
+    },
+  );
   it('rejects a path whose canonical target escapes through a directory symlink', async () => {
     const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-readsafe-repo-'));
     const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-readsafe-outside-'));

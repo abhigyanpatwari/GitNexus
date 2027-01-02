@@ -375,6 +375,7 @@ describe('RustWorkspaceExtractor', () => {
       'use other::{\n   Thing,\n   use shared::Foo;',
       ['Foo'],
     ],
+    ['through a raw identifier', 'use shared::r#as::Foo as Other;', ['Foo']],
     ['on the same line as another import', 'use shared::Foo; use shared::Bar;', ['Bar', 'Foo']],
     ['through a module with a non-ASCII name', 'use shared::módulo::Foo;\n', ['Foo']],
     [

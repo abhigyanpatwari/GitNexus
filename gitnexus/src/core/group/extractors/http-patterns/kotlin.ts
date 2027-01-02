@@ -1578,6 +1578,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         for (const prefix of prefixes) {
           out.push({
             role: 'provider',
+            ...(httpMethod === 'GET' ? { acceptsHead: true } : {}),
             framework: 'spring',
             method: httpMethod,
             path: springProviderPath(prefix, rawPath),

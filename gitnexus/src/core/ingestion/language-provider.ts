@@ -590,12 +590,17 @@ interface LanguageProviderConfig {
   readonly readWorkspacePackage?: (source: string, filePath: string) => WorkspacePackage | null;
 
   /** Source imports used to link projects in a workspace manifest. Providers that
-   * return qualified member uses may also report the corresponding declarations. */
+   * return qualified member uses may report declarations first. A false return for
+   * every declaration lets them skip the member-use scan. */
   readonly readWorkspaceImports?: (
     source: string,
     filePath: string,
-    onImport?: (importPath: string, alias?: string) => void,
-  ) => readonly { readonly name: string; readonly isStatic: boolean }[];
+    onImport?: (importPath: string, alias?: string) => boolean,
+  ) => readonly {
+    readonly name: string;
+    readonly isStatic: boolean;
+    /** A member can be imported without a static modifier. */ readonly mayImportMembers?: boolean;
+  }[];
 
   // ── Enclosing owner resolution ─────────────────────────────────
   /** Resolve a container node during enclosing-owner tree walks.

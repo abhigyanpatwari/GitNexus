@@ -24,76 +24,133 @@ interface ImportedModule {
 // Quoted text and comments do not declare dependencies. Keep executable
 // interpolation bodies, including calls in nested strings and map literals.
 
-function quotedEnd(text: string, start: number, quote: string): number {
-  for (let i = start; i < text.length; i++) {
-    if (text[i] === '\\') i++;
-    else if (text[i] === quote || text.startsWith('#{', i)) return i;
+interface QuotedText {
+  end: string;
+  interpolate: boolean;
+  start: number;
+}
+
+function quoteAt(content: string, offset: number): QuotedText | undefined {
+  const char = content[offset];
+  if (char === '"' || char === "'") return { end: char, interpolate: true, start: offset + 1 };
+  if (char !== '~') return;
+  const letter = content[offset + 1];
+  const opener = content[offset + 2];
+  const pairs: Record<string, string> = {
+    '<': '>',
+    '{': '}',
+    '(': ')',
+    '[': ']',
+    '/': '/',
+    '|': '|',
+    '"': '"',
+    "'": "'",
+  };
+  if (!pairs[opener] || !/[a-zA-Z]/.test(letter)) return;
+  return { end: pairs[opener], interpolate: letter === letter.toLowerCase(), start: offset + 3 };
+}
+
+function quotedEnd(text: string, quote: QuotedText, resumeAt?: number): number {
+  let i = resumeAt ?? quote.start;
+  while (i < text.length) {
+    if (text[i] === '\\') i += 2;
+    else if (text[i] === quote.end || (quote.interpolate && text.startsWith('#{', i))) return i;
+    else i++;
   }
   return text.length;
 }
 
+function nonCodeEnd(content: string, i: number) {
+  if (content[i] === '#') {
+    const newline = content.indexOf('\n', i);
+    return newline < 0 ? content.length : newline;
+  }
+  if (content[i] === '?' && /["'#]/.test(content[i + 1])) return i + 2;
+  return i;
+}
+
+function closeExpression(char: string, stack: (QuotedText | null)[]) {
+  return char === '}' ? stack.pop() : undefined;
+}
+
 function elixirCode(content: string): string {
   let result = '';
-  const stack: string[] = [];
-  for (let i = 0; i < content.length; i++) {
+  let i = 0;
+  const stack: (QuotedText | null)[] = [];
+  while (i < content.length) {
     const c = content[i];
-    if (c === '#') {
-      const newline = content.indexOf('\n', i);
-      if (newline === -1) break;
-      i = newline;
-      result += '\n';
+    const end = nonCodeEnd(content, i);
+    if (end > i) {
+      i = end;
+      result += ' ';
       continue;
     }
-    const resumed = c === '}' ? stack.pop() : undefined;
-    const quote = resumed || c;
-    if (quote !== '"' && quote !== "'") {
-      if (c === '{' && stack.length) stack.push('');
+    const resumed = closeExpression(c, stack);
+    const quote = resumed ?? quoteAt(content, i);
+    if (!quote) {
+      if (c === '{' && stack.length) stack.push(null);
       result += c;
+      i++;
       continue;
     }
     result += resumed ? ' ' : '""';
-    i = quotedEnd(content, i + 1, quote);
-    if (content[i] === '#') {
+    i = quotedEnd(content, quote, resumed ? i + 1 : undefined) + 1;
+    if (content[i - 1] === '#') {
       stack.push(quote);
-      i++;
       result += ' ';
+      i++;
     }
   }
   return result;
 }
 
-function* dependencyLists(code: string): Iterable<number> {
-  for (const list of code.matchAll(/\bdeps\s*:\s*\[/g)) yield list.index + list[0].length;
-  // A deps function can concatenate lists or bind them to local variables.
-  // Bound the scan at the next definition so project and release settings stay out.
-  const markers = /\bdefp?\s+(\w+)|\[|\]|\bend\b/g;
-  let inside = false;
-  let depth = 0;
-  for (const marker of code.matchAll(markers)) {
-    if (marker[1] || marker[0] === 'end') {
-      inside = marker[1] === 'deps';
-      depth = 0;
-    } else if (inside && marker[0] === '[') {
-      if (depth === 0) yield marker.index + 1;
-      depth++;
-    } else if (depth > 0) depth--;
+function* depsBodies(code: string): Iterable<string> {
+  const markers = /\bdefp?\s+(\w+)|\bdo\b(?!:)|\bfn\b|\bend\b/g;
+  let start = -1;
+  let blocks = 0;
+  for (const token of code.matchAll(markers)) {
+    if (token[1]) {
+      if (start >= 0) yield code.slice(start, token.index);
+      start = token[1] === 'deps' ? token.index + token[0].length : -1;
+      blocks = 0;
+    } else if (token[0] !== 'end') blocks++;
+    else if (start >= 0) {
+      blocks--;
+      if (blocks > 0) continue;
+      yield code.slice(start, token.index);
+      start = -1;
+    }
+  }
+  if (start >= 0) yield code.slice(start);
+}
+
+function* dependencyLists(code: string): Iterable<[string, number]> {
+  for (const list of code.matchAll(/\bdeps\s*:\s*\[/g)) yield [code, list.index + list[0].length];
+  for (const body of depsBodies(code)) {
+    let depth = 0;
+    for (const token of body.matchAll(/[[\]]/g)) {
+      if (token[0] === '[') {
+        if (depth === 0) yield [body, token.index + 1];
+        depth++;
+      } else if (depth > 0) depth--;
+    }
   }
 }
 
 function mixDependencies(code: string): string[] {
   const deps = new Set<string>();
-  for (const start of dependencyLists(code)) {
+  for (const [source, start] of dependencyLists(code)) {
     let depth = 1;
     const tokens = /\[|\]|\{\s*:(\w+)\s*,\s*/g;
     const versionOrOptions = /""|@\w+|\w+\s*:|\[/y;
     tokens.lastIndex = start;
     let token;
-    while ((token = tokens.exec(code)) !== null) {
+    while ((token = tokens.exec(source)) !== null) {
       if (token[0] === '[') depth++;
       else if (token[0] === ']') depth--;
       else if (depth === 1) {
         versionOrOptions.lastIndex = tokens.lastIndex;
-        if (versionOrOptions.test(code)) deps.add(token[1]);
+        if (versionOrOptions.test(source)) deps.add(token[1]);
       }
       if (depth === 0) break;
     }
@@ -163,20 +220,46 @@ async function scanElixirImports(
       continue;
     }
 
-    const code = elixirCode(content);
-    // Capture the whole path once, so Auth.Token inside Acme.Auth.Token
-    // cannot also be attributed to a separate Auth dependency.
-    const refs = /(?<![\w.])([A-Z]\w*(?:\.[A-Z]\w*)*(?:\.\{[^}]+\})?)/g;
-    for (const match of code.matchAll(refs)) {
-      if (/\bdefmodule\s+$/.test(code.slice(Math.max(0, match.index - 32), match.index))) continue;
-      for (const mod of expandAlias(match[1].replace(/^Elixir\./, ''))) {
-        const app = matchModuleToApp(mod, knownApps);
-        if (app) results.push({ ...app, moduleName: mod, filePath: relFile });
-      }
+    for (const mod of referencedModules(elixirCode(content))) {
+      const app = matchModuleToApp(mod, knownApps);
+      if (app) results.push({ ...app, moduleName: mod, filePath: relFile });
     }
   }
 
   return results;
+}
+
+function resolveModule(expr: string, aliases: Map<string, string>): string {
+  if (expr.startsWith('Elixir.')) return expr.slice('Elixir.'.length);
+  const root = expr.split('.', 1)[0];
+  return (aliases.get(root) ?? root) + expr.slice(root.length);
+}
+
+// Alias scope starts at the declaration and ends with its lexical block.
+// Capture a full module path so a suffix is never a new root.
+function* referencedModules(code: string): Iterable<string> {
+  const refs =
+    /(?<![\w.:])(?:do|fn|end)\b(?!:)|(?<![\w.])([A-Z]\w*(?:\.[A-Z]\w*)*(?:\.\{[^}]+\})?)/g;
+  const asName = /\s*,\s*as:\s*([A-Z]\w*)/y;
+  const scopes = [new Map<string, string>()];
+  for (const match of code.matchAll(refs)) {
+    const aliases = scopes[scopes.length - 1];
+    if (!match[1]) {
+      if (match[0] !== 'end') scopes.push(new Map(aliases));
+      else if (scopes.length > 1) scopes.pop();
+      continue;
+    }
+    const before = code.slice(Math.max(0, match.index - 64), match.index);
+    if (/\b(?:defmodule\s+|as:\s*)$/.test(before)) continue;
+    const declared = /\balias\s+$/.test(before);
+    asName.lastIndex = match.index + match[0].length;
+    const rename = asName.exec(code)?.[1];
+    for (const expr of expandAlias(match[1])) {
+      const name = resolveModule(expr, aliases);
+      if (declared) aliases.set(rename ?? name.slice(name.lastIndexOf('.') + 1), name);
+      yield name;
+    }
+  }
 }
 
 function expandAlias(expr: string): string[] {

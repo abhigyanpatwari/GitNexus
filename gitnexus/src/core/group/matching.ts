@@ -278,18 +278,34 @@ function matchedLink(
   };
 }
 
+function headRouteKey(provider: StoredContract): string {
+  const path = normalizeContractId(provider.contractId).replace(/^http::(?:HEAD|GET)::/, '');
+  return JSON.stringify([provider.repo, provider.service, path]);
+}
+
+function explicitHeadRoutes(contracts: StoredContract[]): Set<string> {
+  return new Set(
+    contracts
+      .filter(
+        (p) =>
+          p.role === 'provider' &&
+          p.type === 'http' &&
+          normalizeContractId(p.contractId).startsWith('http::HEAD::'),
+      )
+      .map(headRouteKey),
+  );
+}
+
+function servesHead(provider: StoredContract, explicit: Set<string>): boolean {
+  return (
+    !normalizeContractId(provider.contractId).startsWith('http::GET::') ||
+    (provider.meta.acceptsHead === true && !explicit.has(headRouteKey(provider)))
+  );
+}
+
 function preferExplicitHead(providers: StoredContract[]): StoredContract[] {
-  const boundary = (p: StoredContract) => JSON.stringify([p.repo, p.service]);
-  const explicit = new Set(
-    providers
-      .filter((p) => normalizeContractId(p.contractId).startsWith('http::HEAD::'))
-      .map(boundary),
-  );
-  return providers.filter(
-    (p) =>
-      !normalizeContractId(p.contractId).startsWith('http::GET::') ||
-      (p.meta.acceptsHead === true && !explicit.has(boundary(p))),
-  );
+  const explicit = explicitHeadRoutes(providers);
+  return providers.filter((p) => servesHead(p, explicit));
 }
 
 // An explicit declaration names a path verbatim. For inferred includes,
@@ -459,6 +475,7 @@ export function findLinkedContracts(
     }
   }
 
+  const explicit = explicitHeadRoutes(contracts);
   let thriftIndex: Map<string, StoredContract[]> | undefined;
   return new Set(
     contracts.filter((contract) => {
@@ -482,9 +499,14 @@ export function findLinkedContracts(
       } else {
         index = new Map(keys.map((key) => [key, [contract]]));
       }
-      return [...ids].some((linkId) =>
-        findMatchingKeys(linkId, index).some((key) => keys.includes(key)),
-      );
+      return [...ids].some((linkId) => {
+        if (
+          normalizeContractId(linkId).startsWith('http::HEAD::') &&
+          !servesHead(contract, explicit)
+        )
+          return false;
+        return findMatchingKeys(linkId, index).some((key) => keys.includes(key));
+      });
     }),
   );
 }

@@ -237,6 +237,8 @@ func routes() {
   m.HandleFunc("GET /items", items)
   m.HandleFunc("GET /users", users)
   m.HandleFunc("HEAD /users", usersHead)
+  m.HandleFunc("GET /shared", shared)
+  m.HandleFunc("HEAD /shared", shared)
   m.HandleFunc("HEAD /status", status)
   g := mux.NewRouter()
   g.HandleFunc("/orders", orders).Methods("GET")
@@ -250,6 +252,7 @@ import "net/http"
 func send() {
   http.NewRequest(http.MethodHead, "/items", nil)
   http.Head("/users")
+  http.Head("/shared")
   http.Get("/status")
   http.NewRequest("HEAD", "/orders", nil)
 }
@@ -259,6 +262,7 @@ func send() {
     const { matched } = runExactMatch(all);
     expect(matched.map((link) => [link.contractId, link.to.symbolRef.name]).sort()).toEqual([
       ['http::HEAD::/items', 'items'],
+      ['http::HEAD::/shared', 'shared'],
       ['http::HEAD::/users', 'usersHead'],
     ]);
     const linked = findLinkedContracts(all, matched);
@@ -267,8 +271,41 @@ func send() {
         .filter((p) => linked.has(p))
         .map((p) => p.symbolName)
         .sort(),
-    ).toEqual(['items', 'usersHead']);
+    ).toEqual(['items', 'shared', 'usersHead']);
   });
+
+  it.each([true, false])(
+    'keeps HEAD on its own provider when ServeMux comes first=%s',
+    async (first) => {
+      const lines = [
+        'm.HandleFunc("GET /items", serveMuxOnly)',
+        'g.HandleFunc("/items", gorillaOnly).Methods("GET")',
+      ];
+      fs.writeFileSync(
+        path.join(tmpDir, 'routes.go'),
+        `package main
+import (
+  "net/http"
+  "github.com/gorilla/mux"
+)
+func routes() {
+  m := http.NewServeMux()
+  g := mux.NewRouter()
+  ${(first ? lines : lines.reverse()).join('\n  ')}
+}
+`,
+      );
+      const providers = await new HttpRouteExtractor().extract(
+        null,
+        tmpDir,
+        repoHandle(tmpDir, 'backend'),
+      );
+      expect(providers.filter((p) => p.meta.acceptsHead).map((p) => p.symbolName)).toEqual([
+        'serveMuxOnly',
+      ]);
+      expect(providers.map((p) => p.symbolName).sort()).toEqual(['gorillaOnly', 'serveMuxOnly']);
+    },
+  );
 
   it('preserves implicit HEAD support when a graph route supplies the handler', async () => {
     fs.writeFileSync(

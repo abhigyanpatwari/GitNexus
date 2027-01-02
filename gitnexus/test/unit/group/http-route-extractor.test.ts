@@ -5347,7 +5347,7 @@ async def standalone():
                 routePath: '/api/users',
                 // The ingestion writes a site only for a request linked under its base.
                 fetchReason: literal
-                  ? `fetch-url-match|via:${uid}|site:1:51:GET:${uid}`
+                  ? `fetch-url-match|via:${uid}`
                   : `fetch-url-match|via:${uid}|site:2:51:GET:${uid}|base:API=/api`,
               },
             ];
@@ -5378,6 +5378,96 @@ async def standalone():
         });
       },
     );
+
+    it.each([
+      {
+        scenario: 'module request before an unrelated function',
+        source: "fetch('/orders', { method: 'HEAD' });\nfunction unrelated() {}",
+        reason: 'fetch-url-match|site:1:0:HEAD:-',
+        symbols: [['unrelated', 1]],
+        expected: [''],
+      },
+      {
+        scenario: 'two resolved callers of a legacy edge',
+        source: "function a(){ fetch('/orders') }\nfunction b(){ fetch('/orders') }",
+        reason: 'fetch-url-match',
+        symbols: [
+          ['a', 0],
+          ['b', 1],
+        ],
+        expected: ['a', 'b'],
+      },
+    ] as const)(
+      'avoids duplicate callers for a $scenario',
+      async ({ source, reason, symbols, expected }) => {
+        fs.writeFileSync(path.join(tmpDir, 'client.ts'), source);
+        const filePath = 'client.ts';
+        const contracts = await extractor.extract(
+          async (query) => {
+            if (query.includes('FETCHES'))
+              return [{ filePath, routePath: '/orders', fetchReason: reason }];
+            if (query.includes('UNION ALL'))
+              return symbols.map(([name, startLine]) => ({
+                uid: name,
+                name,
+                filePath,
+                startLine,
+                endLine: startLine,
+                labels: ['Function'],
+              }));
+            return [];
+          },
+          tmpDir,
+          makeRepo(tmpDir),
+        );
+        expect(
+          contracts
+            .filter((c) => c.role === 'consumer')
+            .map((c) => c.symbolUid)
+            .sort(),
+        ).toEqual(expected);
+      },
+    );
+
+    it('recognizes implicit HEAD for Express and Flask providers, including graph routes', async () => {
+      fs.writeFileSync(
+        path.join(tmpDir, 'app.ts'),
+        "import express from 'express'; const app=express(); app.get('/orders', show);",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'app.py'),
+        "from flask import Flask\napp=Flask(__name__)\napp.add_url_rule('/items', view_func=items)\n",
+      );
+      const contracts = await extractor.extract(
+        async (query) =>
+          query.includes('HANDLES_ROUTE')
+            ? [
+                {
+                  filePath: 'graph.ts',
+                  routePath: '/health',
+                  routeMethod: 'GET',
+                  routeSource: 'decorator-router.get',
+                  handlerSymbolId: 'health-id',
+                },
+                {
+                  filePath: 'graph.java',
+                  routePath: '/ping',
+                  routeMethod: 'GET',
+                  routeSource: 'decorator-GetMapping',
+                  handlerSymbolId: 'ping-id',
+                },
+              ]
+            : [],
+        tmpDir,
+        makeRepo(tmpDir),
+      );
+      expect(
+        contracts
+          .filter((c) => c.meta.acceptsHead)
+          .map((c) => c.meta.path)
+          .sort(),
+      ).toEqual(['/health', '/items', '/orders', '/ping']);
+    });
 
     it('extracts consumers from FETCHES graph edges, resolved to the containing fn', async () => {
       const dir = path.join(tmpDir, 'graph-consumers');

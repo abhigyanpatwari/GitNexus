@@ -2,8 +2,8 @@ import Python from 'tree-sitter-python';
 import { compilePatterns, type LanguagePatterns } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
 
-/** A string without `{…}` fields: the name in an f-string that has them is only known at run time. */
-const STATIC_STRING = '(string (string_start) . (string_content) . (string_end))';
+// The registered Python decoder rejects dynamic fields in any string segment.
+const STATIC_STRING = '[(string) (concatenated_string)]';
 
 /**
  * Python topic extraction patterns.

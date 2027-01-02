@@ -333,9 +333,12 @@ function findFirstTypeAnnotationText(node: Parser.SyntaxNode): string | null {
   return null;
 }
 
+// A static initialization block contains even var declarations. The name
+// of a class expression, unlike a class declaration, is local to the class.
 const FUNCTION_SCOPE =
-  /^(?:function_declaration|function_expression|generator_function_declaration|generator_function|method_definition|arrow_function)$/;
-const BLOCK_SCOPE = /^(?:statement_block|for_in_statement|for_statement|catch_clause|switch_body)$/;
+  /^(?:function_declaration|function_expression|generator_function_declaration|generator_function|method_definition|arrow_function|class_static_block)$/;
+const BLOCK_SCOPE =
+  /^(?:statement_block|for_in_statement|for_statement|catch_clause|switch_body|class)$/;
 
 function bindingOwner(node: Parser.SyntaxNode): Parser.SyntaxNode {
   let scope = node.parent ?? node;
@@ -400,7 +403,7 @@ function recordShadows(
   for (const { captures } of runCompiledPatterns(bundle.names, tree)) {
     const node = captures.name;
     if (!node || moduleNodes.has(node.id) || !bindsName(node)) continue;
-    const scopes = bindings.get(node.text);
+    const scopes = bindings.get(decodeIdentifierEscapes(node.text));
     if (!scopes) continue;
     const owner = bindingOwner(node);
     if (isAssignment(owner)) writes.push({ node, scopes });
@@ -422,16 +425,17 @@ function moduleSources(bundle: NodeGrpcPatternBundle, tree: Parser.Tree) {
   for (const { captures } of runCompiledPatterns(bundle.modules, tree)) {
     const { name, source } = captures;
     if (!name || !source) continue;
-    const scopes = bindings.get(name.text) ?? new Map<number, string | null>();
+    const key = decodeIdentifierEscapes(name.text);
+    const scopes = bindings.get(key) ?? new Map<number, string | null>();
     const id = bindingScope(bindingOwner(name)).id;
     const path = staticString(source);
     scopes.set(id, scopes.has(id) && scopes.get(id) !== path ? null : path);
-    bindings.set(name.text, scopes);
+    bindings.set(key, scopes);
     moduleNodes.add(name.id);
   }
   if (bindings.size) recordShadows(bundle, tree, bindings, moduleNodes);
   return (receiver: Parser.SyntaxNode): string | null => {
-    const scopes = bindings.get(receiver.text);
+    const scopes = bindings.get(decodeIdentifierEscapes(receiver.text));
     if (!scopes) return null;
     const id = nearestBinding(receiver, scopes);
     return id === undefined ? null : (scopes.get(id) ?? null);

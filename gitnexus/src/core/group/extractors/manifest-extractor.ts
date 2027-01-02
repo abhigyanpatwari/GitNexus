@@ -24,12 +24,16 @@ export interface ManifestExtractResult {
 // is a deliberate SUBSET — it omits `Namespace`/`Variable`/`Module`. Unifying the
 // two would widen which nodes resolve as contract symbols and must update the
 // #2325 test, so they are intentionally kept separate for now.
-export const CUSTOM_CONTRACT_RESOLVE_QUERY = `MATCH (n)
+function customContractQuery(scoped: boolean) {
+  return `MATCH (n)
    WHERE labels(n) IN ['Function','Method','Class','Protocol','Category','Interface','Struct','Enum','Trait','Constructor','TypeAlias','Impl','Macro','Union','Typedef','Property','Record','Delegate','Annotation','Template','Const','Static','CodeElement']
-     AND n.name = $symbolName
+     AND n.name = $symbolName${scoped ? ' AND n.filePath = $providerFile' : ''}
    RETURN n.id AS uid, n.name AS name, n.filePath AS filePath
    ORDER BY n.filePath ASC, n.id ASC
    LIMIT 1`;
+}
+export const CUSTOM_CONTRACT_RESOLVE_QUERY = customContractQuery(false);
+const WORKSPACE_FILE_QUERY = customContractQuery(true);
 
 /**
  * Canonicalize an HTTP path for matching against Route.name in the graph.
@@ -115,7 +119,7 @@ export class ManifestExtractor {
     type ResolvedSymbol = { filePath: string; name: string; uid: string } | null;
     const resolveCache = new Map<string, Promise<ResolvedSymbol>>();
     const resolveOnce = (repo: string, link: GroupManifestLink): Promise<ResolvedSymbol> => {
-      const key = `${repo}\u0000${link.type}\u0000${link.contract}`;
+      const key = `${repo}\u0000${link.type}\u0000${link.contract}\u0000${link.providerFile ?? ''}`;
       let pending = resolveCache.get(key);
       if (!pending) {
         pending = this.resolveSymbol(repo, link, dbExecutors);
@@ -331,7 +335,11 @@ export class ManifestExtractor {
         const symbolName = link.contract.includes('::')
           ? link.contract.split('::').pop()!
           : link.contract;
-        rows = await executor(CUSTOM_CONTRACT_RESOLVE_QUERY, { symbolName });
+        const provider = link.role === 'provider' ? link.from : link.to;
+        rows =
+          link.providerFile && repoPathKey === provider
+            ? await executor(WORKSPACE_FILE_QUERY, { symbolName, providerFile: link.providerFile })
+            : await executor(CUSTOM_CONTRACT_RESOLVE_QUERY, { symbolName });
       } else {
         return null;
       }

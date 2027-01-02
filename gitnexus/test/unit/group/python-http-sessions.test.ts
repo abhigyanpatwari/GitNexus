@@ -140,4 +140,52 @@ requests.request("GET", path, "/params")
       true,
     );
   });
+
+  it.each([
+    [
+      'a class-body client',
+      `import httpx
+class Api:
+    c = httpx.Client()
+    reply = c.get('/items')
+    def f(self):
+        c.get('/wrong')
+`,
+    ],
+    [
+      'a later module import',
+      `def read():
+    c = Client()
+    c.get('/items')
+from httpx import Client
+`,
+    ],
+    [
+      'a later constructor',
+      `import httpx
+class Api:
+    def read(self):
+        self.client.get('/items')
+    def __init__(self):
+        self.client = httpx.Client()
+`,
+    ],
+  ])('tracks %s in the right scope', (_, code) => {
+    expect(consumers(code)).toEqual([['python-httpx', 'GET', '/items']]);
+  });
+
+  it('prefers same-method assignments over a constructor and skips class shadow aliases', () => {
+    expect(
+      consumers(`from requests import Session
+class Api:
+    Session = fake
+    def read(self):
+        self.client.get('/api')
+        self.client = {}
+        self.client.get('/local')
+    def __init__(self):
+        self.client=Session()
+`),
+    ).toEqual([['python-requests', 'GET', '/api']]);
+  });
 });

@@ -217,14 +217,19 @@ function lastConcatVariable(
   return null;
 }
 
-/**
- * True if `node`'s subtree assigns to `$target` ANYWHERE inside it, at any
- * depth (including inside nested functions — deliberately over-broad: a
- * false positive here only costs a miss in the caller, never a wrong
- * answer, so there's no need to be precise about scoping inside the probe
- * itself).
- */
+// Only a by-reference capture lets a write in a nested closure affect this binding.
 function containsAssignmentTo(node: import('tree-sitter').SyntaxNode, target: string): boolean {
+  if (node.type === 'anonymous_function') {
+    const uses = node.namedChildren.find((child) => child.type === 'anonymous_function_use_clause');
+    if (
+      !uses?.namedChildren.some(
+        (child) => child.type === 'by_ref' && child.firstNamedChild?.text === target,
+      )
+    )
+      return false;
+  }
+  if (['arrow_function', 'function_definition', 'method_declaration'].includes(node.type))
+    return false;
   if (
     node.type === 'assignment_expression' ||
     node.type === 'augmented_assignment_expression' ||

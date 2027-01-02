@@ -11,6 +11,7 @@ import { parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import { toZeroBasedLine } from '../../ingestion/utils/line-base.js';
 import { logger } from '../../logger.js';
+import { servesHeadViaGet } from '../../ingestion/route-extractors/framework-route-resolver.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../../ingestion/route-extractors/data-route-table.js';
 import {
   replaceTemplateSubstitutions,
@@ -1002,11 +1003,12 @@ export class HttpRouteExtractor implements ContractExtractor {
       fileSymbols.expect(detectionFiles);
     }
 
-    const providers = this.mergeGraphAndSourceContracts(
+    const providers = mergeProviders(
       graphProviders,
       await this.extractProvidersSourceScan(scanFiles, getDetections, resolveDetectionSymbol),
     );
 
+    const graphSites = new Set<string>();
     const graphConsumers =
       dbExecutor != null
         ? await this.extractConsumersGraph(
@@ -1014,11 +1016,17 @@ export class HttpRouteExtractor implements ContractExtractor {
             getDetections,
             resolveDetectionSymbol,
             fileSymbols,
+            graphSites,
           )
         : [];
-    const consumers = this.mergeGraphAndSourceContracts(
+    const consumers = mergeConsumers(
       graphConsumers,
-      await this.extractConsumersSourceScan(scanFiles, getDetections, resolveDetectionSymbol),
+      await this.extractConsumersSourceScan(
+        scanFiles,
+        getDetections,
+        resolveDetectionSymbol,
+        graphSites,
+      ),
     );
 
     return [...providers, ...consumers];
@@ -1088,7 +1096,6 @@ export class HttpRouteExtractor implements ContractExtractor {
       let method = (graphMethod || null) ?? methodFromRouteReason(routeSource);
 
       const handlerSymbolId = String(row.handlerSymbolId ?? '').trim();
-      const fileId = row.fileId ?? row[0];
       // Track per-file resolution for the parse-skip coverage set: a file stays
       // "all resolved" only while every one of its rows carries a handlerSymbolId.
       if (filePath) {
@@ -1168,6 +1175,7 @@ export class HttpRouteExtractor implements ContractExtractor {
           path: pathNorm,
           pathSegments: pathNorm.split('/').filter(Boolean),
           extractionStrategy: 'graph_assisted',
+          ...(method === 'GET' && servesHeadViaGet(routeSource) ? { acceptsHead: true } : {}),
           routeSource,
         },
       });
@@ -1272,6 +1280,7 @@ export class HttpRouteExtractor implements ContractExtractor {
     getDetections: (rel: string) => Promise<HttpDetection[]>,
     resolveSymbol: (filePath: string, d: HttpDetection) => Promise<ResolvedSymbol | null>,
     fileSymbols: FileSymbols,
+    graphSites: Set<string>,
   ): Promise<ExtractedContract[]> {
     const out: ExtractedContract[] = [];
     let rows: Record<string, unknown>[];
@@ -1297,6 +1306,11 @@ export class HttpRouteExtractor implements ContractExtractor {
       const requests = requestsForFetchContract(consumers, pathNorm, routePath, reason);
       await inSeries(requests, async (request) => {
         const { method } = request;
+        if (request.owner && request.detection?.requestSite) {
+          graphSites.add(
+            requestKey(filePath, contractIdFor(method, pathNorm), request.detection.requestSite),
+          );
+        }
         const resolved = await resolveFetchOwner(request, filePath, fileSymbols, resolveSymbol);
         const symbolName = resolved?.name ?? 'fetch';
         out.push({
@@ -1325,6 +1339,7 @@ export class HttpRouteExtractor implements ContractExtractor {
     files: string[],
     getDetections: (rel: string) => Promise<HttpDetection[]>,
     resolveSymbol: (filePath: string, d: HttpDetection) => Promise<ResolvedSymbol | null>,
+    graphSites: Set<string>,
   ): Promise<ExtractedContract[]> {
     const out: ExtractedContract[] = [];
     for (const rel of files) {
@@ -1339,12 +1354,16 @@ export class HttpRouteExtractor implements ContractExtractor {
         // as a never-matching contract — same treatment the plugins give
         // static relative urls at scan time.
         if (pathNorm === null) continue;
+        // A persisted site knows the exact owner, even at module scope where
+        // a span-based guess could pick the next function in the file.
+        const contractId = contractIdFor(d.method, pathNorm);
+        if (graphSites.has(requestKey(filePath, contractId, d.requestSite))) continue;
         // Resolve the function CONTAINING the fetch/axios call so the consumer
         // contract carries a real symbolUid (was always '' — the gap that left
         // cross-repo trace/impact unable to traverse HTTP links).
         const resolved = await resolveSymbol(filePath, d);
         out.push({
-          contractId: contractIdFor(d.method, pathNorm),
+          contractId,
           type: 'http',
           role: 'consumer',
           symbolUid: resolved?.uid ?? '',
@@ -1376,29 +1395,78 @@ export class HttpRouteExtractor implements ContractExtractor {
     }
     return out;
   }
+}
 
-  private mergeGraphAndSourceContracts(
-    graphContracts: ExtractedContract[],
-    sourceContracts: ExtractedContract[],
-  ): ExtractedContract[] {
-    // Providers represent a route. Consumers represent individual callers of that route.
-    const key = (c: ExtractedContract) =>
-      c.role === 'provider'
-        ? c.contractId
-        : JSON.stringify([c.contractId, c.symbolRef.filePath, c.symbolUid]);
-    const seen = new Map(graphContracts.map((contract) => [key(contract), contract]));
-    const out = [...graphContracts];
-    for (const contract of sourceContracts) {
-      const id = key(contract);
-      const existing = seen.get(id);
-      if (existing) {
-        // A graph edge records the verb but not the router's implicit HEAD support.
-        if (contract.meta.acceptsHead === true) existing.meta.acceptsHead = true;
-        continue;
-      }
-      seen.set(id, contract);
-      out.push(contract);
-    }
-    return out;
+function requestKey(file: string, id: string, site?: string) {
+  return site ? JSON.stringify([normalizeRepoRelPath(file), id, site]) : '';
+}
+
+function mergeConsumers(
+  graph: ExtractedContract[],
+  source: ExtractedContract[],
+): ExtractedContract[] {
+  const group = (c: ExtractedContract) => JSON.stringify([c.contractId, c.symbolRef.filePath]);
+  const callers = new Set(source.filter((c) => c.symbolUid).map(group));
+  // A legacy edge can summarize several resolved callers. Only keep its
+  // file-level fallback when the source cannot account for the request.
+  const resolved = graph.filter(
+    (c) => c.symbolUid || String(c.meta.fetchReason).includes('|site:') || !callers.has(group(c)),
+  );
+  return supplement(resolved, source, (c) => JSON.stringify([group(c), c.symbolUid]));
+}
+
+function providersByFile(contracts: ExtractedContract[]) {
+  const groups = new Map<string, ExtractedContract[]>();
+  for (const contract of contracts) {
+    const key = JSON.stringify([contract.contractId, contract.symbolRef.filePath]);
+    const list = groups.get(key) ?? [];
+    list.push(contract);
+    groups.set(key, list);
   }
+  return groups;
+}
+
+function sameProvider(graph: ExtractedContract, source: ExtractedContract, unique: boolean) {
+  if (graph.symbolUid && source.symbolUid) return graph.symbolUid === source.symbolUid;
+  if (graph.symbolName === source.symbolName) return true;
+  return unique && graph.symbolName === path.basename(graph.symbolRef.filePath);
+}
+
+function mergeProviders(
+  graph: ExtractedContract[],
+  source: ExtractedContract[],
+): ExtractedContract[] {
+  // A graph edge can lack router semantics. Propagate them only to its
+  // handler, never to another service registering the same path.
+  const graphGroups = providersByFile(graph);
+  for (const [key, sources] of providersByFile(
+    source.filter((c) => c.contractId.startsWith('http::GET::')),
+  )) {
+    const targets = graphGroups.get(key);
+    if (!targets) continue;
+    const unique = sources.length === 1 && targets.length === 1;
+    for (const target of targets) {
+      if (sources.some((c) => c.meta.acceptsHead && sameProvider(target, c, unique)))
+        target.meta.acceptsHead = true;
+    }
+  }
+  return supplement(graph, source, (c) =>
+    JSON.stringify([c.contractId, c.meta.acceptsHead === true]),
+  );
+}
+
+function supplement(
+  graph: ExtractedContract[],
+  source: ExtractedContract[],
+  key: (item: ExtractedContract) => string,
+) {
+  const seen = new Set(graph.map(key));
+  const out = [...graph];
+  for (const c of source) {
+    const id = key(c);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(c);
+  }
+  return out;
 }

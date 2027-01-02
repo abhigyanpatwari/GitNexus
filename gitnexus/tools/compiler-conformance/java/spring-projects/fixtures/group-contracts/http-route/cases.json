@@ -31,6 +31,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/api/v2/users",
           "pathSegments": ["api", "v2", "users"],
           "extractionStrategy": "source_scan",
@@ -69,6 +70,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/api/v2/users/{param}",
           "pathSegments": ["api", "v2", "users", "{param}"],
           "extractionStrategy": "source_scan",
@@ -94,6 +96,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/api/v3/users",
           "pathSegments": ["api", "v3", "users"],
           "extractionStrategy": "source_scan",
@@ -119,6 +122,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/orders/list",
           "pathSegments": ["orders", "list"],
           "extractionStrategy": "source_scan",
@@ -144,6 +148,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/users",
           "pathSegments": ["users"],
           "extractionStrategy": "source_scan",
@@ -169,6 +174,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/users",
           "pathSegments": ["users"],
           "extractionStrategy": "source_scan",
@@ -219,6 +225,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/api/users",
           "pathSegments": ["api", "users"],
           "extractionStrategy": "source_scan",
@@ -244,6 +251,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/api/users",
           "pathSegments": ["api", "users"],
           "extractionStrategy": "source_scan",
@@ -269,6 +277,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/",
           "pathSegments": [],
           "extractionStrategy": "source_scan",
@@ -294,6 +303,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/users",
           "pathSegments": ["users"],
           "extractionStrategy": "source_scan",
@@ -319,6 +329,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/api/users",
           "pathSegments": ["api", "users"],
           "extractionStrategy": "source_scan",
@@ -349,6 +360,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/status",
           "pathSegments": ["status"],
           "extractionStrategy": "source_scan",
@@ -374,6 +386,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/api/users",
           "pathSegments": ["api", "users"],
           "extractionStrategy": "source_scan",
@@ -399,6 +412,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/open/ai/query",
           "pathSegments": ["open", "ai", "query"],
           "extractionStrategy": "source_scan",
@@ -424,6 +438,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/open",
           "pathSegments": ["open"],
           "extractionStrategy": "source_scan",
@@ -443,6 +458,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/open/query",
           "pathSegments": ["open", "query"],
           "extractionStrategy": "source_scan",
@@ -468,6 +484,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/users/users/{param}",
           "pathSegments": ["users", "users", "{param}"],
           "extractionStrategy": "source_scan",
@@ -498,6 +515,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/api/users",
           "pathSegments": ["api", "users"],
           "extractionStrategy": "source_scan",
@@ -523,6 +541,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/v2/items",
           "pathSegments": ["v2", "items"],
           "extractionStrategy": "source_scan",
@@ -1211,6 +1230,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/api/products/{param}",
           "pathSegments": ["api", "products", "{param}"],
           "extractionStrategy": "source_scan",
@@ -1613,6 +1633,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/warehouses/{param}/stock",
           "pathSegments": ["warehouses", "{param}", "stock"],
           "extractionStrategy": "source_scan",
@@ -2070,6 +2091,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/base/one/primary",
           "pathSegments": ["base", "one", "primary"],
           "extractionStrategy": "source_scan",
@@ -2089,6 +2111,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/base/two/primary",
           "pathSegments": ["base", "two", "primary"],
           "extractionStrategy": "source_scan",
@@ -2108,6 +2131,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/base/one/alias",
           "pathSegments": ["base", "one", "alias"],
           "extractionStrategy": "source_scan",
@@ -2127,6 +2151,7 @@
         "confidence": 0.8,
         "meta": {
           "method": "GET",
+          "acceptsHead": true,
           "path": "/base/two/alias",
           "pathSegments": ["base", "two", "alias"],
           "extractionStrategy": "source_scan",

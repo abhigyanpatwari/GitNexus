@@ -1,8 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { extractNodeWorkspaceLinks } from '../../../src/core/group/extractors/node-workspace-extractor.js';
+import * as safeParse from '../../../src/core/tree-sitter/safe-parse.js';
+import { _captureLogger } from '../../../src/core/logger.js';
 
 describe('NodeWorkspaceExtractor', () => {
   let tmpDir: string;
@@ -373,6 +375,82 @@ describe('NodeWorkspaceExtractor', () => {
     );
   });
 
+  it('applies export exclusions and conditions to named, type and CommonJS imports', async () => {
+    const links = await contractsFor(
+      `import { Open, type Closed } from '@myorg/shared';
+       import type { Hidden } from '@myorg/shared/private';
+       import { Unlisted } from '@myorg/shared/internal';
+       const { Blocked } = require('@myorg/shared');
+       const { Legacy: Local } = require('@myorg/shared/ui/one');
+       import type { Props } from '@myorg/shared/ui/one';
+       import { Runtime } from '@myorg/shared/ui/one';
+       const { Secret } = require('@myorg/shared/ui/private');`,
+      {},
+      {
+        exports: {
+          '.': { types: null, import: './dist/index.js' },
+          './private': null,
+          './ui/*': { types: './dist/*.d.ts', require: './dist/*.cjs' },
+          './ui/private': null,
+        },
+      },
+    );
+    expect(links).toEqual(['@myorg/shared::Legacy', '@myorg/shared::Open', '@myorg/shared::Props']);
+  });
+
+  it('resolves only the corresponding source for unbuilt package exports', async () => {
+    const links = await contractsFor(
+      `import Local from '@myorg/shared';
+       import Nested from '@myorg/shared/ui/tabs';
+       import Missing from '@myorg/shared/missing';`,
+      {
+        'src/index.ts': 'export default class Button {}',
+        'src/ui/tabs.tsx': 'export default class Tabs {}',
+        'src/missing.ts': 'export default class Unrelated {}',
+      },
+      {
+        exports: {
+          '.': './dist/index.js',
+          './ui/*': './dist/ui/*.js',
+          './missing': './dist/other.js',
+        },
+      },
+    );
+    expect(links).toEqual(['@myorg/shared::Button', '@myorg/shared::Tabs']);
+  });
+
+  it('selects legacy package entries according to the import mode', async () => {
+    const links = await contractsFor(
+      `import Local from '@myorg/shared';
+       import type Model from '@myorg/shared';
+       const { default: Common } = require('@myorg/shared');`,
+      {
+        'index.d.ts': 'export default interface Props {}',
+        'module.js': 'export default class Button {}',
+        'main.js': 'export default class Legacy {}',
+      },
+      { types: './index.d.ts', module: './module.js', main: './main.js' },
+    );
+    expect(links).toEqual([
+      '@myorg/shared::Button',
+      '@myorg/shared::Legacy',
+      '@myorg/shared::Props',
+    ]);
+  });
+
+  it.each([
+    'module.exports = class Authenticator {};',
+    'module.exports = function Authenticator() {};',
+    'class Authenticator {} module.exports = Authenticator;',
+  ])('uses the CommonJS runtime default from %s', async (source) => {
+    const links = await contractsFor(
+      "import Local from '@myorg/shared';",
+      { 'index.d.ts': 'export = Wrong;', 'index.js': source },
+      { types: './index.d.ts', main: './index.js' },
+    );
+    expect(links).toEqual(['@myorg/shared::Authenticator']);
+  });
+
   it.each([
     { exports: './src/Button.ts' },
     { exports: { '.': './src/Button.ts' } },
@@ -399,6 +477,80 @@ describe('NodeWorkspaceExtractor', () => {
       },
     );
     expect(links).toEqual(['@myorg/shared::Control', '@myorg/shared::Widget']);
+  });
+
+  it('follows named star re-exports through cyclic barrels without forwarding defaults', async () => {
+    const links = await contractsFor(
+      "import Local from '@myorg/shared'; import Hidden from '@myorg/shared/barrel';",
+      {
+        'index.ts': "export { Button as default } from './barrel';",
+        'barrel.ts': "export * from './more'; export * from './other';",
+        'more.ts': "export * from './barrel'; export * from './Button';",
+        'Button.ts': 'export class Button {}',
+        'other.ts': 'export default class Other {}',
+      },
+    );
+    expect(links).toEqual(['@myorg/shared::Button']);
+  });
+
+  it('rejects conflicting star exports and respects explicit re-exports', async () => {
+    const links = await contractsFor(
+      "import Local from '@myorg/shared'; import Other from '@myorg/shared/other';",
+      {
+        'index.ts': "export { Item as default } from './both';",
+        'other.ts': "export { Item as default } from './explicit';",
+        'both.ts': "export * from './a'; export * from './b';",
+        'explicit.ts': "export * from './a'; export { Control as Item } from './b';",
+        'a.ts': 'export class Item {}',
+        'b.ts': 'export class Item {} export class Control {}',
+      },
+    );
+    expect(links).toEqual(['@myorg/shared::Control']);
+  });
+
+  it('traces local import aliases to the original default and named declarations', async () => {
+    const links = await contractsFor(
+      `import Local from '@myorg/shared';
+       import Another from '@myorg/shared/other';
+       import External from '@myorg/shared/external';`,
+      {
+        'index.ts': "import { Button as local } from './Button'; export { local as default };",
+        'Button.ts': 'export class Button {}',
+        'other.ts': "import Widget from './original'; export default Widget;",
+        'original.ts': 'export default class Original {}',
+        'external.ts': "import Foreign from 'outside'; export default Foreign;",
+      },
+    );
+    expect(links).toEqual(['@myorg/shared::Button', '@myorg/shared::Original']);
+  });
+
+  it.each([
+    ['app', 'src/skipped.ts'],
+    ['lib', 'index.ts'],
+  ])('warns about a parse timeout in %s/%s and continues scanning', async (repo, file) => {
+    const capture = _captureLogger();
+    const original = safeParse.parseSourceSafe;
+    const parse = vi.spyOn(safeParse, 'parseSourceSafe').mockImplementation((...args) => {
+      if (args[4] === file) throw new safeParse.ParseTimeoutError(417);
+      return original(...args);
+    });
+    try {
+      await writeFile('app/src/skipped.ts', "import Skipped from '@myorg/shared';");
+      expect(await contractsFor("import { Kept } from '@myorg/shared';")).toEqual([
+        '@myorg/shared::Kept',
+      ]);
+      expect(capture.records()).toContainEqual(
+        expect.objectContaining({
+          file,
+          repo: path.join(tmpDir, repo),
+          budgetMs: 417,
+          msg: expect.stringMatching(/timeout/i),
+        }),
+      );
+    } finally {
+      parse.mockRestore();
+      capture.restore();
+    }
   });
 
   it('does not guess names across cycles, missing re-exports or private entry points', async () => {

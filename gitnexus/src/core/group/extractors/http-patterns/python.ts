@@ -553,36 +553,23 @@ const HTTP_CLIENT_FACTORIES: ReadonlyMap<string, ReadonlySet<string>> = new Map(
 // Module-scope clients are only matched
 // at module scope; calls inside functions require a function/class-local tracked
 // client to avoid false positives from same-name local variables.
-function getScopeKey(node: Parser.SyntaxNode | null, preferClass = false): string {
-  if (preferClass) {
-    let current: Parser.SyntaxNode | null = node;
-    while (current) {
-      if (current.type === 'class_definition') {
-        return `class:${current.startIndex}:${current.endIndex}`;
-      }
-      current = current.parent;
-    }
-  }
 
-  let current: Parser.SyntaxNode | null = node;
-  while (current) {
-    if (current.type === 'function_definition') {
-      return `function:${current.startIndex}:${current.endIndex}`;
-    }
-    current = current.parent;
+function enclosingScope(node: Parser.SyntaxNode | null) {
+  for (let scope = node; scope; scope = scope.parent) {
+    if (scope.type === 'function_definition' || scope.type === 'class_definition') return scope;
   }
-
-  return 'module';
+  return null;
 }
 
-function trackedClientScopeKey(clientNode: Parser.SyntaxNode): string {
-  return getScopeKey(clientNode.parent, clientNode.text.includes('.'));
+function bindingKey(scope: Parser.SyntaxNode | null, name: string) {
+  return `${scope?.startIndex ?? 'module'}:${name}`;
 }
 
 type ClientBinding = {
   offset: number;
   kind: 'module' | 'factory' | 'client' | 'other';
   module?: string;
+  factory?: Parser.SyntaxNode;
 };
 type ClientBindings = Map<string, ClientBinding[]>;
 
@@ -590,18 +577,27 @@ function recordBinding(
   bindings: ClientBindings,
   target: Parser.SyntaxNode,
   kind: ClientBinding['kind'],
+
   moduleName?: string,
+  factory?: Parser.SyntaxNode,
 ) {
-  if (target.parent?.type === 'assignment' && target.type === 'identifier') {
-    let scope = target.parent.parent;
-    while (scope && scope.type !== 'function_definition' && scope.type !== 'class_definition')
-      scope = scope.parent;
-    if (scope?.type === 'class_definition') return;
-  }
-  const key = `${trackedClientScopeKey(target)}:${target.text}`;
+  const scope = enclosingScope(target.parent);
+  const key = bindingKey(scope, target.text);
   const list = bindings.get(key) ?? [];
-  list.push({ offset: target.startIndex, kind, module: moduleName });
+  const binding = { offset: target.startIndex, kind, module: moduleName, factory };
+  list.push(binding);
   bindings.set(key, list);
+  if (target.type === 'attribute' && scope?.childForFieldName('name')?.text === '__init__') {
+    const owner = enclosingScope(scope.parent);
+    if (owner?.type === 'class_definition') bindings.set(bindingKey(owner, target.text), [binding]);
+  }
+}
+
+function precedingBinding(list: ClientBinding[], offset: number) {
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].offset < offset) return list[i];
+  }
+  return undefined;
 }
 
 function recordImport(bindings: ClientBindings, node: Parser.SyntaxNode) {
@@ -621,11 +617,15 @@ function lookupFactory(
   bindings: ClientBindings,
   name: Parser.SyntaxNode,
 ): ClientBinding | undefined {
-  // Bare names in methods see enclosing functions and the module, not class attributes.
-  for (let parent = name.parent; parent; parent = parent.parent) {
-    if (parent.type !== 'function_definition' && parent.type !== 'module') continue;
-    const list = bindings.get(`${getScopeKey(parent)}:${name.text}`);
-    if (list) return list.at(-1);
+  // Methods look up module names when called, even if the import is below
+  // the definition. Class bodies execute immediately and have their own scope.
+  let deferred = false;
+  for (let scope = enclosingScope(name.parent); ; scope = enclosingScope(scope.parent)) {
+    if (deferred && scope?.type === 'class_definition') continue;
+    const list = bindings.get(bindingKey(scope, name.text));
+    if (list) return deferred ? list.at(-1) : precedingBinding(list, name.startIndex);
+    if (!scope) break;
+    if (scope.type === 'function_definition') deferred = true;
   }
   // Preserve detection in partial files without an explicit import.
   return HTTP_CLIENT_FACTORIES.has(name.text)
@@ -670,11 +670,20 @@ function recordAssignment(bindings: ClientBindings, node: Parser.SyntaxNode) {
     return;
   }
   const value = withAlias ? node.firstNamedChild : node.childForFieldName('right');
-  const moduleName = clientFactoryModule(bindings, value);
-  recordBinding(bindings, target, moduleName ? 'client' : 'other', moduleName);
+  if (value?.type === 'call') recordBinding(bindings, target, 'client', undefined, value);
+  else recordBinding(bindings, target, 'other');
 }
 
-/** Read the syntax in source order. Unknown reassignments stop earlier client bindings. */
+function shadowParameters(bindings: ClientBindings, node: Parser.SyntaxNode) {
+  for (const param of node.namedChildren) {
+    const name =
+      param.childForFieldName('name') ??
+      (param.type === 'identifier' ? param : param.firstNamedChild);
+    if (name?.type === 'identifier') recordBinding(bindings, name, 'other');
+  }
+}
+
+/** Collect definitions first, then resolve each use in its lexical scope. */
 function collectHttpClients(tree: Parser.Tree): ClientBindings {
   const bindings: ClientBindings = new Map();
   for (const node of tree.rootNode.descendantsOfType([
@@ -684,14 +693,8 @@ function collectHttpClients(tree: Parser.Tree): ClientBindings {
     'as_pattern',
     'parameters',
   ])) {
-    if (node.type === 'parameters') {
-      for (const param of node.namedChildren) {
-        const name =
-          param.childForFieldName('name') ??
-          (param.type === 'identifier' ? param : param.firstNamedChild);
-        if (name?.type === 'identifier') recordBinding(bindings, name, 'other');
-      }
-    } else if (node.type.startsWith('import')) recordImport(bindings, node);
+    if (node.type === 'parameters') shadowParameters(bindings, node);
+    else if (node.type.startsWith('import')) recordImport(bindings, node);
     else recordAssignment(bindings, node);
   }
   return bindings;
@@ -701,14 +704,20 @@ function trackedHttpClientModule(
   bindings: ClientBindings,
   clientNode: Parser.SyntaxNode,
 ): string | undefined {
-  const list = bindings.get(`${trackedClientScopeKey(clientNode)}:${clientNode.text}`);
-  if (!list) return;
-  for (let i = list.length - 1; i >= 0; i--) {
-    const entry = list[i];
-    if (entry.offset < clientNode.startIndex)
-      return entry.kind === 'client' ? entry.module : undefined;
+  const scope = enclosingScope(clientNode.parent);
+  const local = bindings.get(bindingKey(scope, clientNode.text));
+  let entry = local && precedingBinding(local, clientNode.startIndex);
+  if (
+    !entry &&
+    clientNode.type === 'attribute' &&
+    scope?.type === 'function_definition' &&
+    scope.childForFieldName('name')?.text !== '__init__'
+  ) {
+    const owner = enclosingScope(scope.parent);
+    if (owner?.type === 'class_definition')
+      entry = bindings.get(bindingKey(owner, clientNode.text))?.at(-1);
   }
-  return;
+  return entry?.factory ? clientFactoryModule(bindings, entry.factory) : undefined;
 }
 
 // ─── Consumer: HTTP client .get/.post/...("url") ────────────────────
@@ -1258,6 +1267,7 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
           role: 'provider',
           framework: 'flask',
           method,
+          ...(method === 'GET' ? { acceptsHead: true } : {}),
           path,
           name: imported ? imported.name : handlerNode.text,
           handlerImport: imported,

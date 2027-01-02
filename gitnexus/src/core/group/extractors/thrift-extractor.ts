@@ -191,9 +191,13 @@ function findParentService(
       : undefined;
   }
   // The compiler also searches the folders of its `-I` option, which are unknown here.
-  const ends = matching.map((entry) => `/${entry.replace(/^(?:\.\.\/)+/, '')}`);
+  // A bare filename has no directory evidence. An unindexed -I directory
+  // could hide a same-named service in the repository.
+  const ends = matching
+    .map((entry) => entry.replace(/^(?:\.\.\/)+/, ''))
+    .filter((entry) => entry.includes('/'));
   const searched = candidates.filter((info) =>
-    ends.some((end) => `/${info.thriftPath}`.endsWith(end)),
+    ends.some((end) => `/${info.thriftPath}`.endsWith(`/${end}`)),
   );
   return searched.length === 1 ? searched[0] : undefined;
 }

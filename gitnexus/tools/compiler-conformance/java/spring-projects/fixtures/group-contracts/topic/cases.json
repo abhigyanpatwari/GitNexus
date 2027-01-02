@@ -239,7 +239,7 @@
         }
       },
       {
-        "contractId": "topic::orders-${region}-#{zone}",
+        "contractId": "topic::orders' ${region}-#{zone}",
         "type": "topic",
         "role": "provider",
         "symbolUid": "",
@@ -251,7 +251,7 @@
         "confidence": 0.8,
         "meta": {
           "broker": "rabbitmq",
-          "topicName": "orders-${region}-#{zone}",
+          "topicName": "orders' ${region}-#{zone}",
           "extractionStrategy": "tree_sitter"
         }
       }

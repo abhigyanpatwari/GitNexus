@@ -30,6 +30,8 @@ import { withTestLbugDB } from '../../helpers/test-indexed-db.js';
 
 // Targets + sort-first wrong-label decoys for each link-type branch.
 const SEED = [
+  `CREATE (:Class {id:'token-a', name:'Token', filePath:'src/main/kotlin/a/Token.kt', startLine:1, endLine:2, content:'', description:''})`,
+  `CREATE (:Class {id:'token-z', name:'Token', filePath:'src/main/kotlin/z/Token.kt', startLine:1, endLine:2, content:'', description:''})`,
   // custom → Class; decoy File (not in allowlist) sorts first.
   `CREATE (:Class {id:'cls:MyServiceFacade', name:'MyServiceFacade', filePath:'src/main/java/com/example/MyServiceFacade.java', startLine:1, endLine:42, content:'', description:''})`,
   `CREATE (:File {id:'file:MyServiceFacade', name:'MyServiceFacade', filePath:'aaa/MyServiceFacade.java'})`,
@@ -124,6 +126,25 @@ withTestLbugDB(
       expect(r.name).toBe('MyServiceFacade');
       // real resolution, not the synthetic fallback the bug produced
       expect(r.symbolUid.startsWith('manifest::')).toBe(false);
+    });
+
+    it('resolves duplicate workspace type names to the proven file and caches by declaration', async () => {
+      await initLbug(handle.repoId, handle.dbPath);
+      const executor: CypherExecutor = (query, params) =>
+        executeParameterized(handle.repoId, query, params ?? {});
+      const links = ['z', 'a'].map((name) => ({
+        from: 'lib',
+        to: 'app',
+        role: 'provider' as const,
+        type: 'custom' as const,
+        contract: 'auth-client::Token',
+        providerFile: `src/main/kotlin/${name}/Token.kt`,
+      }));
+      const result = await new ManifestExtractor().extractFromManifest(
+        links,
+        new Map([['lib', executor]]),
+      );
+      expect(result.crossLinks.map((link) => link.to.symbolUid)).toEqual(['token-z', 'token-a']);
     });
 
     it('grpc method contract resolves a Method, excluding a same-named Class', async () => {

@@ -235,4 +235,40 @@ kotlin {
     expect(result.links).toHaveLength(1);
     expect(result.links[0].contract).toBe('lib::Model');
   });
+
+  it.each([
+    ['jvmTest', 'Token', 'class Token', 'Token'],
+    ['iosSimulatorArm64Test', 'Token', 'class Token', 'Token'],
+    ['main', 'Tokens.VALUE', 'object Tokens { const val VALUE = 1 }', 'Tokens'],
+    ['main', 'Tokens.*', 'object Tokens { const val VALUE = 1 }', 'Tokens'],
+  ])(
+    'keeps the declared Kotlin owner with %s and %s',
+    async (source, imported, declaration, target) => {
+      await writeFile('lib/pom.xml', pomTemplate('org.example', 'auth-client'));
+      await writeFile('lib/src/main/kotlin/Models.kt', `package sample.auth\n${declaration}\n`);
+      await writeFile(
+        'app/pom.xml',
+        pomTemplate('org.example', 'app', ['org.example:auth-client']),
+      );
+      if (source !== 'main')
+        await writeFile(`app/src/${source}/kotlin/Double.kt`, 'package sample.auth\nclass Token\n');
+      await writeFile(
+        'app/src/main/kotlin/App.kt',
+        `package app\nimport sample.auth.${imported}\nclass App\n`,
+      );
+      const result = await extractNamed(['lib', 'app']);
+      expect(result.links.map((l) => l.contract)).toEqual(['auth-client::' + target]);
+    },
+  );
+
+  it('pins the provider file if two packages declare the same class', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'auth-client'));
+    for (const name of ['a', 'z'])
+      await writeFile(`lib/src/main/kotlin/${name}/Token.kt`, `package ${name}\nclass Token\n`);
+    await writeFile('app/pom.xml', pomTemplate('org.example', 'app', ['com.acme:auth-client']));
+    await writeFile('app/src/main/kotlin/App.kt', 'package app\nimport z.Token\nclass App\n');
+    expect((await extractNamed(['lib', 'app'])).links).toMatchObject([
+      { contract: 'auth-client::Token', providerFile: 'src/main/kotlin/z/Token.kt' },
+    ]);
+  });
 });

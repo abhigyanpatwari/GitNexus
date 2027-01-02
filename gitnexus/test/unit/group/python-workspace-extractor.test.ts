@@ -374,6 +374,26 @@ describe('PythonWorkspaceExtractor', () => {
       "import setuptools as st\nst.setup(name='myapp', install_requires=[u'datalib>=1.0'])\n",
     ],
     [
+      'setup.py, keyword expansion from dict',
+      'setup.py',
+      "from setuptools import setup\nopts = dict(name='myapp', install_requires=['datalib'])\nsetup(**opts)\n",
+    ],
+    [
+      'setup.py, literal dictionary expansion',
+      'setup.py',
+      "from setuptools import setup\nsetup(**{'name':'myapp','install_requires':['datalib']})\n",
+    ],
+    [
+      'setup.py, literal dependencies in concatenation',
+      'setup.py',
+      "setup(name='myapp', install_requires=['datalib>=1.0'] + extra_requires)\n",
+    ],
+    [
+      'setup.py, qualified distutils',
+      'setup.py',
+      "import distutils.core\ndistutils.core.setup(name='myapp', install_requires=['datalib'])\n",
+    ],
+    [
       'setup.py, extras on an earlier entry',
       'setup.py',
       "from setuptools import setup\nsetup(\n    name='myapp',\n    install_requires=['uvicorn[standard]>=0.30', 'datalib>=1.0'],\n)\n",

@@ -166,6 +166,7 @@ export const kotlinProvider = defineLanguage({
     Array.from(source.matchAll(/^[\t ]*import\s+([a-zA-Z]\w*(?:\.(?:\w+|\*))+)/gm), (match) => ({
       name: match[1],
       isStatic: false,
+      mayImportMembers: true,
     })),
   entryPointPatterns: [
     /^on(Create|Start|Resume|Pause|Stop|Destroy)$/,

@@ -620,9 +620,12 @@ async function generatedDocumentMatches(
   // single declaration at the indexed row before inspecting its initializer.
   const candidates =
     symbol.startLine !== undefined
-      ? values.filter((value) => value.parent?.parent?.startPosition.row === symbol.startLine)
+      ? values.filter((value) => {
+          const declaration = value.type === 'variable_declarator' ? value : value.parent;
+          return declaration?.parent?.startPosition.row === symbol.startLine;
+        })
       : values;
-  if (candidates.length !== 1) return false;
+  if (candidates.length !== 1 || candidates[0].type === 'variable_declarator') return false;
   return hasGeneratedDocumentProof(
     candidates[0],
     operationKind,
@@ -662,9 +665,10 @@ export function indexGeneratedDeclarators(root: Parser.SyntaxNode): GeneratedSym
     if (node.type === 'variable_declarator') {
       const name = node.childForFieldName('name')?.text;
       const value = node.childForFieldName('value');
-      if (name && value) {
+      if (name) {
         const values = index.get(name) ?? [];
-        values.push(value);
+        // Keep uninitialized siblings as ambiguity evidence, never as document proof.
+        values.push(value ?? node);
         index.set(name, values);
       }
     }

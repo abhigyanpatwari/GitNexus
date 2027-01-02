@@ -411,6 +411,18 @@ var cfg = kafka.ReaderConfig{GroupTopics: []string{"order\x2eplaced", "order\U00
         'kafka',
       ],
       [
+        'Python adjacent string literals in lists',
+        'app/consumer.py',
+        "consumer.subscribe(['order.' 'placed', 'order.' f'paid', 'order.' f'{env}'])",
+        'kafka',
+      ],
+      [
+        'Python adjacent string literals in a constructor',
+        'app/consumer.py',
+        "consumer = KafkaConsumer('order.' 'placed', 'order.' 'paid', f'{region}' '.deleted')",
+        'kafka',
+      ],
+      [
         'Python subscription with escaped names',
         'app/consumer.py',
         String.raw`consumer.subscribe(topics=['order\x2eplaced', 'order\u002epaid'])`,

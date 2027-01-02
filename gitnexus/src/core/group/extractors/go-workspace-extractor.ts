@@ -132,9 +132,12 @@ async function importOwners(
   const owners = new Map<string, string | null>();
   for (const entry of imports) {
     const { importPath } = entry;
-    const matched = findMatchingModule(importPath, knownModules);
+    const matched = entry.matched;
     const repo = matched && knownModules.get(matched);
-    if (!matched || !repo) continue;
+    if (!matched || !repo) {
+      if (entry.alias) owners.set(entry.alias, null);
+      continue;
+    }
     const subdir = importPath.slice(matched.length + 1);
     const packages = await packageNames(repo, subdir);
     for (const name of compatibleNames(entry, packages, content, file)) {
@@ -162,7 +165,11 @@ async function scanGoImports(
       const refs = getProviderForFile(relFile)?.readWorkspaceImports?.(
         content,
         relFile,
-        (importPath, alias) => imports.push({ importPath, alias }),
+        (importPath, alias) => {
+          const matched = findMatchingModule(importPath, knownModules);
+          imports.push({ importPath, alias, matched });
+          return Boolean(matched && knownModules.get(matched));
+        },
       );
       if (!refs?.length) continue;
       const owners = await importOwners(imports, content, relFile, knownModules, packageNames);
@@ -182,6 +189,7 @@ async function scanGoImports(
 
 interface GoImport {
   importPath: string;
+  matched: string | null;
   /** The name in front of the path, for example `cfg` in `import cfg "org/config"`. */
   alias: string | undefined;
 }
@@ -262,6 +270,9 @@ export async function extractGoWorkspaceLinks(
     for (const dep of mod.requires) {
       knownModules.set(dep, modulesByPath.get(dep)?.repoPath ?? '');
     }
+
+    // The current module also shadows a required parent, but never provides a cross-repo link.
+    knownModules.set(mod.modulePath, '');
 
     const imports = await scanGoImports(mod.repoPath, knownModules, packageNames);
 

@@ -902,6 +902,7 @@ function directSpringDetections(
   if (!ownerServes(owner, mappingFor)) return [];
   return (mapping.prefix?.paths ?? ['']).map((prefix) => ({
     role: 'provider',
+    ...(route.httpMethod === 'GET' ? { acceptsHead: true } : {}),
     framework: 'spring',
     method: route.httpMethod,
     path: springProviderPath(prefix, path),

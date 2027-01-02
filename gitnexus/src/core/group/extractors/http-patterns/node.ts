@@ -534,6 +534,9 @@ function frameworkDetection(route: FrameworkRoute, facts: FrameworkRouteFacts): 
   }
   return {
     role: 'provider',
+    ...(route.httpMethod === 'GET' && !route.decoratorName?.startsWith('hono.')
+      ? { acceptsHead: true }
+      : {}),
     framework: route.decoratorName?.startsWith('hono.') ? 'hono' : 'express',
     method: route.httpMethod ?? '*',
     path: route.routePath,

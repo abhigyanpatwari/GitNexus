@@ -3,11 +3,20 @@ import Java from 'tree-sitter-java';
 import { compilePatterns, type LanguagePatterns } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
 
-// JSON and ordinary Java string literals share the Unicode and control
-// escapes. Decline unsupported Java-only escapes instead of emitting raw text.
+// Translate Java-only escapes to JSON Unicode escapes, preserving escaped
+// backslashes. Three-digit octal escapes must start with a digit below four.
 function decodeTopic(literal: SyntaxNode): string | null {
+  const source = literal.text.replace(
+    /\\(\\|'|s|[0-3][0-7]{2}|[0-7]{1,2})/g,
+    (match, escape: string) => {
+      if (escape === '\\') return match;
+      if (escape === "'") return "'";
+      if (escape === 's') return ' ';
+      return `\\u${Number.parseInt(escape, 8).toString(16).padStart(4, '0')}`;
+    },
+  );
   try {
-    const name: unknown = JSON.parse(literal.text);
+    const name: unknown = JSON.parse(source);
     return typeof name === 'string' ? name : null;
   } catch {
     return null;

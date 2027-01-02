@@ -652,6 +652,7 @@ class HealthResolver {
     ['sole local', localDocument, 0, ['const:target']],
     ['indexed local', unrelatedExport + '\n' + localDocument, 1, ['const:target']],
     ['indexed export', unrelatedExport + '\n' + localDocument, 0, []],
+    ['uninitialized export', 'export let Get_UserDocument: unknown; ' + localDocument, 0, []],
     ['same line', unrelatedExport + ' ' + localDocument, 0, []],
   ] as const)(
     'uses the indexed document declaration (%s)',

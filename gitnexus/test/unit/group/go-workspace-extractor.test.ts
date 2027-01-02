@@ -505,4 +505,41 @@ func run() { lib := lib.Config{}; _ = lib.Port; _ = hidden.Ghost }
       'org/lib::Config',
     ]);
   });
+
+  it('does not attribute imports from the current nested module to a required parent', async () => {
+    await writeFile('lib/go.mod', 'module org/lib\n');
+    await writeFile('app/go.mod', 'module org/lib/v2\nrequire org/lib v1.0.0\n');
+    await writeFile(
+      'app/main.go',
+      `package main
+import (
+  first "org/lib"
+  own "org/lib/v2/types"
+)
+var a first.Config
+var b own.Token
+`,
+    );
+    const result = await extractGoWorkspaceLinks(
+      { lib: 'lib', app: 'app' },
+      new Map(['lib', 'app'].map((n) => [n, path.join(tmpDir, n)])),
+    );
+    expect(result.links.map((link) => link.contract)).toEqual(['org/lib::Config']);
+  });
+
+  it('gives an external explicit alias priority over a guessed package basename', async () => {
+    const links = await contractsFor({
+      'lib/.gitnexusignore': 'models.generated.go\n',
+      'lib/models.generated.go': 'package models\n',
+      'app/main.go': `package main
+import (
+  "org/lib"
+  lib "other/kit"
+)
+var x lib.Foreign
+var y models.Token
+`,
+    });
+    expect(links).toEqual([]);
+  });
 });

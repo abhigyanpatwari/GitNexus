@@ -22,16 +22,19 @@ export function readWorkspacePackage(source: string, file: string): WorkspacePac
 export function readWorkspaceImports(
   source: string,
   file: string,
-  onImport?: (importPath: string, alias?: string) => void,
+  onImport?: (importPath: string, alias?: string) => boolean,
 ) {
   const root = parseSourceSafe(getGoParser(), source, undefined, undefined, file).rootNode;
   const imports = root.descendantsOfType('import_spec');
+  let relevant = false;
   for (const spec of imports) {
     const path = stringLiteral(spec.childForFieldName('path'));
     const alias = spec.childForFieldName('name')?.text;
-    if (path && alias !== '_' && alias !== '.') onImport?.(path, alias);
+    if (!path || alias === '_' || alias === '.') continue;
+    // Visit every declaration, including aliases that may shadow a fallback name.
+    if (!onImport || onImport(path, alias)) relevant = true;
   }
-  if (!imports.length) return [];
+  if (!relevant) return [];
 
   // Use the same lexical scopes as route resolution. A parameter binds in
   // the body, and a switch initializer goes out of scope after that switch.

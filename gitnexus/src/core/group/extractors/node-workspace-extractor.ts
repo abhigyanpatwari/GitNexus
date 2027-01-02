@@ -11,11 +11,14 @@ import { readSafeBounded } from './fs-utils.js';
 import { getMaxFileSizeBytes } from '../../ingestion/utils/max-file-size.js';
 import { parseSourceSafe, ParseTimeoutError } from '../../tree-sitter/safe-parse.js';
 import { logger } from '../../logger.js';
+
+type ImportMode = 'import' | 'require' | 'types';
+
 interface PackageMeta {
   name: string;
   groupPath: string;
   repoPath: string;
-  entries: string[];
+  entries: Record<ImportMode, string[]>;
   exports?: unknown;
   workspaceDeps: string[];
 }
@@ -55,13 +58,16 @@ async function parsePackageManifest(
     }
   }
 
-  const entries = [pkg.types, pkg.typings, pkg.module, pkg.main].filter(
-    (value): value is string => typeof value === 'string',
-  );
+  const isPath = (value: unknown): value is string => typeof value === 'string';
+  const entries = {
+    types: [pkg.types, pkg.typings, pkg.module, pkg.main].filter(isPath),
+    import: [pkg.module, pkg.main].filter(isPath),
+    require: [pkg.main].filter(isPath),
+  };
   return { name, entries, exports: pkg.exports, workspaceDeps: [...new Set(deps)] };
 }
 
-async function parseModule(file: string, source: string): Promise<SyntaxNode | null> {
+async function parseModule(repo: string, file: string, source: string): Promise<SyntaxNode | null> {
   const { getProviderForFile } = await import('../../ingestion/languages/index.js');
   const { createParserForLanguage } = await import('../../tree-sitter/parser-loader.js');
   const provider = getProviderForFile(file);
@@ -70,12 +76,14 @@ async function parseModule(file: string, source: string): Promise<SyntaxNode | n
   try {
     return parseSourceSafe(parser, source, undefined, undefined, file).rootNode;
   } catch (error) {
-    if (error instanceof ParseTimeoutError) return null;
-    throw error;
+    if (!(error instanceof ParseTimeoutError)) throw error;
+    logger.warn(
+      { repo, file, budgetMs: error.budgetMs },
+      'Skipping workspace module after parse timeout',
+    );
+    return null;
   }
 }
-
-type ImportMode = 'import' | 'require' | 'types';
 
 // A condition object selects its first active key in manifest order. Array
 // entries provide alternate source targets when build output is not indexed.
@@ -106,7 +114,7 @@ function packageEntries(
 ): readonly string[] {
   const subpath = modulePath.slice(pkg.name.length + 1);
   if (pkg.exports == null) {
-    return subpath ? [subpath, 'src/' + subpath] : [...pkg.entries, 'index', 'src/index'];
+    return subpath ? [subpath, 'src/' + subpath] : [...pkg.entries[mode], 'index', 'src/index'];
   }
   // A declared exports map supersedes main and conventional index files.
   const entries = typeof pkg.exports === 'object' ? Object.entries(pkg.exports) : [];
@@ -138,61 +146,128 @@ function declarationName(node: SyntaxNode, requested: string): string | null {
   return declared ? requested : null;
 }
 
-function exportedDefault(root: SyntaxNode, requested: string): ExportBinding | null {
+function localBinding(root: SyntaxNode, name: string): ExportBinding {
+  for (const binding of moduleImports(root)) {
+    if (binding.local === name) return { name: binding.name, source: binding.modulePath };
+  }
+  return { name };
+}
+
+function commonJsDefault(root: SyntaxNode): ExportBinding[] {
+  const statements = root.namedChildren;
+  for (let i = statements.length - 1; i >= 0; i--) {
+    const node = statements[i];
+    if (node.type !== 'expression_statement') continue;
+    const assignment = node.firstNamedChild;
+    if (assignment?.type !== 'assignment_expression') continue;
+    const left = assignment.childForFieldName('left');
+    if (
+      left?.childForFieldName('object')?.text !== 'module' ||
+      left.childForFieldName('property')?.text !== 'exports'
+    )
+      continue;
+    const value = assignment.childForFieldName('right');
+    if (value?.type === 'identifier') return [localBinding(root, value.text)];
+    const name = value?.childForFieldName('name')?.text;
+    return name ? [{ name }] : [];
+  }
+  return [];
+}
+
+function exportSpecifier(node: SyntaxNode, requested: string): string | undefined {
+  const clause = node.namedChildren.find((child) => child.type === 'export_clause');
+  const spec = clause?.namedChildren.find(
+    (item) =>
+      (item.childForFieldName('alias') ?? item.childForFieldName('name'))?.text === requested,
+  );
+  return spec?.childForFieldName('name')?.text;
+}
+
+function exportedDefault(root: SyntaxNode, requested: string): ExportBinding[] {
+  const stars: ExportBinding[] = [];
   for (const node of root.namedChildren) {
     if (node.type !== 'export_statement') continue;
-    const local = declarationName(node, requested);
-    if (local) return { name: local };
-    const clause = node.namedChildren.find((child) => child.type === 'export_clause');
-    const spec = clause?.namedChildren.find(
-      (item) =>
-        (item.childForFieldName('alias') ?? item.childForFieldName('name'))?.text === requested,
-    );
-    const name = spec?.childForFieldName('name')?.text;
-    if (!name) continue;
+    const name = declarationName(node, requested) ?? exportSpecifier(node, requested);
     const from = node.childForFieldName('source');
-    if (!from) return { name };
-    const source = decodeStringLiteral(from.text);
-    return source && (source.startsWith('./') || source.startsWith('../'))
-      ? { name, source }
-      : null;
+    if (name && !from) return [localBinding(root, name)];
+    const source = from && decodeStringLiteral(from.text);
+    if (!source) continue;
+    if (name) return [{ name, source }];
+    // Star exports never include default, and an explicit export always wins.
+    if (node.children.some((child) => child.type === '*')) {
+      stars.push({ name: requested, source });
+    }
+  }
+  return requested === 'default' ? commonJsDefault(root) : stars;
+}
+
+async function readExports(repo: string, file: string, name: string): Promise<ExportBinding[]> {
+  const source = await readSafeBounded(repo, file, getMaxFileSizeBytes());
+  const root = source && (await parseModule(repo, file, source));
+  return root ? exportedDefault(root, name) : [];
+}
+
+function relativeExportFile(
+  file: string,
+  source: string,
+  files: ReadonlySet<string>,
+  resolver: WorkspaceModuleResolver,
+): string | null {
+  if (!source.startsWith('./') && !source.startsWith('../')) return null;
+  return resolver.resolveFile(path.posix.join(path.posix.dirname(file), source), files);
+}
+
+function packageEntryFile(
+  entries: readonly string[],
+  files: ReadonlySet<string>,
+  resolver: WorkspaceModuleResolver,
+): string | null {
+  for (const entry of entries) {
+    const stem = entry.replace(/^\.\//, '');
+    const file = resolver.resolveFile(stem, files);
+    if (file) return file;
+    // Build output may be ignored. Preserve the full declared path under src.
+    if (!stem.startsWith('dist/')) continue;
+    const source = resolver.resolveFile('src/' + stem.slice('dist/'.length), files);
+    if (source) return source;
   }
   return null;
 }
 
-// A local default binding can be renamed freely. Resolve the declaration
-// from the package entry point, never from a same-named, unrelated export.
+// Visit each (file, export) once, including cycles and converging star exports.
+// Distinct declarations for the same star-exported name are ambiguous.
 async function defaultExport(
   pkg: PackageMeta,
-  { modulePath, mode }: ImportBinding,
+  entries: readonly string[],
   files: ReadonlySet<string>,
   resolver: WorkspaceModuleResolver,
 ): Promise<string | null> {
-  let file: string | null = null;
-  for (const entry of packageEntries(pkg, modulePath, mode, resolver)) {
-    file = resolver.resolveFile(entry.replace(/^\.\//, ''), files);
-    if (file) break;
-  }
+  const entry = packageEntryFile(entries, files, resolver);
+  if (!entry) return null;
   const visited = new Set<string>();
-  let requested = 'default';
-  while (file) {
-    const key = file + '\0' + requested;
-    if (visited.has(key)) return null;
+  const pending = [{ file: entry, name: 'default' }];
+  const declarations = new Map<string, string>();
+  for (let item = pending.pop(); item; item = pending.pop()) {
+    const { file, name } = item;
+    const key = file + '\0' + name;
+    if (visited.has(key)) continue;
     visited.add(key);
-    const source = await readSafeBounded(pkg.repoPath, file, getMaxFileSizeBytes());
-    const root = source && (await parseModule(file, source));
-    const binding = root && exportedDefault(root, requested);
-    if (!binding) return null;
-    if (!binding.source) return binding.name;
-    requested = binding.name;
-    file = resolver.resolveFile(path.posix.join(path.posix.dirname(file), binding.source), files);
+    for (const binding of await readExports(pkg.repoPath, file, name)) {
+      if (!binding.source) {
+        declarations.set(file + '\0' + binding.name, binding.name);
+        continue;
+      }
+      const next = relativeExportFile(file, binding.source, files, resolver);
+      if (next) pending.push({ file: next, name: binding.name });
+    }
   }
-  return null;
+  return declarations.size === 1 ? [...declarations.values()][0] : null;
 }
 
 interface ImportBinding {
   modulePath: string;
   name: string;
+  local?: string;
   mode: ImportMode;
 }
 
@@ -210,11 +285,17 @@ function* moduleImports(root: SyntaxNode): Generator<ImportBinding> {
     const clause = statement.namedChildren.find((child) => child.type === 'import_clause');
     if (!modulePath || !clause) continue;
     const mode = importMode(statement);
-    if (clause.namedChildren.some((child) => child.type === 'identifier'))
-      yield { modulePath, name: 'default', mode };
+    const local = clause.namedChildren.find((child) => child.type === 'identifier');
+    if (local) yield { modulePath, name: 'default', local: local.text, mode };
     for (const spec of clause.descendantsOfType('import_specifier')) {
       const name = spec.childForFieldName('name')?.text;
-      if (name) yield { modulePath, name, mode: importMode(spec, mode) };
+      if (name)
+        yield {
+          modulePath,
+          name,
+          local: spec.childForFieldName('alias')?.text ?? name,
+          mode: importMode(spec, mode),
+        };
     }
   }
 }
@@ -249,27 +330,26 @@ function* requiredImports(root: SyntaxNode): Generator<ImportBinding> {
 async function scanImports(
   repoPath: string,
   knownPackages: Set<string>,
-  resolveDefault: (
+  resolveImport: (
     name: string,
     binding: ImportBinding,
-    importer: string,
+    resolver: WorkspaceModuleResolver,
   ) => Promise<string | null>,
 ): Promise<ImportedSymbol[]> {
   const results: ImportedSymbol[] = [];
+  const { getWorkspaceModuleResolver } = await import('../../ingestion/languages/index.js');
   const sourceFiles = await findSourceFiles(repoPath);
 
   for (const relFile of sourceFiles) {
     const content = await readSafeBounded(repoPath, relFile, getMaxFileSizeBytes());
     if (!content || !/\b(?:import|require)\b/.test(content)) continue;
-    const root = await parseModule(relFile, content);
-    if (!root) continue;
+    const resolver = getWorkspaceModuleResolver(relFile);
+    const root = await parseModule(repoPath, relFile, content);
+    if (!root || !resolver) continue;
     for (const binding of [...moduleImports(root), ...requiredImports(root)]) {
       const packageName = resolvePackageName(binding.modulePath);
       if (!packageName || !knownPackages.has(packageName)) continue;
-      const symbolName =
-        binding.name === 'default'
-          ? await resolveDefault(packageName, binding, relFile)
-          : binding.name;
+      const symbolName = await resolveImport(packageName, binding, resolver);
       if (symbolName && isExportedName(symbolName))
         results.push({ packageName, symbolName, filePath: relFile });
     }
@@ -304,11 +384,7 @@ export interface NodeWorkspaceResult {
   discoveredPackages: Map<string, PackageMeta>;
 }
 
-export async function extractNodeWorkspaceLinks(
-  repos: Record<string, string>,
-  repoPaths: Map<string, string>,
-  _dbExecutors?: Map<string, CypherExecutor>,
-): Promise<NodeWorkspaceResult> {
+async function discoverPackages(repos: Record<string, string>, repoPaths: Map<string, string>) {
   const packagesByName = new Map<string, PackageMeta>();
   const packagesByGroupPath = new Map<string, PackageMeta>();
 
@@ -319,14 +395,7 @@ export async function extractNodeWorkspaceLinks(
     const manifest = await parsePackageManifest(repoPath);
     if (!manifest) continue;
 
-    const meta: PackageMeta = {
-      name: manifest.name,
-      entries: manifest.entries,
-      exports: manifest.exports,
-      groupPath,
-      repoPath,
-      workspaceDeps: manifest.workspaceDeps,
-    };
+    const meta: PackageMeta = { ...manifest, groupPath, repoPath };
     const existing = packagesByName.get(manifest.name);
     if (existing) {
       logger.warn(
@@ -337,25 +406,44 @@ export async function extractNodeWorkspaceLinks(
     packagesByName.set(manifest.name, meta);
     packagesByGroupPath.set(groupPath, meta);
   }
+  return { packagesByName, packagesByGroupPath };
+}
 
+export async function extractNodeWorkspaceLinks(
+  repos: Record<string, string>,
+  repoPaths: Map<string, string>,
+  _dbExecutors?: Map<string, CypherExecutor>,
+): Promise<NodeWorkspaceResult> {
+  const { packagesByName, packagesByGroupPath } = await discoverPackages(repos, repoPaths);
   const links: GroupManifestLink[] = [];
   const seen = new Set<string>();
 
   const sources = new Map<string, ReadonlySet<string>>();
   const defaults = new Map<string, string | null>();
-  const resolveDefault = async (name: string, binding: ImportBinding, importer: string) => {
+  const entriesByPath = new Map<string, readonly string[]>();
+  const resolveImport = async (
+    name: string,
+    binding: ImportBinding,
+    resolver: WorkspaceModuleResolver,
+  ) => {
     const pkg = packagesByName.get(name);
+    if (!pkg) return null;
+    if (binding.name !== 'default' && pkg.exports == null) return binding.name;
     const key = binding.mode + ':' + binding.modulePath;
-    if (pkg && !defaults.has(key)) {
-      const { getWorkspaceModuleResolver } = await import('../../ingestion/languages/index.js');
-      const resolver = getWorkspaceModuleResolver(importer);
-      if (!resolver) return null;
+    let entries = entriesByPath.get(key);
+    if (!entries) {
+      entries = packageEntries(pkg, binding.modulePath, binding.mode, resolver);
+      entriesByPath.set(key, entries);
+    }
+    if (!entries.length) return null;
+    if (binding.name !== 'default') return binding.name;
+    if (!defaults.has(key)) {
       let files = sources.get(name);
       if (!files) {
         files = new Set(await findSourceFiles(pkg.repoPath));
         sources.set(name, files);
       }
-      defaults.set(key, await defaultExport(pkg, binding, files, resolver));
+      defaults.set(key, await defaultExport(pkg, entries, files, resolver));
     }
     return defaults.get(key) ?? null;
   };
@@ -365,7 +453,7 @@ export async function extractNodeWorkspaceLinks(
     if (groupPkgDeps.length === 0) continue;
 
     const knownPackages = new Set(groupPkgDeps);
-    const imports = await scanImports(pkg.repoPath, knownPackages, resolveDefault);
+    const imports = await scanImports(pkg.repoPath, knownPackages, resolveImport);
 
     for (const imp of imports) {
       const providerPkg = packagesByName.get(imp.packageName);

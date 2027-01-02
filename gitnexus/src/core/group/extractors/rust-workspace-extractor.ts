@@ -197,9 +197,12 @@ function blockCommentEnd(source: string, start: number): number {
 /** Track each enclosing group so that Color::{self, Red} imports Color and Red. */
 function* importedNames(path: string): Iterable<string> {
   const parents: string[] = [];
-  for (const item of path.matchAll(/([^,{}]*)([,{}]|$)/g)) {
-    const [, part, delimiter] = item;
-    const name = part.split(/\bas\b/, 1)[0].trim();
+  let start = 0;
+  for (const mark of path.matchAll(/[,{}]|$/g)) {
+    const delimiter = mark[0];
+    const part = path.slice(start, mark.index);
+    start = mark.index + 1;
+    const name = part.split(/(?<!#)\bas\b/, 1)[0].trim();
     if (delimiter === '{') {
       parents.push(extractSymbolName(name.replace(/::$/, '')) ?? '');
       continue;

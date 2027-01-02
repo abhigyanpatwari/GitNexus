@@ -64,4 +64,24 @@ describe('PHP consumers with a double-quoted URL', () => {
     expect(provider).toBe('/café');
     expect(consumers(`Http::get(${path});`)).toEqual([['GET', provider]]);
   });
+
+  it.each([
+    [String.raw`"/caf\xC3" . "\xA9"`, '/café'],
+    [String.raw`"/api/" . "\u{FEFF}account"`, '/api/\uFEFFaccount'],
+  ])('decodes concatenated PHP bytes once in %s', (expr, value) => {
+    const tree = parser.parse(`Route::get(${expr},handler);`);
+    expect(extractRouteUriArg(tree.rootNode.descendantsOfType('arguments')[0])).toBe(value);
+  });
+  it('ignores writes local to an unrelated callback', () => {
+    expect(
+      consumers(
+        `$path='/api/users'; $f=function () { $path='/wrong'; }; new Request('GET', $path);`,
+      ),
+    ).toEqual([['GET', '/api/users']]);
+    expect(
+      consumers(
+        `$path='/api/users'; $f=function () use (&$path) { $path='/other'; }; $f(); new Request('GET', $path);`,
+      ),
+    ).toEqual([]);
+  });
 });

@@ -1087,6 +1087,8 @@ new rest.OrderServiceClient('credentials.createSsl()' /* credentials.createInsec
 
     it.each([
       ['ts', 'function one(services?: Rest) { USE }'],
+      ['ts', 'function one(\\u0073ervices: Rest) { USE }'],
+      ['js', 'function one(\\u{73}ervices) { USE }'],
       ['ts', 'function one(services: Rest = rest) { USE }'],
       ['js', 'function one(services = rest) { USE }'],
       ['js', 'function one(first, ...services) { USE }'],
@@ -1116,6 +1118,7 @@ new rest.OrderServiceClient('credentials.createSsl()' /* credentials.createInsec
 
     it.each([
       ['{ services = rest; }', []],
+      ['{ \\u0073ervices = rest; }', []],
       ['if (ready) { services &&= rest; }', []],
       ['{ ({ services } = rest); }', []],
       ['for (services of rest) {}', []],
@@ -1129,6 +1132,41 @@ new rest.OrderServiceClient('credentials.createSsl()' /* credentials.createInsec
       );
       const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
       expect(contracts.map((c) => c.contractId)).toEqual(expected);
+    });
+
+    it.each(['ts', 'js'])(
+      'keeps class expressions and static var bindings local (.%s)',
+      async (extension) => {
+        writeFile(
+          `src/client.${extension}`,
+          `import * as services from './auth_grpc_pb';
+const Widget = class services {
+  render() { return new services.WidgetServiceClient(1); }
+};
+class Other {
+  static {
+    var services = rest;
+    new services.RestServiceClient(1);
+  }
+}
+new services.AuthServiceClient(1);`,
+        );
+        const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+        expect(contracts.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
+      },
+    );
+
+    it.each([
+      ['\\u0073ervices', 'services'],
+      ['services', '\\u{73}ervices'],
+    ])('resolves an import spelled %s at a use spelled %s', async (binding, receiver) => {
+      writeFile(
+        'src/client.ts',
+        `import * as ${binding} from './auth_grpc_pb';
+new ${receiver}.AuthServiceClient(1);`,
+      );
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
     });
 
     it.each(['ts', 'js'])('accepts other uses of the module name (.%s)', async (extension) => {

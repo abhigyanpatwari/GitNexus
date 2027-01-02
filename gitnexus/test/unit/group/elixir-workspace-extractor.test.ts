@@ -370,6 +370,36 @@ describe('ElixirWorkspaceExtractor', () => {
     expect(result.links).toEqual([]);
   });
 
+  it('keeps dependencies after nested blocks and skips character and sigil literals', async () => {
+    await writeFile('auth/mix.exs', '[app: :auth]');
+    await writeFile(
+      'web/mix.exs',
+      `defmodule Web.MixProject do
+ def project, do: [app: :web, deps: deps()]
+ defp deps do
+   env = if enabled?() do
+     :dev
+   end
+   [{:auth, path: "../auth", only: env}]
+ end
+end`,
+    );
+    await writeFile(
+      'web/lib/login.ex',
+      `defmodule Web.Login do
+ def quote, do: ?"
+ def matcher, do: ~r/Auth.Token/
+ def text, do: ~S|Auth.Hidden|
+ def msg, do: ~s[#{Auth.User.name()}]
+ alias Auth.Visible
+end`,
+    );
+    const result = await extractElixirWorkspaceLinks(
+      { web: 'web', auth: 'auth' },
+      new Map(['web', 'auth'].map((n) => [n, path.join(tmpDir, n)])),
+    );
+    expect(result.links.map((l) => l.contract).sort()).toEqual(['Auth.User', 'Auth.Visible']);
+  });
   it('uses the longest full module name for root calls and never links its suffix', async () => {
     const names = ['acme', 'auth', 'acme_auth', 'web'];
     await writeFile('acme/mix.exs', '[app: :acme]');
@@ -382,7 +412,10 @@ describe('ElixirWorkspaceExtractor', () => {
       'web/mix.exs',
       '[app: :web, deps: [{:auth, "1"}, {:acme, "1"}, {:acme_auth, "1"}]]',
     );
-    await writeFile('web/lib/login.ex', 'alias Acme.Auth.Token\nAcme.Auth.verify()\n');
+    await writeFile(
+      'web/lib/login.ex',
+      'alias Acme.Auth.Token\nalias Acme.Auth, as: Auth\nAuth.verify()\nAuth.Token.new()\nAcme.Auth.verify()\n',
+    );
     const result = await extractElixirWorkspaceLinks(
       Object.fromEntries(names.map((n) => [n, n])),
       new Map(names.map((n) => [n, path.join(tmpDir, n)])),
@@ -414,5 +447,32 @@ end`,
       new Map(['auth', 'web'].map((n) => [n, path.join(tmpDir, n)])),
     );
     expect(result.links.map((l) => l.contract).sort()).toEqual(['Auth.Token', 'Auth.User']);
+  });
+
+  it('scopes implicit aliases and preserves explicit root references', async () => {
+    const names = ['auth', 'other', 'web'];
+    await writeFile('auth/mix.exs', '[app: :auth]');
+    await writeFile('other/mix.exs', '[app: :other]');
+    await writeFile('web/mix.exs', '[app: :web, deps: [{:auth, "1"}, {:other, "1"}]]');
+    await writeFile(
+      'web/lib/one.ex',
+      `defmodule One do
+  alias Other.Auth
+  Auth.sign()
+  Elixir.Auth.Real.check()
+end
+defmodule Two do
+  Auth.Next.call()
+end`,
+    );
+    const result = await extractElixirWorkspaceLinks(
+      Object.fromEntries(names.map((n) => [n, n])),
+      new Map(names.map((n) => [n, path.join(tmpDir, n)])),
+    );
+    expect(result.links.map((l) => l.contract).sort()).toEqual([
+      'Auth.Next',
+      'Auth.Real',
+      'Other.Auth',
+    ]);
   });
 });

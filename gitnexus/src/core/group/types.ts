@@ -33,6 +33,8 @@ export interface GroupManifestLink {
   type: ManifestContractType;
   contract: string;
   role: ContractRole;
+  /** Optional in-memory declaration evidence from workspace discovery. */
+  providerFile?: string;
 }
 
 export interface DetectConfig {
