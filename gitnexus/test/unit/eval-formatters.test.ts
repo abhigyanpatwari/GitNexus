@@ -591,8 +591,6 @@ describe('formatCypherResult', () => {
       '\n',
     ),
     row_count: rows,
-    graph_integrity: { status: 'verified', note: 'Checked.' },
-    staleness: { status: 'current' },
   });
 
   it('shows the table of a tabular result', () => {
@@ -600,22 +598,33 @@ describe('formatCypherResult', () => {
     expect(formatCypherResult({ markdown: '', row_count: 0 })).toBe('Query returned 0 rows.');
   });
 
-  it('says when the index is not current or its edges are not verified', () => {
-    const notes = {
-      staleness: { status: 'behind', hint: 'Index is 2 commits behind HEAD.' },
-      graph_integrity: { status: 'unverified', note: 'Some edges are not verified.' },
-    };
-    const expected =
-      '\n\nIndex: behind. Index is 2 commits behind HEAD.\nGraph integrity: unverified. Some edges are not verified.';
-
-    expect(formatCypherResult({ ...table(2), ...notes })).toBe(
-      formatCypherResult(table(2)) + expected,
+  it.each([
+    [
+      {
+        staleness: {
+          status: 'current',
+          branch: 'main',
+          lastCommit: '0123456789abcdef',
+          indexedAt: '2027-01-02T00:00:00.000Z',
+        },
+        graph_integrity: { status: 'verified', note: 'Checked before writing.' },
+      },
+      'Index: current (branch main, commit 0123456, indexed 2027-01-02T00:00:00.000Z).\nGraph integrity: verified.',
+    ],
+    [
+      {
+        staleness: { status: 'behind', lastCommit: '0123456789abcdef', hint: 'Run analyze.' },
+        graph_integrity: { status: 'unverified', note: 'Some edges are not verified.' },
+      },
+      'Index: behind (commit 0123456). Run analyze.\nGraph integrity: unverified. Some edges are not verified.',
+    ],
+    [{ staleness: { status: 'unknown' } }, 'Index: unknown.'],
+  ])('names the index and its state after the result %#', (state, expected) => {
+    expect(formatCypherResult({ ...table(2), ...state })).toBe(
+      `${formatCypherResult(table(2))}\n\n${expected}`,
     );
-    expect(formatCypherResult({ markdown: '', row_count: 0, ...notes })).toBe(
-      `Query returned 0 rows.${expected}`,
-    );
-    expect(formatCypherResult({ ...table(2), staleness: { status: 'unknown' } })).toMatch(
-      /\n\nIndex: unknown\.$/,
+    expect(formatCypherResult({ markdown: '', row_count: 0, ...state })).toBe(
+      `Query returned 0 rows.\n\n${expected}`,
     );
   });
 

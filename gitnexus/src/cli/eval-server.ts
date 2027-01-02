@@ -1096,14 +1096,21 @@ export function formatImpactResult(result: any): string {
   return lines.join('\n').trim();
 }
 
-/** Say when the index is not current or its edges are not verified. */
+/** Name the index that answered, and say how far its state and its edges can be trusted. */
 function formatCypherNotes({ staleness, graph_integrity: integrity }: any): string {
   const notes: string[] = [];
-  if (staleness && staleness.status !== 'current') {
-    notes.push(`Index: ${staleness.status}. ${staleness.hint ?? ''}`.trim());
+  if (staleness) {
+    const ref = [
+      staleness.branch && `branch ${staleness.branch}`,
+      staleness.lastCommit && `commit ${staleness.lastCommit.slice(0, 7)}`,
+      staleness.indexedAt && `indexed ${staleness.indexedAt}`,
+    ].filter(Boolean);
+    const source = ref.length > 0 ? ` (${ref.join(', ')})` : '';
+    notes.push(`Index: ${staleness.status}${source}. ${staleness.hint ?? ''}`.trim());
   }
-  if (integrity && integrity.status !== 'verified') {
-    notes.push(`Graph integrity: ${integrity.status}. ${integrity.note ?? ''}`.trim());
+  if (integrity) {
+    const note = integrity.status === 'verified' ? '' : (integrity.note ?? '');
+    notes.push(`Graph integrity: ${integrity.status}. ${note}`.trim());
   }
   return notes.length > 0 ? `\n\n${notes.join('\n')}` : '';
 }
