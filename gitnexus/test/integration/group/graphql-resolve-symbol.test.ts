@@ -56,7 +56,9 @@ withTestLbugDB(
       selections: [{ kind: 'Field', name: { kind: 'Name', value: 'health' } }]
     }
   }]
-};`,
+};
+// This local is absent from the graph. The exported declaration is on row zero.
+function shadow() { const HealthDocument = 0; return HealthDocument; }`,
         'utf8',
       );
       const providerRepo: RepoHandle = {

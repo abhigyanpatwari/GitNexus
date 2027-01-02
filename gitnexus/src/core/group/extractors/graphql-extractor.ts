@@ -36,6 +36,7 @@ interface ResolvedSymbol {
   uid: string;
   name: string;
   filePath: string;
+  startLine?: number;
 }
 
 interface DecoratorBindings {
@@ -65,7 +66,7 @@ export const RESOLVE_GENERATED_SYMBOL_QUERY = `
 MATCH (n)
 WHERE labels(n) IN ['Const','Variable','Function','Method','CodeElement']
   AND n.name = $name AND n.filePath <> '' AND n.id <> ''
-RETURN n.id AS uid, n.name AS name, n.filePath AS filePath
+RETURN n.id AS uid, n.name AS name, n.filePath AS filePath, n.startLine AS startLine
 ORDER BY n.id ASC
 LIMIT 2`;
 
@@ -76,10 +77,12 @@ function rowValue(row: Record<string, unknown>, key: string, position: number): 
 function uniqueRealSymbol(rows: Record<string, unknown>[]): ResolvedSymbol | null {
   if (rows.length !== 1) return null;
   const row = rows[0];
+  const line = rowValue(row, 'startLine', 3);
   const symbol = {
     uid: rowValue(row, 'uid', 0),
     name: rowValue(row, 'name', 1),
     filePath: rowValue(row, 'filePath', 2).replace(/\\/g, '/'),
+    startLine: line === '' ? undefined : Number(line),
   };
   return symbol.uid && symbol.name && symbol.filePath ? symbol : null;
 }
@@ -613,21 +616,20 @@ async function generatedDocumentMatches(
   }
   const index = await pendingIndex;
   const values = index?.get(symbol.name) ?? [];
-  return values.some((value) => {
-    // A local with the same name may be absent from the graph. Only a module
-    // declaration can prove a generated document, even when the UID is unique.
-    const declaration = value.parent?.parent;
-    const owner = declaration?.parent;
-    const scope = owner?.type === 'export_statement' ? owner.parent : owner;
-    if (scope?.type !== 'program') return false;
-    return hasGeneratedDocumentProof(
-      value,
-      operationKind,
-      operationName,
-      requiredFields,
-      index ?? undefined,
-    );
-  });
+  // The graph may omit a shadowing local. When names collide, require a
+  // single declaration at the indexed row before inspecting its initializer.
+  const candidates =
+    values.length > 1
+      ? values.filter((value) => value.parent?.parent?.startPosition.row === symbol.startLine)
+      : values;
+  if (candidates.length !== 1) return false;
+  return hasGeneratedDocumentProof(
+    candidates[0],
+    operationKind,
+    operationName,
+    requiredFields,
+    index ?? undefined,
+  );
 }
 
 async function buildGeneratedSymbolIndex(
