@@ -35,6 +35,8 @@ bb0:
   const report = parseRustLlvmIr(ll, '/repo');
   assert.equal(report.producer, 'rustc');
   assert.deepEqual(report.edges, [{ from: 'src/main.rs#4', to: 'src/helper.rs#2' }]);
+  const multiline = ll.replace(' to label', '\r\n          to label');
+  assert.deepEqual(parseRustLlvmIr(multiline, '/repo').edges, report.edges);
   assert.deepEqual(report.declarations, [
     { file: 'src/helper.rs', line: 2, name: 'greet' },
     { file: 'src/main.rs', line: 4, name: 'main' },

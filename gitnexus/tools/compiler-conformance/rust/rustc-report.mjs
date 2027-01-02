@@ -157,7 +157,7 @@ function sourceKey(declaration) {
 function collectEdges(lines, debug, { byProgram, bySymbol }) {
   const edges = new Map();
   let current;
-  for (const line of lines) {
+  for (const [i, line] of lines.entries()) {
     if (line.startsWith('define ')) {
       current = byProgram.get(definition.exec(line)?.[2]);
       continue;
@@ -165,7 +165,13 @@ function collectEdges(lines, debug, { byProgram, bySymbol }) {
     if (line === '}') current = undefined;
     if (!current) continue;
 
-    const call = /\b(?:call|invoke)\b[^@]*@([^\s(,]+)\([^!]*!dbg\s+(!\d+)/u.exec(line);
+    // rustc can emit an invoke's destinations and !dbg on the next line.
+    const next = lines[i + 1];
+    const instruction =
+      line.includes('invoke ') && next && /^\s*to label \S+ unwind label /u.test(next)
+        ? `${line} ${next}`
+        : line;
+    const call = /\b(?:call|invoke)\b[^@]*@([^\s(,]+)\([^!]*!dbg\s+(!\d+)/u.exec(instruction);
     if (!call || call[1].startsWith('llvm.')) continue;
     const callee = bySymbol.get(call[1]);
     if (!callee) continue;
