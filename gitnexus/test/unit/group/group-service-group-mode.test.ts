@@ -200,6 +200,27 @@ describe('GroupService group-mode API surface', () => {
     }
   });
 
+  it('groupContext passes file_path and kind to every member', async () => {
+    const { tmpDir, cleanup } = makeTmpGroup();
+    vi.stubEnv('GITNEXUS_HOME', tmpDir);
+    try {
+      const port = makePort();
+      await new GroupService(port).groupContext({
+        name: 'test-group',
+        target: 'total',
+        file_path: 'src/bill.ts',
+        kind: 'Method',
+      });
+      expect(port.context).toHaveBeenCalledTimes(2);
+      for (const [, params] of vi.mocked(port.context).mock.calls) {
+        expect(params).toMatchObject({ name: 'total', file_path: 'src/bill.ts', kind: 'Method' });
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      cleanup();
+    }
+  });
+
   it('groupImpact with mock port returns structured result without @ in params', async () => {
     const { tmpDir, cleanup } = makeTmpGroup();
     vi.stubEnv('GITNEXUS_HOME', tmpDir);

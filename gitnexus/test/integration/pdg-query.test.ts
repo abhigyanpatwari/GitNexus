@@ -130,6 +130,14 @@ withTestLbugDB(
         expect(result.error).toMatch(/not found/i);
       });
 
+      it('an unknown file target is an error, not an empty result', async () => {
+        const result = await backend.callTool('pdg_query', {
+          mode: 'controls',
+          target: 'src/no-such-file.ts',
+        });
+        expect(result).toEqual({ error: "File or symbol 'src/no-such-file.ts' not found" });
+      });
+
       it('a call with no arguments returns a clean validation error, not a crash (#2188)', async () => {
         // An MCP client may send {"name":"pdg_query"} with no `arguments` field;
         // the dispatch then hands `params: undefined` to the impl. It must
@@ -418,6 +426,17 @@ withTestLbugDB(
         expect(result).not.toHaveProperty('truncated');
       });
 
+      it('an absolute path and a file UID anchor on that file only', async () => {
+        for (const [target, total] of [
+          ['busy.ts', 4],
+          ['/gaps/repo/busy.ts', 3],
+          ['File:busy.ts', 3],
+        ]) {
+          const result = await backend.callTool('pdg_query', { mode: 'controls', target });
+          expect(result.total, String(target)).toBe(total);
+        }
+      });
+
       it("decodes functionLine for a Windows-style filePath containing ':' (split-from-right)", async () => {
         const result = await backend.callTool('pdg_query', { mode: 'controls', target: 'winFn' });
         expect(result).not.toHaveProperty('error');
@@ -470,6 +489,11 @@ withTestLbugDB(
       await block('BasicBlock:C:/src/win.ts:6:0:1', 'C:/src/win.ts', 7, 'd();');
       await cdg('BasicBlock:C:/src/win.ts:6:0:0', 'BasicBlock:C:/src/win.ts:6:0:1');
 
+      // (4) A file whose path ends with the path of another one.
+      await block('BasicBlock:pkg/busy.ts:1:0:0', 'pkg/busy.ts', 2, 'if (z)');
+      await block('BasicBlock:pkg/busy.ts:1:0:1', 'pkg/busy.ts', 3, 'e();');
+      await cdg('BasicBlock:pkg/busy.ts:1:0:0', 'BasicBlock:pkg/busy.ts:1:0:1');
+
       vi.mocked(listRegisteredRepos).mockResolvedValue([
         {
           name: 'gaps-repo',
@@ -477,7 +501,7 @@ withTestLbugDB(
           storagePath: handle.tmpHandle.dbPath,
           indexedAt: new Date().toISOString(),
           lastCommit: 'gap001',
-          stats: { files: 4, nodes: 12, communities: 0, processes: 0 },
+          stats: { files: 5, nodes: 14, communities: 0, processes: 0 },
         },
       ]);
       const backend = new LocalBackend();

@@ -83,7 +83,7 @@ export function getNextStepHint(
 ): string {
   const repo = args?.repo;
   const repoParam = repo ? `, repo: "${repo}"` : '';
-  const repoPath = repo || '{name}';
+  const repoPath = repo ? encodeURIComponent(repo) : '{name}';
 
   if ((toolName === 'query' || toolName === 'search') && Array.isArray(repo)) {
     const failed =
@@ -481,7 +481,7 @@ Present the analysis as a clear risk report.`,
     }
 
     if (name === 'generate_map') {
-      const repo = args?.repo || '';
+      const repo = encodeURIComponent(args?.repo || '');
       return {
         messages: [
           {

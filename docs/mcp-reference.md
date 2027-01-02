@@ -184,6 +184,12 @@ were cut (`incoming`, `outgoing`, `typed_properties`). To see more callers, page
 `includeTests: true`, and calls that were matched only by a global name.
 Use `cypher` to get every indexed `CALLS` edge.
 
+With `chain_depth`, `context` and `query` keep up to 50 symbols per direction in each layer of
+`chain`. A cut layer has `truncated: true`. In `context`, `truncated_sections` then also lists
+`chain`. The mark is for the whole layer: it does not say which direction was cut. The layers
+after it continue only from the symbols it lists, and a symbol that was left out can appear in
+one of them.
+
 The `query`, `context`, and `impact` tools accept an optional positive-integer `maxTokens` argument. It bounds the complete formatted MCP response, including hints and error text, using a deterministic four-UTF-8-bytes-per-token estimate.
 
 For `query` and `context`, every list keeps the same number of leading items, the most that fit: query `processes`, `process_symbols`, `definitions` and, for `@group`, `results`, plus each flow's `routes` and `chain`; context `incoming`/`outgoing` categories, `processes`, `chain` layers, `routes`, `typed_properties`, ambiguous `candidates` and, for `@group`, member `results` and each member's lists. Query keeps only the `process_symbols` of flows it still shows, and each shown flow's `symbol_count` counts its rows that remain. Identity, status, warnings, `graph_integrity` and `staleness` are never trimmed. `trimmedForBudget.lists` records `shown` and `total` for each shortened list. If no trimmed view fits, the tool returns a JSON error with MCP `isError: true`, as `impact` does. Plain-text results and backend error text are still cut at the byte limit and end with `…`.

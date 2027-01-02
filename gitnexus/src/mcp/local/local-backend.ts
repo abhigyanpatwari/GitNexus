@@ -445,6 +445,9 @@ function symbolRowName(row: { name?: unknown; 1?: unknown }): string {
 /** Rows per `context` window. Each query asks for one more, to see if it was cut. */
 const CONTEXT_REF_LIMIT = 30;
 
+/** Symbols per direction in one `chain` layer. Queried like CONTEXT_REF_LIMIT. */
+const CHAIN_LAYER_LIMIT = 50;
+
 function assertContextRefs(rows: unknown[]): void {
   for (const row of rows) {
     assertQueryIdentity(row, 'uid', 1, [
@@ -6924,6 +6927,7 @@ export class LocalBackend {
     if (requestedDepth > 0) {
       try {
         chain = await this._computeContextChain(repo, symId, requestedDepth);
+        if (chain.some((layer) => layer.truncated)) truncatedSections.add('chain');
       } catch (e) {
         rethrowSymbolIdentityError(e);
         logQueryError('context:chain-bfs', e);
@@ -6998,7 +7002,8 @@ export class LocalBackend {
    * the frontier). Upstream and downstream do not share visited, so a
    * reciprocal CALLS pair (A→B and B→A) still appears on both sides of
    * layer 1. Hard cap of 50 nodes per direction per depth layer keeps the
-   * response bounded.
+   * response bounded. A cut layer has `truncated: true`, and the layers after it
+   * continue only from the nodes it lists.
    */
   private async _computeContextChain(
     repo: RepoHandle,
@@ -7009,6 +7014,7 @@ export class LocalBackend {
       depth: number;
       upstream?: any[];
       downstream?: any[];
+      truncated?: true;
     }>
   > {
     // LadybugDB has no regex operator — use CONTAINS clauses. Parameterized
@@ -7031,7 +7037,12 @@ export class LocalBackend {
       END
     `;
 
-    const layers: Array<{ depth: number; upstream?: any[]; downstream?: any[] }> = [];
+    const layers: Array<{
+      depth: number;
+      upstream?: any[];
+      downstream?: any[];
+      truncated?: true;
+    }> = [];
     const visitedUpstream = new Set<string>([seedId]);
     const visitedDownstream = new Set<string>([seedId]);
     let upstreamFrontier = [seedId];
@@ -7042,7 +7053,7 @@ export class LocalBackend {
       cypher: string,
       logLabel: string,
       visited: Set<string>,
-    ): Promise<{ nodes?: any[]; nextFrontier: string[] }> => {
+    ): Promise<{ nodes?: any[]; nextFrontier: string[]; truncated?: boolean }> => {
       if (frontier.length === 0) return { nextFrontier: [] };
       try {
         const rows = await executeParameterized(repo.lbugPath, cypher, {
@@ -7057,8 +7068,9 @@ export class LocalBackend {
             ['kind', 3],
           ]);
         }
+        const truncated = rows.splice(CHAIN_LAYER_LIMIT).length > 0;
         // MATCH is one row per CALLS edge. Cypher `WITH DISTINCT` applies
-        // LIMIT 50 to unique neighbors; this second pass still collapses
+        // the LIMIT to unique neighbors; this second pass still collapses
         // twins if a driver/engine ever returns duplicate rows.
         const seen = new Set<string>();
         const fresh = rows.filter((r: any) => {
@@ -7074,7 +7086,7 @@ export class LocalBackend {
           kind: r.kind,
         }));
         for (const r of fresh) visited.add(r.uid);
-        return { nodes, nextFrontier: fresh.map((r: any) => r.uid) };
+        return { nodes, nextFrontier: fresh.map((r: any) => r.uid), truncated };
       } catch (e) {
         rethrowSymbolIdentityError(e);
         logQueryError(logLabel, e);
@@ -7083,7 +7095,7 @@ export class LocalBackend {
     };
 
     for (let depth = 1; depth <= maxDepth; depth++) {
-      const layer: { depth: number; upstream?: any[]; downstream?: any[] } = { depth };
+      const layer: (typeof layers)[number] = { depth };
 
       const upstream = await walk(
         upstreamFrontier,
@@ -7095,8 +7107,8 @@ export class LocalBackend {
             RETURN caller.id AS uid, caller.name AS name,
                    caller.filePath AS filePath, labels(caller) AS kind,
                    ${testOrderExpr('caller')} AS isTest
-            ORDER BY isTest ASC, caller.filePath ASC, caller.name ASC
-            LIMIT 50
+            ORDER BY isTest ASC, caller.filePath ASC, caller.name ASC, uid
+            LIMIT ${CHAIN_LAYER_LIMIT + 1}
           `,
         'context:chain-bfs:upstream',
         visitedUpstream,
@@ -7114,8 +7126,8 @@ export class LocalBackend {
             RETURN target.id AS uid, target.name AS name,
                    target.filePath AS filePath, labels(target) AS kind,
                    ${testOrderExpr('target')} AS isTest
-            ORDER BY isTest ASC, target.filePath ASC, target.name ASC
-            LIMIT 50
+            ORDER BY isTest ASC, target.filePath ASC, target.name ASC, uid
+            LIMIT ${CHAIN_LAYER_LIMIT + 1}
           `,
         'context:chain-bfs:downstream',
         visitedDownstream,
@@ -7124,6 +7136,7 @@ export class LocalBackend {
       downstreamFrontier = downstream.nextFrontier;
 
       if (!layer.upstream && !layer.downstream) break;
+      if (upstream.truncated || downstream.truncated) layer.truncated = true;
       layers.push(layer);
       if (upstreamFrontier.length === 0 && downstreamFrontier.length === 0) break;
     }
@@ -7155,19 +7168,46 @@ export class LocalBackend {
     anchorClause: string;
     queryParams: Record<string, unknown>;
     anchor: { file: string; symbol?: string; startLine?: number; endLine?: number };
+    symbolId?: string;
+    exactFile?: boolean;
     early?: Record<string, unknown>;
   }> {
-    if (await looksLikeFilePath(target)) {
-      return {
-        anchorClause:
-          '(a.id STARTS WITH $idPrefix OR a.filePath = $targetPath OR a.filePath ENDS WITH $targetSuffix)',
-        queryParams: {
-          idPrefix: `BasicBlock:${target}:`,
-          targetPath: target,
-          targetSuffix: `/${target}`,
-        },
-        anchor: { file: target },
+    const folderError = { error: `'${target}' is a folder. Pass a file path or a symbol.` };
+    const fileLike = await looksLikeFilePath(target);
+    if (fileLike) {
+      const { path: file, match } = repoRelativeHint(target.replace(/^File:/, ''), (absolutePath) =>
+        pathInsideRepo(repo.repoPath, absolutePath),
+      );
+      // An absolute path and a file UID name one file; any other path may also be
+      // the end of a longer one.
+      const exactFile = match === 'exact' || target.startsWith('File:');
+      const pathClause = (node: string) =>
+        exactFile
+          ? `${node}.filePath = $targetPath`
+          : `${node}.filePath = $targetPath OR ${node}.filePath ENDS WITH $targetSuffix`;
+      const pathParams = {
+        targetPath: file,
+        ...(exactFile ? {} : { targetSuffix: pathSuffixOf(file) }),
       };
+      // A symbol UID holds a path too, and a mistyped path matches no block. Either
+      // would read as "no findings", so anchor only on a file the index knows. A
+      // folder has a path of its own, so it counts only when no file matches.
+      const known = await executeParameterized(
+        repo.lbugPath,
+        `MATCH (n) WHERE ${pathClause('n')} RETURN n.id AS id ORDER BY CASE WHEN n.id STARTS WITH 'Folder:' THEN 1 ELSE 0 END, n.id LIMIT 1`,
+        pathParams,
+      );
+      if (known.length > 0) {
+        if (String(queryRowValue(known[0], 'id', 0)).startsWith('Folder:')) {
+          return { anchorClause: '', queryParams: {}, anchor: { file }, early: folderError };
+        }
+        return {
+          anchorClause: `(a.id STARTS WITH $idPrefix OR ${pathClause('a')})`,
+          queryParams: { idPrefix: `BasicBlock:${file}:`, ...pathParams },
+          anchor: { file },
+          exactFile,
+        };
+      }
     }
     const outcome = await this.resolveSymbolCandidates(repo, { name: target }, {});
     if (outcome.kind === 'not_found') {
@@ -7175,7 +7215,7 @@ export class LocalBackend {
         anchorClause: '',
         queryParams: {},
         anchor: { file: '' },
-        early: { error: `Symbol '${target}' not found` },
+        early: { error: `${fileLike ? 'File or symbol' : 'Symbol'} '${target}' not found` },
       };
     }
     if (outcome.kind === 'ambiguous') {
@@ -7186,7 +7226,7 @@ export class LocalBackend {
         anchor: { file: '' },
         early: {
           status: 'ambiguous',
-          message: `Found ${atLeast}${outcome.total} symbols matching '${target}'${showing}. Re-call ${toolName} with the file path, or disambiguate via context() first.`,
+          message: `Found ${atLeast}${outcome.total} symbols matching '${target}'${showing}. Re-call ${toolName} with the uid of a candidate or the file path.`,
           ...fields,
           candidates: outcome.candidates.map((c) => ({
             uid: c.id,
@@ -7200,6 +7240,14 @@ export class LocalBackend {
       };
     }
     const sym = outcome.symbol;
+    if (sym.id.startsWith('Folder:')) {
+      return {
+        anchorClause: '',
+        queryParams: {},
+        anchor: { file: sym.filePath },
+        early: folderError,
+      };
+    }
     const resolved = await resolvePdgBlockAnchor(repo.lbugPath, sym, executeParameterized);
     if ('error' in resolved) {
       return { anchorClause: '', queryParams: {}, anchor: { file: sym.filePath }, early: resolved };
@@ -7213,6 +7261,7 @@ export class LocalBackend {
         startLine: toDisplayLine(sym.startLine),
         endLine: toDisplayLine(sym.endLine),
       },
+      symbolId: sym.id,
     };
   }
 
@@ -7300,6 +7349,8 @@ export class LocalBackend {
     let anchorClause = '';
     let queryParams: Record<string, unknown> = {};
     let anchor: { file: string; symbol?: string; startLine?: number; endLine?: number } | undefined;
+    let anchorSymbolId: string | undefined;
+    let anchorExactFile: boolean | undefined;
 
     // Bounded by construction: the BasicBlock→BasicBlock partition holds only
     // the sparse pdg layers, TAINTED rows are per-function-capped at analyze
@@ -7341,6 +7392,8 @@ export class LocalBackend {
       anchorClause = resolved.anchorClause;
       queryParams = resolved.queryParams;
       anchor = resolved.anchor;
+      anchorSymbolId = resolved.symbolId;
+      anchorExactFile = resolved.exactFile;
     }
 
     const { rows, totalFindings } = await runAnchoredQuery();
@@ -7351,24 +7404,28 @@ export class LocalBackend {
     // surface for interprocedural flows (TAINT_PATH stays out of
     // VALID_RELATION_TYPES + the web schema, like TAINTED). File-anchored:
     // filter on the source function's file; symbol-anchored: either endpoint
-    // matches the symbol name; anchorless: all (bounded by LIMIT). Computed
+    // is the symbol; anchorless: all (bounded by LIMIT). Computed
     // BEFORE the no-taint early returns — a repo with ONLY cross-function
     // findings (no intra-procedural TAINTED rows) must not look empty.
     const runInterprocQuery = async (): Promise<{ findings: any[]; total: number }> => {
       const where: string[] = [`r.type = 'TAINT_PATH'`];
       const p: Record<string, unknown> = {};
-      if (anchor?.symbol) {
-        where.push('(a.name = $ipSym OR b.name = $ipSym)');
-        p.ipSym = anchor.symbol;
+      if (anchorSymbolId) {
+        where.push('(a.id = $ipSym OR b.id = $ipSym)');
+        p.ipSym = anchorSymbolId;
       } else if (anchor?.file) {
         // Match EITHER endpoint's file — a cross-function flow anchored on the
         // SINK's file (b) is as relevant as one anchored on the source's (a).
-        where.push(
-          '(a.filePath = $ipFile OR a.filePath ENDS WITH $ipSuffix OR ' +
-            'b.filePath = $ipFile OR b.filePath ENDS WITH $ipSuffix)',
-        );
         p.ipFile = anchor.file;
-        p.ipSuffix = `/${anchor.file}`;
+        if (anchorExactFile) {
+          where.push('(a.filePath = $ipFile OR b.filePath = $ipFile)');
+        } else {
+          where.push(
+            '(a.filePath = $ipFile OR a.filePath ENDS WITH $ipSuffix OR ' +
+              'b.filePath = $ipFile OR b.filePath ENDS WITH $ipSuffix)',
+          );
+          p.ipSuffix = `/${anchor.file}`;
+        }
       }
       const matchClause = `MATCH (a)-[r:CodeRelation]->(b)\n      WHERE ${where.join(' AND ')}`;
       // Page query + a separate COUNT (#2084 review P2-4): the page is
@@ -8638,7 +8695,7 @@ export class LocalBackend {
         role: 'from',
         message: `Found ${atLeast}${fromOutcome.total} symbols matching '${params.from}'${showing}. Disambiguate with --from-uid.`,
         ...fields,
-        candidates: fromOutcome.candidates,
+        candidates: fromOutcome.candidates.map((c) => ({ ...c, type: shownKind(c) })),
       };
     }
 
@@ -8662,7 +8719,7 @@ export class LocalBackend {
         role: 'to',
         message: `Found ${atLeast}${toOutcome.total} symbols matching '${params.to}'${showing}. Disambiguate with --to-uid.`,
         ...fields,
-        candidates: toOutcome.candidates,
+        candidates: toOutcome.candidates.map((c) => ({ ...c, type: shownKind(c) })),
       };
     }
 
@@ -11409,6 +11466,7 @@ export class LocalBackend {
       };
       if (typeof params.uid === 'string') contextArgs.uid = params.uid;
       if (typeof params.file_path === 'string') contextArgs.file_path = params.file_path;
+      if (typeof params.kind === 'string') contextArgs.kind = params.kind;
       if (params.include_content !== undefined)
         contextArgs.include_content = params.include_content;
       if (params.chain_depth !== undefined) contextArgs.chain_depth = params.chain_depth;

@@ -626,7 +626,7 @@ Missing findings never prove safety.
         target: {
           type: 'string',
           description:
-            'Optional anchor: a file path (e.g. "src/handlers/run.ts" — suffix match accepted) or a symbol/function name (resolved like context()). Omit to enumerate all findings for the repo.',
+            'Optional anchor: a file path (e.g. "src/handlers/run.ts" — suffix match accepted) or a symbol name or UID (resolved like context()). Omit to enumerate all findings for the repo.',
         },
         limit: {
           type: 'integer',
@@ -664,7 +664,7 @@ Both modes are intra-procedural at basic-block granularity. Use explain for cros
         target: {
           type: 'string',
           description:
-            'Required anchor: a file path (e.g. "src/handlers/run.ts" — suffix match accepted) or a symbol/function name (resolved like context()).',
+            'Required anchor: a file path (e.g. "src/handlers/run.ts" — suffix match accepted) or a symbol name or UID (resolved like context()).',
         },
         variable: {
           type: 'string',
