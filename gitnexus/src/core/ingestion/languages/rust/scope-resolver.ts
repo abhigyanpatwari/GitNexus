@@ -1,5 +1,6 @@
+import { rustMacroFactsOf } from './import-target.js';
 import { registerRustIndexDeclarations } from './index-implementations.js';
-import type { ParsedFile, Scope, TypeRef } from 'gitnexus-shared';
+import type { GraphNode, ParsedFile, Scope, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
@@ -227,6 +228,29 @@ const invocationRejection: NonNullable<ScopeResolver['invocationRejection']> = (
   if (imports.some((edge) => (edge.targetDefId ?? edge.targetFile) !== first)) return 'unknown';
 };
 
+// A graph ID can collapse two declarations with the same short name in
+// different inline modules. Never attach a method to the one that happened
+// to be indexed first unless its declaration matches the resolved receiver.
+function matchesTraitReceiver(
+  owner: SymbolDefinition,
+  source: GraphNode,
+  indexes: ScopeResolutionIndexes,
+): boolean {
+  const at = owner.graphPosition ?? owner.declarationRange;
+  const { filePath, startLine, startColumn } = source.properties;
+  if (!at || filePath !== owner.filePath || startLine !== at.startLine - 1) return false;
+  if (startColumn !== undefined && startColumn !== at.startCol) return false;
+
+  // Inline modules can also share a line. The short name alone cannot
+  // disambiguate declarations that map to the same graph ID.
+  if (!owner.qualifiedName) return false;
+  return !indexes.qualifiedNames.get(owner.qualifiedName).some((id) => {
+    if (id === owner.nodeId) return false;
+    const other = indexes.defs.get(id);
+    return other?.filePath === filePath && other.type === owner.type;
+  });
+}
+
 export const rustScopeResolver: ScopeResolver = {
   language: SupportedLanguages.Rust,
   languageProvider: rustProvider,
@@ -285,6 +309,42 @@ export const rustScopeResolver: ScopeResolver = {
     emitRustTraitImplEdges(graph, parsedFiles, nodeLookup, scopes, recordTypeArguments),
 
   populateOwners: (parsed: ParsedFile) => populateRustOwners(parsed),
+  // The file parser can only predict a local Struct for a nominal trait
+  // receiver. Use the resolved definition for enums, aliases and imports.
+  emitPostResolutionEdges(graph, files, lookup, indexes) {
+    for (const file of files) {
+      const receivers = rustMacroFactsOf(file).traitReceivers;
+      if (!receivers) continue;
+      for (const scope of file.scopes) {
+        if (scope.kind !== 'Function' || !scope.parent) continue;
+        const parent = indexes.scopeTree.getScope(scope.parent);
+        if (parent?.kind !== 'Class') continue;
+        const { startLine, startCol } = parent.range;
+        const impl = receivers[startLine + ':' + startCol];
+        if (!impl || impl.type.includes('<') || impl.type.startsWith('&')) continue;
+        for (const method of scope.ownedDefs) {
+          if (method.type !== 'Method' || !method.ownerId) continue;
+          const owner = indexes.defs.get(method.ownerId);
+          if (!owner) continue;
+          const sourceId = resolveDefGraphId(owner.filePath, owner, lookup);
+          if (sourceId === generateId('Struct', `${file.filePath}:${impl.type}`)) continue;
+          const targetId = resolveDefGraphId(file.filePath, method, lookup);
+          if (!sourceId || !targetId || !graph.getNode(targetId)) continue;
+          const source = graph.getNode(sourceId);
+          if (!source || !matchesTraitReceiver(owner, source, indexes)) continue;
+          graph.addRelationship({
+            id: generateId('HAS_METHOD', `${sourceId}->${targetId}`),
+            sourceId,
+            targetId,
+            type: 'HAS_METHOD',
+            confidence: EdgeConfidence.memberOwnership,
+            reason: '',
+          });
+        }
+      }
+    }
+  },
+
   populateWorkspaceOwners: populateRustWorkspaceOwners,
   resolveDependentReferences: resolveRustMacroArguments,
   receiverCallSite: rustMacroReceiverCall,

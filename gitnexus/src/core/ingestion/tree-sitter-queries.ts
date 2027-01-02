@@ -1963,6 +1963,8 @@ export const RUST_QUERIES = `
 (union_item name: (type_identifier) @name) @definition.struct
 (enum_item name: (type_identifier) @name) @definition.enum
 (trait_item name: (type_identifier) @name) @definition.trait
+; Keep specialized trait receivers distinct from their nominal base and the trait.
+(impl_item trait: (_) type: [(generic_type) (reference_type) (primitive_type)] @name) @definition.impl
 (impl_item type: (type_identifier) @name !trait) @definition.impl
 (impl_item type: (generic_type type: (type_identifier) @name) !trait) @definition.impl
 ; Scoped inherent impl: impl path::Type { ... }. Key the Impl node by the full
