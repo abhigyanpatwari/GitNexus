@@ -1115,8 +1115,25 @@ export function formatImpactResult(result: any): string {
   return lines.join('\n').trim();
 }
 
+/** The state of the index and of its edges, complete, because each field limits what the rows prove. */
+function formatCypherNotes({ staleness, graph_integrity }: any): string {
+  const notes = Object.entries({ staleness, graph_integrity })
+    .filter(([, value]) => value)
+    .map(([name, value]) => `${name}: ${JSON.stringify(value)}`);
+  return notes.length > 0 ? `\n\n${notes.join('\n')}` : '';
+}
+
 export function formatCypherResult(result: any): string {
   if (result.error) return `Error: ${result.error}`;
+
+  // Tabular rows arrive as a Markdown table: a header, a separator and one line per row.
+  if (typeof result.markdown === 'string' && typeof result.row_count === 'number') {
+    const notes = formatCypherNotes(result);
+    if (result.row_count === 0) return `Query returned 0 rows.${notes}`;
+    const lines = [`${result.row_count} row(s):\n`, ...result.markdown.split('\n').slice(0, 32)];
+    if (result.row_count > 30) lines.push(`\n... ${result.row_count - 30} more rows`);
+    return lines.join('\n') + notes;
+  }
 
   if (Array.isArray(result)) {
     if (result.length === 0) return 'Query returned 0 rows.';

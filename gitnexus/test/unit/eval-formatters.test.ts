@@ -664,6 +664,43 @@ describe('formatCypherResult', () => {
     expect(result).toContain('5 more rows');
   });
 
+  // `cypher` returns its rows as a Markdown table.
+  const table = (rows: number) => ({
+    markdown: ['| id |', '| --- |', ...Array.from({ length: rows }, (_, i) => `| ${i} |`)].join(
+      '\n',
+    ),
+    row_count: rows,
+  });
+
+  it('shows the table of a tabular result', () => {
+    expect(formatCypherResult(table(2))).toBe('2 row(s):\n\n| id |\n| --- |\n| 0 |\n| 1 |');
+    expect(formatCypherResult({ markdown: '', row_count: 0 })).toBe('Query returned 0 rows.');
+  });
+
+  it('keeps the state of the index after the result', () => {
+    const state = {
+      staleness: { status: 'current', branch: 'main', lastCommit: '0123456' },
+      graph_integrity: { status: 'verified', note: 'This validates provenance only.' },
+    };
+    const expected =
+      '\n\nstaleness: {"status":"current","branch":"main","lastCommit":"0123456"}' +
+      '\ngraph_integrity: {"status":"verified","note":"This validates provenance only."}';
+
+    expect(formatCypherResult({ ...table(2), ...state })).toBe(
+      formatCypherResult(table(2)) + expected,
+    );
+    expect(formatCypherResult({ markdown: '', row_count: 0, ...state })).toBe(
+      `Query returned 0 rows.${expected}`,
+    );
+  });
+
+  it('truncates the table at 30 rows', () => {
+    expect(formatCypherResult(table(30))).toMatch(/\| 29 \|$/);
+    const result = formatCypherResult(table(35));
+    expect(result).toMatch(/^35 row\(s\):\n/);
+    expect(result).toMatch(/\| 29 \|\n\n\.\.\. 5 more rows$/);
+  });
+
   it('handles string result', () => {
     expect(formatCypherResult('some text')).toBe('some text');
   });
