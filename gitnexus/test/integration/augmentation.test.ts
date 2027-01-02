@@ -27,6 +27,8 @@ const AUGMENT_SEED_DATA = [
       `CREATE (n:Function {id: 'a:login-${i}', name: 'loginPartial${i}', filePath: 'src/login-partial-${i}.ts', startLine: 1, endLine: 2, isExported: true, content: 'partial login match ${i}', description: 'login partial'})`,
   ),
 
+  `CREATE (n:Function {id: 'func:id$', name: 'id$', filePath: 'src/rx.ts', startLine: 1, endLine: 2, isExported: true, content: '', description: ''})`,
+
   // Class / Method / Interface nodes
   `CREATE (n:Class {id: 'class:AuthService', name: 'AuthService', filePath: 'src/auth.ts', startLine: 30, endLine: 60, isExported: true, content: 'class AuthService handles authentication', description: 'auth service'})`,
   `CREATE (n:Method {id: 'method:AuthService.login', name: 'loginMethod', filePath: 'src/auth.ts', startLine: 35, endLine: 50, isExported: false, content: 'method login in AuthService', description: 'login method'})`,
@@ -116,6 +118,8 @@ withTestLbugDB(
         [String.raw`\bvalidate\b|\bhash\b`, ['hash', 'validate']],
         [String.raw`\b(?:validate|hash)\b`, ['hash', 'validate']],
         [String.raw`validate\|hash`, ['hash', 'validate']],
+        // A name that looks like a regex
+        ['id$', ['id$']],
         // Parts of a name, and phrases
         ['validate.*', []],
         ['validate[A-Z]', []],

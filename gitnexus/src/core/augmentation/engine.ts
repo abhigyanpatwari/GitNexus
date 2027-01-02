@@ -102,6 +102,7 @@ const NAME_PATTERN =
 
 /**
  * The names a regex searches for: `foo\(` gives `foo`, and `Foo|Bar` gives both.
+ * `\|` counts as an alternative too, as in `grep 'Foo\|Bar'`.
  * Graph lookups compare text, so the regex itself would match no symbol.
  * Any other pattern (a phrase, a path, `handle.*Request`) stays as it is.
  */
@@ -126,12 +127,12 @@ function namesInPattern(pattern: string): string[] {
  * Returns empty string on any error (graceful failure).
  */
 export async function augment(patterns: string | readonly string[], cwd?: string): Promise<string> {
-  const lookups = (typeof patterns === 'string' ? [patterns] : (patterns ?? []))
+  const searches = (typeof patterns === 'string' ? [patterns] : (patterns ?? []))
     .filter((pattern) => typeof pattern === 'string')
-    .flatMap((pattern) => namesInPattern(pattern.trim()))
+    .map((pattern) => pattern.trim())
     .filter((pattern) => pattern.length >= 3)
     .slice(0, MAX_AUGMENT_PATTERNS);
-  if (lookups.length === 0) return '';
+  if (searches.length === 0) return '';
 
   const workDir = cwd || process.cwd();
 
@@ -225,6 +226,15 @@ export async function augment(patterns: string | readonly string[], cwd?: string
 
       return symbolMatches.slice(0, limit);
     };
+
+    // The text itself comes first: a literal search can look for a name like `id$`.
+    const lookups: string[] = [];
+    for (const pattern of searches) {
+      const names = namesInPattern(pattern).filter((name) => name.length >= 3);
+      const isLiteral = names[0] === pattern || (await findSymbols(pattern, 1)).length > 0;
+      lookups.push(...(isLiteral ? [pattern] : names));
+    }
+    lookups.splice(MAX_AUGMENT_PATTERNS);
 
     // One pattern keeps its top 5 symbols; several share MAX_AUGMENT_SYMBOLS.
     const perPattern = lookups.length === 1 ? 5 : Math.floor(MAX_AUGMENT_SYMBOLS / lookups.length);
