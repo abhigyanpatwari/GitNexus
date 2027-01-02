@@ -288,6 +288,24 @@ describe('formatContextResult', () => {
     expect(result).toContain('1 execution flow');
     expect(result).toContain('Auth Flow');
   });
+
+  it('says when references may be missing', () => {
+    const symbol = { kind: 'Class', name: 'FileStore', filePath: 'src/store.ts', content: 'class' };
+    const result = formatContextResult({
+      symbol,
+      epistemic: 'lower-bound',
+      boundaries: ['Callers through Store are not traced.', 'A file was skipped.'],
+    });
+
+    expect(result).toBe(
+      'Class FileStore → src/store.ts\n\n\n' +
+        '⚠️  Lower bound — references may be missing:\n' +
+        '    • Callers through Store are not traced.\n' +
+        '    • A file was skipped.\n\n' +
+        'Source:\nclass',
+    );
+    expect(formatContextResult({ symbol, epistemic: 'exact' })).not.toContain('Lower bound');
+  });
 });
 
 // ─── formatImpactResult ──────────────────────────────────────────────
