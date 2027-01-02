@@ -133,6 +133,12 @@ export function registerGroupCommands(program: Command): void {
         return;
       }
       delete config.repos[repoPath];
+      if (config.consul_services) {
+        for (const [service, owner] of Object.entries(config.consul_services)) {
+          if (owner === repoPath) delete config.consul_services[service];
+        }
+        if (Object.keys(config.consul_services).length === 0) delete config.consul_services;
+      }
       const content = dumpGroupConfig(config);
       const { parseGroupConfig } = await import('../core/group/config-parser.js');
       try {

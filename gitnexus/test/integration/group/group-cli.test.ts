@@ -14,6 +14,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
+import { loadGroupConfig } from '../../../src/core/group/config-parser.js';
 import { INDEX_METADATA_FILE } from '../../../src/storage/storage-constants.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -830,6 +831,19 @@ describe('group list, sync, add and remove of a name no group is configured unde
     expect(r.stdout.trim()).toBe('');
     // Nothing is created under the name.
     expect(fs.existsSync(path.join(home, 'groups', 'missing'))).toBe(false);
+  });
+
+  it('removes only the departing member’s Consul mappings and keeps the group readable', async () => {
+    const dir = writeGroupYaml(home, 'team', { 'app/backend': 'team-backend', web: 'team-web' });
+    fs.appendFileSync(
+      path.join(dir, 'group.yaml'),
+      'consul_services:\n  orders: app/backend\n  payments: app/backend\n  frontend: web\n',
+    );
+    const removed = runGroupIn(home, ['remove', 'team', 'app/backend']);
+    expect(removed.status, removed.stderr).toBe(0);
+    const config = await loadGroupConfig(dir);
+    expect(config.repos).toEqual({ web: 'team-web' });
+    expect(config.consul_services).toEqual({ frontend: 'web' });
   });
 
   it('control: list, add and remove still act on a configured group', () => {

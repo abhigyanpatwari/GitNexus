@@ -364,7 +364,23 @@ export interface RouteRetention {
   inheritance(capture: SharedSpringType): SharedSpringType | undefined;
 }
 
+export type ConsulEndpoint = { serviceName: string; role: 'consumer' | 'provider' };
+
+export interface DiscoveryClients {
+  /** File-local evidence for endpoints that depend on a project-wide import. */
+  imports?: { global: boolean; pending: ConsulEndpoint[] };
+  settings?: ReadonlyMap<string, string>;
+  registrations: Set<string>;
+  lookups: Set<string>;
+}
+
 interface LanguageProviderConfig {
+  readonly consulConfig?: {
+    projectGlob?: string;
+    filename: string;
+    readSettings(content: string): ReadonlyMap<string, string>;
+  };
+  readonly consulEndpoints?: (tree: Parser.Tree, clients: DiscoveryClients) => ConsulEndpoint[];
   /** Source-level endpoints used by opt-in Socket.IO group contract extraction. */
   readonly socketIoEndpoints?: (
     tree: Parser.Tree,

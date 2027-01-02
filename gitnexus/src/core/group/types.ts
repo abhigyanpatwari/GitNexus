@@ -5,13 +5,17 @@ export type ContractType =
   | 'graphql'
   | 'grpc'
   | 'thrift'
+  | 'consul'
   | 'dubbo'
   | 'topic'
   | 'socketio'
   | 'lib'
   | 'custom'
   | 'include';
-export type ManifestContractType = Exclude<ContractType, 'graphql' | 'dubbo' | 'socketio'>;
+export type ManifestContractType = Exclude<
+  ContractType,
+  'graphql' | 'consul' | 'dubbo' | 'socketio'
+>;
 export type MatchType = 'exact' | 'manifest' | 'wildcard';
 export type ContractRole = 'provider' | 'consumer';
 
@@ -22,6 +26,7 @@ export interface GroupConfig {
   repos: Record<string, string>;
   links: GroupManifestLink[];
   packages: Record<string, Record<string, string>>;
+  consul_services?: Record<string, string>;
   socketio_servers?: Record<string, string>;
   detect: DetectConfig;
   matching: MatchingConfig;
@@ -42,6 +47,7 @@ export interface DetectConfig {
   graphql?: boolean;
   grpc: boolean;
   thrift: boolean;
+  consul?: boolean;
   dubbo?: boolean;
   topics: boolean;
   socketio?: boolean;

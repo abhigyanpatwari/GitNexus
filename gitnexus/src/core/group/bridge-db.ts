@@ -1322,9 +1322,9 @@ export async function writeBridgeUnlocked(
           endpoint.symbolRef.name,
         );
         if (insertedNodes.has(id)) return id;
-        // Several Socket.IO contracts can share an indexed File UID, so only the
-        // row for this direction, channel and event belongs to this link.
-        if (link.type === 'socketio') return null;
+        // File-level contracts can share a UID across events or services.
+        // Falling back to the file alone could link a different contract.
+        if (link.type === 'socketio' || link.type === 'consul') return null;
         return findContractNode(
           lookupIndex,
           endpoint.repo,
