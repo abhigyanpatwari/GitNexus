@@ -1,11 +1,12 @@
 /**
  * Markdown Processor
  *
- * Extracts structure from .md files using regex (no tree-sitter dependency).
+ * Extracts structure from .md files using mdast-util-from-markdown (no tree-sitter dependency).
  * Creates Section nodes for headings with hierarchy, and IMPORTS edges for
  * cross-file links.
  */
 
+import { fromMarkdown } from 'mdast-util-from-markdown';
 import { DOCUMENTATION_LINK_REASON } from '../graph/edge-reasons.js';
 import path from 'node:path';
 import { generateId } from '../../lib/utils.js';
@@ -17,6 +18,28 @@ import { KnowledgeGraph } from '../graph/types.js';
 
 const HEADING_RE = /^(#{1,6})\s+(.+)$/;
 const LINK_RE = /\[([^\]]*)\]\(([^)]+)\)/g;
+
+function extractMarkdownHeadings(
+  lines: string[],
+): { level: number; heading: string; lineNum: number }[] {
+  const headings: { level: number; heading: string; lineNum: number }[] = [];
+  const tree = fromMarkdown(lines.join('\n'));
+
+  for (const child of tree.children) {
+    if (child.type !== 'heading') continue;
+    const lineNum = child.position?.start.line;
+    if (!lineNum) continue;
+    const match = HEADING_RE.exec(lines[lineNum - 1]);
+    if (!match) continue;
+    headings.push({
+      level: match[1].length,
+      heading: match[2].trim(),
+      lineNum,
+    });
+  }
+
+  return headings;
+}
 
 interface MdFile {
   path: string;
@@ -47,18 +70,7 @@ export const processMarkdown = (
 
     // --- Extract headings and build hierarchy ---
     // First pass: collect all heading positions so we can compute endLine spans
-    const headings: { level: number; heading: string; lineNum: number }[] = [];
-
-    for (let i = 0; i < lines.length; i++) {
-      const match = lines[i].match(HEADING_RE);
-      if (!match) continue;
-
-      headings.push({
-        level: match[1].length,
-        heading: match[2].trim(),
-        lineNum: i + 1, // 1-indexed
-      });
-    }
+    const headings = extractMarkdownHeadings(lines);
 
     // Second pass: create nodes with proper endLine spans
     const sectionStack: { level: number; id: string }[] = [];
