@@ -119,6 +119,13 @@ describe('Ruby bare calls in every statement body', () => {
     expect(calls(caller)).toEqual(expected.map((name) => `Host.${name}`));
   });
 
+  it('calls the method from a def inside the block, which has no block value', () => {
+    const targets = getRelationships(result(), 'CALLS')
+      .filter(({ rel }) => rel.sourceId.includes('.it_in_nested_method.inner@'))
+      .map(({ rel }) => rel.targetId);
+    expect(targets).toEqual(['Method:host.rb:Host.it#0']);
+  });
+
   it('covers endless methods', () => {
     expect(calls('endless')).toEqual(['Host.helper']);
     expect(calls('endless_parameter')).toEqual([]);
