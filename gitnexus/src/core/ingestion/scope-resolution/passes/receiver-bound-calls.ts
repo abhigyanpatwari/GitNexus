@@ -445,6 +445,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'selectReceiverTypeOwner'
   | 'resolveDeclaredReceiverMember'
   | 'resolveReceiverMember'
+  | 'resolveSuperMember'
   | 'invocationRejection'
   | 'receiverMemberLookupCoversAllCalls'
   | 'resolveReceiverChainOwner'
@@ -2602,11 +2603,13 @@ function emitReceiverBoundCallsInPass(
               : scopes.methodDispatch.mroFor(enclosingClass.nodeId);
           const baseDef = ancestors.length > 0 ? scopes.defs.get(ancestors[0]!) : undefined;
           const languageResolution =
-            provider.receiverMemberLookupCoversAllCalls === true &&
-            site.kind === 'call' &&
-            baseDef !== undefined
-              ? provider.resolveReceiverMember?.(baseDef, memberName, site, scopes, model)
-              : undefined;
+            site.kind !== 'call'
+              ? undefined
+              : provider.resolveSuperMember !== undefined
+                ? provider.resolveSuperMember(enclosingClass, memberName, site, scopes, model)
+                : provider.receiverMemberLookupCoversAllCalls === true && baseDef !== undefined
+                  ? provider.resolveReceiverMember?.(baseDef, memberName, site, scopes, model)
+                  : undefined;
           if (suppressProviderResult(languageResolution, site, parsed.filePath)) continue;
           providerSelectedMember = languageResolution?.kind === 'resolved';
           let memberDef =

@@ -7,7 +7,9 @@ import {
   applyRubyMemberDispatch,
   clearRubyMemberDispatch,
   configureRubySingletonAncestors,
+  configureRubySuperAncestors,
   resolveRubyReceiverMember,
+  resolveRubySuperMember,
 } from './member-dispatch.js';
 import { rubyArityCompatibility, rubyMergeBindings, resolveRubyImportTarget } from './index.js';
 import { populateClassOwnedMembers, isClassLike } from '../../scope-resolution/scope/walkers.js';
@@ -238,6 +240,13 @@ function buildRubyMro(
   }
 
   configureRubySingletonAncestors(classAncestors, extendByChild, baseMro);
+  configureRubySuperAncestors({
+    // Ruby has one parent class, and the chain starts with it.
+    parentClass: (id) => classAncestors.get(id)?.[0],
+    prepended: (id) => prependByChild.get(id) ?? [],
+    included: (id) => includeByChild.get(id) ?? [],
+    extended: (id) => extendByChild.get(id) ?? [],
+  });
   return baseMro;
 }
 
@@ -274,6 +283,7 @@ function expandRubyWildcardNames(
 export const rubyScopeResolver: ScopeResolver = {
   applyCaptureSideChannel: applyRubyMemberDispatch,
   resolveReceiverMember: resolveRubyReceiverMember,
+  resolveSuperMember: resolveRubySuperMember,
   // Construction is a selector on the class: `Service.new.do_work` (#2708).
   constructionSyntax: { selector: 'new' },
   language: SupportedLanguages.Ruby,

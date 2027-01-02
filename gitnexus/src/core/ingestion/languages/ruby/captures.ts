@@ -10,6 +10,7 @@ import {
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
 import { getRubyParser, getRubyScopeQuery } from './query.js';
+import { rubySuperCalls } from './super-calls.js';
 import { recordRubyCacheHit, recordRubyCacheMiss } from './cache-stats.js';
 import { synthesizeRubyReceiverBinding, findEnclosingClassOrModule } from './receiver-binding.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -1492,6 +1493,17 @@ export function emitRubyScopeCaptures(
       grouped['@reference.receiver'] = syntheticCapture('@reference.receiver', nameNode, 'self');
     }
 
+    // `super.name` calls `name` on what the parent method returned, not the
+    // parent's `name`. Spell it as the call it is, so it is not taken for a
+    // `super` call (those are added below).
+    if (nodeMap['@reference.receiver']?.type === 'super') {
+      grouped['@reference.receiver'] = syntheticCapture(
+        '@reference.receiver',
+        nodeMap['@reference.receiver'],
+        'super()',
+      );
+    }
+
     // Structural receiver chain for a call whose receiver is itself an
     // expression, so resolution can type it by folding over structure
     // instead of re-parsing the receiver's source text. Self-gating: a
@@ -1499,6 +1511,20 @@ export function emitRubyScopeCaptures(
     // all leave `grouped` untouched.
     synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
+  }
+
+  // `super` names no method in the source: it continues the enclosing one.
+  if (sourceText.includes('super')) {
+    for (const { node, methodName, arity } of rubySuperCalls(tree.rootNode)) {
+      out.push({
+        '@reference.call.member': nodeToCapture('@reference.call.member', node),
+        '@reference.receiver': nodeToCapture('@reference.receiver', node),
+        '@reference.name': syntheticCapture('@reference.name', node, methodName),
+        ...(arity !== undefined
+          ? { '@reference.arity': syntheticCapture('@reference.arity', node, String(arity)) }
+          : {}),
+      });
+    }
   }
 
   // Second pass: member-call-return type bindings

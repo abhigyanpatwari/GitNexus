@@ -348,8 +348,8 @@
     "digest": "d00bcdbe0167ae669510ef3b07f77bd2a0c39ad76fc7c072ee91d2b42acd05db"
   },
   "ruby-super-resolution/lib/models/user.rb": {
-    "captureGroups": 9,
-    "digest": "c86cc85e32d6dce06a19e21056e82d0d9b5244be67421dc511d71fbb94b614c3"
+    "captureGroups": 10,
+    "digest": "d4ec16136951e09acaa6ead3cf8af6ab093c09be7fdb6c2a10bd2fee9ce08fe2"
   },
   "ruby-tail-collision/collision.rb": {
     "captureGroups": 15,

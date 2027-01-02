@@ -82,6 +82,19 @@ A receiver-less, paren-less identifier that is a statement of its own is capture
 - Performance: one file walk records which bare identifier nodes read a bound name; each later classification is a set lookup. Files with heredocs also build a parse-order index once; ordinary files use source offsets. Visible names, self receivers and logical heredoc callers are indexed during that walk. Surviving free calls use those indexes without repeating ancestor climbs. These caches expire with the capture pass. The `scope-processing` benchmark gates this work at four sizes in fresh processes (#3915).
 - Follow-up: the RUBY-01 rebinding guard (`rubyParameterNames` / `lhsBinds` / `patternBinds`) walks the same binding positions with its own helpers. Folding it onto these collectors is not mechanical: its pattern walker errs toward declining on unknown pattern kinds (a missing edge is its safe side), while this collector errs toward keeping the call, so the merge would change RUBY-01's decline set and needs its own pins.
 
+## `super` calls
+
+`super`, `super(…)` and `super { … }` link to the next version of the method they are written in. [super-calls.ts](../../gitnexus/src/core/ingestion/languages/ruby/super-calls.ts) finds the enclosing method, and `resolveRubySuperMember` looks for the next one in Ruby's order. An instance method looks in the included modules, last one first, and then in the parent class. A class-level method looks in the extended modules and then in the class-level methods of the parent class. [ruby-super-calls.test.ts](../../gitnexus/tools/compiler-conformance/ruby/test/resolution/ruby-super-calls.test.ts) pins each form.
+
+These stay without an edge:
+
+- `super` in a module method, unless a module that it includes has the method. Otherwise the class that includes the module decides.
+- `super` in a `define_method` body, in a `def` inside a block (`Class.new do … end`, `class_methods do … end`) and in a `def` on another object.
+- `super` in an operator method (`def ==(other)`), which has no method node, and in a writer whose parent version comes from `attr_writer` or `attr_accessor`.
+- `super` in a file that reopens a class without naming its parent class.
+
+`super.name` calls `name` on the returned value. That value has no type here, so only the `super` part is linked.
+
 ## Planning candidates
 
 | ID      | Evidence     | Gap or boundary                                                                                           | Next planning step and acceptance                                                                                                                                                                         |

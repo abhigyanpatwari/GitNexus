@@ -98,6 +98,8 @@ export const rubyRenameProvider: RenameProvider = {
       }),
     );
     const referenceSites = source.parsed.referenceSites.flatMap((site) => {
+      // `super` does not spell the method's name, so there is nothing to rename.
+      if (site.explicitReceiver?.name === 'super') return [];
       const setter = site.nameRange && setters.get(rangeKey(site.nameRange));
       if (!setter) return [site];
       if (site.kind === 'call') return [];
