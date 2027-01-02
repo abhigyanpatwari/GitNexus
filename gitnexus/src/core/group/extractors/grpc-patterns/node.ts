@@ -27,7 +27,7 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  * `Parser.Query` is not portable across grammar objects.
  */
 
-const GRPC_CREDENTIALS_RE = /credentials\s*\.\s*create(?:Insecure|Ssl)\s*\(/i;
+const GRPC_CREDENTIALS_RE = /credentials\s*\.\s*create(?:Insecure|Ssl)$/i;
 const SERVICE_CLIENT_RE = /^(\w+Service)Client$/;
 const CAPITALIZED_SERVICE_RE = /^[A-Z]\w+$/;
 
@@ -374,7 +374,12 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
     const source = modules.get(captures.object?.text);
     if (source === undefined || !SERVICE_CLIENT_RE.test(captures.ctor?.text)) return false;
     // `./auth_grpc_pb`, or `./auth` with `credentials.createInsecure()` as an argument
-    return /grpc/i.test(source) || GRPC_CREDENTIALS_RE.test(captures.args?.text);
+    return (
+      /grpc/i.test(source) ||
+      (captures.args?.descendantsOfType('call_expression') ?? []).some((call) =>
+        GRPC_CREDENTIALS_RE.test(call.childForFieldName('function')?.text ?? ''),
+      )
+    );
   };
   for (const match of [
     ...runCompiledPatterns(bundle.newSimpleCtor, tree),

@@ -978,7 +978,8 @@ function two() { const api = require('./auth_grpc_pb'); }`,
 import * as auth from './generated/auth';
 import * as rest from './rest';
 new auth.AuthServiceClient('localhost:1', grpc.credentials.createInsecure());
-new rest.UserServiceClient('localhost:2', { credentials: 'include', ssl: helper.createSsl() });`,
+new rest.UserServiceClient('localhost:2', { credentials: 'include', ssl: helper.createSsl() });
+new rest.OrderServiceClient('credentials.createSsl()' /* credentials.createInsecure() */);`,
         );
 
         const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
