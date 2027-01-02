@@ -71,6 +71,8 @@ def _long_option(tool: str, token: str) -> tuple[str, str | None]:
 
 def _search_option(tool: str, token: str) -> tuple[str, str | None]:
     """Classify one option and keep attached values out of the flag cluster."""
+    if token in {"-h", "-V", "--help", "--version"}:
+        return "stop", None
     if token.startswith("--"):
         return _long_option(tool, token)
     stop = "g" if tool == "ag" else "f"
@@ -214,8 +216,6 @@ def _advance_shell_comment_state(state: dict[str, bool], char: str) -> None:
 
 def _in_shell_comment(command: str, end: int) -> bool:
     """Return whether *end* falls after an unquoted shell comment marker."""
-    if re.search(r"\$\([^)]*(?:^|[;\n]\s*)#", command[:end], re.M):
-        return True
     state = {"single": False, "double": False, "escaped": False, "comment": False, "word_start": True}
     for char in command[:end]:
         _advance_shell_comment_state(state, char)
@@ -230,37 +230,56 @@ def _advance_backtick(command: str, index: int, state: dict[str, bool]) -> int:
     return index + 1
 
 
+def _advance_substitution_structure(command: str, index: int, state: dict[str, bool | int]) -> int:
+    if command.startswith("$(", index):
+        state["substitution_depth"] += 1
+        return index + 2
+    if command[index] == ")":
+        state["substitution_depth"] -= 1
+        if state["substitution_depth"] == 0:
+            state["substitution_single"] = False
+            state["substitution_double"] = False
+    return index + 1
+
+
 def _advance_substitution_quote(command: str, index: int, state: dict[str, bool | int]) -> int:
     char = command[index]
     if state["substitution_escaped"]:
         state["substitution_escaped"] = False
-        return index + 1
-    if char == "\\" and not state["substitution_single"]:
+    elif char == "\\" and not state["substitution_single"]:
         state["substitution_escaped"] = True
-        return index + 1
-    if char == "'" and not state["substitution_double"]:
+    elif char == "'" and not state["substitution_double"]:
         state["substitution_single"] = not state["substitution_single"]
     elif char == '"' and not state["substitution_single"]:
         state["substitution_double"] = not state["substitution_double"]
     elif not state["substitution_single"] and not state["substitution_double"]:
-        if command.startswith("$(", index):
-            state["substitution_depth"] += 1
-            return index + 2
-        if char == ")":
-            state["substitution_depth"] -= 1
-            if state["substitution_depth"] == 0:
-                state["substitution_single"] = False
-                state["substitution_double"] = False
+        return _advance_substitution_structure(command, index, state)
+    return index + 1
+
+
+
+def _advance_outer_comment(char: str, index: int, state: dict[str, bool | int]) -> int:
+    if char in "\r\n":
+        state["comment"] = False
+        state["word_start"] = True
+    return index + 1
+
+
+def _advance_outer_unquoted(char: str, index: int, state: dict[str, bool | int]) -> int:
+    if char in " \t\r\n;&|()<>":
+        state["word_start"] = True
+        return index + 1
+    if char == "#" and state["word_start"]:
+        state["comment"] = True
+        return index + 1
+    state["word_start"] = False
     return index + 1
 
 
 def _advance_outer_quote(command: str, index: int, state: dict[str, bool | int]) -> int:
     char = command[index]
     if state["comment"]:
-        if char in "\r\n":
-            state["comment"] = False
-            state["word_start"] = True
-        return index + 1
+        return _advance_outer_comment(char, index, state)
     if state["escaped"]:
         state["escaped"] = False
         state["word_start"] = False
@@ -286,14 +305,11 @@ def _advance_outer_quote(command: str, index: int, state: dict[str, bool | int])
         state["substitution_double"] = False
         state["substitution_escaped"] = False
         return index + 2
-    if not state["single"] and not state["double"] and char in " \t\r\n;&|()<>":
-        state["word_start"] = True
-        return index + 1
-    if not state["single"] and not state["double"] and char == "#" and state["word_start"]:
-        state["comment"] = True
-        return index + 1
+    if not state["single"] and not state["double"]:
+        return _advance_outer_unquoted(char, index, state)
     state["word_start"] = False
     return index + 1
+
 
 
 def _in_shell_quote(command: str, end: int) -> bool:
@@ -319,12 +335,19 @@ def _in_shell_quote(command: str, end: int) -> bool:
 
 
 
+def _is_shell_assignment(token: str) -> bool:
+    name, separator, value = token.partition("=")
+    return bool(separator and value and name.isidentifier())
+
+
 def _shell_at_command_position(command: str, start: int) -> bool:
     """Only treat shell wrappers as commands, not search operands such as "grep bash -c"."""
     prefix = command[:start]
     segment = re.split(r"[;&|()\n]", prefix)[-1]
     segment = segment.rsplit("$(", 1)[-1]
-    return not segment.strip()
+    tokens = segment.split()
+    return not tokens or all(_is_shell_assignment(token) for token in tokens)
+
 
 
 def _unwrap_shell(command: str) -> str:
