@@ -49,9 +49,10 @@ export function thriftServiceContractId(namespace: string, serviceName: string):
 /**
  * Replace Thrift comments and string literals with spaces while preserving
  * newlines and character offsets. Service block scanning can then count braces
- * without being confused by examples or comments inside the IDL.
+ * without being confused by examples or comments inside the IDL. With
+ * `keepStrings` only the comments are replaced.
  */
-function stripThriftCommentsAndStrings(content: string): string {
+function stripThriftComments(content: string, keepStrings = false): string {
   const out = new Array<string>(content.length);
   let i = 0;
 
@@ -99,6 +100,7 @@ function stripThriftCommentsAndStrings(content: string): string {
 
     if (ch === '"' || ch === "'") {
       const quote = ch;
+      const start = i;
       out[i] = ' ';
       i++;
       while (i < content.length) {
@@ -117,6 +119,7 @@ function stripThriftCommentsAndStrings(content: string): string {
         out[i] = c === '\n' || c === '\r' ? c : ' ';
         i++;
       }
+      if (keepStrings) for (let at = start; at < i; at++) out[at] = content[at];
       continue;
     }
 
@@ -193,9 +196,11 @@ function extractMethods(sanitizedServiceBody: string): string[] {
   return methods;
 }
 
-/** The paths in the `include` lines of a file. */
-function extractIncludes(content: string): string[] {
-  return [...content.matchAll(/^\s*include\s+["']([^"']+)["']/gm)].map((match) => match[1]);
+/** The paths a file includes. `sanitizedContent` has the same length as `content`. */
+function extractIncludes(content: string, sanitizedContent: string): string[] {
+  return [...stripThriftComments(content, true).matchAll(/\binclude\s*(["'])(.+?)\1/g)]
+    .filter((match) => sanitizedContent.startsWith('include', match.index)) // not inside a string
+    .map((match) => path.posix.normalize(match[2]));
 }
 
 /** The service a name after `extends` stands for, or undefined when it is missing or ambiguous. */
@@ -210,13 +215,14 @@ function findParentService(
   if (dot === -1) return candidates.find((info) => info.thriftPath === childPath);
 
   const fileName = `${parent.slice(0, dot)}.thrift`;
-  const include = includes.find((entry) => path.posix.basename(entry) === fileName);
-  if (!include) return undefined;
-  const relative = path.posix.join(path.posix.dirname(childPath), include);
-  const exact = candidates.find((info) => info.thriftPath === relative);
+  const matching = includes.filter((entry) => path.posix.basename(entry) === fileName);
+  const relative = matching.map((entry) => path.posix.join(path.posix.dirname(childPath), entry));
+  const exact = candidates.find((info) => relative.includes(info.thriftPath));
   if (exact) return exact;
   // The compiler also searches the folders of its `-I` option, which are unknown here.
-  const searched = candidates.filter((info) => `/${info.thriftPath}`.endsWith(`/${include}`));
+  const searched = candidates.filter((info) =>
+    matching.some((entry) => `/${info.thriftPath}`.endsWith(`/${entry}`)),
+  );
   return searched.length === 1 ? searched[0] : undefined;
 }
 
@@ -272,10 +278,10 @@ export async function buildThriftContext(repoPath: string): Promise<ThriftContex
     const content = readSafe(repoPath, rel);
     if (!content) continue;
 
-    const sanitized = stripThriftCommentsAndStrings(content);
+    const sanitized = stripThriftComments(content);
     const namespace = extractNamespace(sanitized);
     namespacesByThrift.set(thriftPath, namespace);
-    includesByThrift.set(thriftPath, extractIncludes(content));
+    includesByThrift.set(thriftPath, extractIncludes(content, sanitized));
 
     for (const block of extractServiceBlocks(sanitized)) {
       const methods = extractMethods(block.body);

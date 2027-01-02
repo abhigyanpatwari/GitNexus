@@ -230,15 +230,33 @@ service LoopB extends LoopA { void b() }`,
   });
 
   it.each([
-    ['found through a search folder of the compiler', 'common/base.thrift', ['own', 'ping']],
-    ['included from two possible folders', 'base.thrift', ['own']],
-    ['not in the repository', 'missing/base.thrift', ['own']],
+    ['found through a search folder', 'include "common/base.thrift"', ['own', 'ping']],
+    ['found with ./ in the path', 'include "./common/base.thrift"', ['own', 'ping']],
+    [
+      'in one of two included files',
+      'include "no/base.thrift"\ninclude "common/base.thrift"',
+      ['own', 'ping'],
+    ],
+    [
+      'included after a comment',
+      '/* x */ include /* "y" */ \'common/base.thrift\'',
+      ['own', 'ping'],
+    ],
+    [
+      'included once, and once in a comment',
+      '/*\ninclude "other/base.thrift"\n*/\ninclude "common/base.thrift"',
+      ['own', 'ping'],
+    ],
+    ['only included in a comment', '/*\ninclude "common/base.thrift"\n*/', ['own']],
+    ['only included in a text', 'const string A = \'\ninclude "common/base.thrift"\'', ['own']],
+    ['included from two possible folders', 'include "base.thrift"', ['own']],
+    ['not in the repository', 'include "missing/base.thrift"', ['own']],
   ])('handles a base service that is %s', async (_, include, methods) => {
     writeFile('idl/common/base.thrift', 'service Base { string ping() }');
     writeFile('other/base.thrift', 'service Base { void removed() }');
     writeFile(
       'services/user.thrift',
-      `include "${include}"\nservice UserService extends base.Base { void own() }`,
+      `${include}\nservice UserService extends base.Base { void own() }`,
     );
 
     const { servicesByName } = await buildThriftContext(tmpDir);
