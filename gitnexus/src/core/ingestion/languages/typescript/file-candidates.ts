@@ -42,8 +42,11 @@ export const JS_TO_TS: ReadonlyMap<string, readonly string[]> = new Map([
 /** Prefer the runtime entry before looking for an unbuilt workspace source. */
 export function resolveJavaScriptFile(stem: string, allFiles: ReadonlySet<string>): string | null {
   if (!stem) return null;
-  for (const candidate of [stem, stem + '.js', stem + '/index.js']) {
-    if (allFiles.has(candidate)) return candidate;
+  if (allFiles.has(stem)) return stem;
+  for (const base of [stem, stem + '/index']) {
+    for (const extension of JS_TO_TS.keys()) {
+      if (allFiles.has(base + extension)) return base + extension;
+    }
   }
   return resolveFile(stem, allFiles);
 }

@@ -322,26 +322,35 @@ function eligibleHeadRoutes(provider: StoredContract, first: Map<string, number>
   return keys.filter((key) => eligible.get(key) !== false);
 }
 
-function explicitHeadRoutes(contracts: StoredContract[]): Set<string> {
+function explicitHeadRoutes(contracts: StoredContract[]) {
   const first = firstGetOffsets(contracts);
-  return new Set(
-    contracts
-      .filter(
-        (p) =>
-          p.role === 'provider' &&
-          p.type === 'http' &&
-          normalizeContractId(p.contractId).startsWith('http::HEAD::'),
-      )
-      .flatMap((p) => eligibleHeadRoutes(p, first)),
-  );
+  const routes = new Set<string>();
+  const providers = new Set<StoredContract>();
+  for (const p of contracts) {
+    if (
+      p.role !== 'provider' ||
+      p.type !== 'http' ||
+      !normalizeContractId(p.contractId).startsWith('http::HEAD::')
+    )
+      continue;
+    for (const route of eligibleHeadRoutes(p, first)) {
+      routes.add(route);
+      providers.add(p);
+    }
+  }
+  return { routes, providers };
 }
 
-function servesHead(provider: StoredContract, explicit: Set<string>): boolean {
+function servesHead(
+  provider: StoredContract,
+  explicit: ReturnType<typeof explicitHeadRoutes>,
+): boolean {
   const id = normalizeContractId(provider.contractId);
-  if (id.startsWith('http::HEAD::')) return headRoutes(provider).some((key) => explicit.has(key));
+  if (id.startsWith('http::HEAD::')) return explicit.providers.has(provider);
   return (
     !id.startsWith('http::GET::') ||
-    (provider.meta.acceptsHead === true && headRoutes(provider).some((key) => !explicit.has(key)))
+    (provider.meta.acceptsHead === true &&
+      headRoutes(provider).some((key) => !explicit.routes.has(key)))
   );
 }
 

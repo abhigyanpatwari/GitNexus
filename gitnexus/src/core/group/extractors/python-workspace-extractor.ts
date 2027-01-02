@@ -89,10 +89,9 @@ function parsePyproject(
 function setupNames(root: SyntaxNode): Set<string> {
   const names = new Set(['setup', 'setuptools.setup', 'distutils.core.setup']);
   const modules = new Set(['setuptools', 'distutils.core']);
-  for (const node of root.descendantsOfType('aliased_import')) {
-    const imported = node.childForFieldName('name')?.text;
-    const alias = node.childForFieldName('alias')?.text;
-    if (!alias || !imported) continue;
+  for (const node of root.descendantsOfType(['aliased_import', 'dotted_name'])) {
+    const imported = node.childForFieldName('name')?.text ?? node.text;
+    const alias = node.childForFieldName('alias')?.text ?? imported;
     const from = node.parent?.childForFieldName('module_name')?.text;
     if (
       (node.parent?.type === 'import_statement' && modules.has(imported)) ||

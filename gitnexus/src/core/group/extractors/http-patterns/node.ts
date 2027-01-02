@@ -574,6 +574,9 @@ function nestDetection(route: ReturnType<typeof extractNestRoutes>[number]): Htt
     // declared in another one, so the name is left out rather than offered to
     // a lookup that could match an unrelated symbol of the controller's file.
     name: route.handlerFilePath === undefined ? (route.handlerName ?? null) : null,
+    ...(route.handlerFilePath === undefined && route.handlerName
+      ? { handlerLine: route.lineNumber }
+      : {}),
     line: route.lineNumber,
     confidence: 0.8,
   };

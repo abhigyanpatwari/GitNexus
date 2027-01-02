@@ -390,6 +390,31 @@ describe('RustWorkspaceExtractor', () => {
       ['Foo'],
     ],
     [
+      'under a cfg mutually exclusive with the local module',
+      '#[cfg(test)]\nmod shared { pub struct Local; }\n#[cfg(not(test))]\nuse shared::Foo;\n#[cfg(test)]\nuse shared::Local;',
+      ['Foo'],
+    ],
+    [
+      'on the same line as cfg before a module with the opposite condition',
+      '#[cfg(test)] use shared::Foo;\n#[cfg(not(test))] pub mod shared;',
+      ['Foo'],
+    ],
+    [
+      'beside a disabled module, excluding an always-disabled import',
+      '#[cfg(any())] mod shared;\nuse shared::Foo;\n#[cfg(any())]\nuse shared::Hidden;',
+      ['Foo'],
+    ],
+    [
+      'with an active or possibly active local module',
+      '#[cfg(test)] mod shared;\n#[cfg(debug_assertions)]\nuse shared::Local;',
+      [],
+    ],
+    [
+      'with opposite feature gates, retaining possible overlap with a different feature',
+      '#[cfg(feature = "mock")]\n#[allow(unused)]\npub(crate) mod shared;\n#[cfg(not(feature="mock"))]\nuse shared::Foo;\n#[cfg(not(feature="other"))]\nuse shared::Local;',
+      ['Foo'],
+    ],
+    [
       'between unfinished ones',
       'use other::{\n    Thing,\n\nuse shared::Foo;\nuse shared::{\n\nfn main() { let a = Foo::Ghost; }\n',
       ['Foo'],

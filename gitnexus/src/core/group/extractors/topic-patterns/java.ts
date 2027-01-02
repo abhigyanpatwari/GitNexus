@@ -8,11 +8,7 @@ import type { TopicMeta } from './types.js';
 function decodeTopic(literal: SyntaxNode): string | null {
   const translated = literal.text.replace(/\\\\|\\u+([\da-fA-F]{4})/g, (raw, digits?: string) => {
     if (!digits) return raw;
-    const unit = Number.parseInt(digits, 16);
-    // Keep controls escaped for the JSON reader. A line break would make
-    // the Java source invalid, so leave it for the reader to reject.
-    if (unit < 32 && unit !== 10 && unit !== 13) return '\\u' + digits;
-    return String.fromCodePoint(unit);
+    return String.fromCodePoint(Number.parseInt(digits, 16));
   });
   // Three-digit octal escapes must start with a digit below four.
   const source = translated.replace(
@@ -25,11 +21,25 @@ function decodeTopic(literal: SyntaxNode): string | null {
     },
   );
   try {
-    const name: unknown = JSON.parse(source);
+    const name: unknown = JSON.parse(escapeLiteralControls(source));
     return typeof name === 'string' ? name : null;
   } catch {
     return null;
   }
+}
+
+// Java allows raw controls other than CR and LF in a string literal, while
+// the JSON reader requires their escaped spelling.
+function escapeLiteralControls(source: string) {
+  let result = '';
+  for (const char of source) {
+    const unit = char.codePointAt(0) ?? 0;
+    result +=
+      unit < 32 && unit !== 10 && unit !== 13
+        ? String.raw`\u${unit.toString(16).padStart(4, '0')}`
+        : char;
+  }
+  return result;
 }
 
 // Spring resolves expressions in listener annotations. Producer arguments are literal values.

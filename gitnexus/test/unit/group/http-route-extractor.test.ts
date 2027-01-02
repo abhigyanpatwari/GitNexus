@@ -5463,49 +5463,54 @@ async def standalone():
       },
     );
 
-    it('keeps each graph handler when two controllers have identically named methods', async () => {
-      const filePath = 'pair.controller.ts';
-      fs.writeFileSync(
-        path.join(tmpDir, filePath),
-        [
-          "import { Controller, Get } from '@nestjs/common';",
-          "@Controller('one') export class OneController {",
-          "  @Get('x') x() { return 1; }",
-          '}',
-          "@Controller('two') export class TwoController {",
-          "  @Get('x') x() { return 2; }",
-          '}',
-        ].join('\n'),
-      );
-      const ids = ['one', 'two'];
-      const contracts = await extractor.extract(
-        async (query) => {
-          if (query.includes('HANDLES_ROUTE'))
-            return ids.map((id) => ({
-              filePath,
-              routePath: '/' + id + '/x',
-              routeMethod: 'GET',
-              handlerSymbolId: id,
-            }));
-          if (query.includes('UNION ALL'))
-            return ids.map((uid, i) => ({
-              uid,
-              name: 'x',
-              filePath,
-              labels: ['Method'],
-              startLine: 2 + i * 3,
-              endLine: 2 + i * 3,
-            }));
-          return [];
-        },
-        tmpDir,
-        makeRepo(tmpDir),
-      );
-      expect(contracts.map((c) => [c.contractId, c.symbolUid, c.meta.acceptsHead]).sort()).toEqual([
-        ['http::GET::/one/x', 'one', true],
-        ['http::GET::/two/x', 'two', true],
-      ]);
-    });
+    it.each([true, false])(
+      'keeps identically named controller methods distinct with graph routes = %s',
+      async (graphRoutes) => {
+        const filePath = 'pair.controller.ts';
+        fs.writeFileSync(
+          path.join(tmpDir, filePath),
+          [
+            "import { Controller, Get } from '@nestjs/common';",
+            "@Controller('one') export class OneController {",
+            "  @Get('x') x() { return 1; }",
+            '}',
+            "@Controller('two') export class TwoController {",
+            "  @Get('x') x() { return 2; }",
+            '}',
+          ].join('\n'),
+        );
+        const ids = ['one', 'two'];
+        const contracts = await extractor.extract(
+          async (query) => {
+            if (graphRoutes && query.includes('HANDLES_ROUTE'))
+              return ids.map((id) => ({
+                filePath,
+                routePath: '/' + id + '/x',
+                routeMethod: 'GET',
+                handlerSymbolId: id,
+              }));
+            if (query.includes('UNION ALL'))
+              return ids.map((uid, i) => ({
+                uid,
+                name: 'x',
+                filePath,
+                labels: ['Method'],
+                startLine: 2 + i * 3,
+                endLine: 2 + i * 3,
+              }));
+            return [];
+          },
+          tmpDir,
+          makeRepo(tmpDir),
+        );
+        expect(
+          contracts.map((c) => [c.contractId, c.symbolUid, c.meta.acceptsHead]).sort(),
+        ).toEqual([
+          ['http::GET::/one/x', 'one', true],
+          ['http::GET::/two/x', 'two', true],
+        ]);
+      },
+    );
 
     it('recognizes implicit HEAD for Laravel GET registrations in source and graph routes', async () => {
       fs.writeFileSync(

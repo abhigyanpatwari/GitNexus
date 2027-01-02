@@ -167,10 +167,44 @@ function hasLocalDeclaration(scope: Parser.SyntaxNode, receiver: Parser.SyntaxNo
   return false;
 }
 
+function scopeShadows(scope: Parser.SyntaxNode, receiver: Parser.SyntaxNode) {
+  const name = receiver.text;
+  const matches = (node: Parser.SyntaxNode) => node.childForFieldName('name')?.text === name;
+  switch (scope.type) {
+    case 'class_body':
+    case 'interface_body':
+    case 'enum_body':
+      return scope.namedChildren.some(
+        (field) =>
+          ['field_declaration', 'constant_declaration'].includes(field.type) &&
+          field.childrenForFieldName('declarator').some(matches),
+      );
+    case 'catch_clause':
+      return scope.namedChildren.some(
+        (node) => node.type === 'catch_formal_parameter' && matches(node),
+      );
+    case 'enhanced_for_statement':
+      return (
+        matches(scope) &&
+        (scope.childForFieldName('body')?.startIndex ?? Infinity) <= receiver.startIndex
+      );
+    case 'try_with_resources_statement': {
+      // Resource bindings do not extend into catch or finally.
+      const body = scope.childForFieldName('body');
+      if (!body || receiver.startIndex >= body.endIndex) return false;
+      return scope
+        .childForFieldName('resources')
+        ?.namedChildren.some((node) => node.startIndex < receiver.startIndex && matches(node));
+    }
+    default:
+      return false;
+  }
+}
+
 function shadowsStubFactory(receiver: Parser.SyntaxNode) {
   // A local class or anonymous method can capture bindings in outer methods.
   for (let scope = receiver.parent; scope; scope = scope.parent) {
-    if (parameterShadows(scope, receiver.text)) return true;
+    if (parameterShadows(scope, receiver.text) || scopeShadows(scope, receiver)) return true;
     if (
       ['block', 'constructor_body', 'for_statement'].includes(scope.type) &&
       hasLocalDeclaration(scope, receiver)

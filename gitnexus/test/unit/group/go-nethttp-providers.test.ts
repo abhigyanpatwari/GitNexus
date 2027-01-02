@@ -483,6 +483,134 @@ func routes() {
     ).toEqual(expected);
   });
 
+  async function goHeadHandlers(files: Record<string, string>) {
+    for (const [name, source] of Object.entries(files)) {
+      const file = path.join(tmpDir, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, source);
+    }
+    const contracts = await new HttpRouteExtractor().extract(
+      null,
+      tmpDir,
+      repoHandle(tmpDir, 'backend'),
+    );
+    const all = contracts.map((c) => ({
+      ...c,
+      repo: c.role === 'provider' ? 'backend' : 'client',
+    }));
+    const { matched } = runExactMatch(all);
+    return matched.map((link) => link.to.symbolRef.name).sort();
+  }
+
+  it.each([
+    ['cmd/a/head.go', ['status']],
+    ['cmd/b/main.go', ['list', 'status']],
+  ] as const)(
+    'scopes default ServeMux registrations to the Go package containing %s',
+    async (file, expected) => {
+      expect(
+        await goHeadHandlers({
+          'cmd/a/main.go': `package main
+import "net/http"
+func main() {
+  http.HandleFunc("GET /items", list)
+  http.Head("/items")
+}`,
+          [file]: `package main
+import h "net/http"
+func init() { h.HandleFunc("HEAD /items", status) }`,
+        }),
+      ).toEqual(expected);
+    },
+  );
+
+  it.each([
+    [
+      'a direct default argument',
+      'http.HandleFunc("GET /items", list); registerHead(http.DefaultServeMux)',
+      ['status'],
+    ],
+    [
+      'a local default alias',
+      'm := http.DefaultServeMux; http.HandleFunc("GET /items", list); registerHead(m)',
+      ['status'],
+    ],
+    [
+      'the same local mux',
+      'm := http.NewServeMux(); m.HandleFunc("GET /items", list); registerHead(m)',
+      ['status'],
+    ],
+    [
+      'a second local name',
+      'm := http.NewServeMux(); alias := m; m.HandleFunc("GET /items", list); registerHead(alias)',
+      ['status'],
+    ],
+    [
+      'an alias of the registration function',
+      'http.HandleFunc("GET /items", list); install := registerHead; install(http.DefaultServeMux)',
+      ['status'],
+    ],
+    [
+      'a forwarded parameter',
+      'm := http.NewServeMux(); m.HandleFunc("GET /items", list); forward(m)',
+      ['status'],
+    ],
+    [
+      'different muxes',
+      'm := http.NewServeMux(); m.HandleFunc("GET /items", list); registerHead(http.DefaultServeMux)',
+      ['list', 'status'],
+    ],
+    [
+      'a shadowed helper',
+      'http.HandleFunc("GET /items", list); registerHead := func(*http.ServeMux) {}; registerHead(http.DefaultServeMux)',
+      ['list', 'status'],
+    ],
+  ] as const)(
+    'resolves ServeMux calls across sibling files with %s',
+    async (_, routes, expected) => {
+      expect(
+        await goHeadHandlers({
+          'cmd/app/main.go': `package main
+import "net/http"
+func main() { ${routes}; http.Head("/items") }`,
+          'cmd/app/head.go': `package main
+import h "net/http"
+func registerHead(m *h.ServeMux) { m.HandleFunc("HEAD /items", status) }`,
+          ...(routes.includes('forward(') && {
+            'cmd/app/forward.go': `package main
+import h "net/http"
+func forward(r *h.ServeMux) { registerHead(r) }`,
+          }),
+          'cmd/app/head_test.go': `package main
+import "net/http"
+func testRoutes() { registerHead(http.NewServeMux()) }`,
+          'cmd/other/main.go': `package main
+import "net/http"
+func main() { registerHead(http.NewServeMux()) }
+func registerHead(m *http.ServeMux) {}`,
+        }),
+      ).toEqual(expected);
+    },
+  );
+
+  it('keeps a GET fallback when a sibling file passes a different mux to the same helper', async () => {
+    expect(
+      await goHeadHandlers({
+        'main.go': `package main
+import "net/http"
+func main() {
+  http.HandleFunc("HEAD /items", status)
+  registerGet(http.DefaultServeMux)
+  http.Head("/items")
+}
+func registerGet(m *http.ServeMux) { m.HandleFunc("GET /items", listOther) }`,
+        'other.go': `package main
+import "net/http"
+func init() { registerGet(http.NewServeMux()) }`,
+      }),
+    ).toEqual(['listOther', 'status']);
+  });
+
   it('keeps the generic GET fallback when HEAD only serves one host', async () => {
     fs.writeFileSync(
       path.join(tmpDir, 'routes.go'),

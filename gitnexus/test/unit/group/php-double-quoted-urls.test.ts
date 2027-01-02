@@ -130,6 +130,69 @@ new Request('GET', $path);`),
     ).toEqual(expected);
   });
 
+  it.each([
+    ["(function () { global $path; $path='/api/orders'; })();", []],
+    ['((static function () { replacePath(); }))();', []],
+    ['(fn() => replacePath())();', []],
+    ['$later = replacePath(...);', [['GET', '/api/users']]],
+    ["$later = function () { global $path; $path='/api/orders'; };", [['GET', '/api/users']]],
+    ["(function () { $path='/api/orders'; })();", [['GET', '/api/users']]],
+  ] as const)('checks effects of a closure inside a named writer for %s', (body, expected) => {
+    expect(
+      consumers(`$path='/api/users';
+function replacePath() { global $path; $path='/api/orders'; }
+function changePath() { ${body} }
+changePath();
+new Request('GET', $path);`),
+    ).toEqual(expected);
+  });
+
+  it.each([
+    [String.raw`use function App\changePath as updatePath;`, 'UPDATEPATH();', []],
+    [String.raw`use function App\changePath;`, 'changePath();', []],
+    [String.raw`use /* writer */ function App\changePath as updatePath;`, 'updatePath();', []],
+    [String.raw`use function App\other, App\changePath as updatePath;`, 'updatePath();', []],
+    [String.raw`use App\{Thing, function changePath as updatePath};`, 'refresh();', []],
+    [String.raw`use function App\{changePath as updatePath};`, 'updatePath();', []],
+    [String.raw`use App\changePath as updatePath;`, 'updatePath();', [['GET', '/api/users']]],
+    [
+      String.raw`use function App\changePath as updatePath;`,
+      String.raw`\updatePath();`,
+      [['GET', '/api/users']],
+    ],
+  ] as const)('resolves writer imports in %s followed by %s', (imports, call, expected) => {
+    expect(
+      consumers(`namespace App;
+function changePath() { global $path; $path='/api/orders'; }
+namespace Client;
+${imports}
+function refresh() { updatePath(); }
+$path='/api/users';
+${call}
+new Request('GET', $path);`),
+    ).toEqual(expected);
+  });
+
+  it('scopes function aliases to one namespace block', () => {
+    expect(
+      consumers(String.raw`namespace App {
+  function changePath() { global $path; $path='/api/orders'; }
+}
+namespace Client {
+  use function App\changePath as updatePath;
+  $path='/api/users';
+  updatePath();
+  new Request('GET', $path);
+}
+namespace Client {
+  $path='/api/products';
+  updatePath();
+  new Request('POST', $path);
+}
+namespace { function updatePath() {} }`),
+    ).toEqual([['POST', '/api/products']]);
+  });
+
   it('distinguishes same-named functions in braced namespaces', () => {
     expect(
       consumers(String.raw`namespace App {

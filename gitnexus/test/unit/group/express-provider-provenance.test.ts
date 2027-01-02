@@ -56,6 +56,24 @@ describe('Express group provider provenance', () => {
     [
       `router.head("/items", status);
        router.get("/items", list);
+       router.head("/items", later);`,
+      'status',
+    ],
+    [
+      `router.head("/items", status);
+       router.get("/items", list);
+       hono.get("/items", list);`,
+      'status',
+    ],
+    [
+      `hono.get("/items", list);
+       router.head("/items", status);
+       router.get("/items", list);`,
+      'status',
+    ],
+    [
+      `router.head("/items", status);
+       router.get("/items", list);
        router.head("/items", status);`,
       'status',
     ],
@@ -66,6 +84,9 @@ describe('Express group provider provenance', () => {
         const router = Router();
         function list() {}
         function status() {}
+        function later() {}
+        import { Hono } from 'hono';
+        const hono = new Hono();
         ${routes}`,
     });
     const graph = async (query: string) => {
@@ -79,7 +100,7 @@ describe('Express group provider provenance', () => {
           routeSource: 'framework-route',
         }));
       if (query.includes('UNION ALL'))
-        return ['list', 'status'].map((name, i) => ({
+        return ['list', 'status', 'later'].map((name, i) => ({
           uid: name + '-uid',
           name,
           filePath: 'server.ts',

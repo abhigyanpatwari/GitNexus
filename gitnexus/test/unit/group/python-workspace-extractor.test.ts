@@ -389,6 +389,11 @@ describe('PythonWorkspaceExtractor', () => {
       "setup(name='myapp', install_requires=['datalib>=1.0'] + extra_requires)\n",
     ],
     [
+      'setup.py, distutils core imported by name',
+      'setup.py',
+      "from distutils import core\ncore.setup(name='myapp', install_requires=['datalib'])\n",
+    ],
+    [
       'setup.py, qualified distutils',
       'setup.py',
       "import distutils.core\ndistutils.core.setup(name='myapp', install_requires=['datalib'])\n",

@@ -66,6 +66,8 @@ export interface HttpDetection {
   handlerImport?: { name: string; module: string };
   /** Resolve only from the registration file or exact import target; never guess repo-wide. */
   strictHandlerResolution?: boolean;
+  /** One-based declaration line, only when the registration identifies the local handler itself. */
+  handlerLine?: number;
   /**
    * The handler was designated through a qualifier the plugin cannot tie to a
    * declaration (`recv.name`, `pkg.name`): `name` alone does not prove the

@@ -376,6 +376,7 @@ export class UsersController extends Crud {}
         name: 'list',
         acceptsHead: true,
         strictHandlerResolution: true,
+        handlerLine: 7,
         line: 7,
         confidence: 0.8,
       },

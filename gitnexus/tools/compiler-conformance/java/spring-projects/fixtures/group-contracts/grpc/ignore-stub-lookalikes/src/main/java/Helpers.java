@@ -1,10 +1,27 @@
 import acme.auth.AuthServiceGrpc;
 
 public class Helpers {
-    static class LocalFactory {
+    static class LocalFactory implements AutoCloseable {
         Object newFutureStub(Object channel) { return channel; }
         Object newBlockingV2Stub(Object channel) { return channel; }
+        public void close() {}
     }
+
+    static class FactoryError extends RuntimeException {
+        Object newFutureStub(Object channel) { return channel; }
+    }
+
+    void fields(Object channel, LocalFactory[] factories) {
+        for (LocalFactory LoopGrpc : factories) LoopGrpc.newFutureStub(channel);
+        FieldGrpc.newBlockingV2Stub(channel);
+        try (LocalFactory ResourceGrpc = new LocalFactory()) {
+            ResourceGrpc.newFutureStub(channel);
+        } catch (FactoryError BrokenGrpc) {
+            BrokenGrpc.newFutureStub(channel);
+        }
+    }
+
+    private LocalFactory FieldGrpc;
 
     void connect(LocalFactory AuthServiceGrpc, Object channel) {
         AuthServiceGrpc.newFutureStub(channel);

@@ -191,6 +191,39 @@ class Api:
 `,
     ],
     [
+      'an instance receiver only until that receiver is rebound',
+      `import httpx
+class Api:
+    def __init__(self):
+        self.client = httpx.Client()
+    def load(self):
+        self.client.get('/items')
+        self = fake
+        self.client.get('/cache')
+    def loops(self, others):
+        for self in others:
+            self.client.get('/other')
+    def local(self):
+        self.client = httpx.Client()
+        self = fake
+        self.client.get('/local')
+    def group(self, others):
+        return [self.client.get('/member') for self in others]
+`,
+    ],
+    [
+      'a local client on a different object without changing the instance',
+      `import httpx
+class Api:
+    def __init__(self):
+        self = fake
+        self.client = httpx.Client()
+        self.client.get('/items')
+    def read(self):
+        self.client.get('/missing')
+`,
+    ],
+    [
       'instance clients captured by closures, excluding shadow parameters',
       `import httpx
 class Api:

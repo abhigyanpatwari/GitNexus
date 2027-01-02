@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createWatchIgnorePredicate } from '../../../config/ignore-service.js';
+import { createScanIgnorePredicate } from '../../../config/ignore-service.js';
 import { outsideRepository } from './fs-utils.js';
 
 export async function findWorkspaceSources(repoPath: string, format: 'gomod' | 'jvm' | 'cargo') {
@@ -40,7 +40,7 @@ export async function findWorkspaceFiles(
   accepts: (name: string) => boolean,
 ): Promise<string[]> {
   const results: string[] = [];
-  const ignored = await createWatchIgnorePredicate(repoPath);
+  const ignored = await createScanIgnorePredicate(repoPath);
 
   async function walk(dir: string, rel: string): Promise<void> {
     let entries;

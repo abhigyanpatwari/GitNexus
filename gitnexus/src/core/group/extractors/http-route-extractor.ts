@@ -339,7 +339,14 @@ function resolveSymbolByName(rows: Record<string, unknown>[], name: string): Res
 function resolveFileSymbolByNameUnique(
   rows: Record<string, unknown>[],
   name: string,
+  handlerLine?: number,
 ): ResolvedSymbol | null {
+  if (handlerLine !== undefined) {
+    const line = toZeroBasedLine(handlerLine);
+    rows = rows.filter(
+      (row) => Number(row.startLine ?? row[3]) <= line && line <= Number(row.endLine ?? row[4]),
+    );
+  }
   const matches = rows
     .map((row) => resolveSymbolByName([row], name))
     .filter((match): match is ResolvedSymbol => match !== null);
@@ -927,7 +934,7 @@ export class HttpRouteExtractor implements ContractExtractor {
         // repo-wide match.
         if (!d.qualifiedHandler) {
           const byName = d.strictHandlerResolution
-            ? resolveFileSymbolByNameUnique(syms, d.name)
+            ? resolveFileSymbolByNameUnique(syms, d.name, d.handlerLine)
             : resolveSymbolByName(syms, d.name);
           if (byName) return byName;
           if (d.strictHandlerResolution) return null;
@@ -1274,9 +1281,7 @@ export class HttpRouteExtractor implements ContractExtractor {
           pathSegments: pathNorm.split('/').filter(Boolean),
           extractionStrategy: resolved ? 'source_scan_resolved' : 'source_scan',
           framework: d.framework,
-          ...(d.acceptsHead ? { acceptsHead: true } : {}),
-          ...(d.routerId ? { headRouters: [d.routerId] } : {}),
-          ...(d.headOrder && { headOrders: [{ router: d.routerId, ...d.headOrder }] }),
+          ...headMetadata(d),
         },
       });
     }
@@ -1439,6 +1444,17 @@ function sameProvider(graph: ExtractedContract, source: ExtractedContract, uniqu
     (graph.symbolName === source.symbolName ||
       graph.symbolName === path.basename(graph.symbolRef.filePath))
   );
+}
+
+// Contracts can merge the same GET handler across different frameworks.
+// Only routers participating in HEAD dispatch can contribute fallback keys.
+function headMetadata(d: HttpDetection) {
+  if (!d.acceptsHead && d.method !== 'HEAD') return {};
+  return {
+    ...(d.acceptsHead ? { acceptsHead: true } : {}),
+    ...(d.routerId ? { headRouters: [d.routerId] } : {}),
+    ...(d.headOrder && { headOrders: [{ router: d.routerId, ...d.headOrder }] }),
+  };
 }
 
 function mergeHeadSupport(target: ExtractedContract, source: ExtractedContract) {

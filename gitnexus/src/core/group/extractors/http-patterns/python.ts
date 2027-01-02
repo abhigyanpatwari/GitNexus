@@ -592,9 +592,8 @@ function recordBinding(
   if (target.type !== 'attribute' || scope?.type !== 'function_definition') return;
   const owner = enclosingScope(scope.parent);
   if (owner?.type !== 'class_definition') return;
-  const receiver = scope.childForFieldName('parameters')?.firstNamedChild;
-  const parameter = receiver?.type === 'typed_parameter' ? receiver.firstNamedChild : receiver;
-  if (target.childForFieldName('object')?.text !== parameter?.text) return;
+  const receiver = target.childForFieldName('object')?.text;
+  if (!receiver || receiverRebound(bindings, scope, receiver, target.startIndex)) return;
   const attribute = bindingKey(owner, target.text);
   if (scope.childForFieldName('name')?.text === '__init__') {
     bindings.set(attribute, [binding]);
@@ -769,20 +768,50 @@ function instanceBinding(
   return candidates[0];
 }
 
+function receiverRebound(
+  bindings: ClientBindings,
+  method: Parser.SyntaxNode,
+  receiver: string,
+  use: number,
+) {
+  const first = method.childForFieldName('parameters')?.firstNamedChild;
+  const parameter = first?.type === 'typed_parameter' ? first.firstNamedChild : first;
+  const local = bindings.get(bindingKey(method, receiver)) ?? [];
+  return (
+    parameter?.text !== receiver || precedingBinding(local, use)?.offset !== parameter.startIndex
+  );
+}
+
+function staleClientReceiver(
+  bindings: ClientBindings,
+  scope: Parser.SyntaxNode | null,
+  client: Parser.SyntaxNode,
+  entry: ClientBinding,
+) {
+  const receiver = client.childForFieldName('object');
+  if (!receiver) return false;
+  const local = bindings.get(bindingKey(scope, receiver.text)) ?? [];
+  const latest = precedingBinding(local, client.startIndex);
+  return latest !== undefined && latest.offset > entry.offset;
+}
+
 function trackedHttpClientModule(
   bindings: ClientBindings,
   clientNode: Parser.SyntaxNode,
 ): string | undefined {
-  if (shadowsInComprehension(clientNode)) return;
-  const receiver = clientNode.childForFieldName('object')?.text;
+  const object = clientNode.childForFieldName('object');
+  if (shadowsInComprehension(object ?? clientNode)) return;
+  const receiver = object?.text;
   let scope = enclosingScope(clientNode.parent);
   let entry: ClientBinding | undefined;
   for (;;) {
     const local = bindings.get(bindingKey(scope, clientNode.text));
     entry = local && precedingBinding(local, clientNode.startIndex);
+    if (entry && staleClientReceiver(bindings, scope, clientNode, entry)) return;
     if (entry || !receiver || scope?.type !== 'function_definition') break;
     const outer = enclosingScope(scope.parent);
     if (outer?.type === 'class_definition') {
+      if (receiverRebound(bindings, scope, receiver, clientNode.startIndex)) break;
       if (scope.childForFieldName('name')?.text !== '__init__') {
         entry = instanceBinding(bindings, bindingKey(outer, clientNode.text), local);
       }

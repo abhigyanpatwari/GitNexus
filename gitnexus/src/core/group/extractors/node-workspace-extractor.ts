@@ -175,12 +175,43 @@ function packageEntries(
 interface ExportBinding {
   name: string;
   source?: string;
+  wholeModule?: boolean;
 }
 
 interface ModuleExports {
   named: Map<string, ExportBinding>;
   stars: string[];
   commonJs: ExportBinding[];
+}
+
+// Only an earlier, immutable alias in the same module can forward a require
+// without needing to track reassignment or block-local declarations.
+function topLevelRequire(root: SyntaxNode, reference: SyntaxNode): SyntaxNode | null {
+  for (const statement of root.namedChildren) {
+    if (statement.startIndex >= reference.startIndex) break;
+    if (statement.firstChild?.type !== 'const') continue;
+    const declaration = statement.namedChildren.find(
+      (child) => child.childForFieldName('name')?.text === reference.text,
+    );
+    if (declaration) return declaration.childForFieldName('value');
+  }
+  return null;
+}
+
+function commonJsValue(
+  root: SyntaxNode,
+  value: SyntaxNode | null,
+  locals: Map<string, ExportBinding>,
+): ExportBinding[] {
+  if (!value) return [];
+  const source = requiredModule(value.type === 'identifier' ? topLevelRequire(root, value) : value);
+  if (source) {
+    if (nearestBinding(value, localRequireScopes(root)) !== undefined) return [];
+    return [{ name: 'default', source, wholeModule: true }];
+  }
+  if (value.type === 'identifier') return [locals.get(value.text) ?? { name: value.text }];
+  const name = value.childForFieldName('name')?.text;
+  return name ? [{ name }] : [];
 }
 
 function commonJsDefault(root: SyntaxNode, locals: Map<string, ExportBinding>): ExportBinding[] {
@@ -196,10 +227,7 @@ function commonJsDefault(root: SyntaxNode, locals: Map<string, ExportBinding>): 
       left.childForFieldName('property')?.text !== 'exports'
     )
       continue;
-    const value = assignment.childForFieldName('right');
-    if (value?.type === 'identifier') return [locals.get(value.text) ?? { name: value.text }];
-    const name = value?.childForFieldName('name')?.text;
-    return name ? [{ name }] : [];
+    return commonJsValue(root, assignment.childForFieldName('right'), locals);
   }
   return [];
 }
@@ -333,18 +361,17 @@ async function defaultExport(
   resolver: WorkspaceModuleResolver,
   binding: ImportBinding,
 ): Promise<ResolvedExport | null> {
-  const fallback = binding.name === 'default' ? null : { symbolName: binding.name };
+  let fallback = binding.name === 'default' ? null : { symbolName: binding.name };
   const entry = packageEntryFile(entries, files, resolver);
   if (!entry) return fallback;
   const visited = new Set<string>();
-  const pending = [{ file: entry, name: binding.name }];
+  const pending = [{ file: entry, name: binding.name, wholeModule: binding.wholeModule }];
   const declarations = new Map<string, ResolvedExport>();
   for (let item = pending.pop(); item; item = pending.pop()) {
-    const { file, name } = item;
-    const key = file + '\0' + name;
+    const { file, name, wholeModule } = item;
+    const key = file + '\0' + (wholeModule ? '' : name);
     if (visited.has(key)) continue;
     visited.add(key);
-    const wholeModule = binding.wholeModule && file === entry && name === binding.name;
     for (const exported of await readExports(
       scan,
       pkg.repoPath,
@@ -360,8 +387,12 @@ async function defaultExport(
         });
         continue;
       }
+      // An explicit forwarding source rules out a repository-wide name guess,
+      // even when that source lives outside this package.
+      fallback = null;
       const next = relativeExportFile(file, exported.source, files, resolver);
-      if (next) pending.push({ file: next, name: exported.name });
+      if (next)
+        pending.push({ file: next, name: exported.name, wholeModule: exported.wholeModule });
     }
   }
   if (declarations.size > 1) return null;

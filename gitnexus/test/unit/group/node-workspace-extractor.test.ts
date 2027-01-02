@@ -437,6 +437,54 @@ describe('NodeWorkspaceExtractor', () => {
     },
   );
 
+  it.each(['jsx', 'mjs', 'cjs'])(
+    'prefers a .%s file over a JS directory index',
+    async (extension) => {
+      await writeFile('app/src/browser.js', "import Button from '@myorg/shared';");
+      const links = await contractsFor(
+        '',
+        {
+          'index.js': "export {default} from './Button';",
+          ['Button.' + extension]: 'export default class Direct {}',
+          'Button/index.js': 'export default class Directory {}',
+        },
+        { main: './index.js' },
+      );
+      expect(links).toEqual(['@myorg/shared::Direct']);
+    },
+  );
+
+  it.each([
+    ["import Api from '@myorg/shared';", "module.exports = require('./service');"],
+    ["const Api = require('@myorg/shared');", "module.exports = require('./service');"],
+    [
+      "const Api = require('@myorg/shared');",
+      "const Impl = require('./service'); module.exports = Impl;",
+    ],
+  ])('traces CommonJS forwarding for %s via %s', async (statement, entry) => {
+    const links = await contractsFor(
+      statement,
+      {
+        'index.js': entry,
+        'service.js': 'module.exports = class Service {};',
+      },
+      { main: './index.js' },
+    );
+    expect(links).toEqual(['@myorg/shared::Service']);
+  });
+
+  it('does not guess a local declaration when a package forwards an external name', async () => {
+    const links = await contractsFor(
+      "import { User, Local } from '@myorg/shared';",
+      {
+        'index.ts': "export { User } from 'other-package'; export class Local {}",
+        'unrelated.ts': 'export class User {}',
+      },
+      { exports: './index.ts' },
+    );
+    expect(links).toEqual(['@myorg/shared::Local']);
+  });
+
   it('resolves plain require to the JavaScript module value separately from a default property', async () => {
     await writeFile(
       'app/src/server.js',
@@ -578,6 +626,9 @@ describe('NodeWorkspaceExtractor', () => {
   it.each([
     ["function load(require) { const X = require('@myorg/shared'); } load(() => Mock);", false],
     ["const load = require => { const X = require('@myorg/shared'); };", false],
+    ["function* require() {} const X = require('@myorg/shared');", false],
+    ["const load = function* require() { const X = require('@myorg/shared'); };", false],
+    ["import require = require('./mock'); const X = require('@myorg/shared');", false],
     ["import require from './mock'; const X = require('@myorg/shared');", false],
     ["const require = stub; const { Service } = require('@myorg/shared');", false],
     ["function load(require) {} const X = require('@myorg/shared');", true],

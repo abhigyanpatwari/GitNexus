@@ -558,6 +558,33 @@ producer.send({topic: 'old', ['topic']: 'sent'});`,
       },
     );
 
+    it('follows Python Kafka clients into closures but stops at parameters and loop targets', async () => {
+      writeFile(
+        'app/reader.py',
+        `from kafka import KafkaConsumer
+reader = KafkaConsumer()
+def run():
+    reader.subscribe(['global'])
+def other(reader):
+    reader.subscribe(['parameter'])
+def outer():
+    c = KafkaConsumer()
+    def inner():
+        c.subscribe(['captured'])
+    for item, c in items:
+        c.subscribe(['unrelated'])
+    c.subscribe(['after-loop'])
+for reader in others:
+    reader.subscribe(['loop'])
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::captured',
+        'topic::global',
+      ]);
+    });
+
     it('tracks named Python Kafka consumers and rejects unrelated subscribers', async () => {
       writeFile(
         'app/reader.py',

@@ -139,12 +139,12 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
     //   use crate_name::module::{Type1, Type2};
     // An unfinished declaration ends before the next one, so it can't hide it.
     const useRegex =
-      /(?:^|(?<=;))[\t ]*use\s+(\w+)::((?:[\p{ID_Continue}\t\r :{},*#]|\n(?![\t ]*use\s))+);/gmu;
+      /(?:^|(?<=[;\]]))[\t ]*use\s+(\w+)::((?:[\p{ID_Continue}\t\r :{},*#]|\n(?![\t ]*use\s))+);/gmu;
     let match;
     while ((match = useRegex.exec(content)) !== null) {
       const crateName = match[1];
       const originalCrateName = normalizedCrates.get(crateName);
-      if (!originalCrateName || local(crateName, match.index)) continue;
+      if (!originalCrateName || local(crateName, match.index + match[0].indexOf('use'))) continue;
 
       const importPath = match[2].trim();
 
@@ -168,14 +168,22 @@ const COMMENT_OR_STRING = new RegExp(
   'g',
 );
 
-/** Rust source with each comment and string replaced by a space: a `use` in one is not an import. */
+/** Mask comments and strings. Keep opaque string IDs for comparing cfg feature names. */
 function codeOnly(source: string): string {
+  const literals = source.includes('cfg') ? new Map<string, number>() : undefined;
   let code = '';
   let end = 0;
   let match;
   COMMENT_OR_STRING.lastIndex = 0;
   while ((match = COMMENT_OR_STRING.exec(source)) !== null) {
-    code += `${source.slice(end, match.index)} `;
+    code += source.slice(end, match.index);
+    const token = match[0];
+    if (literals && (token.startsWith('"') || token.startsWith('r'))) {
+      if (!literals.has(token)) literals.set(token, literals.size);
+      code += `"${literals.get(token)}"`;
+    } else {
+      code += ' ';
+    }
     end = COMMENT_OR_STRING.lastIndex;
     if (match[0] === '/*') end = blockCommentEnd(source, end);
     COMMENT_OR_STRING.lastIndex = end;
@@ -195,13 +203,56 @@ function blockCommentEnd(source: string, start: number): number {
   return mark.lastIndex;
 }
 
+const FIXED_CFG = new Map([
+  ['any()', false],
+  ['all()', true],
+  ['false', false],
+  ['true', true],
+]);
+
+// Compare predicates without choosing a build configuration. A null condition
+// is impossible. Unrelated predicates may overlap, so keep the local shadow.
+function cfgCondition(attributes: string) {
+  const required = new Map<string, boolean>();
+  for (const attr of attributes.matchAll(/#\s*\[\s*cfg\s*\(([^\[\]]*)\)\s*\]/g)) {
+    const predicate = attr[1].replaceAll(/\s+/g, '');
+    const inverse = /^not\((.+)\)$/.exec(predicate);
+    const flag = inverse?.[1] ?? predicate;
+    const value = FIXED_CFG.get(flag) ?? required.get(flag);
+    const enabled = inverse === null;
+    if (value !== undefined && value !== enabled) return null;
+    required.set(flag, enabled);
+  }
+  return required;
+}
+
+function itemCfg(code: string) {
+  const conditions = new Map<number, ReturnType<typeof cfgCondition>>();
+  // Key by the mod/use keyword, after any other attributes and visibility.
+  for (const attrs of code.matchAll(/(?:#\s*\[[^\[\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?/g)) {
+    if (attrs[0].includes('cfg')) {
+      conditions.set(attrs.index + attrs[0].length, cfgCondition(attrs[0]));
+    }
+  }
+  return conditions;
+}
+
+function cfgOverlap(left?: ReadonlyMap<string, boolean>, right?: ReadonlyMap<string, boolean>) {
+  if (!left || !right) return true;
+  for (const [flag, value] of left) {
+    if (right.get(flag) === !value) return false;
+  }
+  return true;
+}
+
 // A mod item shadows a crate throughout its enclosing block, including
 // imports before the declaration. Record the block once after masking strings.
 function localModuleScopes(code: string, crates: ReadonlyMap<string, string>) {
   type Scope = { start: number; end: number };
   const root = { start: 0, end: code.length };
   const blocks: Scope[] = [];
-  const scopes = new Map<string, Scope[]>();
+  const conditions = itemCfg(code);
+  const scopes = new Map<string, { scope: Scope; cfg?: ReadonlyMap<string, boolean> }[]>();
   for (const token of code.matchAll(/\bmod\s+(?:r#)?(\w+)(?=\s*[;{])|[{}]/g)) {
     const name = token[1];
     if (token[0] === '{') blocks.push({ start: token.index, end: code.length });
@@ -209,13 +260,25 @@ function localModuleScopes(code: string, crates: ReadonlyMap<string, string>) {
       const block = blocks.pop();
       if (block) block.end = token.index;
     } else if (name && crates.has(name)) {
+      const cfg = conditions.get(token.index);
+      if (cfg === null) continue;
       const list = scopes.get(name) ?? [];
-      list.push(blocks.at(-1) ?? root);
+      list.push({ scope: blocks.at(-1) ?? root, cfg });
       scopes.set(name, list);
     }
   }
-  return (name: string, offset: number) =>
-    scopes.get(name)?.some(({ start, end }) => start <= offset && offset < end);
+  return (name: string, offset: number) => {
+    const active = conditions.get(offset);
+    return (
+      active === null ||
+      scopes
+        .get(name)
+        ?.some(
+          ({ scope, cfg }) =>
+            scope.start <= offset && offset < scope.end && cfgOverlap(cfg, active),
+        )
+    );
+  };
 }
 
 /** Track each enclosing group so that Color::{self, Red} imports Color and Red. */

@@ -29,6 +29,20 @@ describe('group extractor readSafe', () => {
     ]);
   });
 
+  it.skipIf(process.platform === 'win32').each(['symlink', 'link'] as const)(
+    'loads scanner rules from a root .gitignore created with %s',
+    async (method) => {
+      const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-control-link-'));
+      tempDirs.push(repo);
+      const rules = path.join(repo, 'rules.txt');
+      await fs.writeFile(rules, 'skip.ts\n');
+      await fs[method](rules, path.join(repo, '.gitignore'));
+      await fs.writeFile(path.join(repo, 'keep.ts'), '');
+      await fs.writeFile(path.join(repo, 'skip.ts'), '');
+      expect(await findWorkspaceFiles(repo, (name) => name.endsWith('.ts'))).toEqual(['keep.ts']);
+    },
+  );
+
   it.skipIf(process.platform === 'win32')(
     'keeps in-repo source symlinks and skips directories, ignored and external targets',
     async () => {

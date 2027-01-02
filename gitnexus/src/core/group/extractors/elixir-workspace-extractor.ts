@@ -144,23 +144,39 @@ function collectMixDefinitions(code: string) {
   return definitions;
 }
 
+// A deps value can combine calls, attributes and inline lists. Only a comma
+// outside the value's own brackets starts the next project option.
+function* mixDependencyExpressions(code: string) {
+  const option = /\bdeps\s*:\s*/g;
+  while (option.exec(code)) {
+    const start = option.lastIndex;
+    let depth = 0;
+    let end = start;
+    for (; end < code.length; end++) {
+      const char = code[end];
+      if (depth === 0 && ',;])}'.includes(char)) break;
+      if ('[({'.includes(char)) depth++;
+      if ('])}'.includes(char)) depth--;
+    }
+    yield code.slice(start, end);
+    option.lastIndex = end;
+  }
+}
+
 function* depsBodies(code: string): Iterable<string> {
   const definitions = collectMixDefinitions(code);
-  // Follow references from the project's deps option. Some manifests only
-  // expose the conventional deps function. A cycle must never revisit a body.
-  const pending = new Set<string>();
-  for (const match of code.matchAll(/\bdeps\s*:\s*(@?\w+)/g)) pending.add(match[1]);
-  if (!/\bdeps\s*:/.test(code)) pending.add('deps');
-  for (const name of pending) {
-    for (const body of definitions.get(name) ?? []) {
-      yield body;
-      for (const ref of body.matchAll(/(?<![\w.:])(@\w+|\w+(?=\s*\())/g)) pending.add(ref[1]);
+  const pending = new Set(mixDependencyExpressions(code));
+  if (!pending.size) pending.add('deps()');
+  // Set iteration follows newly discovered helpers without revisiting cycles.
+  for (const body of pending) {
+    yield body;
+    for (const ref of body.matchAll(/(?<![\w.:])(@\w+|\w+(?=\s*(?:\(|\+\+|$)))/g)) {
+      for (const helper of definitions.get(ref[1]) ?? []) pending.add(helper);
     }
   }
 }
 
 function* dependencyLists(code: string): Iterable<[string, number]> {
-  for (const list of code.matchAll(/\bdeps\s*:\s*\[/g)) yield [code, list.index + list[0].length];
   for (const body of depsBodies(code)) {
     let depth = 0;
     for (const token of body.matchAll(/[[\]]/g)) {

@@ -328,6 +328,20 @@ service LoopB extends LoopA { void b() }`,
     },
   );
   it.skipIf(process.platform === 'win32')(
+    'keeps a unique include beside a link to external documentation',
+    async () => {
+      writeFile('notes.md', 'docs');
+      writeFile('repo/definitions/common/base.thrift', 'service Base { void ping() }');
+      writeFile(
+        'repo/idl/client.thrift',
+        'include "common/base.thrift"\nservice Client extends base.Base { void own() }',
+      );
+      await fsp.symlink('../notes.md', path.join(tmpDir, 'repo/README.md'), 'file');
+      const { servicesByName } = await buildThriftContext(path.join(tmpDir, 'repo'));
+      expect(servicesByName.get('Client')?.[0].methods).toEqual(['own', 'ping']);
+    },
+  );
+  it.skipIf(process.platform === 'win32')(
     'declines search inference when a symlinked include directory may shadow it',
     async () => {
       writeFile('external/common/base.thrift', 'service Base { void ping() }');

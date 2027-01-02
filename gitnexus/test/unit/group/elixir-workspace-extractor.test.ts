@@ -414,6 +414,19 @@ end`,
       true,
     ],
     [
+      'def project, do: [app: :web, deps: base_deps() ++ extra_deps()]\n defp base_deps, do: []\n defp extra_deps, do: [{:auth, "~> 1"}]',
+      true,
+    ],
+    [
+      '@extra [{:auth, "~> 1"}]\n def project, do: [app: :web, deps: (base([], []) ++\n @extra)]\n defp base(_, _), do: []',
+      true,
+    ],
+    ['def project, do: [app: :web, deps: base() ++ [{:auth, "~> 1"}]]\n defp base, do: []', true],
+    [
+      'def project, do: [app: :web, deps: base() ++ [], aliases: aliases()]\n defp base, do: []\n defp aliases, do: [{:auth, "mix test"}]',
+      false,
+    ],
+    [
       'def project, do: [app: :web, deps: deps()]\n defp deps, do: helper()\n defp helper, do: deps()\n defp unused, do: [{:auth, "~> 1"}]',
       false,
     ],

@@ -122,6 +122,23 @@
           "topicName": "orders\teast",
           "extractionStrategy": "tree_sitter"
         }
+      },
+      {
+        "contractId": "topic::literal\teast",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "kafkaListener"
+        },
+        "symbolName": "kafkaListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "kafka",
+          "topicName": "literal\teast",
+          "extractionStrategy": "tree_sitter"
+        }
       }
     ]
   },

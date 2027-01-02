@@ -37,7 +37,13 @@ export function bindingScope(owner: Parser.SyntaxNode): Parser.SyntaxNode {
 
 export function bindsName(node: Parser.SyntaxNode): boolean {
   const parent = node.parent;
-  if (parent?.type === 'import_clause' || parent?.type === 'namespace_import') return true;
+  if (
+    parent &&
+    ['import_clause', 'import_require_clause', 'namespace_import'].includes(parent.type)
+  )
+    return true;
+  if (parent?.type === 'generator_function' || parent?.type === 'generator_function_declaration')
+    return parent.childForFieldName('name')?.id === node.id;
   if (!parent || parent.type === 'type_parameter' || !DECLARATION_RE.test(parent.type))
     return false;
   if (parent.type === 'import_specifier') {

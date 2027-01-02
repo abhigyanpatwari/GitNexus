@@ -130,6 +130,22 @@ func f(x any) {
     },
   );
 
+  it('retains every platform declaring a later name in a constant spec', async () => {
+    await contractsFor({
+      'lib/config_linux.go': 'package lib\nconst A, Token = 1, 2\n',
+      'lib/config_windows.go': 'package lib\nconst Token = 3\n',
+      'app/main.go': 'package main\nimport "org/lib"\nconst Selected = lib.Token\n',
+    });
+    const { links } = await extractGoWorkspaceLinks(
+      { lib: 'lib', app: 'app' },
+      new Map(['lib', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
+    );
+    expect(links.map(({ providerFile }) => providerFile).sort()).toEqual([
+      'config_linux.go',
+      'config_windows.go',
+    ]);
+  });
+
   it('keeps overlapping candidate declarations in one ambiguous lookup', async () => {
     expect(
       await contractsFor({

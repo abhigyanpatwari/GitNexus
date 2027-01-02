@@ -7,7 +7,7 @@ import Parser from 'tree-sitter';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
 import type { ExtractedContract, RepoHandle } from '../types.js';
-import { outsideRepository, readSafe } from './fs-utils.js';
+import { readSafe } from './fs-utils.js';
 import { parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import {
@@ -177,11 +177,11 @@ async function indexThriftPaths(repoPath: string) {
     },
   });
   for (const entry of paths) {
-    // A linked directory could hide a matching IDL. For a link to a
-    // regular file in this checkout, only the link's own name matters.
+    // A linked directory could hide a matching IDL. For a regular file
+    // only the link's own name can shadow a candidate. Never read its contents here.
     if (entry.isSymbolicLink()) {
       const target = await entry.readlink();
-      if (!target || outsideRepository(target.relative()) || !(await target.lstat())?.isFile()) {
+      if (!target || !(await target.lstat())?.isFile()) {
         return new Map<string, string[]>();
       }
       if (!entry.name.endsWith('.thrift')) continue;

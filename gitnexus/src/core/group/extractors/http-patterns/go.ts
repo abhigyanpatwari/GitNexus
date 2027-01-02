@@ -1,11 +1,14 @@
+import { posix } from 'node:path';
 import type Parser from 'tree-sitter';
 import Go from 'tree-sitter-go';
+import { inSeries } from '../../../../lib/utils.js';
 import { goImportPackageName } from '../../../ingestion/languages/go/import-package-name.js';
 import {
   isEchoImportPath,
   isGinImportPath,
   stringLiteral,
 } from '../../../ingestion/route-extractors/go-shared.js';
+import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
 import {
   compilePatterns,
   runCompiledPatterns,
@@ -753,9 +756,23 @@ interface StdlibRouter {
   binding?: number;
 }
 
-// Source offsets are nonnegative. Use one identity for the package-level
-// methods and its exported default mux when passing a router to a helper.
-const DEFAULT_MUX = -1;
+function muxPackageDir(file: string) {
+  return posix.dirname(file.replaceAll('\\', '/'));
+}
+
+// Files in different command directories often all declare "package main".
+// Without a package clause we can only prove identity within one file.
+function muxPackageKey(file: string, root: Parser.SyntaxNode) {
+  const clause = root.namedChildren.find((node) => node.type === 'package_clause');
+  const name = clause?.namedChildren.find((node) => node.type === 'package_identifier')?.text;
+  return name ? JSON.stringify([muxPackageDir(file), name]) : file;
+}
+
+const DEFAULT_MUX = 'http.DefaultServeMux';
+
+function muxBindingId(file: string, offset?: number) {
+  return offset === undefined ? DEFAULT_MUX : `${file}:${offset}`;
+}
 
 function defaultServeMux(value: Parser.SyntaxNode, imports: RouterImports): StdlibRouter | null {
   const pkg = value.childForFieldName('operand');
@@ -863,6 +880,7 @@ function stdlibRouter(
     return outer && { prefix: joinRoutePath(outer.prefix, prefix), serveMux: false };
   }
   if (mounted.values.has(value.id)) return null;
+  if (value.type === 'identifier') return stdlibRouter(value, imports, mounted, depth + 1);
   if (value.type === 'selector_expression') return defaultServeMux(value, imports);
   if (value.type !== 'call_expression') return null;
   const fn = value.childForFieldName('function');
@@ -904,68 +922,182 @@ function muxParameters(fn: Parser.SyntaxNode, imports: RouterImports) {
   return params;
 }
 
-function serveMuxParameters(root: Parser.SyntaxNode, imports: RouterImports) {
-  const helpers = new Map<string, Map<number, number>>();
+type MuxHelper = { file: string; params: Map<number, number> };
+type MuxHelpers = Map<string, MuxHelper | null>;
+type MuxAliases = Map<string, string | null>;
+type GoMuxContext = Map<string, MuxAliases>;
+type MuxFile = { file: string; imports: RouterImports; mounted: ReturnType<typeof mountedRouters> };
+
+function serveMuxParameters(
+  root: Parser.SyntaxNode,
+  imports: RouterImports,
+  file: string,
+  helpers: MuxHelpers = new Map(),
+) {
   for (const fn of root.namedChildren) {
     if (fn.type !== 'function_declaration') continue;
     const name = fn.childForFieldName('name');
     const params = muxParameters(fn, imports);
-    if (name && params.size) helpers.set(name.text, params);
+    // Multiple definitions (for instance in build variants) do not identify one helper.
+    if (name && params.size)
+      helpers.set(name.text, helpers.has(name.text) ? null : { file, params });
   }
   return helpers;
 }
 
 function muxArguments(
   args: Parser.SyntaxNode[],
-  params: ReadonlyMap<number, number>,
-  aliases: Map<number, number | null>,
-  imports: RouterImports,
-  mounted: ReturnType<typeof mountedRouters>,
+  helper: MuxHelper,
+  aliases: MuxAliases,
+  caller: MuxFile,
 ) {
-  for (const [index, offset] of params) {
-    const router = args[index] && stdlibRouter(args[index], imports, mounted);
-    const binding = router?.serveMux ? (router.binding ?? DEFAULT_MUX) : undefined;
-    const previous = aliases.get(offset);
-    aliases.set(offset, previous === undefined || previous === binding ? (binding ?? null) : null);
+  for (const [index, offset] of helper.params) {
+    const router = args[index] && stdlibRouter(args[index], caller.imports, caller.mounted);
+    const binding = router?.serveMux ? muxBindingId(caller.file, router.binding) : null;
+    const param = muxBindingId(helper.file, offset);
+    const previous = aliases.get(param);
+    aliases.set(param, previous === undefined || previous === binding ? binding : null);
   }
 }
 
-// Only unify a parameter with its argument if all direct calls in this file
-// agree. A local function value can shadow a top-level helper.
+// A local function value may alias a package helper or shadow one.
+function resolveMuxHelper(fn: Parser.SyntaxNode, helpers: MuxHelpers) {
+  let name = fn;
+  for (let depth = 0; depth <= MAX_GROUP_DEPTH; depth++) {
+    const value = lookupBinding(name);
+    if (value === undefined) return helpers.get(name.text);
+    if (!value || value === CONFLICT || isParamBinding(value) || value.type !== 'identifier')
+      return;
+    name = value;
+  }
+}
+
+// Keep the lexical binding walk off unrelated calls. A candidate name alone
+// is not evidence of an alias; resolveMuxHelper verifies each call in scope.
+function muxCallBindings(stmt: Parser.SyntaxNode, names: Set<string>) {
+  const spec = stmt.type === 'var_spec';
+  const values = codeChildren(stmt.childForFieldName(spec ? 'value' : 'right'));
+  if (!values.some((value) => value.type === 'identifier' && names.has(value.text))) return;
+  const left = spec
+    ? stmt.childrenForFieldName('name')
+    : codeChildren(stmt.childForFieldName('left'));
+  for (const name of left) if (name.type === 'identifier') names.add(name.text);
+}
+
+// Only unify a parameter with its argument if calls in its package agree.
 function sharedMuxParameters(
   root: Parser.SyntaxNode,
-  imports: RouterImports,
-  mounted: ReturnType<typeof mountedRouters>,
+  caller: MuxFile,
+  helpers = serveMuxParameters(root, caller.imports, caller.file),
+  aliases: MuxAliases = new Map(),
 ) {
-  const helpers = serveMuxParameters(root, imports);
-  const aliases = new Map<number, number | null>();
   if (!helpers.size) return aliases;
-  for (const call of root.descendantsOfType('call_expression')) {
+  const names = new Set(helpers.keys());
+  for (const call of root.descendantsOfType([
+    'call_expression',
+    'short_var_declaration',
+    'assignment_statement',
+    'var_spec',
+  ])) {
+    if (call.type !== 'call_expression') {
+      muxCallBindings(call, names);
+      continue;
+    }
     const fn = call.childForFieldName('function');
-    if (fn?.type !== 'identifier') continue;
-    const params = helpers.get(fn.text);
-    if (!params || isLocalName(fn)) continue;
+    if (fn?.type !== 'identifier' || !names.has(fn.text)) continue;
+    const helper = resolveMuxHelper(fn, helpers);
+    if (!helper) continue;
     const args = codeChildren(call.childForFieldName('arguments'));
-    muxArguments(args, params, aliases, imports, mounted);
+    muxArguments(args, helper, aliases, caller);
   }
   return aliases;
 }
 
+type GoPrepareArgs = Parameters<NonNullable<HttpLanguagePlugin['prepareRepo']>>[0];
+
+async function goMuxFilesByDir(files: string[]) {
+  // The registry imports this plugin. Read it only after registration is complete.
+  const { getPluginForFile } = await import('./index.js');
+  const groups = new Map<string, string[]>();
+  for (const file of files) {
+    if (getPluginForFile(file) !== GO_HTTP_PLUGIN || file.endsWith('_test.go')) continue;
+    const dir = muxPackageDir(file);
+    const siblings = groups.get(dir) ?? [];
+    siblings.push(file);
+    groups.set(dir, siblings);
+  }
+  return [...groups.values()].filter((files) => files.length > 1);
+}
+
+// Only files that can declare a ServeMux parameter need a declaration pass.
+// Revisit possible callers after all sibling signatures are known, including
+// callers without net/http imports that can make an argument ambiguous.
+async function prepareGoMuxes(args: GoPrepareArgs): Promise<GoMuxContext | undefined> {
+  try {
+    const groups = await goMuxFilesByDir(args.files);
+    if (!groups.length) return;
+    const releaseTrees = args.releaseTrees ?? createTreeReleaser();
+    const context: GoMuxContext = new Map();
+    args.parser.setLanguage(Go);
+    await inSeries(groups, async (files) => {
+      const packages = new Map<string, MuxHelpers>();
+      await inSeries(files, async (file) => {
+        const source = args.readFile(file);
+        if (!source || !/\bServeMux\b/.test(source)) return;
+        await releaseTrees();
+        const root = args.parseSource(args.parser, source)?.rootNode;
+        if (!root) return;
+        const key = muxPackageKey(file, root);
+        const helpers = serveMuxParameters(
+          root,
+          readFrameworkImports(root),
+          file,
+          packages.get(key),
+        );
+        if (helpers.size) packages.set(key, helpers);
+      });
+      if (!packages.size) return;
+      const names = [...packages.values()].flatMap((helpers) => [...helpers.keys()]);
+      await inSeries(files, async (file) => {
+        const source = args.readFile(file);
+        if (!source || !names.some((name) => source.includes(name))) return;
+        await releaseTrees();
+        const root = args.parseSource(args.parser, source)?.rootNode;
+        if (!root) return;
+        const key = muxPackageKey(file, root);
+        const helpers = packages.get(key);
+        if (!helpers) return;
+        const caller = { file, imports: readFrameworkImports(root), mounted: mountedRouters(root) };
+        context.set(key, sharedMuxParameters(root, caller, helpers, context.get(key)));
+      });
+    });
+    return structuredClone(context);
+  } catch {
+    return undefined;
+  }
+}
+
+function muxScope(root: Parser.SyntaxNode, caller: MuxFile, repoContext: unknown) {
+  const packageKey = muxPackageKey(caller.file, root);
+  const context = repoContext as GoMuxContext | undefined;
+  const aliases = context?.get(packageKey) ?? sharedMuxParameters(root, caller);
+  return { file: caller.file, packageKey, aliases };
+}
+
 function serveMuxRouterId(
   binding: number | undefined,
-  file: string | undefined,
   host: string | undefined,
-  aliases: ReadonlyMap<number, number | null>,
+  { file, packageKey, aliases }: ReturnType<typeof muxScope>,
 ) {
-  const seen = new Set<number>();
-  let current = binding ?? DEFAULT_MUX;
+  const seen = new Set<string>();
+  let current = muxBindingId(file, binding);
   while (!seen.has(current)) {
     seen.add(current);
     const next = aliases.get(current);
     if (next == null) break;
     current = next;
   }
-  const id = current === DEFAULT_MUX ? 'http.DefaultServeMux' : `${file}:${current}`;
+  const id = current === DEFAULT_MUX ? `${DEFAULT_MUX}:${packageKey}` : current;
   return host ? JSON.stringify([id, host]) : id;
 }
 
@@ -1105,6 +1237,7 @@ const RESTY_PATTERNS = compilePatterns({
 export const GO_HTTP_PLUGIN: HttpLanguagePlugin = {
   name: 'go-http',
   language: Go,
+  prepareRepo: prepareGoMuxes,
   scan(tree, _repoContext, fileRel) {
     const out: HttpDetection[] = [];
 
@@ -1170,7 +1303,7 @@ export const GO_HTTP_PLUGIN: HttpLanguagePlugin = {
     // net/http-style HandleFunc / Handle on a proven router. A `_test.go`
     // file's routers are httptest mocks, not services.
     const mounted = mountedRouters(tree.rootNode);
-    const aliases = sharedMuxParameters(tree.rootNode, imports, mounted);
+    const scope = muxScope(tree.rootNode, { file: fileRel ?? '', imports, mounted }, _repoContext);
     for (const match of fileRel?.endsWith('_test.go')
       ? []
       : runCompiledPatterns(HANDLE_FUNC_PATTERNS, tree)) {
@@ -1204,9 +1337,7 @@ export const GO_HTTP_PLUGIN: HttpLanguagePlugin = {
           // Only ServeMux gives GET registrations implicit HEAD coverage.
           ...(router.serveMux && method === 'GET' ? { acceptsHead: true } : {}),
           ...(router.serveMux && (method === 'GET' || method === 'HEAD')
-            ? {
-                routerId: serveMuxRouterId(router.binding, fileRel, route.host, aliases),
-              }
+            ? { routerId: serveMuxRouterId(router.binding, route.host, scope) }
             : {}),
           path: joinRoutePath(router.prefix, route.path),
           confidence: 0.8,

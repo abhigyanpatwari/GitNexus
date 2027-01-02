@@ -61,11 +61,34 @@ function subscriptionFactory(value: SyntaxNode | null) {
   );
 }
 
-function subscriptionAssignment(statement: SyntaxNode, name: string) {
+function targetBinds(target: SyntaxNode | null, name: string): boolean {
+  if (!target) return false;
+  if (target.text === name) return true;
+  return (
+    target.type.includes('pattern') && target.namedChildren.some((part) => targetBinds(part, name))
+  );
+}
+
+function subscriptionLoop(loop: SyntaxNode, receiver: SyntaxNode) {
+  if (loop.type !== 'for_statement') return false;
+  const body = loop.childForFieldName('body');
+  // The iterable is evaluated before the loop assigns its target.
+  return (
+    body &&
+    body.startIndex <= receiver.startIndex &&
+    targetBinds(loop.childForFieldName('left'), receiver.text)
+  );
+}
+
+function subscriptionAssignment(statement: SyntaxNode, receiver: SyntaxNode) {
   for (let prev = statement.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
+    if (subscriptionLoop(prev, receiver)) return false;
     if (prev.type !== 'expression_statement') continue;
     const assignment = prev.firstNamedChild;
-    if (assignment?.type !== 'assignment' || assignment.childForFieldName('left')?.text !== name)
+    if (
+      assignment?.type !== 'assignment' ||
+      !targetBinds(assignment.childForFieldName('left'), receiver.text)
+    )
       continue;
     return subscriptionFactory(assignment.childForFieldName('right'));
   }
@@ -74,12 +97,14 @@ function subscriptionAssignment(statement: SyntaxNode, name: string) {
 
 function kafkaReceiver(receiver: SyntaxNode) {
   if (receiver.type === 'call') return subscriptionFactory(receiver);
-  // Looking only in the enclosing body avoids borrowing a consumer from
-  // an unrelated function, a sibling branch, or a later assignment.
+  // Follow enclosing functions and the module, but never borrow a consumer
+  // through a local parameter, loop variable, or sibling branch.
   for (let cursor: SyntaxNode | null = receiver; cursor; cursor = cursor.parent) {
-    if (cursor.type === 'function_definition' || cursor.type === 'class_definition') break;
+    if (subscriptionLoop(cursor, receiver)) return false;
+    if (cursor.type === 'function_definition' && shadowsFactory(cursor, receiver.text))
+      return false;
     if (cursor.parent?.type !== 'module' && cursor.parent?.type !== 'block') continue;
-    const assigned = subscriptionAssignment(cursor, receiver.text);
+    const assigned = subscriptionAssignment(cursor, receiver);
     if (assigned !== undefined) return assigned;
   }
   // Preserve the conventional receiver when the constructor lives elsewhere.
