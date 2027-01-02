@@ -71,6 +71,7 @@ import {
 } from './module-accessors.js';
 import { synthesizePythonInstanceFieldCaptures } from './instance-fields.js';
 import { parameterBranchArms, type BranchArm } from './branch-arms.js';
+import { pythonIsinstanceBindings } from './isinstance-narrowing.js';
 
 const PYTHON_CALLABLE_CAPTURE_OPTIONS = {
   functionNodeTypes: new Set(['function_definition', 'lambda']),
@@ -408,6 +409,8 @@ export function emitPythonScopeCaptures(
   out.push(...synthesizePythonInheritanceReferences(tree.rootNode));
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, PYTHON_CALLABLE_CAPTURE_OPTIONS));
 
+  if (parseText.includes('isinstance')) out.push(...pythonIsinstanceBindings(tree.rootNode));
+
   const references =
     dependsCalleeSites.size === 0
       ? out
@@ -482,6 +485,7 @@ function parameterRebinding(match: CaptureMatch, root: SyntaxNode) {
   if (
     anchor === undefined ||
     name === undefined ||
+    match['@type-binding.extent'] !== undefined ||
     NON_LOCAL_BINDING_TAGS.some((candidate) => match[candidate] !== undefined)
   )
     return undefined;
