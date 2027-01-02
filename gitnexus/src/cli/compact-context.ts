@@ -74,6 +74,6 @@ export function formatCompactContext(result: ContextPreview, limit: number): str
     partial: result.partial,
     truncated: result.truncated,
     truncated_sections: result.truncated_sections,
-    hint: t('tool.context.full'),
+    hint: result.truncated ? undefined : t('tool.context.full'),
   });
 }

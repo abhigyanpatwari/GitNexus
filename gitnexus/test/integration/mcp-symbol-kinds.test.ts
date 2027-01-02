@@ -51,18 +51,27 @@ withTestLbugDB(
       },
     );
 
-    it('names the kinds of symbols with the same name', async () => {
+    it('retains the selected kind when the PDG layer is unavailable', async () => {
+      const uid = 'Struct:value.h:Value';
+      const impact = await backend.callTool('impact', {
+        direction: 'upstream',
+        mode: 'pdg',
+        target_uid: uid,
+      });
+      expect(impact.target).toMatchObject({ id: uid, type: 'Struct' });
+    });
+
+    it('shows kinds without changing the scores or order of same-name symbols', async () => {
       const expected = [
-        expect.objectContaining({ uid: 'Struct:value.h:Value', kind: 'Struct' }),
-        expect.objectContaining({ uid: 'Union:main.c:Value', kind: 'Union' }),
+        expect.objectContaining({ uid: 'Union:main.c:Value', kind: 'Union', score: 0.5 }),
+        expect.objectContaining({ uid: 'Struct:value.h:Value', kind: 'Struct', score: 0.5 }),
       ];
       const context = await backend.callTool('context', { name: 'Value' });
       const impact = await backend.callTool('impact', { target: 'Value', direction: 'upstream' });
 
       for (const result of [context, impact]) {
         expect(result.status).toBe('ambiguous');
-        expect(result.candidates).toHaveLength(2);
-        expect(result.candidates).toEqual(expect.arrayContaining(expected));
+        expect(result.candidates).toEqual(expected);
       }
     });
   },

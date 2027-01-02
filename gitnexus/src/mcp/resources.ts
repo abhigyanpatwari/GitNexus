@@ -67,13 +67,13 @@ export function getResourceTemplates(): ResourceTemplate[] {
     {
       uriTemplate: 'gitnexus://repo/{name}/clusters',
       name: 'Repo Modules',
-      description: 'All functional areas (Leiden clusters)',
+      description: 'Top 20 modules with at least five symbols after grouping communities by name',
       mimeType: 'text/yaml',
     },
     {
       uriTemplate: 'gitnexus://repo/{name}/processes',
       name: 'Repo Processes',
-      description: 'All execution flows',
+      description: 'Top 20 execution flows with the total when more exist',
       mimeType: 'text/yaml',
     },
     {
@@ -91,7 +91,7 @@ export function getResourceTemplates(): ResourceTemplate[] {
     {
       uriTemplate: 'gitnexus://repo/{name}/process/{processName}',
       name: 'Process Trace',
-      description: 'Step-by-step execution trace',
+      description: 'Execution trace by name or ID, with IDs for other flows sharing the name',
       mimeType: 'text/yaml',
     },
     {
@@ -469,7 +469,7 @@ async function getClustersResource(backend: LocalBackend, repoName?: string): Pr
 
     for (const cluster of toShow) {
       const label = cluster.heuristicLabel || cluster.label || cluster.id;
-      lines.push(`  - name: "${label}"`);
+      lines.push(`  - name: ${JSON.stringify(label)}`);
       lines.push(`    symbols: ${cluster.symbolCount || 0}`);
       if (cluster.cohesion) {
         lines.push(`    cohesion: ${(cluster.cohesion * 100).toFixed(0)}%`);
@@ -505,7 +505,7 @@ async function getProcessesResource(backend: LocalBackend, repoName?: string): P
 
     for (const proc of toShow) {
       const label = proc.heuristicLabel || proc.label || proc.id;
-      lines.push(`  - name: "${label}"`);
+      lines.push(`  - name: ${JSON.stringify(label)}`);
       lines.push(`    type: ${proc.processType || 'unknown'}`);
       lines.push(`    steps: ${proc.stepCount || 0}`);
     }
@@ -665,7 +665,7 @@ async function getProcessDetailResource(
 
     const lines: string[] = [
       `id: ${JSON.stringify(proc.id)}`,
-      `name: "${proc.heuristicLabel || proc.label || proc.id}"`,
+      `name: ${JSON.stringify(proc.heuristicLabel || proc.label || proc.id)}`,
       `type: ${proc.processType || 'unknown'}`,
       `step_count: ${proc.stepCount || steps.length}`,
     ];
@@ -674,7 +674,7 @@ async function getProcessDetailResource(
       lines.push('');
       lines.push('trace:');
       for (const step of steps) {
-        lines.push(`  ${step.step}: ${step.name} (${step.filePath})`);
+        lines.push(`  ${step.step}: ${JSON.stringify(`${step.name} (${step.filePath})`)}`);
       }
     }
 

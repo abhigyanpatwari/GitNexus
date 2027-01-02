@@ -77,13 +77,19 @@ A zero-finding result does not establish safety. Re-run
 | `gitnexus://repos`                      | List all indexed repositories (read this first)      |
 | `gitnexus://setup`                      | Setup and usage guidance for agents                  |
 | `gitnexus://repo/{name}/context`        | Codebase stats, staleness check, and available tools |
-| `gitnexus://repo/{name}/clusters`       | All functional clusters with cohesion scores         |
+| `gitnexus://repo/{name}/clusters`       | Top 20 modules with at least five symbols            |
 | `gitnexus://repo/{name}/cluster/{name}` | Cluster members and details                          |
-| `gitnexus://repo/{name}/processes`      | All execution flows                                  |
-| `gitnexus://repo/{name}/process/{name}` | Full process trace with steps                        |
+| `gitnexus://repo/{name}/processes`      | Top 20 execution flows                               |
+| `gitnexus://repo/{name}/process/{name}` | Process trace by name or ID                          |
 | `gitnexus://repo/{name}/schema`         | Graph schema for Cypher queries                      |
 | `gitnexus://group/{name}/contracts`     | A group's extracted contracts and cross-links        |
 | `gitnexus://group/{name}/status`        | Staleness of repos in a group                        |
+
+The module and process previews report the full count when more than 20 entries qualify.
+A module groups communities by name before applying the five-symbol minimum.
+A process trace includes its `id`. When several flows share a name, `same_name_count`
+and `same_name` describe the other flows. Put one of their IDs in place of the name
+to read that trace.
 
 ### 2 MCP prompts for guided workflows
 
@@ -164,8 +170,13 @@ data; omission does not mean absence. Remove filters for a broader view. For
 impact, existing `summaryOnly`, `limit` and `offset` already provide focused views.
 Omitting these filters preserves the existing response.
 
-`context` reads at most 30 rows for each kind of reference it looks up. When there are
-more, the result has `truncated: true`, and `truncated_sections` names the lists that
+`grep` returns up to 50 matches by default and accepts a limit up to 200. It sets
+`truncated: true` when it finds an extra match. A timeout sets `timedOut: true`
+and the returned matches may be incomplete.
+
+`context` keeps up to 30 rows per reference query. A query may cover several kinds of
+references, and a section can combine several queries. If a query returns more than
+30 rows, `truncated: true` and `truncated_sections` identify which lists
 were cut (`incoming`, `outgoing`, `typed_properties`). To see more callers, page through
 `impact` with `limit` and `offset`. It leaves out test files unless you set
 `includeTests: true`, and calls that were matched only by a global name.

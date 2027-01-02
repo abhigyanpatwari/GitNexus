@@ -24,7 +24,7 @@ const SEED = [
 withTestLbugDB(
   'mcp-resource-totals',
   (handle) => {
-    const read = async (resource: string): Promise<string> => {
+    const openBackend = async () => {
       vi.mocked(listRegisteredRepos).mockResolvedValue([
         {
           name: 'test-repo',
@@ -36,7 +36,11 @@ withTestLbugDB(
       ]);
       const backend = new LocalBackend();
       await backend.init();
-      return readResource(`gitnexus://repo/test-repo/${resource}`, backend);
+      return backend;
+    };
+
+    const read = async (resource: string): Promise<string> => {
+      return readResource(`gitnexus://repo/test-repo/${resource}`, await openBackend());
     };
 
     it('counts every part of a cluster and every cluster', async () => {
@@ -44,6 +48,11 @@ withTestLbugDB(
 
       expect(clusters).toContain('name: "Auth"\n    symbols: 1200\n');
       expect(clusters).toContain('# Showing top 20 of 111 modules.');
+    });
+
+    it('counts processes even when the requested page is empty', async () => {
+      const backend = await openBackend();
+      expect(await backend.queryProcesses('test-repo', 0)).toEqual({ processes: [], total: 70 });
     });
 
     it('counts every process', async () => {

@@ -408,6 +408,22 @@ describe('LocalBackend.callTool', () => {
     await backend.init();
   });
 
+  it.each(['queryClusters', 'queryProcesses'] as const)(
+    '%s distinguishes a failed read from a successful empty list',
+    async (method) => {
+      lbugMocks.executeQuery.mockRejectedValueOnce(new Error('test pool timeout'));
+      await expect(backend[method]()).rejects.toThrow('test pool timeout');
+      lbugMocks.executeQuery.mockResolvedValueOnce([]);
+      await expect(backend[method]()).resolves.toMatchObject({ total: 0 });
+    },
+  );
+
+  it('preserves process totals on positional pages', async () => {
+    lbugMocks.executeQuery.mockResolvedValueOnce([['proc_a', 'A', 'A', 'intra_community', 2, 70]]);
+    const page = await backend.queryProcesses(undefined, 1);
+    expect(page).toMatchObject({ processes: [{ id: 'proc_a', stepCount: 2 }], total: 70 });
+  });
+
   it('routes list_repos without needing repo param', async () => {
     // No-arg compatibility: callTool('list_repos', {}) returns the first page as
     // a { repositories, pagination } object (Strategy A — always paginated, #2119).
@@ -1575,6 +1591,28 @@ describe('LocalBackend.callTool', () => {
       }
     });
 
+    it('keeps the confirmed Interface kind when enrichment fails', async () => {
+      const id = 'Interface:src/port.ts:Port';
+      const probe = vi.fn(() => [{ label: 'Interface' }]);
+      const enrich = vi.fn(() => {
+        throw new Error('transient label lookup failure');
+      });
+      lbugMocks.executeParameterized.mockImplementation(async (_db: string, query: string) => {
+        if (query.includes('n.name = $symName') && query.includes('ORDER BY n.id')) {
+          return [
+            { id, name: 'Port', type: '', filePath: 'src/port.ts', startLine: 0, endLine: 1 },
+          ];
+        }
+        if (query.includes('n.id IN $ids') && query.includes('AS label')) return enrich();
+        if (query.includes('MATCH (n:Interface) WHERE n.id = $symId RETURN')) return probe();
+        return [];
+      });
+      const context = await backend.callTool('context', { name: 'Port' });
+      expect(enrich).toHaveBeenCalled();
+      expect(probe).toHaveBeenCalled();
+      expect(context.symbol).toMatchObject({ uid: id, kind: 'Interface' });
+    });
+
     describe('says when it cuts a context list at 30 rows', () => {
       const refs = (count: number, relType = 'CALLS') =>
         Array.from({ length: count }, (_, i) => ({
@@ -1587,7 +1625,7 @@ describe('LocalBackend.callTool', () => {
       const incoming = (query: string) => /\(caller\)-\[r:CodeRelation\]->\(n/.test(query);
       const outgoing = (query: string) => /-\[r:CodeRelation\]->\(target\)/.test(query);
       const contextOf = async (type: string, rowsFor: (query: string) => unknown[]) => {
-        (executeParameterized as any).mockImplementation(async (_repo: string, query: string) => {
+        vi.mocked(executeParameterized).mockImplementation(async (_repo, query) => {
           if (query.includes('$uid')) {
             const id = `${type}:src/a.ts:target`;
             return [{ id, name: 'target', type, filePath: 'src/a.ts', startLine: 1, endLine: 9 }];
@@ -2397,7 +2435,7 @@ describe('LocalBackend.callTool', () => {
       step: i + 1,
     }));
     const processIds = async (rows: typeof memberships) => {
-      (executeParameterized as any).mockImplementation((_repoId: string, cypher: string) => {
+      vi.mocked(executeParameterized).mockImplementation((_repoId, cypher) => {
         if (cypher.includes('r.type IN') && !cypher.includes('STEP_IN_PROCESS')) {
           return Promise.resolve([
             {

@@ -33,7 +33,8 @@ export interface GrepScanResult {
   timedOut: boolean;
 }
 
-export type GrepProgress = (partial: GrepScanResult) => void;
+// Publish each hit once so a hard timeout mid-file keeps earlier matches.
+export type GrepProgress = (hit: GrepHit) => void;
 
 export async function scanGrepFiles(
   input: GrepScanInput,
@@ -70,14 +71,11 @@ export async function scanGrepFiles(
       }
       regex.lastIndex = 0;
       if (regex.test(lines[i])) {
-        results.push({ filePath, line: i + 1, text: lines[i].trim().slice(0, 200) });
-        // The MCP tool asks for one hit more than it returns. If the search for
-        // that last one runs into the deadline, the hits before it must survive.
-        if (results.length === input.limit - 1)
-          onProgress?.({ results: results.slice(), timedOut });
+        const hit = { filePath, line: i + 1, text: lines[i].trim().slice(0, 200) };
+        results.push(hit);
+        onProgress?.(hit);
       }
     }
-    onProgress?.({ results: results.slice(), timedOut });
   }
 
   return { results, timedOut };
@@ -100,7 +98,7 @@ export function runGrepScanInWorker(input: GrepScanInput): Promise<GrepScanResul
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    let latest: GrepScanResult = { results: [], timedOut: false };
+    const results: GrepHit[] = [];
     const worker = new Worker(grepWorkerPath(), {
       workerData: input,
       execArgv: tsxHookArgs,
@@ -116,18 +114,20 @@ export function runGrepScanInWorker(input: GrepScanInput): Promise<GrepScanResul
 
     const remain = Math.max(1, input.deadlineMs - Date.now());
     const timer = setTimeout(() => {
-      finish({ results: latest.results, timedOut: true });
+      finish({ results, timedOut: true });
     }, remain);
 
-    worker.on('message', (msg: { type: string } & GrepScanResult) => {
-      if (msg.type === 'progress') {
-        latest = { results: msg.results, timedOut: msg.timedOut };
-        return;
-      }
-      if (msg.type === 'done') {
-        finish({ results: msg.results, timedOut: msg.timedOut });
-      }
-    });
+    worker.on(
+      'message',
+      (msg: { type: 'progress'; hit: GrepHit } | { type: 'done'; timedOut: boolean }) => {
+        if (settled) return;
+        if (msg.type === 'progress') {
+          results.push(msg.hit);
+          return;
+        }
+        finish({ results, timedOut: msg.timedOut });
+      },
+    );
     worker.on('error', (err) => {
       if (settled) return;
       settled = true;
@@ -137,7 +137,7 @@ export function runGrepScanInWorker(input: GrepScanInput): Promise<GrepScanResul
     });
     worker.on('exit', () => {
       if (settled) return;
-      finish({ results: latest.results, timedOut: true });
+      finish({ results, timedOut: true });
     });
   });
 }

@@ -306,6 +306,21 @@ describe('formatContextResult', () => {
     );
     expect(formatContextResult({ symbol, epistemic: 'exact' })).not.toContain('Lower bound');
   });
+
+  it('keeps both the reference cap and the reason some callers cannot be traced', () => {
+    const result = formatContextResult({
+      symbol: { kind: 'Class', name: 'FileStore', filePath: 'src/store.ts' },
+      incoming: { calls: [{ kind: 'Function', name: 'run', filePath: 'src/app.ts' }] },
+      truncated: true,
+      truncated_sections: ['incoming'],
+      epistemic: 'lower-bound',
+      boundaries: ['Callers through Store are not traced.'],
+    });
+
+    expect(result).toContain('Called/imported by (at least 1):');
+    expect(result).toContain('Lower bound — references may be missing:');
+    expect(result).toContain('Callers through Store are not traced.');
+  });
 });
 
 // ─── formatImpactResult ──────────────────────────────────────────────

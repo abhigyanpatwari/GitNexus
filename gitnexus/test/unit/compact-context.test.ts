@@ -8,7 +8,9 @@ describe('formatCompactContext', () => {
 
     const cut = { ...result, truncated: true, truncated_sections: ['incoming'] };
 
-    expect(JSON.parse(formatCompactContext(cut, 3))).toMatchObject({
+    const preview = JSON.parse(formatCompactContext(cut, 3));
+    expect(preview).not.toHaveProperty('hint');
+    expect(preview).toMatchObject({
       truncated: true,
       truncated_sections: ['incoming'],
     });

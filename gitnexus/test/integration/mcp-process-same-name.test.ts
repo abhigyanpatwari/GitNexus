@@ -42,9 +42,9 @@ withTestLbugDB(
     it('names the other processes with the same name', async () => {
       const detail = await read('Run → Save');
 
-      expect(detail).toContain('  1: run (a.ts)');
       expect(load(detail)).toMatchObject({
         id: 'proc_a',
+        trace: { 1: 'run (src/a: copy.ts)' },
         same_name_count: 1,
         same_name: [{ id: 'proc_b', steps: 1, starts_at: 'Function:b.ts:run' }],
       });
@@ -54,8 +54,8 @@ withTestLbugDB(
       const detail = await read('proc_b');
 
       expect(detail).toContain('name: "Run → Save"');
-      expect(detail).toContain('  1: run (b.ts)');
-      expect(detail).not.toContain('a.ts');
+      expect(load(detail)).toMatchObject({ id: 'proc_b', trace: { 1: 'run (b.ts)' } });
+      expect(detail).not.toContain('copy.ts');
     });
 
     it('lists every process with a name that many share', async () => {
@@ -67,13 +67,13 @@ withTestLbugDB(
     it('adds no note to a unique name', async () => {
       const detail = await read('Run → Load');
 
-      expect(detail).toContain('  1: run (c.ts)');
+      expect(load(detail)).toMatchObject({ trace: { 1: 'run (c.ts)' } });
       expect(detail).not.toContain('same_name');
     });
   },
   {
     seed: [
-      ...flow('proc_a', 'Run → Save', 'a.ts'),
+      ...flow('proc_a', 'Run → Save', 'src/a: copy.ts'),
       ...flow('proc_b', 'Run → Save', 'b.ts'),
       ...flow('proc_c', 'Run → Load', 'c.ts'),
       ...MANY.flatMap((id) => flow(id, 'Run → Many', `${id}.ts`)),
