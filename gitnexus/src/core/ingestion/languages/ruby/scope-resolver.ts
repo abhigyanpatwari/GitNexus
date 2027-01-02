@@ -176,14 +176,24 @@ function buildRubyMro(
   const classAncestors = new Map(baseMro);
 
   // Step 2: Build defId ↔ graphId bridge for class-like defs.
+  // A class that a file opens more than once has one node and a def for each part.
+  // The last part stands for the class in the relations below.
   const defIdByGraphId = new Map<string, string>();
+  const partsByGraphId = new Map<string, string[]>();
+  const partsByDefId = new Map<string, readonly string[]>();
   for (const parsed of parsedFiles) {
     for (const def of parsed.localDefs) {
       if (!isClassLike(def.type)) continue;
       const graphId = resolveDefGraphId(parsed.filePath, def, nodeLookup);
-      if (graphId !== undefined) defIdByGraphId.set(graphId, def.nodeId);
+      if (graphId === undefined) continue;
+      defIdByGraphId.set(graphId, def.nodeId);
+      const parts = partsByGraphId.get(graphId) ?? [];
+      if (!parts.includes(def.nodeId)) parts.push(def.nodeId);
+      partsByGraphId.set(graphId, parts);
+      partsByDefId.set(def.nodeId, parts);
     }
   }
+  const partsOf = (id: string): readonly string[] => partsByDefId.get(id) ?? [id];
 
   // Step 3: Collect IMPLEMENTS edges, partitioned by reason.
   const prependByChild = new Map<string, string[]>();
@@ -243,8 +253,12 @@ function buildRubyMro(
   configureRubySuperAncestors({
     owners: () =>
       new Set([...prependByChild.keys(), ...includeByChild.keys(), ...extendByChild.keys()]),
+    parts: partsOf,
     // Ruby has one parent class, and the chain starts with it.
-    parentClass: (id) => classAncestors.get(id)?.[0],
+    parentClass: (id) => {
+      const parent = partsOf(id).flatMap((part) => classAncestors.get(part)?.[0] ?? [])[0];
+      return parent === undefined ? undefined : partsOf(parent).at(-1);
+    },
     prepended: (id) => prependByChild.get(id) ?? [],
     included: (id) => includeByChild.get(id) ?? [],
     extended: (id) => extendByChild.get(id) ?? [],

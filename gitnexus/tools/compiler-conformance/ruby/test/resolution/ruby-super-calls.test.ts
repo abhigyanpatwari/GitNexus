@@ -329,6 +329,12 @@ class Host < Base; def go; class << (super); end; end; end`,
 class Host < Base; def self.setup; def self.go; super; end; end; end`,
     'Base.go',
   ],
+  ...['def self.go; super; end', 'def go; super; end'].map((nested): (typeof ORDERS)[number] => [
+    `continues \`${nested}\` in a method of \`class << self\``,
+    `class Base; def self.go; end; def go; end; end
+class Host < Base; class << self; def setup; ${nested}; end; end; end`,
+    'Base.go',
+  ]),
   [
     'takes a reader that replaces an earlier method',
     `class Base; def go; end; attr_reader :go; end
@@ -406,7 +412,7 @@ class Host < Base; def go; super(1); end; end`,
     'Base.go#0',
   ],
   [
-    'takes the last of two methods with the same parameters',
+    'links two methods with the same parameters by the one node they share',
     `class Base; def self.go; end; def self.go; end; end
 class Host < Base; def self.go; super; end; end`,
     'Base.go',
@@ -433,6 +439,83 @@ end
 class Host < Base; def go; super; end; end`,
     undefined,
   ]),
+  ...[
+    "if ENV['A'] then class << self; def go(x); end; end end",
+    "class << self; if ENV['A'] then def go(x); end end; end",
+  ].map((later): (typeof ORDERS)[number] => [
+    `does not know whether the class-level \`${later}\` runs`,
+    `class Base
+def self.go; end
+${later}
+end
+class Host < Base; def self.go; super; end; end`,
+    undefined,
+  ]),
+  [
+    'does not know whether a class is reopened in a branch',
+    `class Base; def go; end; end
+if ENV['A'] then class Base; def go(x); end; end end
+class Host < Base; def go; super; end; end`,
+    undefined,
+  ],
+  [
+    'finds a method in an earlier part of a class that is opened twice',
+    `class Grand; def go; end; end
+class Base < Grand; def go; end; end
+class Base; def stop; end; end
+class Host < Base; def go; super; end; end`,
+    'Base.go',
+  ],
+  [
+    'takes the last method of a class that is opened twice',
+    `class Base; def go; end; end
+class Base; def go(x); end; end
+class Host < Base; def go; super; end; end`,
+    'Base.go#1',
+  ],
+  [
+    'finds the parent class named by an earlier part of a class',
+    `class Grand; def go; end; end
+class Base < Grand; def stop; end; end
+class Base; def run; end; end
+class Host < Base; def go; super; end; end`,
+    'Grand.go',
+  ],
+  ...[
+    `class Host < Base; include Extra; def go; super; end; end
+class Host; def stop; end; end`,
+    `class Host < Base; include Extra; end
+class Host; def go; super; end; end`,
+    `class Host < Base; def go; super; end; end
+class Host; include Extra; end`,
+  ].map((host, part): (typeof ORDERS)[number] => [
+    `knows the modules of every part of the calling class (${part + 1})`,
+    `module Extra; def go; end; end
+class Base; def go; end; end
+${host}`,
+    'Extra.go',
+  ]),
+  [
+    'does not decide when a method that may not exist hides another one',
+    `class Grand; def go; end; end
+class Base < Grand; if ENV['A'] then def go; end end; end
+class Host < Base; def go; super; end; end`,
+    undefined,
+  ],
+  [
+    'does not decide when a module method may not exist',
+    `module Extra; if ENV['A'] then def go; end end; end
+class Base; def go; end; end
+class Host < Base; include Extra; def go; super; end; end`,
+    undefined,
+  ],
+  [
+    'takes a method that may not exist when there is no other one',
+    `class Grand; def stop; end; end
+class Base < Grand; if ENV['A'] then def go; end end; end
+class Host < Base; def go; super; end; end`,
+    'Base.go',
+  ],
   ...['private def go(x); end', 'begin; def go(x); end; end'].map(
     (later): (typeof ORDERS)[number] => [
       `knows that \`${later}\` runs`,

@@ -164,9 +164,10 @@ function innerContext(node: SyntaxNode, parent: SyntaxNode, context: SuperContex
     case 'method':
       return {
         ...NO_CONTEXT,
-        // A `def` inside a method of `class << self` is class-level too. The
-        // recorded method facts do not say so, so nothing is claimed for it.
-        owner: context.singleton ? undefined : context.owner,
+        // In `class << self` the class is `self`, and a `def` in here is class-level too.
+        owner: context.owner,
+        selfIsOwner: context.singleton,
+        singleton: context.singleton,
         method: definedName(),
       };
     case 'singleton_method': {
@@ -175,6 +176,7 @@ function innerContext(node: SyntaxNode, parent: SyntaxNode, context: SuperContex
         ...NO_CONTEXT,
         owner: context.owner,
         selfIsOwner: onOwner,
+        singleton: context.singleton,
         method: onOwner ? definedName() : undefined,
       };
     }
