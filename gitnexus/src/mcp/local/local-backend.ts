@@ -445,6 +445,9 @@ function symbolRowName(row: { name?: unknown; 1?: unknown }): string {
 /** Rows per `context` window. Each query asks for one more, to see if it was cut. */
 const CONTEXT_REF_LIMIT = 30;
 
+/** Symbols per direction in one `chain` layer. Queried like CONTEXT_REF_LIMIT. */
+const CHAIN_LAYER_LIMIT = 50;
+
 function assertContextRefs(rows: unknown[]): void {
   for (const row of rows) {
     assertQueryIdentity(row, 'uid', 1, [
@@ -6924,6 +6927,7 @@ export class LocalBackend {
     if (requestedDepth > 0) {
       try {
         chain = await this._computeContextChain(repo, symId, requestedDepth);
+        if (chain.some((layer) => layer.truncated)) truncatedSections.add('chain');
       } catch (e) {
         rethrowSymbolIdentityError(e);
         logQueryError('context:chain-bfs', e);
@@ -6998,7 +7002,8 @@ export class LocalBackend {
    * the frontier). Upstream and downstream do not share visited, so a
    * reciprocal CALLS pair (A→B and B→A) still appears on both sides of
    * layer 1. Hard cap of 50 nodes per direction per depth layer keeps the
-   * response bounded.
+   * response bounded. A cut layer has `truncated: true`, and the layers after it
+   * continue only from the nodes it lists.
    */
   private async _computeContextChain(
     repo: RepoHandle,
@@ -7009,6 +7014,7 @@ export class LocalBackend {
       depth: number;
       upstream?: any[];
       downstream?: any[];
+      truncated?: true;
     }>
   > {
     // LadybugDB has no regex operator — use CONTAINS clauses. Parameterized
@@ -7031,7 +7037,12 @@ export class LocalBackend {
       END
     `;
 
-    const layers: Array<{ depth: number; upstream?: any[]; downstream?: any[] }> = [];
+    const layers: Array<{
+      depth: number;
+      upstream?: any[];
+      downstream?: any[];
+      truncated?: true;
+    }> = [];
     const visitedUpstream = new Set<string>([seedId]);
     const visitedDownstream = new Set<string>([seedId]);
     let upstreamFrontier = [seedId];
@@ -7042,7 +7053,7 @@ export class LocalBackend {
       cypher: string,
       logLabel: string,
       visited: Set<string>,
-    ): Promise<{ nodes?: any[]; nextFrontier: string[] }> => {
+    ): Promise<{ nodes?: any[]; nextFrontier: string[]; truncated?: boolean }> => {
       if (frontier.length === 0) return { nextFrontier: [] };
       try {
         const rows = await executeParameterized(repo.lbugPath, cypher, {
@@ -7057,8 +7068,9 @@ export class LocalBackend {
             ['kind', 3],
           ]);
         }
+        const truncated = rows.splice(CHAIN_LAYER_LIMIT).length > 0;
         // MATCH is one row per CALLS edge. Cypher `WITH DISTINCT` applies
-        // LIMIT 50 to unique neighbors; this second pass still collapses
+        // the LIMIT to unique neighbors; this second pass still collapses
         // twins if a driver/engine ever returns duplicate rows.
         const seen = new Set<string>();
         const fresh = rows.filter((r: any) => {
@@ -7074,7 +7086,7 @@ export class LocalBackend {
           kind: r.kind,
         }));
         for (const r of fresh) visited.add(r.uid);
-        return { nodes, nextFrontier: fresh.map((r: any) => r.uid) };
+        return { nodes, nextFrontier: fresh.map((r: any) => r.uid), truncated };
       } catch (e) {
         rethrowSymbolIdentityError(e);
         logQueryError(logLabel, e);
@@ -7083,7 +7095,7 @@ export class LocalBackend {
     };
 
     for (let depth = 1; depth <= maxDepth; depth++) {
-      const layer: { depth: number; upstream?: any[]; downstream?: any[] } = { depth };
+      const layer: (typeof layers)[number] = { depth };
 
       const upstream = await walk(
         upstreamFrontier,
@@ -7095,8 +7107,8 @@ export class LocalBackend {
             RETURN caller.id AS uid, caller.name AS name,
                    caller.filePath AS filePath, labels(caller) AS kind,
                    ${testOrderExpr('caller')} AS isTest
-            ORDER BY isTest ASC, caller.filePath ASC, caller.name ASC
-            LIMIT 50
+            ORDER BY isTest ASC, caller.filePath ASC, caller.name ASC, uid
+            LIMIT ${CHAIN_LAYER_LIMIT + 1}
           `,
         'context:chain-bfs:upstream',
         visitedUpstream,
@@ -7114,8 +7126,8 @@ export class LocalBackend {
             RETURN target.id AS uid, target.name AS name,
                    target.filePath AS filePath, labels(target) AS kind,
                    ${testOrderExpr('target')} AS isTest
-            ORDER BY isTest ASC, target.filePath ASC, target.name ASC
-            LIMIT 50
+            ORDER BY isTest ASC, target.filePath ASC, target.name ASC, uid
+            LIMIT ${CHAIN_LAYER_LIMIT + 1}
           `,
         'context:chain-bfs:downstream',
         visitedDownstream,
@@ -7124,6 +7136,7 @@ export class LocalBackend {
       downstreamFrontier = downstream.nextFrontier;
 
       if (!layer.upstream && !layer.downstream) break;
+      if (upstream.truncated || downstream.truncated) layer.truncated = true;
       layers.push(layer);
       if (upstreamFrontier.length === 0 && downstreamFrontier.length === 0) break;
     }
