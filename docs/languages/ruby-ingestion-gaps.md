@@ -84,12 +84,14 @@ A receiver-less, paren-less identifier that is a statement of its own is capture
 
 ## `super` calls
 
-`super`, `super(…)` and `super { … }` link to the next version of the method they are written in. [super-calls.ts](../../gitnexus/src/core/ingestion/languages/ruby/super-calls.ts) finds the enclosing method, and `resolveRubySuperMember` looks for the next one in Ruby's order. An instance method looks in the included modules, last one first, and then in the parent class. A class-level method looks in the extended modules and then in the class-level methods of the parent class. In `include A, B` the module `A` comes before `B`. A module that the parent class already has is not added again, and a module that two others share keeps its place. If one file defines a method twice in a class, the last definition counts, unless it stands in a branch. [ruby-super-calls.test.ts](../../gitnexus/tools/compiler-conformance/ruby/test/resolution/ruby-super-calls.test.ts) pins each form.
+`super`, `super(…)` and `super { … }` link to the next version of the method they are written in. [super-calls.ts](../../gitnexus/src/core/ingestion/languages/ruby/super-calls.ts) finds the enclosing method, and `resolveRubySuperMember` looks for the next one in Ruby's order. An instance method looks in the included modules, last one first, and then in the parent class. A class-level method looks in the extended modules and then in the class-level methods of the parent class. In `include A, B` the module `A` comes before `B`. A module that the parent class already has is not added again, and a module that two others share keeps its place. If one file defines a method twice in a class, the last definition counts. If it may not run, because it stands in a branch, a loop or another method, neither is chosen. [ruby-super-calls.test.ts](../../gitnexus/tools/compiler-conformance/ruby/test/resolution/ruby-super-calls.test.ts) pins each form.
+
+A module or parent class that is not in the repository is skipped, as for other calls. So `super` after `include External` links to the parent class, although `External` could have the method too.
 
 These stay without an edge:
 
-- `super` in a module method, unless a module that it includes has the method. Otherwise the class that includes the module decides.
-- `super` in a `define_method` body, in a `def` inside a block (`Class.new do … end`, `class_methods do … end`), in a `def` inside a method of `class << self`, and in a `def` on another object.
+- `super` in a module method, unless a module that it includes has the method and each class that uses the module leads to the same one. Otherwise the class that includes the module decides.
+- `super` in a `define_method` body, in a `def` inside a block (`Class.new do … end`, `class_methods do … end`), in a `def` inside a method of `class << self`, and in a `def` on another object or with a parenthesized object (`def (N::Host).go`).
 - `super` in an operator method (`def ==(other)`), which has no method node, and in a writer whose parent version comes from `attr_writer` or `attr_accessor`.
 - `super` in a file that reopens a class without naming its parent class.
 

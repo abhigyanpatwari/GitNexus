@@ -412,6 +412,71 @@ class Host < Base; def self.go; super; end; end`,
     'Base.go',
   ],
   [
+    'does not choose between definitions by the number of arguments',
+    `class Base
+def go; end
+if ENV['A'] then def go(x); end end
+end
+class Host < Base; def go; super(); end; end`,
+    undefined,
+  ],
+  ...[
+    "while ENV['A'] do def go(x); end end",
+    "def go(x); end until ENV['A']",
+    'for i in LIST do def go(x); end end',
+  ].map((later): (typeof ORDERS)[number] => [
+    `does not know whether \`${later}\` runs`,
+    `class Base
+def go; end
+${later}
+end
+class Host < Base; def go; super; end; end`,
+    undefined,
+  ]),
+  ...['private def go(x); end', 'begin; def go(x); end; end'].map(
+    (later): (typeof ORDERS)[number] => [
+      `knows that \`${later}\` runs`,
+      `class Base
+def go; end
+${later}
+end
+class Host < Base; def go; super; end; end`,
+      'Base.go#1',
+    ],
+  ),
+  [
+    'does not decide for a module when a class puts another one behind it',
+    `module First; def go; end; end
+module Host; include First; def go; super; end; end
+module Second; def go; end; end
+class User; include First; include Second; include Host; end`,
+    undefined,
+  ],
+  [
+    'keeps the own modules of a module that a class prepends',
+    `module First; def go; end; end
+module Host; include First; def go; super; end; end
+class User; include First; prepend Host; def go; end; end`,
+    'First.go',
+  ],
+  [
+    'does not decide for a module when a class extends another one behind it',
+    `module First; def go; end; end
+module Host; include First; def go; super; end; end
+module Second; def go; end; end
+class User; extend First; extend Second; extend Host; end`,
+    undefined,
+  ],
+  [
+    'decides for a module when each class gives the same answer',
+    `module First; def go; end; end
+module Host; include First; def go; super; end; end
+module Other; def stop; end; end
+class One; include First; include Other; include Host; end
+class Two; include Host; def go; end; end`,
+    'First.go',
+  ],
+  [
     'does not choose between methods in two branches',
     `class Base
 if ENV['A'] then def go; end else def go; end end

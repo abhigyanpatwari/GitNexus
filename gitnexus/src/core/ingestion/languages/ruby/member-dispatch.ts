@@ -2,7 +2,10 @@ import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { walkNamedTree } from '../../utils/ast-helpers.js';
 import { assertCloneable } from '../../workers/clone-safety.js';
-import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import type {
+  ReceiverMemberResolution,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
@@ -13,7 +16,7 @@ interface RubyMethodFact {
   readonly line: number;
   readonly column: number;
   readonly singleton: boolean;
-  /** Set when the definition stands in a branch that may not run. */
+  /** Set when the definition may not run, as in a branch, a loop or another method. */
   readonly conditional?: true;
 }
 
@@ -23,15 +26,15 @@ interface RubyDispatchFacts {
   readonly properties?: ReadonlyArray<RubyMethodFact & { readonly readable: boolean }>;
 }
 
-const CONDITIONAL_NODES: ReadonlySet<string> = new Set([
-  'if',
-  'unless',
-  'if_modifier',
-  'unless_modifier',
-  'conditional',
-  'case',
-  'case_match',
-  'rescue',
+/** What can stand between a definition and its class when the definition always runs. */
+const UNCONDITIONAL_NODES: ReadonlySet<string> = new Set([
+  'body_statement',
+  'begin',
+  'ensure',
+  'parenthesized_statements',
+  'call', // `private def go`
+  'argument_list',
+  'assignment',
 ]);
 
 const factsByFile = new Map<string, RubyDispatchFacts>();
@@ -45,6 +48,8 @@ interface RubyMethodTable {
 
 /** Direct relations of a class or module. Modules are listed in the order Ruby adds them. */
 interface RubyHierarchy {
+  /** Every class and module that has one of these relations. */
+  readonly owners: () => Iterable<string>;
   readonly parentClass: (ownerId: string) => string | undefined;
   readonly prepended: (ownerId: string) => readonly string[];
   readonly included: (ownerId: string) => readonly string[];
@@ -54,6 +59,8 @@ interface RubyHierarchy {
 let hierarchy: RubyHierarchy | undefined;
 const instanceOrders = new Map<string, readonly string[]>();
 const singletonOrders = new Map<string, readonly RubyMethodTable[]>();
+/** Orders of the classes and modules that add a module, by that module. */
+let hostOrders: Map<string, Array<readonly RubyMethodTable[]>> | undefined;
 
 export function clearRubyMemberDispatch(): void {
   factsByFile.clear();
@@ -61,12 +68,14 @@ export function clearRubyMemberDispatch(): void {
   hierarchy = undefined;
   instanceOrders.clear();
   singletonOrders.clear();
+  hostOrders = undefined;
 }
 
 export function configureRubySuperAncestors(relations: RubyHierarchy): void {
   hierarchy = relations;
   instanceOrders.clear();
   singletonOrders.clear();
+  hostOrders = undefined;
 }
 
 /**
@@ -138,7 +147,45 @@ function rubySuperTables(ownerId: string, singleton: boolean): readonly RubyMeth
   if (hierarchy === undefined) return [];
   if (singleton) return singletonOrder(ownerId, hierarchy).slice(1);
   const order = instanceOrder(ownerId, hierarchy);
-  return order.slice(order.indexOf(ownerId) + 1).map((id) => ({ ownerId: id, singleton: false }));
+  return instanceTables(order.slice(order.indexOf(ownerId) + 1));
+}
+
+const instanceTables = (ownerIds: readonly string[]): RubyMethodTable[] =>
+  ownerIds.map((ownerId) => ({ ownerId, singleton: false }));
+
+/**
+ * Where `super` in a method of a module looks, for each class or module that
+ * adds it. Other modules there can come between the module and its own ones.
+ */
+function rubyHostTables(moduleId: string): ReadonlyArray<readonly RubyMethodTable[]> {
+  if (hierarchy === undefined) return [];
+  if (hostOrders === undefined) {
+    const hosts: typeof hostOrders = (hostOrders = new Map());
+    // The end of an order is the parent's own, which the parent adds itself.
+    const add = (order: readonly RubyMethodTable[], inherited: number): void => {
+      for (const { ownerId, singleton } of order.slice(0, order.length - inherited)) {
+        if (singleton) continue;
+        const orders = hosts.get(ownerId);
+        if (orders === undefined) hosts.set(ownerId, [order]);
+        else orders.push(order);
+      }
+    };
+    for (const ownerId of hierarchy.owners()) {
+      const parentId = hierarchy.parentClass(ownerId);
+      add(
+        instanceTables(instanceOrder(ownerId, hierarchy)),
+        parentId === undefined ? 0 : instanceOrder(parentId, hierarchy).length,
+      );
+      if (hierarchy.extended(ownerId).length > 0)
+        add(
+          singletonOrder(ownerId, hierarchy),
+          parentId === undefined ? 0 : singletonOrder(parentId, hierarchy).length,
+        );
+    }
+  }
+  return (hostOrders.get(moduleId) ?? []).map((order) =>
+    order.slice(order.findIndex((table) => !table.singleton && table.ownerId === moduleId) + 1),
+  );
 }
 
 /** Singleton inheritance uses class ancestors and the instance methods of extended modules. */
@@ -175,18 +222,16 @@ export function recordRubyMemberDispatch(root: SyntaxNode, filePath: string): vo
     let singleton = node.type === 'singleton_method';
     let conditional = false;
     for (let parent = node.parent; parent; parent = parent.parent) {
-      if (
-        parent.type === 'class' ||
-        parent.type === 'module' ||
-        parent.type === 'method' ||
-        parent.type === 'singleton_method'
-      )
+      if (parent.type === 'class' || parent.type === 'module') break;
+      if (parent.type === 'method' || parent.type === 'singleton_method') {
+        conditional = true;
         break;
+      }
       if (parent.type === 'singleton_class') {
         singleton = true;
         break;
       }
-      conditional ||= CONDITIONAL_NODES.has(parent.type);
+      conditional ||= !UNCONDITIONAL_NODES.has(parent.type);
     }
     const shared = { singleton, ...(conditional ? { conditional } : {}) };
     if (accessor) {
@@ -342,10 +387,27 @@ function replaces(later: SymbolDefinition, earlier: SymbolDefinition): boolean {
 }
 
 /**
- * The method that `super` continues with. Ruby takes the first one it finds
- * and then checks the arguments, so the argument count only chooses between
- * definitions in one class whose order the source does not show.
+ * The first method named `name` in `tables`. Ruby takes it before it checks the
+ * arguments, so their number never chooses between definitions. Several are left
+ * when the source does not show which one is the current one.
  */
+function firstRubyMethod(
+  tables: readonly RubyMethodTable[],
+  name: string,
+  model: SemanticModel,
+): ReceiverMemberResolution {
+  for (const table of tables) {
+    const defined = [...rubyMethodsIn(table, name, model), ...rubyReadersIn(table, name, model)];
+    if (defined.length === 0) continue;
+    const current = defined.filter((method) => !defined.some((other) => replaces(other, method)));
+    return current.length === 1
+      ? { kind: 'resolved', definition: current[0]! }
+      : { kind: 'ambiguous', candidateIds: current.map((def) => def.nodeId) };
+  }
+  return { kind: 'unknown', candidateIds: [] };
+}
+
+/** The method that `super` continues with. */
 export const resolveRubySuperMember: NonNullable<ScopeResolver['resolveSuperMember']> = (
   owner,
   name,
@@ -354,18 +416,15 @@ export const resolveRubySuperMember: NonNullable<ScopeResolver['resolveSuperMemb
   model,
 ) => {
   const singleton = selfIsRubyClass(site.callerScope ?? site.inScope, indexes);
-  for (const table of rubySuperTables(owner.nodeId, singleton)) {
-    const defined = [...rubyMethodsIn(table, name, model), ...rubyReadersIn(table, name, model)];
-    if (defined.length === 0) continue;
-    const methods = defined.filter((method) => !defined.some((other) => replaces(other, method)));
-    const fitting =
-      methods.length === 1 ? methods : narrowOverloadCandidates(methods, site.arity, undefined);
-    return fitting.length === 1
-      ? { kind: 'resolved', definition: fitting[0]! }
-      : { kind: 'ambiguous', candidateIds: fitting.map((def) => def.nodeId) };
+  // Unknown when the next method is outside the project, or only an includer has it.
+  const next = firstRubyMethod(rubySuperTables(owner.nodeId, singleton), name, model);
+  if (next.kind !== 'resolved' || singleton) return next;
+  for (const tables of rubyHostTables(owner.nodeId)) {
+    const inHost = firstRubyMethod(tables, name, model);
+    if (inHost.kind !== 'resolved' || inHost.definition.nodeId !== next.definition.nodeId)
+      return { kind: 'ambiguous', candidateIds: [next.definition.nodeId] };
   }
-  // The next method is outside the project, or a module's includer decides it.
-  return { kind: 'unknown', candidateIds: [] };
+  return next;
 };
 
 /** The ownerless methods named `name` that the call's file declares or requires. */

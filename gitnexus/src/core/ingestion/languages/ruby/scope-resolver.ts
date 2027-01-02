@@ -241,6 +241,8 @@ function buildRubyMro(
 
   configureRubySingletonAncestors(classAncestors, extendByChild, baseMro);
   configureRubySuperAncestors({
+    owners: () =>
+      new Set([...prependByChild.keys(), ...includeByChild.keys(), ...extendByChild.keys()]),
     // Ruby has one parent class, and the chain starts with it.
     parentClass: (id) => classAncestors.get(id)?.[0],
     prepended: (id) => prependByChild.get(id) ?? [],

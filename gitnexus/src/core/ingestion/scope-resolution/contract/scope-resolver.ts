@@ -2240,8 +2240,8 @@ export interface ScopeResolver {
 
   /**
    * Optional lookup for a call that `isSuperReceiver` recognized. Runs before
-   * the shared ancestor walk, with the class that encloses the call, or the
-   * site's `callerScope` when it has one. Use it
+   * the shared ancestor walk, with the class that encloses the call. When the
+   * site has a `callerScope`, it is the class that encloses that scope. Use it
    * when the next method depends on more than the ancestor list, such as
    * mixins that come before the parent class or a separate chain for
    * class-level methods. A result that is not `resolved` suppresses fallback;
