@@ -34,7 +34,10 @@ describe('Graph-RAG explore connections', () => {
   it('says how many connections are not listed', async () => {
     const unnamed = { id: 'comm_1', name: null, type: 'MEMBER_OF', confidence: 1 };
 
-    const { connections } = await connectionsOf([...edges(6, 'callee'), unnamed], edges(9, 'user'));
+    const { connections } = await connectionsOf(
+      [null, ...edges(6, 'callee'), unnamed],
+      [null, ...edges(9, 'user')],
+    );
 
     expect(connections.match(/-> callee\d/g)).toHaveLength(5);
     expect(connections.match(/- user\d/g)).toHaveLength(5);
