@@ -175,14 +175,15 @@ function resolveGrpcMethodNames(
     }
   }
   const nameNode = handler?.type === 'method_definition' ? handler.childForFieldName('name') : null;
-  const handlerName = nameNode?.type === 'property_identifier' ? nameNode.text : '';
+  const handlerName =
+    nameNode?.type === 'property_identifier' ? nameNode.text : nameNode && staticString(nameNode);
 
   const service = serviceArg
     ? staticString(serviceArg)
     : handler?.parent?.parent?.childForFieldName('name')?.text;
   const method = methodArg
     ? staticString(methodArg)
-    : handlerName.charAt(0).toUpperCase() + handlerName.slice(1);
+    : handlerName && handlerName.charAt(0).toUpperCase() + handlerName.slice(1);
   return service && method ? { service, method } : null;
 }
 

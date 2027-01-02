@@ -847,6 +847,9 @@ export class HeroService {
   @GrpcStreamCall('HeroService')
   upload() {}
 
+  @GrpcMethod('HeroService')
+  'quoted'() {}
+
   // Names that are not static
   @GrpcMethod(SERVICE_NAME, 'A')
   a() {}
@@ -872,6 +875,7 @@ export default class {
 
         expect(contracts.map((c) => `${c.role} ${c.contractId}`).sort()).toEqual([
           'provider grpc::HeroService/FindOne',
+          'provider grpc::HeroService/Quoted',
           'provider grpc::HeroService/RemoveOne',
           'provider grpc::HeroService/Upload',
           'provider grpc::HeroService/Watch',
