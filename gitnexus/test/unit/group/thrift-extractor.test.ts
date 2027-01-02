@@ -187,6 +187,47 @@ service OrderService {
     ]);
   });
 
+  it('includes the methods a service inherits', async () => {
+    writeFile(
+      'idl/shared/core.thrift',
+      'namespace java demo.core\nservice Core extends Missing { void reset() }',
+    );
+    writeFile(
+      'idl/base.thrift',
+      'namespace java demo.base\ninclude "shared/core.thrift"\nservice Base extends core.Core { string ping() }',
+    );
+    // Another base.thrift, which user.thrift does not include
+    writeFile('old/base.thrift', 'namespace java demo.old\nservice Base { void removed() }');
+    writeFile(
+      'idl/user.thrift',
+      `namespace java demo.user
+include "base.thrift"
+service UserService extends base.Base { string getUser(1: i64 id) }
+service AdminService
+  extends UserService { void ban(1: i64 id) }
+service LoopA extends LoopB { void a() }
+service LoopB extends LoopA { void b() }`,
+    );
+    const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+    const found = contracts
+      .filter((c) => c.symbolRef.filePath === 'idl/user.thrift')
+      .map((c) => c.contractId.replace('thrift::demo.', ''));
+
+    expect(found).toEqual([
+      'user.UserService/getUser',
+      'user.UserService/ping',
+      'user.UserService/reset',
+      'user.AdminService/ban',
+      'user.AdminService/getUser',
+      'user.AdminService/ping',
+      'user.AdminService/reset',
+      'user.LoopA/a',
+      'user.LoopA/b',
+      'user.LoopB/b',
+      'user.LoopB/a',
+    ]);
+  });
+
   it('test_extract_thrift_malformed_unclosed_service_is_skipped', async () => {
     writeFile(
       'idl/broken.thrift',

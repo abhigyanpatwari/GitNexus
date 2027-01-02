@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { inSeries } from '../../../lib/utils.js';
 import { glob } from 'glob';
 import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
@@ -17,6 +18,7 @@ import {
 export interface ThriftServiceInfo {
   namespace: string;
   serviceName: string;
+  /** Own methods, then those of the services it extends. */
   methods: string[];
   thriftPath: string;
 }
@@ -141,9 +143,16 @@ function extractNamespace(sanitizedContent: string): string {
   );
 }
 
-function extractServiceBlocks(sanitizedContent: string): Array<{ name: string; body: string }> {
-  const results: Array<{ name: string; body: string }> = [];
-  const headerRe = /service\s+([A-Za-z_]\w*)\s*(?:extends\s+[A-Za-z_][\w.]*)?\s*\{/g;
+interface ServiceBlock {
+  name: string;
+  /** The name after `extends`: `Base`, or `shared.Base` for one from `shared.thrift`. */
+  parent: string | undefined;
+  body: string;
+}
+
+function extractServiceBlocks(sanitizedContent: string): ServiceBlock[] {
+  const results: ServiceBlock[] = [];
+  const headerRe = /service\s+([A-Za-z_]\w*)\s*(?:extends\s+([A-Za-z_][\w.]*))?\s*\{/g;
   let headerMatch: RegExpExecArray | null;
 
   while ((headerMatch = headerRe.exec(sanitizedContent)) !== null) {
@@ -163,6 +172,7 @@ function extractServiceBlocks(sanitizedContent: string): Array<{ name: string; b
 
     results.push({
       name: serviceName,
+      parent: headerMatch[2],
       body: sanitizedContent.slice(bodyStart, pos - 1),
     });
   }
@@ -181,6 +191,23 @@ function extractMethods(sanitizedServiceBody: string): string[] {
   }
 
   return methods;
+}
+
+/** The service a name after `extends` stands for, or undefined when it is missing or ambiguous. */
+function findParentService(
+  parent: string,
+  childPath: string,
+  servicesByName: ThriftContext['servicesByName'],
+): ThriftServiceInfo | undefined {
+  const dot = parent.lastIndexOf('.');
+  const candidates = servicesByName.get(parent.slice(dot + 1)) ?? [];
+  if (dot === -1) return candidates.find((info) => info.thriftPath === childPath);
+
+  const fileName = `${parent.slice(0, dot)}.thrift`;
+  const included = candidates.filter((info) => path.posix.basename(info.thriftPath) === fileName);
+  if (included.length === 1) return included[0];
+  const siblingPath = path.posix.join(path.posix.dirname(childPath), fileName);
+  return included.find((info) => info.thriftPath === siblingPath);
 }
 
 function thriftSourceScanSymbolUid(
@@ -227,6 +254,7 @@ export async function buildThriftContext(repoPath: string): Promise<ThriftContex
   });
   const namespacesByThrift = new Map<string, string>();
   const servicesByName = new Map<string, ThriftServiceInfo[]>();
+  const parents = new Map<ThriftServiceInfo, string>();
 
   for (const rel of thriftFiles) {
     const thriftPath = normalizeThriftPath(rel);
@@ -248,7 +276,18 @@ export async function buildThriftContext(repoPath: string): Promise<ThriftContex
       const existing = servicesByName.get(block.name) ?? [];
       existing.push(info);
       servicesByName.set(block.name, existing);
+      if (block.parent) parents.set(info, block.parent);
     }
+  }
+
+  for (const service of parents.keys()) {
+    const ancestors = new Set([service]);
+    for (const info of ancestors) {
+      const parent = parents.get(info);
+      const found = parent && findParentService(parent, info.thriftPath, servicesByName);
+      if (found) ancestors.add(found);
+    }
+    service.methods = [...new Set([...ancestors].flatMap((info) => info.methods))];
   }
 
   return { namespacesByThrift, servicesByName };

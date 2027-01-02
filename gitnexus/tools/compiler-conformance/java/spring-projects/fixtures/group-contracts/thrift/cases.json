@@ -970,5 +970,125 @@
         }
       }
     ]
+  },
+  {
+    "name": "includes_inherited_methods_for_the_handler_and_its_callers",
+    "project": "java-thrift-inherited-methods",
+    "expected": [
+      {
+        "contractId": "thrift::demo.base.BaseService/ping",
+        "type": "thrift",
+        "role": "provider",
+        "symbolUid": "source-scan::thrift::provider::demo.base.BaseService/ping::idl/base.thrift::BaseService.ping",
+        "symbolRef": {
+          "filePath": "idl/base.thrift",
+          "name": "BaseService.ping"
+        },
+        "symbolName": "BaseService.ping",
+        "confidence": 0.85,
+        "meta": {
+          "namespace": "demo.base",
+          "service": "BaseService",
+          "method": "ping",
+          "source": "thrift_idl",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::demo.user.UserService/getUser",
+        "type": "thrift",
+        "role": "provider",
+        "symbolUid": "source-scan::thrift::provider::demo.user.UserService/getUser::idl/user.thrift::UserService.getUser",
+        "symbolRef": {
+          "filePath": "idl/user.thrift",
+          "name": "UserService.getUser"
+        },
+        "symbolName": "UserService.getUser",
+        "confidence": 0.85,
+        "meta": {
+          "namespace": "demo.user",
+          "service": "UserService",
+          "method": "getUser",
+          "source": "thrift_idl",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::demo.user.UserService/ping",
+        "type": "thrift",
+        "role": "provider",
+        "symbolUid": "source-scan::thrift::provider::demo.user.UserService/ping::idl/user.thrift::UserService.ping",
+        "symbolRef": {
+          "filePath": "idl/user.thrift",
+          "name": "UserService.ping"
+        },
+        "symbolName": "UserService.ping",
+        "confidence": 0.85,
+        "meta": {
+          "namespace": "demo.user",
+          "service": "UserService",
+          "method": "ping",
+          "source": "thrift_idl",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::demo.user.UserService/ping",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::demo.user.UserService/ping::src/main/java/example/UserGateway.java::client.ping",
+        "symbolRef": {
+          "filePath": "src/main/java/example/UserGateway.java",
+          "name": "client.ping"
+        },
+        "symbolName": "client.ping",
+        "confidence": 0.75,
+        "meta": {
+          "namespace": "demo.user",
+          "service": "UserService",
+          "method": "ping",
+          "source": "java_thrift_consumer",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::demo.user.UserService/getUser",
+        "type": "thrift",
+        "role": "provider",
+        "symbolUid": "source-scan::thrift::provider::demo.user.UserService/getUser::src/main/java/example/UserHandler.java::UserService.getUser",
+        "symbolRef": {
+          "filePath": "src/main/java/example/UserHandler.java",
+          "name": "UserService.getUser"
+        },
+        "symbolName": "UserService.getUser",
+        "confidence": 0.8,
+        "meta": {
+          "namespace": "demo.user",
+          "service": "UserService",
+          "method": "getUser",
+          "source": "java_thrift_provider",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::demo.user.UserService/ping",
+        "type": "thrift",
+        "role": "provider",
+        "symbolUid": "source-scan::thrift::provider::demo.user.UserService/ping::src/main/java/example/UserHandler.java::UserService.ping",
+        "symbolRef": {
+          "filePath": "src/main/java/example/UserHandler.java",
+          "name": "UserService.ping"
+        },
+        "symbolName": "UserService.ping",
+        "confidence": 0.8,
+        "meta": {
+          "namespace": "demo.user",
+          "service": "UserService",
+          "method": "ping",
+          "source": "java_thrift_provider",
+          "extractionStrategy": "source_scan"
+        }
+      }
+    ]
   }
 ]
