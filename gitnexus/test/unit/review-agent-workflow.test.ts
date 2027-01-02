@@ -2142,10 +2142,16 @@ describe('gitnexus review-agent workflow security contract', () => {
     const runHelper = (failures: number) => {
       const dir = mkdtempSync(path.join(tmpdir(), 'npm-ci-retry-'));
       const counter = path.join(dir, 'attempts');
+      // Bash reads backslashes as escapes, so a raw Windows path would send the
+      // stub's writes to a mangled file in the cwd. Convert only the native
+      // separator (a backslash is a legal name character on POSIX); forward
+      // slashes work in Git Bash too. Single quotes keep spaces, `$` and
+      // backticks literal.
+      const counterForBash = `'${counter.split(path.sep).join('/').replace(/'/g, "'\\''")}'`;
       writeFileSync(counter, '');
       writeFileSync(
         path.join(dir, 'npm'),
-        `#!/usr/bin/env bash\nprintf 'x' >> ${counter}\nattempts=$(wc -c < ${counter})\n` +
+        `#!/usr/bin/env bash\nprintf 'x' >> ${counterForBash}\nattempts=$(wc -c < ${counterForBash})\n` +
           `if [ "$attempts" -le ${failures} ]; then exit 1; fi\nexit 0\n`,
         { mode: 0o755 },
       );
@@ -2156,10 +2162,25 @@ describe('gitnexus review-agent workflow security contract', () => {
       writeFileSync(path.join(dir, 'timeout'), '#!/usr/bin/env bash\nshift\nexec "$@"\n', {
         mode: 0o755,
       });
-      const result = spawnSync('bash', [script, 'test runtime', dir, path.join(dir, '.npmrc')], {
-        encoding: 'utf8',
-        env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}` },
-      });
+      // Put the stubs first from inside Bash. Git Bash can prepend its own
+      // directories to PATH at startup, which would leave the real `sleep` (the
+      // 5s and 10s retry delays) and `timeout` in front of the stubs. Fail fast
+      // with exit 97 if any stub does not resolve. `cygpath` turns the Windows
+      // directory into a PATH entry; POSIX shells take the path as is.
+      const preferStubs =
+        'stub="$1"; shift; ' +
+        'if command -v cygpath >/dev/null 2>&1; then stub="$(cygpath -u "$stub")"; fi; ' +
+        'PATH="$stub:$PATH"; ' +
+        'for c in npm sleep timeout; do ' +
+        'if [ "$(type -P "$c")" != "$stub/$c" ]; then ' +
+        'echo "stub $c did not resolve first: $(type -P "$c")" >&2; exit 97; fi; ' +
+        'done; ' +
+        'exec "$BASH" "$@"';
+      const result = spawnSync(
+        'bash',
+        ['-c', preferStubs, 'bash', dir, script, 'test runtime', dir, path.join(dir, '.npmrc')],
+        { encoding: 'utf8' },
+      );
       const attempts = readFileSync(counter, 'utf8').length;
       rmSync(dir, { recursive: true, force: true });
       return { status: result.status, stderr: result.stderr, attempts };
