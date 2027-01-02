@@ -20,6 +20,8 @@ import type {
   AutoSyncWatchPaths,
 } from '../../src/core/auto-sync/index.js';
 import { buildStateKey, type AutoSyncCommitStateEntry } from '../../src/core/auto-sync/state.js';
+import { createGroupDir } from '../../src/core/group/storage.js';
+import { loadGroupConfig } from '../../src/core/group/config-parser.js';
 import { AutoSyncAnalysisError } from '../../src/core/auto-sync/analysis-worker-launch.js';
 
 const config: AutoSyncConfig = {
@@ -1904,6 +1906,27 @@ describe('auto-sync runner', () => {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it.each(['2024', '1e3', 'true', 'back_end'])(
+    'adds a repo to the freshly created group %s',
+    async (groupName) => {
+      const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-auto-sync-group-'));
+      vi.stubEnv('GITNEXUS_HOME', tempDir);
+      try {
+        const groupDir = await createGroupDir(tempDir, groupName);
+
+        await expect(addRepoToGroup({ groupName }, 'owner/repo', 'repo')).resolves.toBe(true);
+
+        await expect(loadGroupConfig(groupDir)).resolves.toMatchObject({
+          name: groupName,
+          repos: { 'owner/repo': 'repo' },
+        });
+      } finally {
+        vi.unstubAllEnvs();
+        await fs.rm(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe('auto-sync starter', () => {
