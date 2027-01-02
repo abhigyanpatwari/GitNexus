@@ -28,10 +28,7 @@
  * exists so that any kept edge is checked against the exact owner.
  *
  * With the guard removed, every "no edge" case fails (it then resolves to
- * `Host#target`, `Host#_target` or `top_target`) except the shapes the
- * statement pattern never captures — `bare_read_begin_body_local` and
- * `DEFAULT_BEGIN_NOT_CAPTURED` — which are edge-free either way and only pin
- * that. The "edge kept" cases are the controls: those edges hold with and
+ * `Host#target`, `Host#_target` or `top_target`). The "edge kept" cases are the controls: those edges hold with and
  * without the guard, including `no_shadow`, which pins that a bare name with
  * NO binding is still a call.
  */
@@ -77,9 +74,6 @@ const SHADOWED_BY_LOCAL = [
   'bare_read_string_key_shorthand_bind',
   // An `END { … }` body shares the method's locals.
   'end_block_assign_binds_method_local',
-  // A `begin … end` body holds its statements directly (no `body_statement`),
-  // so the statement pattern never captured this read; it is edge-free before
-  // and after the fix and pins only that the shape stays that way.
   'bare_read_begin_body_local',
 ] as const;
 
@@ -99,30 +93,23 @@ const SHADOWED_INSIDE_BLOCK = [
 ] as const;
 
 // Parameters bind LEFT-TO-RIGHT: a read inside parameter k's default sees only
-// the names declared before it. The statement pattern reaches a default only
-// through a `do` block (or lambda `do` body) nested in it, so that is the
-// shape used here. Ruby 2.6 verified: the "later" forms return the method's
-// value, the "earlier" forms the parameter's, and the self-named default
+// the names declared before it. The statement patterns reach a default only
+// through a body nested in it, here a `do` block or `begin … end`. Ruby 2.6
+// verified for the `do` forms: the "later" ones return the method's value, the
+// "earlier" ones the parameter's, and the self-named default
 // (`target = … target …`) reads the (nil) local — a circular reference.
 const DEFAULT_READS_LATER_PARAM_KEPT = [
   'default_reads_later_param',
   'default_reads_later_keyword_param',
   'block_default_reads_later_param',
-] as const;
-
-// A `begin … end` default holds its statements directly (no `body_statement`),
-// so the statement pattern never captures its read: no edge before or after
-// the fix, whatever the parameter order. Silent, documented; pinned as `[]`
-// with the existence check so a future capture of that shape shows up here.
-const DEFAULT_BEGIN_NOT_CAPTURED = [
   'default_begin_reads_later_param',
-  'default_begin_reads_earlier_param',
 ] as const;
 
 const DEFAULT_READS_EARLIER_PARAM = [
   'default_reads_earlier_param',
   'default_reads_earlier_keyword_param',
   'default_reads_self_name',
+  'default_begin_reads_earlier_param',
   'block_default_reads_earlier_param',
 ] as const;
 
@@ -916,13 +903,6 @@ end
   it('top_unbound_reader: the same top-level `do`-body read with no binding still calls (control)', () => {
     expect(callsFromName('top_unbound_reader', 'top_unbound')).toEqual([topLevelId('top_unbound')]);
   });
-
-  it.each(DEFAULT_BEGIN_NOT_CAPTURED)(
-    '%s: a `begin … end` default is not captured by the query (pre-existing); silent, documented',
-    (fn) => {
-      expect(targetCallsFrom(declared('Host', fn))).toEqual([]);
-    },
-  );
 
   it.each(DEFAULT_READS_EARLIER_PARAM)(
     '%s: a default reading a parameter declared before it (or its own name) emits no edge',

@@ -181,6 +181,17 @@ describe('Ruby bare read: classification cost is linear in nesting depth (RUBY-0
     expect(counts[2] - counts[1]).toBeLessThanOrEqual(firstIncrement * 2 * 1.1);
     expect(counts[3] - counts[2]).toBeLessThanOrEqual(firstIncrement * 4 * 1.1);
   });
+  it('keeps block values linear through nested branches', () => {
+    const counts = [12, 24, 48, 96].map((depth) => {
+      const source = `[1].each do\n${'if 1\nit\n'.repeat(depth)}${'end\n'.repeat(depth)}end\n`;
+      const matches = emitRubyScopeCaptures(source, 'values.rb');
+      expect(matches.filter((match) => match['@reference.name']?.text === 'it')).toEqual([]);
+      return capturePass(source).steps;
+    });
+    const firstIncrement = counts[1] - counts[0];
+    expect(counts[2] - counts[1]).toBeLessThanOrEqual(firstIncrement * 2 * 1.1);
+    expect(counts[3] - counts[2]).toBeLessThanOrEqual(firstIncrement * 4 * 1.1);
+  });
   it.each([
     ['namedDescendantForIndex', (root, read) => root.namedDescendantForIndex(read.startIndex)],
     ['descendantForIndex', (root, read) => root.descendantForIndex(read.startIndex)],

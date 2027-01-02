@@ -9,7 +9,7 @@
   },
   "ruby-ambiguous/lib/user_handler.rb": {
     "captureGroups": 10,
-    "digest": "b8a871dabb894b4b43c2efd8b4b7616b116a86041abae8cfac6a3d43b717e6e4"
+    "digest": "291e03ddf5834b93978eff6124d7a18a610430b42d2c6efbbd6867c9f5801d41"
   },
   "ruby-ambiguous/models/handler.rb": {
     "captureGroups": 6,
@@ -21,7 +21,7 @@
   },
   "ruby-app/lib/base_model.rb": {
     "captureGroups": 20,
-    "digest": "a229fe836cdf6ade0dfaed192d3b9baec5cddf0f11006f90f2aef4d9bc3edef5"
+    "digest": "78aae7d7defb3d5e4d2b1cd019d90257bfbca62f3a2b4639f0e06923973bff71"
   },
   "ruby-app/lib/concerns/cacheable.rb": {
     "captureGroups": 6,
@@ -41,7 +41,7 @@
   },
   "ruby-app/lib/user.rb": {
     "captureGroups": 24,
-    "digest": "4ef1e97320a32e044f169589a1724e472abe3ba137d98126c31393b736d75eea"
+    "digest": "7f26069f20f4f8b89fffeb51b4da6597942737f8b8193d2dba4c1f9e514d041c"
   },
   "ruby-call-result-binding/app.rb": {
     "captureGroups": 18,
@@ -153,7 +153,7 @@
   },
   "ruby-field-types/models.rb": {
     "captureGroups": 21,
-    "digest": "ca93b2edff58da1d9ea6d06b08af9bba6088ffbc9eea02652f43e7c9e68c2256"
+    "digest": "16352cb290bf17f46014b0126deef4c68996021a71164b6b9fd34061dbaa82b9"
   },
   "ruby-field-types/service.rb": {
     "captureGroups": 9,
@@ -201,7 +201,7 @@
   },
   "ruby-local-shadow/lib/app.rb": {
     "captureGroups": 8,
-    "digest": "aed6f3a8233dd829ab1960fd1d7374b56ad69303f3d7be6844d006bf1c95584c"
+    "digest": "4e50ff5f21a6231d0b8a44b2f1f2ecaf4eb27ad38a1ba823e83838325f6dbabf"
   },
   "ruby-local-shadow/lib/utils.rb": {
     "captureGroups": 6,
@@ -221,7 +221,7 @@
   },
   "ruby-method-enrichment/lib/animal.rb": {
     "captureGroups": 32,
-    "digest": "fe6db1ed42c00fe6bdc81ef0d654f0e08ca95f55b4aeead2fe1a9116b3213748"
+    "digest": "49c7d9f93b5f8905489bda3005e19657e738858826fe819390950ee7067ade91"
   },
   "ruby-method-enrichment/lib/app.rb": {
     "captureGroups": 14,
@@ -241,7 +241,7 @@
   },
   "ruby-nested-method/main.rb": {
     "captureGroups": 54,
-    "digest": "790c45a5e8b75203a8e7d1a2ffc7b1aad7666a4ea6cf54330118a4ce84428a27"
+    "digest": "4f25485c167d4b3f905e00b0649c7783d6079e8ac1776fc827db2ce563bd9d79"
   },
   "ruby-nested-method/other.rb": {
     "captureGroups": 18,
@@ -281,7 +281,7 @@
   },
   "ruby-qualified-base/lib/derived.rb": {
     "captureGroups": 18,
-    "digest": "d2159e17bafe682b3fff552aa4dc682f7d16173e92f1fe6a5ae94fc333c7dec8"
+    "digest": "e4dd005bef8704585a4f0fcb2cabaf3213a621b78d0665d73cfba98c98fb51aa"
   },
   "ruby-qualified-base/lib/outer.rb": {
     "captureGroups": 18,
@@ -321,7 +321,7 @@
   },
   "ruby-sequential-mixin/lib/account.rb": {
     "captureGroups": 27,
-    "digest": "12db3ab74a16993f1c972486850248b4a73da0e3f9abe5d297fb4229ce7e0437"
+    "digest": "b122d6dba322e82e0ebb6d0b12f5b617921ace80a397f725b006b3de2be50214"
   },
   "ruby-sequential-mixin/lib/greetable.rb": {
     "captureGroups": 6,
