@@ -429,12 +429,19 @@ export const resolveRubySuperMember: NonNullable<ScopeResolver['resolveSuperMemb
   const ownerId = hierarchy?.parts(owner.nodeId).at(-1) ?? owner.nodeId;
   const next = firstRubyMethod(rubySuperTables(ownerId, singleton), name, model);
   if (next.kind !== 'resolved' || singleton) return next;
+  const candidateIds = new Set([next.definition.nodeId]);
+  let agreed = true;
   for (const tables of rubyHostTables(ownerId)) {
     const inHost = firstRubyMethod(tables, name, model);
-    if (inHost.kind !== 'resolved' || inHost.definition.nodeId !== next.definition.nodeId)
-      return { kind: 'ambiguous', candidateIds: [next.definition.nodeId] };
+    if (inHost.kind === 'resolved') candidateIds.add(inHost.definition.nodeId);
+    else {
+      agreed = false;
+      for (const id of inHost.candidateIds) candidateIds.add(id);
+    }
   }
-  return next;
+  return agreed && candidateIds.size === 1
+    ? next
+    : { kind: 'ambiguous', candidateIds: [...candidateIds] };
 };
 
 /** The ownerless methods named `name` that the call's file declares or requires. */

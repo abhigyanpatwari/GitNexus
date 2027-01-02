@@ -1,0 +1,17 @@
+{
+  "language": "ruby",
+  "description": "Refuse to rename a method that asks with defined?(super) whether a parent version exists.",
+  "categories": ["super", "negative", "unchanged-on-error"],
+  "target": {
+    "name": "speak",
+    "kind": "Method",
+    "file": "model.rb",
+    "startLine": 5
+  },
+  "newName": "talk",
+  "expect": {
+    "status": "error",
+    "code": "unsupported_occurrence",
+    "planningStatus": "unsupported"
+  }
+}

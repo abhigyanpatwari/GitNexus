@@ -7,6 +7,8 @@ export interface RubySuperCall {
   readonly methodName: string;
   /** Absent when the source does not show how many arguments are passed. */
   readonly arity?: number;
+  /** `defined?(super)` asks whether that version exists and does not call it. */
+  readonly asked?: true;
 }
 
 interface SuperContext {
@@ -65,7 +67,8 @@ function askedChild(node: SyntaxNode, child: SyntaxNode): Evaluation {
     case 'call':
       if (node.childForFieldName('block') !== null) return 'unused';
       if (isField('receiver')) return 'runs';
-      return isField('arguments') && node.childForFieldName('method')?.type !== 'super'
+      // `super(…)` is asked about as a whole, without its arguments.
+      return isField(node.childForFieldName('method')?.type === 'super' ? 'method' : 'arguments')
         ? 'asked'
         : 'unused';
     case 'binary':
@@ -94,7 +97,7 @@ function askedChild(node: SyntaxNode, child: SyntaxNode): Evaluation {
 }
 
 /**
- * Every `super` of a file that continues a method written directly in a class
+ * Every `super` of a file that continues, or asks about, a method written directly in a class
  * or module body. A `def` inside a block (`Class.new do … end`,
  * `class_methods do … end`) belongs to a class the source does not name here,
  * and so does a `def` on another object; their `super` is left out.
@@ -134,12 +137,13 @@ export function rubySuperCalls(
           outer: around,
           asked: evaluation === 'asked',
         });
-      } else if (around.method !== undefined && evaluation === 'runs') {
+      } else if (around.method !== undefined) {
         const arity = superArity(child, node);
         calls.push({
           node: child,
           methodName: around.method,
           ...(arity !== undefined ? { arity } : {}),
+          ...(evaluation === 'asked' ? { asked: true } : {}),
         });
       }
     }

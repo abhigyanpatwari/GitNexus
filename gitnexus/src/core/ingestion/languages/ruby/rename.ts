@@ -202,6 +202,19 @@ export const rubyRenameProvider: RenameProvider = {
     if (target.type !== 'Method' && target.type !== 'Function') return;
     for (const source of files.values()) {
       if (!source.tree) continue;
+      // The answer of `defined?(super)` follows the name of the method around it.
+      const asks = rubySuperCalls(source.tree.rootNode, rubyHeredocBodies(source.tree.rootNode));
+      if (
+        asks.some(
+          ({ asked, methodName }) =>
+            asked && (methodName === simpleQualifiedName(target) || methodName === newName),
+        )
+      )
+        return {
+          code: 'unsupported_occurrence',
+          status: 'unsupported',
+          message: '`defined?(super)` may depend on the selected declaration.',
+        };
       for (const node of walkNamedNodes(source.tree.rootNode)) {
         if (
           node.type !== 'call' ||

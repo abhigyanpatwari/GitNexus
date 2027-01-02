@@ -1526,7 +1526,8 @@ export function emitRubyScopeCaptures(
   // `super` names no method in the source: it continues the enclosing one.
   if (sourceText.includes('super')) {
     const bodies = rubyHeredocLayout(tree.rootNode, bareReadBindings)?.bodies ?? new Map();
-    for (const { node, methodName, arity } of rubySuperCalls(tree.rootNode, bodies)) {
+    for (const { node, methodName, arity, asked } of rubySuperCalls(tree.rootNode, bodies)) {
+      if (asked) continue;
       out.push({
         ...heredocCallerScope(node),
         '@reference.call.member': nodeToCapture('@reference.call.member', node),

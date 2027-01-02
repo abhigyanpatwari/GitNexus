@@ -94,7 +94,7 @@ class Dog < Middle
   def returned; return super; end
   def condition; super && true; end
   def in_block; [1].each { super() }; end
-  def in_rescue; super; rescue StandardError; nil; end
+  def in_rescue; nil; rescue StandardError; super; end
   def in_string; "a #{super}"; end
   def in_default(x = super()); x; end
   def in_endless = super
@@ -628,6 +628,23 @@ describe('Ruby super order', () => {
     ),
     { skipGraphPhases: true },
   );
+
+  it('names every method that a class can put after a module', () => {
+    const index = ORDERS.findIndex(
+      ([name]) => name === 'does not decide for a module when a class puts another one behind it',
+    );
+    const candidates = (result().resolutionOutcomes ?? []).flatMap((outcome) =>
+      outcome.kind === 'suppressed' && outcome.filePath === `case${index}.rb`
+        ? outcome.candidateIds
+        : [],
+    );
+    const column = (text: string) =>
+      ORDERS[index]![1].split('\n')[text === 'First' ? 0 : 2]!.indexOf('def');
+    expect(candidates).toEqual([
+      `def:case${index}.rb#2:${column('First')}:Method:go`,
+      `def:case${index}.rb#4:${column('Second')}:Method:go`,
+    ]);
+  });
 
   ORDERS.forEach(([name, , target, label = 'Method'], i) => {
     const isHost = (id: string) => new RegExp(`:Case${i}\\.(Outer\\.)?Host\\.`).test(id);
