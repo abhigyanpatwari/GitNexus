@@ -1,11 +1,13 @@
 import { runBenchmarkTool } from '../lib/benchmark-tools.mjs';
 
-export function revParse(cwd, ref) {
-  if (typeof ref !== 'string' || !/^\w[\w./-]*$/.test(ref)) {
+export function commitArgument(ref) {
+  if (typeof ref !== 'string' || !/^(?![-./])[\p{L}\p{M}\p{N}\p{So}_+./-]+$/u.test(ref)) {
     throw new Error('--ref must be a commit SHA or a simple Git ref');
   }
-  return runBenchmarkTool('git', ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], {
-    cwd,
-    encoding: 'utf8',
-  }).trim();
+  return `${ref}^{commit}`;
+}
+
+export function revParse(cwd, ref) {
+  const args = ['rev-parse', '--verify', '--end-of-options', commitArgument(ref)];
+  return runBenchmarkTool('git', args, { cwd, encoding: 'utf8' }).trim();
 }

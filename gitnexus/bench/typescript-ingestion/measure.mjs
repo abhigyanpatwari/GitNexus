@@ -9,7 +9,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { inSeries } from '../../src/lib/utils.ts';
 import { compareCodeUnits, fingerprintIds, rotatingSamples } from '../lib/identity-guard.mjs';
 import { addModuleFixtures, barrelEdit } from './module-fixtures.mjs';
-import { revParse } from './revision.mjs';
+import { commitArgument, revParse } from './revision.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const { values } = parseArgs({
@@ -224,6 +224,16 @@ function median(samples) {
   return [...samples].sort((a, b) => a - b)[Math.floor(samples.length / 2)];
 }
 
+function checkRevisions(revision) {
+  assert.equal(revParse(runtime, revision), revision);
+  for (const ref of ['v1.2.3+build', 'feature/café', 'feature/cafe\u0301', 'feature/🚀']) {
+    assert.equal(commitArgument(ref), `${ref}^{commit}`);
+  }
+  for (const ref of ['-draft', 'two words', 'HEAD~1']) {
+    assert.throws(() => revParse(runtime, ref), /--ref must be a commit SHA or a simple Git ref/);
+  }
+}
+
 try {
   const [
     { emitTsScopeCaptures },
@@ -431,10 +441,7 @@ try {
   );
   const revision = revParse(runtime, 'HEAD');
   if (values.check) {
-    assert.equal(revParse(runtime, revision), revision);
-    for (const ref of ['-draft', 'two words', 'HEAD~1']) {
-      assert.throws(() => revParse(runtime, ref), /--ref must be a commit SHA or a simple Git ref/);
-    }
+    checkRevisions(revision);
     const baseline = JSON.parse(fs.readFileSync(path.join(directory, 'baseline.json'), 'utf8'));
     assert.equal(baseline.version, 3);
     if (!isDeepStrictEqual(contract, baseline.shapes))

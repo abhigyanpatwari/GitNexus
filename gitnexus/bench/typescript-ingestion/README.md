@@ -56,8 +56,9 @@ speculative call fan-out.
 
 To compare database publication times on a real source tree, pass the same
 commit SHA to both runtimes. The `--ref` option also accepts simple Git names
-such as `HEAD` and `origin/main`. Resolve expressions such as `HEAD~1` to a SHA
-first.
+such as `HEAD`, `origin/main`, `v1.2.3+build` and `feature/café`. For revision
+expressions or other unsupported names, resolve the SHA first. For example,
+use `--ref "$(git rev-parse HEAD~1)"`.
 
 The benchmark archives GitNexus's tracked CLI and shared source, analyzes it
 with two parse workers in a temporary index, and reopens the persisted graph.
