@@ -351,6 +351,11 @@ function packageEntryFile(
   return null;
 }
 
+// A whole-module require and a property named 'default' are different lookups.
+function exportLookupKey(moduleKey: string, binding: ExportBinding) {
+  return moduleKey + '\0' + (binding.wholeModule ? '' : binding.name);
+}
+
 // Visit each (file, export) once, including cycles and converging star exports.
 // Distinct declarations for the same star-exported name are ambiguous.
 async function defaultExport(
@@ -369,7 +374,7 @@ async function defaultExport(
   const declarations = new Map<string, ResolvedExport>();
   for (let item = pending.pop(); item; item = pending.pop()) {
     const { file, name, wholeModule } = item;
-    const key = file + '\0' + (wholeModule ? '' : name);
+    const key = exportLookupKey(file, item);
     if (visited.has(key)) continue;
     visited.add(key);
     for (const exported of await readExports(
@@ -613,7 +618,7 @@ export async function extractNodeWorkspaceLinks(
       entriesByPath.set(key, entries);
     }
     if (!entries.length) return null;
-    const lookup = key + '\0' + (binding.wholeModule ? '' : binding.name);
+    const lookup = exportLookupKey(key, binding);
     if (!defaults.has(lookup)) {
       let files = sources.get(name);
       if (!files) {

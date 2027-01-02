@@ -214,7 +214,7 @@ const FIXED_CFG = new Map([
 // is impossible. Unrelated predicates may overlap, so keep the local shadow.
 function cfgCondition(attributes: string) {
   const required = new Map<string, boolean>();
-  for (const attr of attributes.matchAll(/#\s*\[\s*cfg\s*\(([^\[\]]*)\)\s*\]/g)) {
+  for (const attr of attributes.matchAll(/#\s*\[\s*cfg\s*\(([^[\]]*)\)\s*\]/g)) {
     const predicate = attr[1].replaceAll(/\s+/g, '');
     const inverse = /^not\((.+)\)$/.exec(predicate);
     const flag = inverse?.[1] ?? predicate;
@@ -229,7 +229,7 @@ function cfgCondition(attributes: string) {
 function itemCfg(code: string) {
   const conditions = new Map<number, ReturnType<typeof cfgCondition>>();
   // Key by the mod/use keyword, after any other attributes and visibility.
-  for (const attrs of code.matchAll(/(?:#\s*\[[^\[\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?/g)) {
+  for (const attrs of code.matchAll(/(?:#\s*\[[^[\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?/g)) {
     if (attrs[0].includes('cfg')) {
       conditions.set(attrs.index + attrs[0].length, cfgCondition(attrs[0]));
     }

@@ -758,9 +758,15 @@ function shadowsInComprehension(client: Parser.SyntaxNode) {
 
 function instanceBinding(
   bindings: ClientBindings,
-  key: string,
+  owner: Parser.SyntaxNode,
+  method: Parser.SyntaxNode,
+  client: Parser.SyntaxNode,
   local: ClientBinding[] | undefined,
 ): ClientBinding | undefined {
+  if (method.childForFieldName('name')?.text === '__init__') return;
+  const receiver = client.childForFieldName('object')?.text;
+  if (!receiver || receiverRebound(bindings, method, receiver, client.startIndex)) return;
+  const key = bindingKey(owner, client.text);
   const entry = bindings.get(key)?.at(-1);
   if (entry && entry.kind !== 'placeholder') return entry;
   const candidates = bindings.get(key + ':setup');
@@ -811,10 +817,7 @@ function trackedHttpClientModule(
     if (entry || !receiver || scope?.type !== 'function_definition') break;
     const outer = enclosingScope(scope.parent);
     if (outer?.type === 'class_definition') {
-      if (receiverRebound(bindings, scope, receiver, clientNode.startIndex)) break;
-      if (scope.childForFieldName('name')?.text !== '__init__') {
-        entry = instanceBinding(bindings, bindingKey(outer, clientNode.text), local);
-      }
+      entry = instanceBinding(bindings, outer, scope, clientNode, local);
       break;
     }
     // Nested functions capture the method receiver unless they bind it locally.
