@@ -18,8 +18,6 @@ interface SuperContext {
   readonly singleton: boolean;
   /** Name of the method that a `super` here continues. */
   readonly method: string | undefined;
-  /** Whether `defined?` only asks about the expression here and does not run it. */
-  readonly asked: boolean;
 }
 
 const NO_CONTEXT: SuperContext = {
@@ -27,7 +25,6 @@ const NO_CONTEXT: SuperContext = {
   selfIsOwner: false,
   singleton: false,
   method: undefined,
-  asked: false,
 };
 
 /** Parts of a definition that Ruby evaluates outside of its body. */
@@ -49,6 +46,53 @@ const UNCOUNTED_ARGUMENTS: ReadonlySet<string> = new Set([
   'pair',
 ]);
 
+/** Operators that are not method calls. */
+const LOGICAL_OPERATORS: ReadonlySet<string> = new Set(['&&', '||', 'and', 'or']);
+
+/** What happens to an expression: it runs, `defined?` asks about it, or neither. */
+type Evaluation = 'runs' | 'asked' | 'unused';
+
+/**
+ * How `child` is evaluated when `defined?` asks about its parent `node`. For a
+ * call Ruby asks about the arguments and the receiver, and then runs the
+ * receiver to look for the method. It asks about each part of an array, a hash
+ * or a splat. Of anything else it runs nothing. This is the order of
+ * `pm_compile_defined_expr0` in Ruby's prism_compile.c.
+ */
+function askedChild(node: SyntaxNode, child: SyntaxNode): Evaluation {
+  const isField = (name: string): boolean => node.childForFieldName(name)?.id === child.id;
+  switch (node.type) {
+    case 'call':
+      if (node.childForFieldName('block') !== null) return 'unused';
+      if (isField('receiver')) return 'runs';
+      return isField('arguments') && node.childForFieldName('method')?.type !== 'super'
+        ? 'asked'
+        : 'unused';
+    case 'binary':
+      if (LOGICAL_OPERATORS.has(node.childForFieldName('operator')?.type ?? '')) return 'unused';
+      return isField('left') ? 'runs' : 'asked';
+    case 'unary':
+      return node.child(0)?.type === 'defined?' ? 'unused' : 'runs';
+    case 'element_reference':
+      return isField('object') ? 'runs' : 'asked';
+    case 'scope_resolution':
+      return isField('scope') ? 'runs' : 'unused';
+    case 'parenthesized_statements':
+      return node.namedChildren.filter(({ type }) => type !== 'comment').length === 1
+        ? 'asked'
+        : 'unused';
+    case 'argument_list':
+    case 'array':
+    case 'hash':
+    case 'pair':
+    case 'splat_argument':
+    case 'hash_splat_argument':
+      return 'asked';
+    default:
+      return 'unused';
+  }
+}
+
 /**
  * Every `super` of a file that continues a method written directly in a class
  * or module body. A `def` inside a block (`Class.new do … end`,
@@ -64,26 +108,33 @@ export function rubySuperCalls(
   heredocBodies: ReadonlyMap<number, SyntaxNode>,
 ): RubySuperCall[] {
   const calls: RubySuperCall[] = [];
-  const pending: Array<{ node: SyntaxNode; context: SuperContext; outer: SuperContext }> = [
-    { node: root, context: NO_CONTEXT, outer: NO_CONTEXT },
-  ];
+  const pending: Array<{
+    node: SyntaxNode;
+    context: SuperContext;
+    outer: SuperContext;
+    asked: boolean;
+  }> = [{ node: root, context: NO_CONTEXT, outer: NO_CONTEXT, asked: false }];
   for (let entry = pending.pop(); entry !== undefined; entry = pending.pop()) {
-    const { node, context, outer } = entry;
+    const { node, context, outer, asked } = entry;
     const headers = (HEADER_FIELDS[node.type] ?? []).map(
       (field) => node.childForFieldName(field)?.id,
     );
-    // `defined?(super.name)` runs `super`, because it needs the object to ask about.
-    const receiverId =
-      context.asked && node.type === 'call' ? node.childForFieldName('receiver')?.id : undefined;
+    const asks = node.type === 'unary' && node.child(0)?.type === 'defined?';
     const children = (heredocBodies.get(node.id) ?? node).namedChildren;
     for (let i = children.length - 1; i >= 0; i--) {
       const child = children[i]!;
       if (child.type === 'heredoc_body') continue; // Visited at its opener.
-      const base = headers.includes(child.id) ? outer : context;
-      const around = child.id === receiverId ? { ...base, asked: false } : base;
+      const evaluation = asked ? askedChild(node, child) : asks ? 'asked' : 'runs';
+      if (evaluation === 'unused') continue;
+      const around = headers.includes(child.id) ? outer : context;
       if (child.type !== 'super') {
-        pending.push({ node: child, context: innerContext(child, node, around), outer: around });
-      } else if (around.method !== undefined && !around.asked) {
+        pending.push({
+          node: child,
+          context: innerContext(child, node, around),
+          outer: around,
+          asked: evaluation === 'asked',
+        });
+      } else if (around.method !== undefined && evaluation === 'runs') {
         const arity = superArity(child, node);
         calls.push({
           node: child,
@@ -131,13 +182,10 @@ function innerContext(node: SyntaxNode, parent: SyntaxNode, context: SuperContex
     case 'do_block':
       return {
         ...NO_CONTEXT,
-        asked: context.asked,
         method: METHOD_DEFINERS.has(parent.childForFieldName('method')?.text ?? '')
           ? undefined
           : context.method,
       };
-    case 'unary':
-      return node.child(0)?.type === 'defined?' ? { ...context, asked: true } : context;
     default:
       return context;
   }

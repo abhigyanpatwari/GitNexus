@@ -344,7 +344,7 @@ class Host < Base; def go; super; end; end`,
   ],
   [
     'does not count `defined?` as a call',
-    `class Base; def go; end; end
+    `class Base; def go; end; def self.go; end; def other; end; end
 class Host < Base
 def go; defined?(super); end
 def self.go; defined? super; end
@@ -362,6 +362,69 @@ class Host < Base; def go; super if defined?(super); end; end`,
     'finds a call that `defined?` needs for its question',
     `class Base; def go; end; end
 class Host < Base; def go; defined?(super.size); end; end`,
+    'Base.go',
+  ],
+  ...[
+    'foo(super.size)',
+    'super + 1',
+    '!super',
+    'super[0]',
+    'super::SIZE',
+    '[super.size]',
+    'foo(*super.list)',
+    'foo(size: super.size)',
+    '(super.size)',
+    'super.size.zero?',
+  ].map((asked): (typeof ORDERS)[number] => [
+    `finds the call that \`defined?(${asked})\` runs`,
+    `class Base; def go; end; end
+class Host < Base; def go; defined?(${asked}); end; end`,
+    'Base.go',
+  ]),
+  ...[
+    'super.size && 1',
+    'super.size or 1',
+    'super.size { 1 }',
+    'foo(super.size) { 1 }',
+    'foo(&super.size)',
+    'x = super.size',
+    'super.size; 1',
+    'super(super.size)',
+    '"#{super.size}"',
+    'defined?(super.size)',
+    'foo + super',
+  ].map((asked): (typeof ORDERS)[number] => [
+    `does not link \`defined?(${asked})\`, which runs no \`super\``,
+    `class Base; def go; end; end
+class Host < Base; def go; defined?(${asked}); end; end`,
+    undefined,
+  ]),
+  [
+    'takes the last of several methods with one name',
+    `class Base; def go(x); end; def go; end; end
+class Host < Base; def go; super(1); end; end`,
+    'Base.go#0',
+  ],
+  [
+    'takes the last of two methods with the same parameters',
+    `class Base; def self.go; end; def self.go; end; end
+class Host < Base; def self.go; super; end; end`,
+    'Base.go',
+  ],
+  [
+    'does not choose between methods in two branches',
+    `class Base
+if ENV['A'] then def go; end else def go; end end
+end
+class Host < Base; def go; super; end; end`,
+    undefined,
+  ],
+  [
+    'follows a heredoc whose class ends on the line of the opener',
+    `class Base; def go; end; end
+class Host < Base; def go; <<~TEXT; end; end
+  #{super}
+TEXT`,
     'Base.go',
   ],
   [
@@ -428,7 +491,9 @@ describe('Ruby super order', () => {
       expect(callers).toBeGreaterThan(0);
       const targets = getRelationships(result(), 'CALLS')
         .filter(({ rel }) => isHost(rel.sourceId))
-        .map(({ rel }) => rel.targetId.replace(/:case\d+\.rb:/, ' ').replace(/#\d+$/, ''));
+        .map(({ rel }) => rel.targetId.replace(/:case\d+\.rb:/, ' '))
+        // The parameters only matter where a case names them.
+        .map((id) => (target?.includes('#') ? id : id.replace(/#\d+$/, '')));
       expect(targets).toEqual(target === undefined ? [] : [`${label} Case${i}.${target}`]);
     });
   });

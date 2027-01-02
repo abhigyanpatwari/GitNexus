@@ -5,24 +5,34 @@ import { assertCloneable } from '../../workers/clone-safety.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
-import { findEnclosingClassDef, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
 
+interface RubyMethodFact {
+  readonly line: number;
+  readonly column: number;
+  readonly singleton: boolean;
+  /** Set when the definition stands in a branch that may not run. */
+  readonly conditional?: true;
+}
+
 interface RubyDispatchFacts {
   readonly kind: 'ruby';
-  readonly methods: ReadonlyArray<{
-    readonly line: number;
-    readonly column: number;
-    readonly singleton: boolean;
-  }>;
-  readonly properties?: ReadonlyArray<{
-    readonly line: number;
-    readonly column: number;
-    readonly singleton: boolean;
-    readonly readable: boolean;
-  }>;
+  readonly methods: readonly RubyMethodFact[];
+  readonly properties?: ReadonlyArray<RubyMethodFact & { readonly readable: boolean }>;
 }
+
+const CONDITIONAL_NODES: ReadonlySet<string> = new Set([
+  'if',
+  'unless',
+  'if_modifier',
+  'unless_modifier',
+  'conditional',
+  'case',
+  'case_match',
+  'rescue',
+]);
 
 const factsByFile = new Map<string, RubyDispatchFacts>();
 const singletonAncestors = new Map<string, Array<{ ownerId: string; singleton: boolean }>>();
@@ -152,7 +162,7 @@ export function configureRubySingletonAncestors(
 
 /** Only plain declaration facts cross the worker boundary. */
 export function recordRubyMemberDispatch(root: SyntaxNode, filePath: string): void {
-  const methods: Array<{ line: number; column: number; singleton: boolean }> = [];
+  const methods: RubyMethodFact[] = [];
   const properties: NonNullable<RubyDispatchFacts['properties']>[number][] = [];
   walkNamedTree(root, (node) => {
     const accessor = node.type === 'call' ? node.childForFieldName('method')?.text : undefined;
@@ -163,6 +173,7 @@ export function recordRubyMemberDispatch(root: SyntaxNode, filePath: string): vo
     )
       return;
     let singleton = node.type === 'singleton_method';
+    let conditional = false;
     for (let parent = node.parent; parent; parent = parent.parent) {
       if (
         parent.type === 'class' ||
@@ -175,14 +186,16 @@ export function recordRubyMemberDispatch(root: SyntaxNode, filePath: string): vo
         singleton = true;
         break;
       }
+      conditional ||= CONDITIONAL_NODES.has(parent.type);
     }
+    const shared = { singleton, ...(conditional ? { conditional } : {}) };
     if (accessor) {
       for (const argument of node.childForFieldName('arguments')?.namedChildren ?? []) {
         if (argument.type !== 'simple_symbol') continue;
         properties.push({
           line: argument.startPosition.row + 1,
           column: argument.startPosition.column,
-          singleton,
+          ...shared,
           readable: accessor !== 'attr_writer',
         });
       }
@@ -190,7 +203,7 @@ export function recordRubyMemberDispatch(root: SyntaxNode, filePath: string): vo
       methods.push({
         line: node.startPosition.row + 1,
         column: node.startPosition.column,
-        singleton,
+        ...shared,
       });
     }
   });
@@ -206,13 +219,17 @@ export function applyRubyMemberDispatch(parsed: ParsedFile): void {
   if (facts?.kind === 'ruby') factsByFile.set(parsed.filePath, facts);
 }
 
-export function isRubySingleton(definition: SymbolDefinition): boolean | undefined {
+function rubyMethodFact(definition: SymbolDefinition): RubyMethodFact | undefined {
   const position = definitionIdPosition(definition.nodeId, definition.filePath);
   const facts = factsByFile.get(definition.filePath);
   if (!position || !facts) return undefined;
   const atDefinition = (entry: { line: number; column: number }) =>
     entry.line === position.line && entry.column === position.column;
-  return (facts.methods.find(atDefinition) ?? facts.properties?.find(atDefinition))?.singleton;
+  return facts.methods.find(atDefinition) ?? facts.properties?.find(atDefinition);
+}
+
+export function isRubySingleton(definition: SymbolDefinition): boolean | undefined {
+  return rubyMethodFact(definition)?.singleton;
 }
 
 export const resolveRubyReceiverMember: NonNullable<ScopeResolver['resolveReceiverMember']> = (
@@ -312,43 +329,35 @@ function rubyReadersIn(
   });
 }
 
-/** Whether `later` stands after `earlier` in one file, so that it replaces it. */
+/**
+ * Whether `later` stands after `earlier` in one file, so that it replaces it.
+ * Ruby keeps one method per name, whatever its parameters are.
+ */
 function replaces(later: SymbolDefinition, earlier: SymbolDefinition): boolean {
   if (later.filePath !== earlier.filePath) return false;
-  const a = definitionIdPosition(earlier.nodeId, earlier.filePath);
-  const b = definitionIdPosition(later.nodeId, later.filePath);
-  if (a === undefined || b === undefined) return false;
+  const a = rubyMethodFact(earlier);
+  const b = rubyMethodFact(later);
+  if (a === undefined || b === undefined || b.conditional) return false;
   return a.line < b.line || (a.line === b.line && a.column < b.column);
 }
 
 /**
  * The method that `super` continues with. Ruby takes the first one it finds
  * and then checks the arguments, so the argument count only chooses between
- * several definitions in one class.
+ * definitions in one class whose order the source does not show.
  */
 export const resolveRubySuperMember: NonNullable<ScopeResolver['resolveSuperMember']> = (
-  enclosingClass,
+  owner,
   name,
   site,
   indexes,
   model,
 ) => {
-  // A heredoc body can stand outside of the method, or even the class, that runs it.
-  const owner =
-    site.callerScope === undefined
-      ? enclosingClass
-      : findEnclosingClassDef(site.callerScope, indexes);
-  if (owner === undefined) return { kind: 'unknown', candidateIds: [] };
   const singleton = selfIsRubyClass(site.callerScope ?? site.inScope, indexes);
   for (const table of rubySuperTables(owner.nodeId, singleton)) {
-    const reader = rubyReadersIn(table, name, model).at(-1);
-    const methods = rubyMethodsIn(table, name, model).filter(
-      (method) => reader === undefined || !replaces(reader, method),
-    );
-    if (methods.length === 0) {
-      if (reader !== undefined) return { kind: 'resolved', definition: reader };
-      continue;
-    }
+    const defined = [...rubyMethodsIn(table, name, model), ...rubyReadersIn(table, name, model)];
+    if (defined.length === 0) continue;
+    const methods = defined.filter((method) => !defined.some((other) => replaces(other, method)));
     const fitting =
       methods.length === 1 ? methods : narrowOverloadCandidates(methods, site.arity, undefined);
     return fitting.length === 1
