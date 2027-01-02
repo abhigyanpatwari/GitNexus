@@ -7156,28 +7156,43 @@ export class LocalBackend {
     queryParams: Record<string, unknown>;
     anchor: { file: string; symbol?: string; startLine?: number; endLine?: number };
     symbolId?: string;
+    exactFile?: boolean;
     early?: Record<string, unknown>;
   }> {
+    const folderError = { error: `'${target}' is a folder. Pass a file path or a symbol.` };
     const fileLike = await looksLikeFilePath(target);
     if (fileLike) {
-      const { path: file } = repoRelativeHint(target.replace(/^File:/, ''), (absolutePath) =>
+      const { path: file, match } = repoRelativeHint(target.replace(/^File:/, ''), (absolutePath) =>
         pathInsideRepo(repo.repoPath, absolutePath),
       );
-      const pathParams = { targetPath: file, targetSuffix: pathSuffixOf(file) };
+      // An absolute path and a file UID name one file; any other path may also be
+      // the end of a longer one.
+      const exactFile = match === 'exact' || target.startsWith('File:');
+      const pathClause = (node: string) =>
+        exactFile
+          ? `${node}.filePath = $targetPath`
+          : `${node}.filePath = $targetPath OR ${node}.filePath ENDS WITH $targetSuffix`;
+      const pathParams = {
+        targetPath: file,
+        ...(exactFile ? {} : { targetSuffix: pathSuffixOf(file) }),
+      };
       // A symbol UID holds a path too, and a mistyped path matches no block. Either
-      // would read as "no findings", so anchor only on a file the index knows.
-      // determinism: probe — existence only; the id is not read.
+      // would read as "no findings", so anchor only on a file the index knows. A
+      // folder has a path of its own, so it counts only when no file matches.
       const known = await executeParameterized(
         repo.lbugPath,
-        `MATCH (n) WHERE n.filePath = $targetPath OR n.filePath ENDS WITH $targetSuffix RETURN n.id AS id LIMIT 1`,
+        `MATCH (n) WHERE ${pathClause('n')} RETURN n.id AS id ORDER BY CASE WHEN n.id STARTS WITH 'Folder:' THEN 1 ELSE 0 END, n.id LIMIT 1`,
         pathParams,
       );
       if (known.length > 0) {
+        if (String(queryRowValue(known[0], 'id', 0)).startsWith('Folder:')) {
+          return { anchorClause: '', queryParams: {}, anchor: { file }, early: folderError };
+        }
         return {
-          anchorClause:
-            '(a.id STARTS WITH $idPrefix OR a.filePath = $targetPath OR a.filePath ENDS WITH $targetSuffix)',
+          anchorClause: `(a.id STARTS WITH $idPrefix OR ${pathClause('a')})`,
           queryParams: { idPrefix: `BasicBlock:${file}:`, ...pathParams },
           anchor: { file },
+          exactFile,
         };
       }
     }
@@ -7217,7 +7232,7 @@ export class LocalBackend {
         anchorClause: '',
         queryParams: {},
         anchor: { file: sym.filePath },
-        early: { error: `'${target}' is a folder. Pass a file path or a symbol.` },
+        early: folderError,
       };
     }
     const resolved = await resolvePdgBlockAnchor(repo.lbugPath, sym, executeParameterized);
@@ -7322,6 +7337,7 @@ export class LocalBackend {
     let queryParams: Record<string, unknown> = {};
     let anchor: { file: string; symbol?: string; startLine?: number; endLine?: number } | undefined;
     let anchorSymbolId: string | undefined;
+    let anchorExactFile: boolean | undefined;
 
     // Bounded by construction: the BasicBlock→BasicBlock partition holds only
     // the sparse pdg layers, TAINTED rows are per-function-capped at analyze
@@ -7364,6 +7380,7 @@ export class LocalBackend {
       queryParams = resolved.queryParams;
       anchor = resolved.anchor;
       anchorSymbolId = resolved.symbolId;
+      anchorExactFile = resolved.exactFile;
     }
 
     const { rows, totalFindings } = await runAnchoredQuery();
@@ -7386,12 +7403,16 @@ export class LocalBackend {
       } else if (anchor?.file) {
         // Match EITHER endpoint's file — a cross-function flow anchored on the
         // SINK's file (b) is as relevant as one anchored on the source's (a).
-        where.push(
-          '(a.filePath = $ipFile OR a.filePath ENDS WITH $ipSuffix OR ' +
-            'b.filePath = $ipFile OR b.filePath ENDS WITH $ipSuffix)',
-        );
         p.ipFile = anchor.file;
-        p.ipSuffix = `/${anchor.file}`;
+        if (anchorExactFile) {
+          where.push('(a.filePath = $ipFile OR b.filePath = $ipFile)');
+        } else {
+          where.push(
+            '(a.filePath = $ipFile OR a.filePath ENDS WITH $ipSuffix OR ' +
+              'b.filePath = $ipFile OR b.filePath ENDS WITH $ipSuffix)',
+          );
+          p.ipSuffix = `/${anchor.file}`;
+        }
       }
       const matchClause = `MATCH (a)-[r:CodeRelation]->(b)\n      WHERE ${where.join(' AND ')}`;
       // Page query + a separate COUNT (#2084 review P2-4): the page is

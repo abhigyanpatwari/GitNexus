@@ -797,6 +797,9 @@ withTestLbugDB(
 
 const LOAD_A = 'Function:src/a/load.ts:load';
 const LOAD_B = 'Function:src/b/load.ts:load';
+// The path of the second file ends with the path of the first.
+const RUN = 'Function:src/three.js:run';
+const RUN_PKG = 'Function:packages/pkg/src/three.js:runPkg';
 
 withTestLbugDB(
   'taint-explain-uid',
@@ -820,6 +823,29 @@ withTestLbugDB(
           expect(result.anchor).toEqual({ file, symbol: 'load', startLine: 1, endLine: 3 });
           expect(result.totalFindings).toBe(1);
           expect(result.findings[0].sink.function).toBe(sink);
+          expect(result.findings[0].hops).toEqual([
+            { function: 'load', line: 1 },
+            { function: sink, line: 11 },
+          ]);
+        }
+      });
+
+      it('takes an absolute path and a file UID for that file only', async () => {
+        const sinks = async (target: string) => {
+          const result = await backend.callTool('explain', { target });
+          return result.findings.map((f: { sink: { function: string } }) => f.sink.function);
+        };
+        expect(await sinks('/uid/repo/src/three.js')).toEqual(['sinkC']);
+        expect(await sinks('File:src/three.js')).toEqual(['sinkC']);
+        expect(await sinks('src/three.js')).toEqual(['sinkC', 'sinkD']);
+        // The folder vendor/three.js matches too, but a file comes first.
+        expect(await sinks('three.js')).toEqual(['sinkC', 'sinkD']);
+      });
+
+      it('reports an absolute path and a file UID that are only the end of an indexed path', async () => {
+        for (const target of ['/uid/repo/pkg/src/three.js', 'File:pkg/src/three.js']) {
+          const result = await backend.callTool('explain', { target });
+          expect(result).toEqual({ error: `File or symbol '${target}' not found` });
         }
       });
 
@@ -830,7 +856,7 @@ withTestLbugDB(
       });
 
       it('reports a folder as an error, not as a result without findings', async () => {
-        for (const target of ['a', 'Folder:src/a']) {
+        for (const target of ['a', 'src/a', '/uid/repo/src/a', 'vendor/three.js', 'Folder:src/a']) {
           const result = await backend.callTool('explain', { target });
           expect(result).toEqual({
             error: `'${target}' is a folder. Pass a file path or a symbol.`,
@@ -851,8 +877,11 @@ withTestLbugDB(
       for (const [uid, file, sink] of [
         [LOAD_A, 'src/a/load.ts', 'sinkA'],
         [LOAD_B, 'src/b/load.ts', 'sinkB'],
+        [RUN, 'src/three.js', 'sinkC'],
+        [RUN_PKG, 'packages/pkg/src/three.js', 'sinkD'],
       ]) {
-        await fn(uid, 'load', file, 0);
+        const name = uid.slice(uid.lastIndexOf(':') + 1);
+        await fn(uid, name, file, 0);
         await fn(`Function:${file}:${sink}`, sink, file, 10);
         await adapter.executePrepared(
           `MATCH (a:Function {id: $src}), (b:Function {id: $dst})
@@ -862,18 +891,20 @@ withTestLbugDB(
             dst: `Function:${file}:${sink}`,
             reason: encodeTaintPath(
               [
-                { variable: 'load', line: 0 },
-                { variable: sink, line: 10 },
+                { name, line: 0 },
+                { name: sink, line: 10 },
               ],
               { kind: 'command-injection' },
             ).reason,
           },
         );
       }
-      await adapter.executePrepared(
-        `CREATE (:Folder {id: 'Folder:src/a', name: 'a', filePath: 'src/a'})`,
-        {},
-      );
+      for (const folder of ['src/a', 'vendor/three.js']) {
+        await adapter.executePrepared(
+          `CREATE (:Folder {id: $id, name: $name, filePath: $filePath})`,
+          { id: `Folder:${folder}`, name: path.posix.basename(folder), filePath: folder },
+        );
+      }
       vi.mocked(listRegisteredRepos).mockResolvedValue([
         {
           name: 'uid-repo',
@@ -881,7 +912,7 @@ withTestLbugDB(
           storagePath: handle.tmpHandle.dbPath,
           indexedAt: new Date().toISOString(),
           lastCommit: 'uid0001',
-          stats: { files: 2, nodes: 4, communities: 0, processes: 0 },
+          stats: { files: 4, nodes: 10, communities: 0, processes: 0 },
         },
       ]);
       const backend = new LocalBackend();
