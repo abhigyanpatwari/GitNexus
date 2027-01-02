@@ -336,8 +336,7 @@ async function getReposResource(backend: LocalBackend): Promise<string> {
 async function getContextResource(backend: LocalBackend, repoName?: string): Promise<string> {
   // Resolve repo
   const repo = await backend.resolveRepo(repoName);
-  const repoId = repo.name.toLowerCase();
-  const context = backend.getContext(repoId) || backend.getContext();
+  const context = backend.getContext(repo.id) || backend.getContext();
 
   if (!context) {
     return 'error: "No codebase loaded. Run: gitnexus analyze"';
@@ -428,7 +427,8 @@ async function getContextResource(backend: LocalBackend, repoName?: string): Pro
   lines.push('  - cypher: Raw graph queries');
   lines.push('  - list_repos: Discover all indexed repositories');
   lines.push('');
-  const uriName = encodeURIComponent(context.projectName);
+  // What opened this checkout opens it again. Its name can also be the path of another one.
+  const uriName = encodeURIComponent(repoName ?? repo.repoPath);
   lines.push(
     're_index: Run `npx gitnexus analyze --index-only` in terminal if data is stale ' +
       '(drop --index-only to also refresh AGENTS.md/CLAUDE.md and skills)',
@@ -715,7 +715,8 @@ async function getSetupResource(backend: LocalBackend): Promise<string> {
 
   for (const repo of repos) {
     const stats = repo.stats || {};
-    const uriName = encodeURIComponent(repo.name);
+    // A name such as `org/app` can also be the path of another checkout.
+    const uriName = encodeURIComponent(repo.path);
     const lines = [
       `# GitNexus MCP — ${repo.name}`,
       '',

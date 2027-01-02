@@ -1019,14 +1019,23 @@ function assertDeclarationCollisions(
         .flat()
         .find((binding) => family.has(binding.def.nodeId) && binding.origin === 'local');
       if (!selected) continue;
-      for (const [name, bindings] of scope.bindings) {
-        if (canonical(name, selected.def) !== canonical(context.newName, selected.def)) continue;
-        if (bindings.some((binding) => !family.has(binding.def.nodeId))) {
-          throw new RenameFailure(
-            'name_collision',
-            'The proposed name already belongs to another declaration in this scope.',
-          );
-        }
+      const isProposed = (name: string) =>
+        canonical(name, selected.def) === canonical(context.newName, selected.def);
+      // A destructured name can have no definition of its own, only a claim on the scope.
+      const claimed =
+        scope.lookupPolicy?.nameClaimsComplete === true &&
+        scope.nameClaims?.some((claim) => claim.purpose !== 'type' && isProposed(claim.name));
+      if (
+        claimed ||
+        [...scope.bindings].some(
+          ([name, bindings]) =>
+            isProposed(name) && bindings.some((binding) => !family.has(binding.def.nodeId)),
+        )
+      ) {
+        throw new RenameFailure(
+          'name_collision',
+          'The proposed name already belongs to another declaration in this scope.',
+        );
       }
     }
   }

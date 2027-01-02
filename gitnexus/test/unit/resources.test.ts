@@ -241,7 +241,7 @@ describe('readResource', () => {
     expect(uris.map((uri) => parseResourceUri(uri))).toEqual(
       ['context', 'clusters', 'processes', 'schema'].map((resourceType) => ({
         kind: 'repo',
-        repoName: 'org/app',
+        repoName: '/srv/app',
         resourceType,
       })),
     );
@@ -293,7 +293,8 @@ describe('readResource', () => {
         stats: { fileCount: 10, functionCount: 50, communityCount: 3, processCount: 5 },
       },
     });
-    const result = await readResource('gitnexus://repo/test/context', backend);
+    const address = `gitnexus://repo/${encodeURIComponent(name)}`;
+    const result = await readResource(`${address}/context`, backend);
     expect(load(result)).toMatchObject({
       project: name,
       stats: { files: 10 },
@@ -301,7 +302,7 @@ describe('readResource', () => {
         { rename: expect.stringContaining('dry_run: false') },
       ]),
       resources_available: expect.arrayContaining([
-        { [`gitnexus://repo/${encodeURIComponent(name)}/cluster/{name}`]: 'Module details' },
+        { [`${address}/cluster/{name}`]: 'Module details' },
       ]),
     });
   });

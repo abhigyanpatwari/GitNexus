@@ -800,6 +800,8 @@ const LOAD_B = 'Function:src/b/load.ts:load';
 // The path of the second file ends with the path of the first.
 const RUN = 'Function:src/three.js:run';
 const RUN_PKG = 'Function:packages/pkg/src/three.js:runPkg';
+// A name without an extension that is recognized as a whole.
+const BUILD = 'Function:Rakefile:build';
 
 withTestLbugDB(
   'taint-explain-uid',
@@ -855,6 +857,14 @@ withTestLbugDB(
         expect(await backend.callTool('explain', { target: 'File:src/a/load.ts' })).toEqual(byPath);
       });
 
+      it('takes a file without an extension by its path and by its UID', async () => {
+        const byPath = await backend.callTool('explain', { target: '/uid/repo/Rakefile' });
+        expect(byPath.totalFindings).toBe(1);
+        for (const target of ['Rakefile', 'File:Rakefile']) {
+          expect(await backend.callTool('explain', { target }), target).toEqual(byPath);
+        }
+      });
+
       it('reports a folder as an error, not as a result without findings', async () => {
         for (const target of ['a', 'src/a', '/uid/repo/src/a', 'vendor/three.js', 'Folder:src/a']) {
           const result = await backend.callTool('explain', { target });
@@ -879,6 +889,7 @@ withTestLbugDB(
         [LOAD_B, 'src/b/load.ts', 'sinkB'],
         [RUN, 'src/three.js', 'sinkC'],
         [RUN_PKG, 'packages/pkg/src/three.js', 'sinkD'],
+        [BUILD, 'Rakefile', 'sinkE'],
       ]) {
         const name = uid.slice(uid.lastIndexOf(':') + 1);
         await fn(uid, name, file, 0);
@@ -899,6 +910,10 @@ withTestLbugDB(
           },
         );
       }
+      await adapter.executePrepared(
+        `CREATE (:File {id: 'File:Rakefile', name: 'Rakefile', filePath: 'Rakefile'})`,
+        {},
+      );
       for (const folder of ['src/a', 'vendor/three.js']) {
         await adapter.executePrepared(
           `CREATE (:Folder {id: $id, name: $name, filePath: $filePath})`,
@@ -912,7 +927,7 @@ withTestLbugDB(
           storagePath: handle.tmpHandle.dbPath,
           indexedAt: new Date().toISOString(),
           lastCommit: 'uid0001',
-          stats: { files: 4, nodes: 10, communities: 0, processes: 0 },
+          stats: { files: 5, nodes: 13, communities: 0, processes: 0 },
         },
       ]);
       const backend = new LocalBackend();

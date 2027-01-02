@@ -124,6 +124,7 @@ import {
 } from '../../src/storage/repo-manager.js';
 import { getGitRoot } from '../../src/storage/git.js';
 import { _captureLogger } from '../../src/core/logger.js';
+import { parseResourceUri, readResource } from '../../src/mcp/resources.js';
 import {
   initLbug,
   executeQuery,
@@ -5120,6 +5121,43 @@ describe('LocalBackend.getContext', () => {
 });
 
 // ─── LadybugDB lazy initialization ──────────────────────────────────────
+
+// ─── repository addresses in resources ───────────────────────────────
+
+describe('repository addresses in resources', () => {
+  it('keep the checkout when its name is the path or the name of another one', async () => {
+    const entries = [
+      { name: 'org/app', path: path.resolve('/repos/aliased') },
+      { name: 'nested', path: path.resolve('org/app') },
+      { name: 'shared', path: path.resolve('/repos/one') },
+      { name: 'shared', path: path.resolve('/repos/two') },
+    ].map((entry, index) => ({
+      ...MOCK_REPO_ENTRY,
+      ...entry,
+      storagePath: `${entry.path}/.gitnexus`,
+      stats: { ...MOCK_REPO_ENTRY.stats, files: index + 1 },
+    }));
+    vi.mocked(listRegisteredRepos).mockResolvedValue(entries);
+    const backend = new LocalBackend();
+    await backend.init();
+
+    const addresses = (text: string) => text.match(/gitnexus:\/\/repo\/[^`:\s]+/g) ?? [];
+    const setup = addresses(await readResource('gitnexus://setup', backend));
+    const contexts = setup.filter((uri) => uri.endsWith('/context'));
+    expect(contexts).toHaveLength(entries.length);
+    for (const uri of contexts) {
+      const opened = parseResourceUri(uri);
+      const entry = entries.find((repo) => 'repoName' in opened && repo.path === opened.repoName);
+      const context = await readResource(uri, backend);
+      expect(context).toContain(`project: "${entry?.name}"`);
+      expect(context).toContain(`files: ${entry?.stats.files}`);
+      // The context leads on to the same checkout.
+      const links = addresses(context).map((link) => parseResourceUri(link));
+      expect(links).toHaveLength(4);
+      for (const link of links) expect(link).toMatchObject({ kind: 'repo', repoName: entry?.path });
+    }
+  });
+});
 
 describe('ensureInitialized', () => {
   let backend: LocalBackend;
