@@ -516,6 +516,16 @@ async function buildNodeRepoContext(args: {
   return { ...ctx, httpClientAliases: args.httpClientAliases };
 }
 
+function frameworkHandlerImport(id: string, facts: FrameworkRouteFacts) {
+  if (facts.invalidBindings.includes(id)) return;
+  const bindings = facts.bindings.filter((binding) => binding.id === id);
+  if (bindings.length !== 1) return;
+  const { value } = bindings[0];
+  if (value.kind === 'import' && !['default', '*', 'require'].includes(value.name)) {
+    return { name: value.name, module: value.source };
+  }
+}
+
 /** Adapt exact lexical handler evidence without guessing from a missing name. */
 function frameworkDetection(route: FrameworkRoute, facts: FrameworkRouteFacts): HttpDetection {
   const call = route.frameworkCall;
@@ -524,13 +534,9 @@ function frameworkDetection(route: FrameworkRoute, facts: FrameworkRouteFacts): 
   // name; the contract attributes it to the enclosing registrar instead.
   let name = handler?.kind === 'handler' ? null : (route.handlerName ?? null);
   let handlerImport: HttpDetection['handlerImport'];
-  if (!name && handler?.kind === 'binding' && !facts.invalidBindings.includes(handler.id)) {
-    const bindings = facts.bindings.filter((binding) => binding.id === handler.id);
-    const value = bindings.length === 1 ? bindings[0].value : undefined;
-    if (value?.kind === 'import' && !['default', '*', 'require'].includes(value.name)) {
-      name = value.name;
-      handlerImport = { name: value.name, module: value.source };
-    }
+  if (!name && handler?.kind === 'binding') {
+    handlerImport = frameworkHandlerImport(handler.id, facts);
+    if (handlerImport) name = handlerImport.name;
   }
   return {
     role: 'provider',
@@ -538,6 +544,7 @@ function frameworkDetection(route: FrameworkRoute, facts: FrameworkRouteFacts): 
       ? { acceptsHead: true }
       : {}),
     framework: route.decoratorName?.startsWith('hono.') ? 'hono' : 'express',
+    ...(route.headOrder && { headOrder: route.headOrder }),
     ...(route.frameworkReceiverId && (route.httpMethod === 'GET' || route.httpMethod === 'HEAD')
       ? { routerId: route.frameworkReceiverId }
       : {}),

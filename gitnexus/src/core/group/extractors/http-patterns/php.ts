@@ -1,4 +1,5 @@
 import PHP from 'tree-sitter-php';
+import type { SyntaxNode } from 'tree-sitter';
 import { readInterpolatedPath } from '../../../ingestion/route-extractors/laravel.js';
 import {
   compilePatterns,
@@ -241,13 +242,10 @@ function containsAssignmentTo(
   node: import('tree-sitter').SyntaxNode,
   target: string,
   fileScope: boolean,
-  writers?: ReadonlySet<string>,
+  writers?: ReadonlySet<number>,
 ): boolean {
   if (node.type === 'function_definition') return false;
-  if (node.type === 'function_call_expression' && writers) {
-    const name = node.childForFieldName('function')?.text;
-    if (name && writers.has(name.replace(/^\\/, '').toLowerCase())) return true;
-  }
+  if (node.type === 'function_call_expression' && writers?.has(node.startIndex)) return true;
   if (node.type === 'method_declaration' || node.type === 'anonymous_function') {
     if (!capturesMutableVariable(node, target, fileScope)) return false;
   }
@@ -265,29 +263,103 @@ function containsAssignmentTo(
   );
 }
 
-// Named PHP functions can be called before or after their declaration. A
-// declaration alone does not write the global, but an intervening call may.
+// Resolve file-local function identities for both bracketed and semicolon
+// namespaces. Only unqualified calls fall back to a global function.
+function globalFunctions(root: SyntaxNode) {
+  const fold = (name: string) => name.replaceAll(/[A-Z]/g, (c) => c.toLowerCase());
+  const namespaces = root.namedChildren
+    .filter((node) => node.type === 'namespace_definition')
+    .reverse()
+    .map((node) => ({
+      start: node.startIndex,
+      name: fold(node.childForFieldName('name')?.text ?? ''),
+    }));
+  const namespaceAt = (node: SyntaxNode) => {
+    const name = namespaces.find((ns) => ns.start < node.startIndex)?.name;
+    return name ? name + '\\' : '';
+  };
+  const definition = (node: SyntaxNode) =>
+    namespaceAt(node) + fold(node.childForFieldName('name')?.text ?? '');
+  const declared = new Set(root.descendantsOfType('function_definition').map(definition));
+  const calledFunction = (call: SyntaxNode) => {
+    const callee = call.childForFieldName('function');
+    if (!callee) return;
+    const name = fold(callee.text);
+    if (name.startsWith('\\')) return name.slice(1);
+    const local = namespaceAt(call) + name.replace(/^namespace\\/, '');
+    return callee.type === 'name' && !declared.has(local) ? name : local;
+  };
+  return { definition, calledFunction, declared };
+}
+
+// A nested function or closure does not execute when its parent is called.
+function globalWriterGraph(root: SyntaxNode, functions: ReturnType<typeof globalFunctions>) {
+  const callers = new Map<string, { site: number; caller?: string }[]>();
+  for (const call of root.descendantsOfType('function_call_expression')) {
+    const name = functions.calledFunction(call);
+    if (!name || !functions.declared.has(name)) continue;
+    const owner = call.closest([
+      'function_definition',
+      'method_declaration',
+      'anonymous_function',
+      'arrow_function',
+    ]);
+    const caller = owner?.type === 'function_definition' ? functions.definition(owner) : undefined;
+    const sites = callers.get(name) ?? [];
+    sites.push({ site: call.startIndex, caller });
+    callers.set(name, sites);
+  }
+  return callers;
+}
+
+// Walk backwards from direct writers to the call sites that can reach them.
+function globalWriterCalls(
+  root: SyntaxNode,
+  byVariable: Map<string, Set<string>>,
+  functions: ReturnType<typeof globalFunctions>,
+) {
+  const writes = new Map<string, Set<number>>();
+  if (!byVariable.size) return writes;
+  const callers = globalWriterGraph(root, functions);
+  for (const [variable, writers] of byVariable) {
+    const sites = new Set<number>();
+    // Set iteration visits newly added callers once, including cycles.
+    for (const writer of writers) {
+      for (const { site, caller } of callers.get(writer) ?? []) {
+        sites.add(site);
+        if (caller) writers.add(caller);
+      }
+    }
+    writes.set(variable, sites);
+  }
+  return writes;
+}
+
+// Named functions can be called before or after their declaration.
 function globalWriters(root: import('tree-sitter').SyntaxNode) {
+  const declarations = root.descendantsOfType('global_declaration');
+  if (!declarations.length) return new Map<string, Set<number>>();
+  const functions = globalFunctions(root);
   const byVariable = new Map<string, Set<string>>();
-  for (const declaration of root.descendantsOfType('global_declaration')) {
+  for (const declaration of declarations) {
     const owner = declaration.closest([
       'function_definition',
       'method_declaration',
       'anonymous_function',
     ]);
     if (owner?.type !== 'function_definition') continue;
-    const name = owner.childForFieldName('name')?.text;
+    const name = functions.definition(owner);
     const body = owner.childForFieldName('body');
     if (!body || !name) continue;
     for (const variable of declaration.namedChildren) {
       if (variable.type !== 'variable_name' || !containsAssignmentTo(body, variable.text, false))
         continue;
       const writers = byVariable.get(variable.text) ?? new Set<string>();
-      writers.add(name.toLowerCase());
+      writers.add(name);
       byVariable.set(variable.text, writers);
     }
   }
-  return byVariable;
+  return globalWriterCalls(root, byVariable, functions);
 }
 
 /**
@@ -320,7 +392,7 @@ function literalFromSiblings(
   statement: import('tree-sitter').SyntaxNode,
   target: string,
   fileScope: boolean,
-  writers?: ReadonlySet<string>,
+  writers?: ReadonlySet<number>,
 ): string | null | undefined {
   let sibling = statement.previousNamedSibling;
   while (sibling) {
@@ -376,8 +448,8 @@ function isOuterScopeVisible(scope: import('tree-sitter').SyntaxNode, target: st
  * stops the search rather than being skipped over: whether that branch ran
  * is unknown, so an older literal further back can't be trusted either.
  *
- * Deliberately conservative and bounded — no interprocedural resolution,
- * no constant/property lookups. A miss just means the endpoint stays
+ * Calls to known global writers invalidate a value. We do not propagate
+ * values across functions or look up constants or properties. A miss means the endpoint stays
  * undetected, never a wrong one: this is exactly the class of case the
  * module docblock flags as in-scope only for one local scope.
  */

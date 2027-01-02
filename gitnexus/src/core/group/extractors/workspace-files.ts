@@ -14,12 +14,20 @@ export async function findWorkspaceSources(repoPath: string, format: 'gomod' | '
 async function regularTarget(
   repoPath: string,
   child: string,
-  ignored: (name: string) => boolean,
+  ignored: (name: string, directory?: boolean) => boolean,
 ): Promise<boolean> {
   try {
     const canonical = await fs.realpath(path.join(repoPath, child));
     const relative = path.relative(await fs.realpath(repoPath), canonical);
-    if (outsideRepository(relative) || ignored(relative.split(path.sep).join('/'))) return false;
+    if (outsideRepository(relative)) return false;
+    // The walker prunes some directories based on their contents (e.g. pyvenv.cfg).
+    // Apply the same checks to each directory traversed by a file link.
+    const parts = relative.split(path.sep);
+    let prefix = '';
+    for (const [i, part] of parts.entries()) {
+      prefix = prefix ? `${prefix}/${part}` : part;
+      if (ignored(prefix, i < parts.length - 1)) return false;
+    }
     return (await fs.stat(canonical)).isFile();
   } catch {
     return false;

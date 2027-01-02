@@ -532,6 +532,92 @@ producer.send({topic: 'old', 'topic': 'new'});`,
       expect(rows.map((row) => row.contractId).sort()).toEqual(['topic::live', 'topic::new']);
     });
 
+    it.each(['js', 'ts', 'tsx'])(
+      'uses effective Kafka options after spreads and computed keys in %s',
+      async (ext) => {
+        writeFile(
+          `src/subscriber.${ext}`,
+          String.raw`const t\u006fpics = ['dynamic'];
+consumer.subscribe({topics: ['stale'], ...{topics: ['from-spread']}});
+consumer.subscribe({topics: ['stale-computed'], ['top\u0069cs']: ['computed']});
+consumer.subscribe({topics: ['stale-shorthand'], t\u006fpics});
+consumer.subscribe({topics: ['uncertain'], ...options});
+consumer.subscribe({topics: ['uncertain-key'], [key]: ['other']});
+consumer.subscribe({...options, topics: ['later']});
+consumer.subscribe({topics: ['kept'], ...{fromBeginning: true}});
+producer.send({topic: 'old', ['topic']: 'sent'});`,
+        );
+        const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+        expect(rows.map((row) => row.contractId).sort()).toEqual([
+          'topic::computed',
+          'topic::from-spread',
+          'topic::kept',
+          'topic::later',
+          'topic::sent',
+        ]);
+      },
+    );
+
+    it('tracks named Python Kafka consumers and rejects unrelated subscribers', async () => {
+      writeFile(
+        'app/reader.py',
+        `from confluent_kafka import Consumer
+from kafka import KafkaConsumer
+c = Consumer(config)
+c.subscribe(['orders'])
+reader = KafkaConsumer()
+reader.subscribe(topics=['stock'])
+unknown.subscribe(['unrelated'])
+c = Events()
+c.subscribe(['stale'])
+def run(reader):
+    reader.subscribe(['shadowed'])
+class Job:
+    def listen(self):
+        self.consumer.subscribe(['events'])
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::events',
+        'topic::orders',
+        'topic::stock',
+      ]);
+    });
+
+    it('follows Python Kafka import aliases only in their own scopes', async () => {
+      writeFile(
+        'app/subscribers.py',
+        `from confluent_kafka import Consumer as Client
+import kafka as k
+consumer = Client(config)
+consumer.subscribe(['orders'])
+def read():
+    records = k.KafkaConsumer()
+    records.subscribe(['records'])
+def other():
+    from unrelated import Consumer as Client
+    c = Client()
+    c.subscribe(['unrelated'])
+def shadow(Client):
+    Client().subscribe(['parameter'])
+def reassigned():
+    Client = Other
+    Client().subscribe(['assigned'])
+def nested():
+    from kafka import KafkaConsumer as Listener
+    Listener().subscribe(['events'])
+Listener().subscribe(['out-of-scope'])
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::events',
+        'topic::orders',
+        'topic::records',
+      ]);
+    });
+
     it('requires the string slice and callback arguments of SubscribeTopics', async () => {
       writeFile(
         'src/consumer.go',

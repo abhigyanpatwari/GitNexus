@@ -73,6 +73,9 @@ import type { SemanticModel } from './model/semantic-model.js';
 export interface WorkspacePackage {
   readonly name: string;
   readonly availableTo: (source: string, filePath: string) => boolean;
+  /** Optional evidence for declarations that cannot occur in the same build. */
+  readonly declarations?: ReadonlySet<string>;
+  readonly isAlternativeTo?: (other: WorkspacePackage) => boolean;
 }
 
 /**

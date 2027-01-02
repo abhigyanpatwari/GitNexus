@@ -32,6 +32,8 @@ export interface HttpDetection {
   acceptsHead?: boolean;
   /** Stable within a repository, shared by the GET and HEAD registrations on one router. */
   routerId?: string;
+  /** Registrations can be ordered only within one proven dispatch stack. */
+  headOrder?: { stack: string; offset: number };
   /** Raw path literal as seen in source (template placeholders intact). */
   path: string;
   /**

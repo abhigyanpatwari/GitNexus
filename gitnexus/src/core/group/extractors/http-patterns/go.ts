@@ -753,6 +753,22 @@ interface StdlibRouter {
   binding?: number;
 }
 
+// Source offsets are nonnegative. Use one identity for the package-level
+// methods and its exported default mux when passing a router to a helper.
+const DEFAULT_MUX = -1;
+
+function defaultServeMux(value: Parser.SyntaxNode, imports: RouterImports): StdlibRouter | null {
+  const pkg = value.childForFieldName('operand');
+  if (
+    value.childForFieldName('field')?.text !== 'DefaultServeMux' ||
+    pkg?.type !== 'identifier' ||
+    !imports.http.has(pkg.text) ||
+    isLocalName(pkg)
+  )
+    return null;
+  return { prefix: '', serveMux: true };
+}
+
 /**
  * Routers this file serves under a path it strips or prefixes —
  * `r.Mount("/api", sub)`, `http.StripPrefix("/api", sub)`, chi
@@ -846,7 +862,9 @@ function stdlibRouter(
     const outer = prefix === null ? null : stdlibRouter(parent, imports, mounted, depth + 1);
     return outer && { prefix: joinRoutePath(outer.prefix, prefix), serveMux: false };
   }
-  if (value.type !== 'call_expression' || mounted.values.has(value.id)) return null;
+  if (mounted.values.has(value.id)) return null;
+  if (value.type === 'selector_expression') return defaultServeMux(value, imports);
+  if (value.type !== 'call_expression') return null;
   const fn = value.childForFieldName('function');
   const field = fn?.childForFieldName('field')?.text;
   const operand = fn?.childForFieldName('operand');
@@ -872,6 +890,85 @@ function stdlibRouter(
   return outer && { prefix: joinRoutePath(outer.prefix, prefix), serveMux: false };
 }
 
+/** Parameter position to declaration offset, including grouped parameters. */
+function muxParameters(fn: Parser.SyntaxNode, imports: RouterImports) {
+  const params = new Map<number, number>();
+  let index = 0;
+  for (const declaration of codeChildren(fn.childForFieldName('parameters'))) {
+    const names = declaration.childrenForFieldName('name');
+    if (routerType(declaration.childForFieldName('type'), imports)?.serveMux) {
+      names.forEach((name, position) => params.set(index + position, name.startIndex));
+    }
+    index += Math.max(1, names.length);
+  }
+  return params;
+}
+
+function serveMuxParameters(root: Parser.SyntaxNode, imports: RouterImports) {
+  const helpers = new Map<string, Map<number, number>>();
+  for (const fn of root.namedChildren) {
+    if (fn.type !== 'function_declaration') continue;
+    const name = fn.childForFieldName('name');
+    const params = muxParameters(fn, imports);
+    if (name && params.size) helpers.set(name.text, params);
+  }
+  return helpers;
+}
+
+function muxArguments(
+  args: Parser.SyntaxNode[],
+  params: ReadonlyMap<number, number>,
+  aliases: Map<number, number | null>,
+  imports: RouterImports,
+  mounted: ReturnType<typeof mountedRouters>,
+) {
+  for (const [index, offset] of params) {
+    const router = args[index] && stdlibRouter(args[index], imports, mounted);
+    const binding = router?.serveMux ? (router.binding ?? DEFAULT_MUX) : undefined;
+    const previous = aliases.get(offset);
+    aliases.set(offset, previous === undefined || previous === binding ? (binding ?? null) : null);
+  }
+}
+
+// Only unify a parameter with its argument if all direct calls in this file
+// agree. A local function value can shadow a top-level helper.
+function sharedMuxParameters(
+  root: Parser.SyntaxNode,
+  imports: RouterImports,
+  mounted: ReturnType<typeof mountedRouters>,
+) {
+  const helpers = serveMuxParameters(root, imports);
+  const aliases = new Map<number, number | null>();
+  if (!helpers.size) return aliases;
+  for (const call of root.descendantsOfType('call_expression')) {
+    const fn = call.childForFieldName('function');
+    if (fn?.type !== 'identifier') continue;
+    const params = helpers.get(fn.text);
+    if (!params || isLocalName(fn)) continue;
+    const args = codeChildren(call.childForFieldName('arguments'));
+    muxArguments(args, params, aliases, imports, mounted);
+  }
+  return aliases;
+}
+
+function serveMuxRouterId(
+  binding: number | undefined,
+  file: string | undefined,
+  host: string | undefined,
+  aliases: ReadonlyMap<number, number | null>,
+) {
+  const seen = new Set<number>();
+  let current = binding ?? DEFAULT_MUX;
+  while (!seen.has(current)) {
+    seen.add(current);
+    const next = aliases.get(current);
+    if (next == null) break;
+    current = next;
+  }
+  const id = current === DEFAULT_MUX ? 'http.DefaultServeMux' : `${file}:${current}`;
+  return host ? JSON.stringify([id, host]) : id;
+}
+
 /**
  * A registration pattern. net/http's ServeMux reads `[METHOD ][HOST]/[PATH]`
  * (Go 1.22): without a method the handler serves every verb, so the route is
@@ -882,15 +979,18 @@ function stdlibRouter(
 function registrationPattern(
   pattern: string,
   serveMux: boolean,
-): { method: string; path: string } | null {
+): { method: string; path: string; host?: string } | null {
   if (!serveMux) return pattern.startsWith('/') ? { method: '*', path: pattern } : null;
   // The method is an HTTP token (`GET`, `M-SEARCH`); it must start with a letter.
-  const parts =
-    /^(?:([A-Za-z][\w!#$%&'*+.^`|~-]*)[ \t]+)?(?:[A-Za-z0-9.-]+(?::\d+)?)?(\/\S*)$/.exec(
-      pattern.trim(),
-    );
+  const parts = /^(?:([A-Za-z][\w!#$%&'*+.^`|~-]*)[ \t]+)?([A-Za-z0-9.-]+(?::\d+)?)?(\/\S*)$/.exec(
+    pattern.trim(),
+  );
   return parts
-    ? { method: parts[1]?.toUpperCase() ?? '*', path: parts[2].replace(/\{\$\}$/, '') }
+    ? {
+        method: parts[1]?.toUpperCase() ?? '*',
+        host: parts[2],
+        path: parts[3].replace(/\{\$\}$/, ''),
+      }
     : null;
 }
 
@@ -1070,6 +1170,7 @@ export const GO_HTTP_PLUGIN: HttpLanguagePlugin = {
     // net/http-style HandleFunc / Handle on a proven router. A `_test.go`
     // file's routers are httptest mocks, not services.
     const mounted = mountedRouters(tree.rootNode);
+    const aliases = sharedMuxParameters(tree.rootNode, imports, mounted);
     for (const match of fileRel?.endsWith('_test.go')
       ? []
       : runCompiledPatterns(HANDLE_FUNC_PATTERNS, tree)) {
@@ -1104,10 +1205,7 @@ export const GO_HTTP_PLUGIN: HttpLanguagePlugin = {
           ...(router.serveMux && method === 'GET' ? { acceptsHead: true } : {}),
           ...(router.serveMux && (method === 'GET' || method === 'HEAD')
             ? {
-                routerId:
-                  router.binding === undefined
-                    ? 'http.DefaultServeMux'
-                    : `${fileRel}:${router.binding}`,
+                routerId: serveMuxRouterId(router.binding, fileRel, route.host, aliases),
               }
             : {}),
           path: joinRoutePath(router.prefix, route.path),

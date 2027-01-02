@@ -20,6 +20,7 @@ import {
   type LbugConnectionHandle,
 } from '../lbug/lbug-config.js';
 import { dedupeContracts, dedupeCrossLinks } from './normalization.js';
+import { normalizeContractId, preferExplicitHead } from './matching.js';
 import { withGroupSyncLock } from './group-lock.js';
 import { createLogger } from '../logger.js';
 import { retryRename, writeFileAtomic } from '../../storage/fs-atomic.js';
@@ -424,6 +425,30 @@ export function contractNodeId(
   return createHash('sha256')
     .update(`${repo}\0${contractId}\0${role}\0${filePath}${anchor}`)
     .digest('hex');
+}
+
+function headEndpointId(endpoint: CrossLink['to'], normalized: string): string {
+  return contractNodeId(
+    endpoint.repo,
+    normalized.replace(/^http::GET::/, 'http::HEAD::'),
+    'provider',
+    endpoint.symbolRef.filePath,
+    endpoint.symbolUid,
+    endpoint.symbolRef.name,
+  );
+}
+
+// Only index successfully stored providers. If one symbol serves several
+// methods on the same path, dispatch order decides which row handles HEAD.
+function headProviderIds(rows: ReadonlyMap<StoredContract, string>) {
+  const result = new Map<string, string>();
+  for (const provider of preferExplicitHead([...rows.keys()])) {
+    const normalized = normalizeContractId(provider.contractId);
+    const key = headEndpointId(provider, normalized);
+    const id = rows.get(provider);
+    if (id && (!result.has(key) || normalized.startsWith('http::HEAD::'))) result.set(key, id);
+  }
+  return result;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1217,7 +1242,7 @@ export async function writeBridgeUnlocked(
       // endpoints — see ContractLookupIndex.
       const lookupIndex = createContractLookupIndex();
       const insertedNodes = new Set<string>();
-      const implicitHead = new Map<string, string>();
+      const headRows = new Map<StoredContract, string>();
 
       // Insert contracts — tolerate individual failures (e.g., a corrupt meta
       // that can't be serialized). The whole sync must not fail because one
@@ -1268,18 +1293,10 @@ export async function writeBridgeUnlocked(
           insertedNodes.add(id);
           if (
             c.role === 'provider' &&
-            c.meta.acceptsHead &&
-            c.contractId.startsWith('http::GET::')
+            c.type === 'http' &&
+            (c.meta.acceptsHead || normalizeContractId(c.contractId).startsWith('http::HEAD::'))
           ) {
-            const headId = contractNodeId(
-              c.repo,
-              c.contractId.replace(/^http::GET::/, 'http::HEAD::'),
-              c.role,
-              c.symbolRef.filePath,
-              c.symbolUid,
-              c.symbolRef.name,
-            );
-            implicitHead.set(headId, id);
+            headRows.set(c, id);
           }
         } catch (err) {
           report.contractsFailed++;
@@ -1322,11 +1339,19 @@ export async function writeBridgeUnlocked(
       // `grpc::Service/Method`) — that's why we resolve each endpoint
       // independently via its own `(repo, role, symbolUid, filePath, symbolName)`
       // tuple rather than matching on contractId.
+      const headIds = headProviderIds(headRows);
       const endpointId = (
         link: CrossLink,
         endpoint: CrossLink['from'],
         role: 'consumer' | 'provider',
       ) => {
+        if (role === 'provider' && link.type === 'http') {
+          const normalized = normalizeContractId(link.contractId);
+          if (normalized.startsWith('http::HEAD::')) {
+            const winner = headIds.get(headEndpointId(endpoint, normalized));
+            if (winner) return winner;
+          }
+        }
         // One symbol can hold several contracts, and several symbols in a file can
         // share a name, so prefer the row of this exact contract and endpoint.
         const id = contractNodeId(
@@ -1338,10 +1363,6 @@ export async function writeBridgeUnlocked(
           endpoint.symbolRef.name,
         );
         if (insertedNodes.has(id)) return id;
-        // A single handler may serve several paths. An implicit HEAD link
-        // belongs to the GET row for its path, before any symbol-only fallback.
-        const getId = implicitHead.get(id);
-        if (getId) return getId;
         // Several Socket.IO contracts can share an indexed File UID, so only the
         // row for this direction, channel and event belongs to this link.
         if (link.type === 'socketio') return null;

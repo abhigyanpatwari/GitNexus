@@ -164,43 +164,42 @@ function extractIncludes(content: string, sanitizedContent: string): string[] {
 // Count paths, including ignored files, before considering a suffix unique.
 // This names-only walk runs at most once and only for a possible search hit.
 // Ignored files are never read or eligible as service definitions.
-function searchIncludePaths(repoPath: string) {
-  let pathsByName: Map<string, string[]> | undefined;
-  return async (suffixes: string[], candidate: string) => {
-    if (!pathsByName) {
-      pathsByName = new Map();
-      const paths = await glob('**/*', {
-        cwd: await resolveGlobRoot(repoPath),
-        dot: true,
-        follow: false,
-        withFileTypes: true,
-        ignore: {
-          childrenIgnored: (entry) => entry.name === '.git' || entry.isSymbolicLink(),
-          ignored: (entry) => !entry.isSymbolicLink() && !entry.name.endsWith('.thrift'),
-        },
-      });
-      for (const entry of paths) {
-        // A linked directory could hide a matching IDL. For a link to a
-        // regular file in this checkout, only the link's own name matters.
-        if (entry.isSymbolicLink()) {
-          const target = await entry.readlink();
-          if (
-            !target ||
-            outsideRepository(target.relative()) ||
-            !(await target.lstat())?.isFile()
-          ) {
-            pathsByName.clear();
-            return false;
-          }
-          if (!entry.name.endsWith('.thrift')) continue;
-        } else if (!entry.isFile()) continue;
-        const file = normalizeThriftPath(entry.relative());
-        const key = path.posix.basename(file);
-        const group = pathsByName.get(key) ?? [];
-        group.push(file);
-        pathsByName.set(key, group);
+async function indexThriftPaths(repoPath: string) {
+  const pathsByName = new Map<string, string[]>();
+  const paths = await glob('**/*', {
+    cwd: await resolveGlobRoot(repoPath),
+    dot: true,
+    follow: false,
+    withFileTypes: true,
+    ignore: {
+      childrenIgnored: (entry) => entry.name === '.git' || entry.isSymbolicLink(),
+      ignored: (entry) => !entry.isSymbolicLink() && !entry.name.endsWith('.thrift'),
+    },
+  });
+  for (const entry of paths) {
+    // A linked directory could hide a matching IDL. For a link to a
+    // regular file in this checkout, only the link's own name matters.
+    if (entry.isSymbolicLink()) {
+      const target = await entry.readlink();
+      if (!target || outsideRepository(target.relative()) || !(await target.lstat())?.isFile()) {
+        return new Map<string, string[]>();
       }
-    }
+      if (!entry.name.endsWith('.thrift')) continue;
+    } else if (!entry.isFile()) continue;
+    const file = normalizeThriftPath(entry.relative());
+    const key = path.posix.basename(file);
+    const group = pathsByName.get(key) ?? [];
+    group.push(file);
+    pathsByName.set(key, group);
+  }
+  return pathsByName;
+}
+
+function searchIncludePaths(repoPath: string) {
+  let index: ReturnType<typeof indexThriftPaths> | undefined;
+  return async (suffixes: string[], candidate: string) => {
+    index ??= indexThriftPaths(repoPath);
+    const pathsByName = await index;
     const files = pathsByName.get(path.posix.basename(candidate)) ?? [];
     return (
       files.includes(candidate) &&

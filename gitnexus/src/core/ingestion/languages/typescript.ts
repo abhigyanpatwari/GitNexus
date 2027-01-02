@@ -157,7 +157,7 @@ import {
   snapshotDependencies,
   type FetchWrapperContext,
 } from './typescript/fetch-wrapper.js';
-import { resolveFile } from './typescript/file-candidates.js';
+import { resolveFile, resolveJavaScriptFile } from './typescript/file-candidates.js';
 import { importsExpressFour, matchSubpathMap } from './typescript/workspace-packages.js';
 import { extractFrameworkRouteFacts } from './typescript/framework-constant-paths.js';
 import type { RequestLocations } from '../route-extractors/request-site.js';
@@ -790,7 +790,7 @@ export const typescriptProvider = defineLanguage({
 });
 
 export const javascriptProvider = defineLanguage({
-  workspaceModuleResolver: { resolveFile, matchSubpathMap },
+  workspaceModuleResolver: { resolveFile: resolveJavaScriptFile, matchSubpathMap },
   socketIoEndpoints: findTypeScriptEndpoints,
   id: SupportedLanguages.JavaScript,
   rename: typescriptRenameProvider,

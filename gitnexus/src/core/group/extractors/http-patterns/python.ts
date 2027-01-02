@@ -607,7 +607,9 @@ function recordBinding(
   }
 }
 
-function precedingBinding(list: ClientBinding[], offset: number) {
+function precedingBinding(list: ClientBinding[], offset: number, deferred = false) {
+  // A deferred lookup can see the complete outer scope.
+  if (deferred) return list.at(-1);
   for (let i = list.length - 1; i >= 0; i--) {
     if (list[i].offset < offset) return list[i];
   }
@@ -638,7 +640,7 @@ function lookupFactory(
     if (deferred && scope?.type === 'class_definition') continue;
     const list = bindings.get(bindingKey(scope, name.text));
     if (list) {
-      const binding = deferred ? list.at(-1) : precedingBinding(list, name.startIndex);
+      const binding = precedingBinding(list, name.startIndex, deferred);
       if (binding || scope?.type !== 'class_definition') return binding;
     }
     if (!scope) break;
@@ -755,32 +757,40 @@ function shadowsInComprehension(client: Parser.SyntaxNode) {
   return false;
 }
 
+function instanceBinding(
+  bindings: ClientBindings,
+  key: string,
+  local: ClientBinding[] | undefined,
+): ClientBinding | undefined {
+  const entry = bindings.get(key)?.at(-1);
+  if (entry && entry.kind !== 'placeholder') return entry;
+  const candidates = bindings.get(key + ':setup');
+  if (candidates?.length !== 1 || local?.includes(candidates[0])) return;
+  return candidates[0];
+}
+
 function trackedHttpClientModule(
   bindings: ClientBindings,
   clientNode: Parser.SyntaxNode,
 ): string | undefined {
   if (shadowsInComprehension(clientNode)) return;
-  const scope = enclosingScope(clientNode.parent);
-  const local = bindings.get(bindingKey(scope, clientNode.text));
-  let entry = local && precedingBinding(local, clientNode.startIndex);
-  if (
-    !entry &&
-    clientNode.type === 'attribute' &&
-    scope?.type === 'function_definition' &&
-    scope.childForFieldName('name')?.text !== '__init__'
-  ) {
-    const owner = enclosingScope(scope.parent);
-    if (owner?.type === 'class_definition') {
-      const attribute = bindingKey(owner, clientNode.text);
-      entry = bindings.get(attribute)?.at(-1);
-      const candidates = bindings.get(attribute + ':setup');
-      if (
-        (!entry || entry.kind === 'placeholder') &&
-        candidates?.length === 1 &&
-        !local?.includes(candidates[0])
-      )
-        entry = candidates[0];
+  const receiver = clientNode.childForFieldName('object')?.text;
+  let scope = enclosingScope(clientNode.parent);
+  let entry: ClientBinding | undefined;
+  for (;;) {
+    const local = bindings.get(bindingKey(scope, clientNode.text));
+    entry = local && precedingBinding(local, clientNode.startIndex);
+    if (entry || !receiver || scope?.type !== 'function_definition') break;
+    const outer = enclosingScope(scope.parent);
+    if (outer?.type === 'class_definition') {
+      if (scope.childForFieldName('name')?.text !== '__init__') {
+        entry = instanceBinding(bindings, bindingKey(outer, clientNode.text), local);
+      }
+      break;
     }
+    // Nested functions capture the method receiver unless they bind it locally.
+    if (outer?.type !== 'function_definition' || bindings.has(bindingKey(scope, receiver))) break;
+    scope = outer;
   }
   return entry?.factory ? clientFactoryModule(bindings, entry.factory) : undefined;
 }

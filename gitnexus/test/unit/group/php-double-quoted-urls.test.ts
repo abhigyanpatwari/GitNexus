@@ -96,6 +96,56 @@ ${call}
 new Request('GET', $path);`),
     ).toEqual(expected);
   });
+  it.each([
+    ['refresh();', []],
+    ['if ($ok) { resetPath(); }', []],
+    ['unrelated();', [['GET', '/api/users']]],
+    ['', [['GET', '/api/users']]],
+  ] as const)('follows transitive global writes through call cycles for %s', (call, expected) => {
+    expect(
+      consumers(`$path='/api/users';
+function changePath() { global $path; $path='/api/orders'; }
+function resetPath() { if ($retry) refresh(); changePath(); }
+function refresh() { resetPath(); }
+function unrelated() { $noop = function () { refresh(); }; }
+${call}
+new Request('GET', $path);`),
+    ).toEqual(expected);
+  });
+
+  it.each([
+    [String.raw`\App\changePath();`, []],
+    [String.raw`namespace\changePath();`, []],
+    [String.raw`\App\refresh();`, []],
+    [String.raw`\Other\changePath();`, [['GET', '/api/users']]],
+    [String.raw`\changePath();`, [['GET', '/api/users']]],
+  ] as const)('resolves qualified global writers in %s', (call, expected) => {
+    expect(
+      consumers(String.raw`namespace App;
+$path='/api/users';
+function changePath() { global $path; $path='/api/orders'; }
+function refresh() { \App\changePath(); }
+${call}
+new Request('GET', $path);`),
+    ).toEqual(expected);
+  });
+
+  it('distinguishes same-named functions in braced namespaces', () => {
+    expect(
+      consumers(String.raw`namespace App {
+  function changePath() { global $path; $path='/api/orders'; }
+}
+namespace Other {
+  function changePath() {}
+  $path='/api/users';
+  changePath();
+  new Request('GET', $path);
+  \App\changePath();
+  new Request('POST', $path);
+}`),
+    ).toEqual([['GET', '/api/users']]);
+  });
+
   it('ignores writes local to an unrelated callback', () => {
     expect(
       consumers(`$path='/api/users';

@@ -190,6 +190,23 @@ class Api:
         self.client = httpx.Client()
 `,
     ],
+    [
+      'instance clients captured by closures, excluding shadow parameters',
+      `import httpx
+class Api:
+    def __init__(self):
+        self.client = httpx.Client()
+    def load(self):
+        def run():
+            self.client.get('/items')
+        def local(self):
+            self.client.get('/other')
+        def replaced():
+            self = fake
+            self.client.get('/rebound')
+        run()
+`,
+    ],
   ])('tracks %s in the right scope', (_, code) => {
     expect(consumers(code)).toEqual([['python-httpx', 'GET', '/items']]);
   });

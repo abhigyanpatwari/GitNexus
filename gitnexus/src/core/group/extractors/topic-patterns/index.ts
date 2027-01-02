@@ -5,7 +5,7 @@ import type { CompiledPatterns } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
 import { JAVA_TOPIC_PROVIDER } from './java.js';
 import { GO_TOPIC_PROVIDER } from './go.js';
-import { PYTHON_TOPIC_PROVIDER } from './python.js';
+import { decodePythonTopic, PYTHON_TOPIC_PROVIDER } from './python.js';
 import {
   JAVASCRIPT_TOPIC_PROVIDER,
   TYPESCRIPT_TOPIC_PROVIDER,
@@ -38,7 +38,7 @@ function withDecoder(
 const REGISTRY: Record<string, CompiledPatterns<TopicMeta>> = {
   '.java': JAVA_TOPIC_PROVIDER,
   '.go': withDecoder(GO_TOPIC_PROVIDER, goStringLiteral),
-  '.py': withDecoder(PYTHON_TOPIC_PROVIDER, pythonRouteStringLiteral),
+  '.py': withDecoder(PYTHON_TOPIC_PROVIDER, decodePythonTopic(pythonRouteStringLiteral)),
   '.js': JAVASCRIPT_TOPIC_PROVIDER,
   '.jsx': JAVASCRIPT_TOPIC_PROVIDER,
   '.ts': TYPESCRIPT_TOPIC_PROVIDER,

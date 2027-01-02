@@ -399,7 +399,7 @@ async function indexWorkspaceTypes(
 
 function workspaceMemberTypeLookup(consumers: Set<string>) {
   const sources = new Map<string, SourceIndex>();
-  const typesByFile = new Map<string, Map<string, number | undefined>>();
+  const typesByFile = new Map<string, Map<string, number>>();
   const releaseTrees = createTreeReleaser();
   async function index(repoPath: string) {
     let result = sources.get(repoPath);
@@ -443,7 +443,7 @@ function typeNamesOf(file: string, content: string): Set<string> {
 }
 
 async function readJavaMemberTypes(repoPath: string, file: string) {
-  const names = new Map<string, number | undefined>();
+  const names = new Map<string, number>();
   const content = await readSafeBounded(
     repoPath,
     path.relative(repoPath, file),
@@ -483,9 +483,7 @@ function typeDeclarationName(node: SyntaxNode, extractor: ClassExtractor) {
 }
 
 function declaredTypes(root: SyntaxNode, extractor: ClassExtractor) {
-  const names = new Map<string, number | undefined>();
-  const bySimpleName = new Map<string, string>();
-  const duplicates = new Set<string>();
+  const names = new Map<string, number>();
   const pending = [root];
   while (pending.length) {
     const node = pending.pop();
@@ -494,16 +492,8 @@ function declaredTypes(root: SyntaxNode, extractor: ClassExtractor) {
     if (node.type === 'block' || node.type === 'function_body' || node.type === 'lambda_literal')
       continue;
     const qualifiedName = typeDeclarationName(node, extractor);
-    if (qualifiedName) {
-      const simple = qualifiedName.slice(qualifiedName.lastIndexOf('.') + 1);
-      if (bySimpleName.has(simple)) duplicates.add(simple);
-      bySimpleName.set(simple, qualifiedName);
-      names.set(qualifiedName, node.startPosition.row);
-    }
+    if (qualifiedName) names.set(qualifiedName, node.startPosition.row);
     for (const child of node.namedChildren) pending.push(child);
-  }
-  for (const [simple, qualified] of bySimpleName) {
-    if (!duplicates.has(simple)) names.set(qualified, undefined);
   }
   return names;
 }

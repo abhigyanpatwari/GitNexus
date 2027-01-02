@@ -116,9 +116,9 @@ function elixirCode(content: string): string {
   return result;
 }
 
-function* depsBodies(code: string): Iterable<string> {
+function collectMixDefinitions(code: string) {
   const definitions = new Map<string, string[]>();
-  const markers = /\bdefp?\s+(\w+)|^[\t ]*(@\w+)\s+(?=\[)|\bdo\b(?!:)|\bfn\b|\bend\b/gm;
+  const markers = /\bdefp?\s+(\w+)|^[\t ]*(@\w+)\s+(?=\[)|\bdo\b|\bfn\b|\bend\b/gm;
   let current: string | undefined;
   let start = 0;
   let blocks = 0;
@@ -130,6 +130,8 @@ function* depsBodies(code: string): Iterable<string> {
     current = undefined;
   }
   for (const token of code.matchAll(markers)) {
+    // A keyword argument (`do:`) has no matching `end`.
+    if (token[0] === 'do' && code[token.index + 2] === ':') continue;
     if (token[1] || token[2]) {
       finish(token.index);
       current = token[1] ?? token[2];
@@ -139,7 +141,11 @@ function* depsBodies(code: string): Iterable<string> {
     else if (--blocks <= 0) finish(token.index);
   }
   finish(code.length);
+  return definitions;
+}
 
+function* depsBodies(code: string): Iterable<string> {
+  const definitions = collectMixDefinitions(code);
   // Follow references from the project's deps option. Some manifests only
   // expose the conventional deps function. A cycle must never revisit a body.
   const pending = new Set<string>();
@@ -148,7 +154,7 @@ function* depsBodies(code: string): Iterable<string> {
   for (const name of pending) {
     for (const body of definitions.get(name) ?? []) {
       yield body;
-      for (const ref of body.matchAll(/(?<![\w.:])(@\w+|\w+(?=\s*\(\s*\)))/g)) pending.add(ref[1]);
+      for (const ref of body.matchAll(/(?<![\w.:])(@\w+|\w+(?=\s*\())/g)) pending.add(ref[1]);
     }
   }
 }
@@ -272,23 +278,25 @@ function aliasScopes(code: string) {
   const parents: Map<string, string>[] = [];
   let inline: { parent: Map<string, string>; depth: number; brackets: number } | undefined;
   let defining = false;
+  function handleDelimiter(token: string, index: number) {
+    if (inline?.depth !== parents.length) return;
+    if ('([{'.includes(token)) inline.brackets++;
+    else if (')]}'.includes(token)) inline.brackets--;
+    else if (inline.brackets === 0) {
+      // End a one-line definition at its expression boundary. The next
+      // statement may be a module-level alias, before the next def.
+      const previous = code.slice(Math.max(0, index - 80), index).trimEnd();
+      if (token === ';' || !/[,:.|+*/=<>\\-]$/.test(previous)) {
+        aliases = inline.parent;
+        inline = undefined;
+      }
+    }
+  }
   return (position: number) => {
     while (marker && marker.index < position) {
       const token = marker[0];
       if (token.length === 1) {
-        if (inline && parents.length === inline.depth) {
-          if ('([{'.includes(token)) inline.brackets++;
-          else if (')]}'.includes(token)) inline.brackets--;
-          else if (inline.brackets === 0) {
-            // End a one-line definition at its expression boundary. The next
-            // statement may be a module-level alias, before the next def.
-            const previous = code.slice(Math.max(0, marker.index - 80), marker.index).trimEnd();
-            if (token === ';' || !/[,:.|+*/=<>\\-]$/.test(previous)) {
-              aliases = inline.parent;
-              inline = undefined;
-            }
-          }
-        }
+        handleDelimiter(token, marker.index);
       } else if (token === 'def' || token === 'defp') {
         aliases = inline?.parent ?? aliases;
         inline = undefined;
@@ -378,11 +386,7 @@ export interface ElixirWorkspaceResult {
   discoveredApps: Map<string, ElixirAppMeta>;
 }
 
-export async function extractElixirWorkspaceLinks(
-  repos: Record<string, string>,
-  repoPaths: Map<string, string>,
-  _dbExecutors?: Map<string, CypherExecutor>,
-): Promise<ElixirWorkspaceResult> {
+async function discoverElixirApps(repos: Record<string, string>, repoPaths: Map<string, string>) {
   const appsByName = new Map<string, ElixirAppMeta>();
   const appsByGroupPath = new Map<string, ElixirAppMeta>();
 
@@ -411,7 +415,33 @@ export async function extractElixirWorkspaceLinks(
     appsByName.set(manifest.appName, meta);
     appsByGroupPath.set(groupPath, meta);
   }
+  return { appsByName, appsByGroupPath };
+}
 
+async function namespaceOwners(
+  app: ElixirAppMeta,
+  dependencies: ElixirAppMeta[],
+  prefixes: Map<string, string | undefined>,
+) {
+  const owners = new Map<string, string>();
+  const candidates = [...dependencies, app];
+  for (const dep of candidates) owners.set(dep.modulePrefix, dep.appName);
+  for (const dep of candidates) {
+    if (!prefixes.has(dep.appName)) prefixes.set(dep.appName, await projectNamespace(dep));
+    const prefix = prefixes.get(dep.appName);
+    if (prefix) owners.set(prefix, dep.appName);
+  }
+  // Reserve the local namespace unless the project confirms a different one.
+  if (!prefixes.get(app.appName)) owners.set(app.modulePrefix, app.appName);
+  return new Map([...owners].sort(([a], [b]) => b.length - a.length));
+}
+
+export async function extractElixirWorkspaceLinks(
+  repos: Record<string, string>,
+  repoPaths: Map<string, string>,
+  _dbExecutors?: Map<string, CypherExecutor>,
+): Promise<ElixirWorkspaceResult> {
+  const { appsByName, appsByGroupPath } = await discoverElixirApps(repos, repoPaths);
   const links: GroupManifestLink[] = [];
   const seen = new Set<string>();
   const prefixes = new Map<string, string | undefined>();
@@ -423,22 +453,7 @@ export async function extractElixirWorkspaceLinks(
       .filter((dep) => dep !== undefined);
     if (groupDeps.length === 0) continue;
 
-    // A verified project namespace takes precedence over an inferred app name.
-    const appsByPrefix = new Map<string, string>();
-    for (const dep of groupDeps) appsByPrefix.set(dep.modulePrefix, dep.appName);
-    for (const dep of groupDeps) {
-      if (!prefixes.has(dep.appName)) prefixes.set(dep.appName, await projectNamespace(dep));
-      const prefix = prefixes.get(dep.appName);
-      if (prefix) appsByPrefix.set(prefix, dep.appName);
-    }
-    // The current application's namespace also participates in longest-prefix lookup.
-    appsByPrefix.set(app.modulePrefix, app.appName);
-    if (!prefixes.has(app.appName)) prefixes.set(app.appName, await projectNamespace(app));
-    const local = prefixes.get(app.appName);
-    if (local) appsByPrefix.set(local, app.appName);
-    // Longest prefix first, so that Acme.Auth.Token belongs to Acme.Auth and not to Acme
-    const knownApps = new Map([...appsByPrefix].sort(([a], [b]) => b.length - a.length));
-
+    const knownApps = await namespaceOwners(app, groupDeps, prefixes);
     const imports = await scanElixirImports(app.repoPath, knownApps);
 
     for (const imp of imports) {

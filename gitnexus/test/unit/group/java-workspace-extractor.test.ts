@@ -301,6 +301,19 @@ kotlin {
     ]);
   });
 
+  it('keeps the class line when a function in the same file shares its name', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'auth'));
+    await writeFile(
+      'lib/src/main/kotlin/Models.kt',
+      'package p\nclass Token\nfun Token(value: String) = value\n',
+    );
+    await writeFile('app/pom.xml', pomTemplate('org.example', 'app', ['com.acme:auth']));
+    await writeFile('app/src/main/kotlin/App.kt', 'package app\nimport p.Token\nclass App\n');
+    expect((await extractNamed(['lib', 'app'])).links).toMatchObject([
+      { contract: 'auth::Token', providerFile: 'src/main/kotlin/Models.kt', providerLine: 1 },
+    ]);
+  });
+
   it('distinguishes nested classes declared in one file and keeps generated member owners', async () => {
     await writeFile('lib/pom.xml', pomTemplate('com.acme', 'auth'));
     await writeFile(

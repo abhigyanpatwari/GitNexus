@@ -423,6 +423,95 @@ func routes() {
     expect(contracts.filter((c) => c.meta.acceptsHead).map((c) => c.symbolUid)).toEqual(['']);
   });
 
+  it.each([
+    ['same mux', 'registerGET(m); registerHEAD(1, m)', ['status']],
+    [
+      'the default mux',
+      'registerGET(http.DefaultServeMux); registerHEAD(1, http.DefaultServeMux)',
+      ['status'],
+    ],
+    [
+      'a local alias of the default mux',
+      'd := http.DefaultServeMux; registerGET(d); registerHEAD(1, http.DefaultServeMux)',
+      ['status'],
+    ],
+    [
+      'a local object shadowing the package',
+      'registerGET(http.DefaultServeMux); { http := local; registerHEAD(1, http.DefaultServeMux) }',
+      ['list', 'status'],
+    ],
+    ['different muxes', 'registerGET(m); registerHEAD(1, n)', ['list', 'status']],
+    [
+      'different arguments',
+      'registerGET(m); registerGET(n); registerHEAD(1, m)',
+      ['list', 'status'],
+    ],
+    [
+      'shadowed helper',
+      'registerGET(m); registerHEAD := func(int, *http.ServeMux) {}; registerHEAD(1, m)',
+      ['list', 'status'],
+    ],
+  ] as const)('matches ServeMux registrations in helpers with %s', async (_, calls, expected) => {
+    fs.writeFileSync(
+      path.join(tmpDir, 'routes.go'),
+      `package main
+import "net/http"
+func registerGET(r *http.ServeMux) { r.HandleFunc("GET /items", list) }
+func registerHEAD(_ int, r *http.ServeMux) { r.HandleFunc("HEAD /items", status) }
+func routes() {
+  m := http.NewServeMux()
+  n := http.NewServeMux()
+  _, _ = m, n
+  ${calls}
+  http.Head("/items")
+}
+`,
+    );
+    const contracts = await new HttpRouteExtractor().extract(
+      null,
+      tmpDir,
+      repoHandle(tmpDir, 'backend'),
+    );
+    const all = contracts.map((c) => ({
+      ...c,
+      repo: c.role === 'provider' ? 'backend' : 'client',
+    }));
+    expect(
+      runExactMatch(all)
+        .matched.map((l) => l.to.symbolRef.name)
+        .sort(),
+    ).toEqual(expected);
+  });
+
+  it('keeps the generic GET fallback when HEAD only serves one host', async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, 'routes.go'),
+      `package main
+import "net/http"
+func routes() {
+  m := http.NewServeMux()
+  m.HandleFunc("GET /items", list)
+  m.HandleFunc("HEAD example.com/items", status)
+  m.HandleFunc("GET example.com/users", users)
+  m.HandleFunc("HEAD example.com/users", usersHead)
+  http.Head("/items")
+  http.Head("/users")
+}
+`,
+    );
+    const contracts = await new HttpRouteExtractor().extract(
+      null,
+      tmpDir,
+      repoHandle(tmpDir, 'backend'),
+    );
+    const all = contracts.map((c) => ({
+      ...c,
+      repo: c.role === 'provider' ? 'backend' : 'client',
+    }));
+    const { matched } = runExactMatch(all);
+    expect(matched.map((l) => l.to.symbolRef.name).sort()).toEqual(['list', 'status', 'usersHead']);
+  });
+
   it('keeps muxes declared in a grouped parameter list distinct', async () => {
     fs.writeFileSync(
       path.join(tmpDir, 'routes.go'),

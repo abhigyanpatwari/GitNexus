@@ -202,6 +202,15 @@ function invokedSetupWrappers(root: SyntaxNode) {
   return invoked;
 }
 
+function setupRequirements(value: SyntaxNode | undefined) {
+  const deps = new Set<string>();
+  for (const item of dependencyItems(value)) {
+    const spec = dependencyLiteral(item);
+    if (spec) deps.add(extractPepName(spec));
+  }
+  return [...deps];
+}
+
 function parseSetupPy(
   content: string,
   file: string,
@@ -229,12 +238,8 @@ function parseSetupPy(
     const args = setupArguments(call);
     const name = setupLiteral(args.get('name')?.text ?? '');
     if (!name) continue;
-    const deps = new Set<string>();
-    for (const item of dependencyItems(args.get('install_requires'))) {
-      const spec = dependencyLiteral(item);
-      if (spec) deps.add(extractPepName(spec));
-    }
-    return { name, importName: toPythonImportName(name), deps: [...deps] };
+    const deps = setupRequirements(args.get('install_requires'));
+    return { name, importName: toPythonImportName(name), deps };
   }
   return null;
 }

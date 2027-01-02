@@ -97,6 +97,7 @@ describe('JavaWorkspaceExtractor', () => {
       type: 'custom',
       contract: 'models::User',
       providerFile: 'src/main/java/com/acme/models/User.java',
+      providerLine: 1,
       role: 'provider',
     });
   });
@@ -151,6 +152,7 @@ describe('JavaWorkspaceExtractor', () => {
         type: 'custom',
         contract: 'shared-lib::SharedType',
         providerFile: 'src/main/java/com/example/shared/lib/SharedType.java',
+        providerLine: 1,
         role: 'provider',
       },
       {
@@ -159,6 +161,7 @@ describe('JavaWorkspaceExtractor', () => {
         type: 'custom',
         contract: 'shared-lib::SharedType',
         providerFile: 'src/main/java/com/example/shared/lib/SharedType.java',
+        providerLine: 1,
         role: 'provider',
       },
     ]);
@@ -308,6 +311,7 @@ describe('JavaWorkspaceExtractor', () => {
         type: 'custom',
         contract: 'models::User',
         providerFile: 'src/main/java/com/acme/models/User.java',
+        providerLine: 1,
         role: 'provider',
       },
     ]);
@@ -399,6 +403,7 @@ describe('JavaWorkspaceExtractor', () => {
         type: 'custom',
         contract: 'core::Config',
         providerFile: 'src/main/java/com/acme/core/Config.java',
+        providerLine: 1,
         role: 'provider',
       },
     ]);
@@ -432,6 +437,7 @@ describe('JavaWorkspaceExtractor', () => {
         type: 'custom',
         contract: 'core::Config',
         providerFile: 'src/main/java/com/acme/core/Config.java',
+        providerLine: 1,
         role: 'provider',
       },
     ]);
@@ -469,6 +475,7 @@ describe('JavaWorkspaceExtractor', () => {
         type: 'custom',
         contract: 'shared-core::Flag',
         providerFile: 'src/main/java/com/acme/shared/core/Flag.java',
+        providerLine: 1,
         role: 'provider',
       },
     ]);
@@ -637,6 +644,7 @@ dependencies {
         type: 'custom',
         contract: 'shared-lib::SharedType',
         providerFile: 'src/main/java/com/example/shared/lib/SharedType.java',
+        providerLine: 1,
         role: 'provider',
       },
     ]);

@@ -293,7 +293,37 @@ function headRoutes(provider: StoredContract): string[] {
     : [headRouteKey(provider)];
 }
 
+// An earlier GET can claim HEAD only on a stack with comparable registrations.
+// Equal offsets belong to the same route builder, where explicit HEAD wins.
+function firstGetOffsets(contracts: StoredContract[]): Map<string, number> {
+  const first = new Map<string, number>();
+  for (const p of contracts) {
+    if (p.role !== 'provider' || !p.meta.acceptsHead || !Array.isArray(p.meta.headOrders)) continue;
+    for (const order of p.meta.headOrders) {
+      const key = JSON.stringify([headRouteKey(p, order.router), order.stack]);
+      first.set(key, Math.min(first.get(key) ?? Infinity, order.offset));
+    }
+  }
+  return first;
+}
+
+function eligibleHeadRoutes(provider: StoredContract, first: Map<string, number>) {
+  const keys = headRoutes(provider);
+  if (!Array.isArray(provider.meta.headOrders)) return keys;
+  // Extraction merges repeat registrations of the same handler. A later HEAD
+  // cannot cancel an earlier one that already won on this router.
+  const eligible = new Map<string, boolean>();
+  for (const order of provider.meta.headOrders) {
+    const key = headRouteKey(provider, order.router);
+    if (eligible.get(key)) continue;
+    const offset = first.get(JSON.stringify([key, order.stack]));
+    eligible.set(key, offset === undefined || order.offset <= offset);
+  }
+  return keys.filter((key) => eligible.get(key) !== false);
+}
+
 function explicitHeadRoutes(contracts: StoredContract[]): Set<string> {
+  const first = firstGetOffsets(contracts);
   return new Set(
     contracts
       .filter(
@@ -302,18 +332,21 @@ function explicitHeadRoutes(contracts: StoredContract[]): Set<string> {
           p.type === 'http' &&
           normalizeContractId(p.contractId).startsWith('http::HEAD::'),
       )
-      .flatMap(headRoutes),
+      .flatMap((p) => eligibleHeadRoutes(p, first)),
   );
 }
 
 function servesHead(provider: StoredContract, explicit: Set<string>): boolean {
+  const id = normalizeContractId(provider.contractId);
+  if (id.startsWith('http::HEAD::')) return headRoutes(provider).some((key) => explicit.has(key));
   return (
-    !normalizeContractId(provider.contractId).startsWith('http::GET::') ||
+    !id.startsWith('http::GET::') ||
     (provider.meta.acceptsHead === true && headRoutes(provider).some((key) => !explicit.has(key)))
   );
 }
 
-function preferExplicitHead(providers: StoredContract[]): StoredContract[] {
+/** The bridge and the matcher must agree when one symbol serves both verbs. */
+export function preferExplicitHead(providers: StoredContract[]): StoredContract[] {
   const explicit = explicitHeadRoutes(providers);
   return providers.filter((p) => servesHead(p, explicit));
 }

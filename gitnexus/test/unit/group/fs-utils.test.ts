@@ -40,12 +40,16 @@ describe('group extractor readSafe', () => {
       await fs.writeFile(path.join(repo, '..project/source.txt'), 'class Config {}');
       await fs.writeFile(path.join(repo, '..project/.gitignore'), 'ignored.txt\n');
       await fs.writeFile(path.join(repo, '..project/ignored.txt'), 'ignored');
+      await fs.mkdir(path.join(repo, 'project/env'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'project/env/pyvenv.cfg'), '');
+      await fs.writeFile(path.join(repo, 'project/env/internal.txt'), 'ignored');
       await fs.writeFile(path.join(repo, 'skip.txt'), 'ignored');
       await fs.writeFile(path.join(repo, '.gitnexusignore'), 'skip.txt\n');
       await fs.writeFile(path.join(root, 'other.txt'), 'external');
       for (const [name, target] of [
         ['included', '..project/source.txt'],
         ['nested', '..project/ignored.txt'],
+        ['environment', 'project/env/internal.txt'],
         ['gone', 'missing'],
         ['dir', '.'],
         ['out', '../other.txt'],

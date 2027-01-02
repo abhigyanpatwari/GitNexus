@@ -18,12 +18,44 @@ function staticTopic(value: SyntaxNode): string | null {
   return decodeStringLiteral(value.text);
 }
 
+function optionKey(node: SyntaxNode): string | null {
+  if (node.type !== 'computed_property_name') return prototypePropertyKey(node.text);
+  const value = node.namedChildren.find((child) => !child.isExtra);
+  if (value?.type !== 'string' && value?.type !== 'template_string') return null;
+  return staticTopic(value);
+}
+
+function overridesTopic(node: SyntaxNode, key: string): boolean {
+  const pending = [node];
+  while (pending.length) {
+    const option = pending.pop();
+    if (!option) break;
+    if (option.type === 'spread_element') {
+      const source = option.namedChildren.find((child) => !child.isExtra);
+      if (source?.type !== 'object') return true;
+      pending.push(...source.namedChildren);
+      continue;
+    }
+    const property =
+      option.type === 'shorthand_property_identifier'
+        ? option
+        : (option.childForFieldName('key') ?? option.childForFieldName('name'));
+    if (!property) continue;
+    const name = optionKey(property);
+    if (name === key || name === null) return true;
+  }
+  return false;
+}
+
 function effectiveKey(node: SyntaxNode, key: string) {
-  if (prototypePropertyKey(node.text) !== key) return false;
-  for (let next = node.parent?.nextNamedSibling; next; next = next.nextNamedSibling) {
-    const property = next.childForFieldName('key');
-    if (property && prototypePropertyKey(property.text) === key) return false;
-    if (next.type === 'shorthand_property_identifier' && next.text === key) return false;
+  if (optionKey(node) !== key) return false;
+  // A later property can overwrite the pair inside its object or overwrite
+  // the spread itself in the enclosing subscription options.
+  for (let pair = node.parent; pair; pair = pair.parent?.parent ?? null) {
+    for (let next = pair.nextNamedSibling; next; next = next.nextNamedSibling) {
+      if (overridesTopic(next, key)) return false;
+    }
+    if (pair.parent?.parent?.type !== 'spread_element') break;
   }
   return true;
 }
@@ -52,6 +84,7 @@ function kafkaTopic(role: TopicMeta['role'], key: 'topic' | 'topics'): PatternSp
   const [object, property] = role === 'provider' ? ['producer', 'send'] : ['consumer', 'subscribe'];
   const literal = '[(string) (template_string)] @value';
   const value = key === 'topics' ? `(array ${literal})` : literal;
+  const pair = `(pair key: [(property_identifier) (string) (computed_property_name)] @key value: ${value})`;
   return {
     meta: {
       role,
@@ -66,10 +99,7 @@ function kafkaTopic(role: TopicMeta['role'], key: 'topic' | 'topics'): PatternSp
           object: (identifier) @obj (#eq? @obj "${object}")
           property: (property_identifier) @prop (#eq? @prop "${property}"))
         arguments: (arguments
-          (object
-            (pair
-              key: [(property_identifier) (string)] @key
-              value: ${value}))))
+          (object [${pair} (spread_element (object ${pair}))])))
     `,
   };
 }

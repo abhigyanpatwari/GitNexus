@@ -104,6 +104,42 @@ func f(x any) {
     ).toEqual(['org/lib::Config']);
   });
 
+  it.each([
+    ['foo_linux.go', 'foo_windows.go', '', ''],
+    ['one.go', 'two.go', '//go:build premium\n\n', '//go:build !premium\n\n'],
+  ])(
+    'links mutually exclusive declarations in %s and %s separately',
+    async (first, second, a, b) => {
+      await contractsFor({
+        ['lib/' + first]: a + 'package lib\ntype Native struct{}\nfunc Open() {}\n',
+        ['lib/' + second]: b + 'package lib\ntype Native struct{}\nfunc Open() {}\n',
+        'lib/common.go': 'package lib\ntype Other struct{}\nfunc (o Other) Open() {}\n',
+        'app/main.go':
+          'package main\nimport "org/lib"\nvar _ lib.Native\nfunc main() { lib.Open() }\n',
+      });
+      const { links } = await extractGoWorkspaceLinks(
+        { lib: 'lib', app: 'app' },
+        new Map(['lib', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
+      );
+      expect(links.map((link) => [link.contract, link.providerFile]).sort()).toEqual([
+        ['org/lib::Native', first],
+        ['org/lib::Native', second],
+        ['org/lib::Open', first],
+        ['org/lib::Open', second],
+      ]);
+    },
+  );
+
+  it('keeps overlapping candidate declarations in one ambiguous lookup', async () => {
+    expect(
+      await contractsFor({
+        'lib/a.go': '//go:build linux\n\npackage lib\ntype Token struct{}\n',
+        'lib/b.go': '//go:build amd64\n\npackage lib\ntype Token struct{}\n',
+        'app/main.go': 'package main\nimport "org/lib"\nvar _ lib.Token\n',
+      }),
+    ).toEqual(['org/lib::Token']);
+  });
+
   it('retains the selected subpackage and build-compatible files for aliased imports', async () => {
     await contractsFor({
       'lib/a/decoy.go': 'package a\ntype Token struct{}\n',
@@ -141,25 +177,38 @@ func f(x any) {
   });
 
   it('reads import declarations without treating block comments or strings as imports', async () => {
-    const contracts = await contractsFor({
-      'lib/lib.go': 'package lib\ntype Schema struct{}\n',
-      'app/main.go': `package main
+    await writeFile('lib/go.mod', 'module org/lib\n');
+    await writeFile('lib/lib.go', 'package lib\ntype Schema struct{}\n');
+    await writeFile('fake/go.mod', 'module org/fake\n');
+    await writeFile('fake/fake.go', 'package fake\ntype Ghost struct{}\n');
+    await writeFile(
+      'app/go.mod',
+      'module org/app\nrequire (\n org/lib v1.0.0\n org/fake v1.0.0\n)\n',
+    );
+    await writeFile(
+      'app/main.go',
+      `package main
 /*
-import "org/lib"
+import "org/fake"
 */
 import (
-  /* duplicate
-  "org/lib"
+  /* excluded
+  "org/fake"
   */
   "org/lib"
 )
 const doc = \`
-import "org/lib"
+import "org/fake"
 \`
 var _ lib.Schema
+var _ fake.Ghost
 `,
-    });
-    expect(contracts).toEqual(['org/lib::Schema']);
+    );
+    const result = await extractGoWorkspaceLinks(
+      { lib: 'lib', fake: 'fake', app: 'app' },
+      new Map(['lib', 'fake', 'app'].map((name) => [name, path.join(tmpDir, name)])),
+    );
+    expect(result.links.map((link) => link.contract)).toEqual(['org/lib::Schema']);
   });
 
   it('keeps imported result types visible until the function body begins', async () => {

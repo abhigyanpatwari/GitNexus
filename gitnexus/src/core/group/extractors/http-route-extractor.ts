@@ -1276,6 +1276,7 @@ export class HttpRouteExtractor implements ContractExtractor {
           framework: d.framework,
           ...(d.acceptsHead ? { acceptsHead: true } : {}),
           ...(d.routerId ? { headRouters: [d.routerId] } : {}),
+          ...(d.headOrder && { headOrders: [{ router: d.routerId, ...d.headOrder }] }),
         },
       });
     }
@@ -1442,6 +1443,10 @@ function sameProvider(graph: ExtractedContract, source: ExtractedContract, uniqu
 
 function mergeHeadSupport(target: ExtractedContract, source: ExtractedContract) {
   if (source.meta.acceptsHead) target.meta.acceptsHead = true;
+  if (Array.isArray(source.meta.headOrders)) {
+    const existing = Array.isArray(target.meta.headOrders) ? target.meta.headOrders : [];
+    target.meta.headOrders = [...existing, ...source.meta.headOrders];
+  }
   if (Array.isArray(source.meta.headRouters)) {
     const existing = Array.isArray(target.meta.headRouters) ? target.meta.headRouters : [];
     target.meta.headRouters = [...new Set([...existing, ...source.meta.headRouters])];

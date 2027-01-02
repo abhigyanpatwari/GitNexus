@@ -1,10 +1,63 @@
 import type { WorkspacePackage } from '../../language-provider.js';
 import { stringLiteral } from '../../route-extractors/go-shared.js';
-import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
-import { goBuildConstraintsMayOverlap, goFileBuildConstraint } from './build-constraints.js';
+import { parseSourceSafe, ParseTimeoutError } from '../../../tree-sitter/safe-parse.js';
+import {
+  goBuildConstraintsMayOverlap,
+  goFileBuildConstraint,
+  type GoBuildConstraint,
+} from './build-constraints.js';
 import { inferGoPackageName } from './package-clause.js';
 import { getGoParser } from './query.js';
 import { GoRouteBindings } from './route-bindings.js';
+
+// Only declarations in the package block can be selected by an import.
+// A method or a local with the same name must not claim the whole file.
+function workspaceDeclarations(source: string, file: string) {
+  const names = new Set<string>();
+  try {
+    const root = parseSourceSafe(getGoParser(), source, undefined, undefined, file).rootNode;
+    if (root.hasError) return;
+    const pending = [...root.namedChildren];
+    for (const node of pending) {
+      switch (node.type) {
+        case 'type_declaration':
+        case 'var_declaration':
+        case 'var_spec_list':
+        case 'const_declaration':
+          pending.push(...node.namedChildren);
+          break;
+        case 'function_declaration':
+        case 'type_spec':
+        case 'type_alias':
+        case 'var_spec':
+        case 'const_spec':
+          for (const name of node.childrenForFieldName('name')) names.add(name.text);
+      }
+    }
+    return names;
+  } catch (error) {
+    if (!(error instanceof ParseTimeoutError)) throw error;
+    return undefined;
+  }
+}
+
+class GoWorkspacePackage implements WorkspacePackage {
+  constructor(
+    readonly name: string,
+    private readonly terms: GoBuildConstraint,
+    readonly declarations: ReadonlySet<string> | undefined,
+  ) {}
+
+  availableTo(source: string, file: string) {
+    return goBuildConstraintsMayOverlap(this.terms, goFileBuildConstraint(file, source));
+  }
+
+  isAlternativeTo(other: WorkspacePackage) {
+    return (
+      other instanceof GoWorkspacePackage && !goBuildConstraintsMayOverlap(this.terms, other.terms)
+    );
+  }
+}
 
 export function readWorkspacePackage(source: string, file: string): WorkspacePackage | null {
   if (file.endsWith('_test.go') || /(?:^|[/\\])[._]/.test(file)) return null;
@@ -12,11 +65,7 @@ export function readWorkspacePackage(source: string, file: string): WorkspacePac
   if (terms?.every((term) => term.get('ignore'))) return null;
   const name = inferGoPackageName(source);
   if (!name || name === 'main' || name === 'documentation') return null;
-  return {
-    name,
-    availableTo: (content, path) =>
-      goBuildConstraintsMayOverlap(terms, goFileBuildConstraint(path, content)),
-  };
+  return new GoWorkspacePackage(name, terms, workspaceDeclarations(source, file));
 }
 
 export function readWorkspaceImports(

@@ -140,6 +140,46 @@ function extractServiceFromImplBase(text: string): string | null {
   return m[1].replace(/Grpc$/, '');
 }
 
+function parameterShadows(scope: Parser.SyntaxNode, name: string) {
+  const params = scope.childForFieldName('parameters');
+  if (!params) return false;
+  if (params.type === 'identifier') return params.text === name;
+  return params.namedChildren.some(
+    (param) =>
+      (param.type === 'identifier' ? param : param.childForFieldName('name'))?.text === name,
+  );
+}
+
+function hasLocalDeclaration(scope: Parser.SyntaxNode, receiver: Parser.SyntaxNode) {
+  for (const statement of scope.namedChildren) {
+    if (statement.startIndex >= receiver.startIndex) break;
+    if (statement.type !== 'local_variable_declaration') continue;
+    if (
+      statement.namedChildren.some(
+        (part) =>
+          part.type === 'variable_declarator' &&
+          part.startIndex < receiver.startIndex &&
+          part.childForFieldName('name')?.text === receiver.text,
+      )
+    )
+      return true;
+  }
+  return false;
+}
+
+function shadowsStubFactory(receiver: Parser.SyntaxNode) {
+  // A local class or anonymous method can capture bindings in outer methods.
+  for (let scope = receiver.parent; scope; scope = scope.parent) {
+    if (parameterShadows(scope, receiver.text)) return true;
+    if (
+      ['block', 'constructor_body', 'for_statement'].includes(scope.type) &&
+      hasLocalDeclaration(scope, receiver)
+    )
+      return true;
+  }
+  return false;
+}
+
 export const JAVA_GRPC_PLUGIN: GrpcLanguagePlugin = {
   name: 'java-grpc',
   language: Java,
@@ -229,11 +269,7 @@ export const JAVA_GRPC_PLUGIN: GrpcLanguagePlugin = {
       if (!grpcClsNode) continue;
       const grpcMatch = GRPC_SUFFIX_RE.exec(grpcClsNode.text);
       if (!grpcMatch) continue;
-      // A parameter can shadow an imported stub class in this method only.
-      const method = grpcClsNode.closest(['method_declaration', 'constructor_declaration']);
-      const params = method?.childForFieldName('parameters');
-      if (params?.namedChildren.some((p) => p.childForFieldName('name')?.text === grpcClsNode.text))
-        continue;
+      if (shadowsStubFactory(grpcClsNode)) continue;
       // All generated factories take a single Channel. Ignore comments around it.
       const args = match.captures.arguments.namedChildren.filter((node) => !node.isExtra);
       if (args.length !== 1) continue;

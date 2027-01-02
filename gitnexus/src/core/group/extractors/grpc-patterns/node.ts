@@ -14,6 +14,7 @@ import {
   decodeStringLiteral,
 } from '../../../ingestion/utils/ecmascript-literals.js';
 import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
+import { bindingOwner, bindingScope, bindsName, nearestBinding } from '../ecmascript-bindings.js';
 
 /**
  * Node.js / TypeScript gRPC plugin family. Detects:
@@ -160,9 +161,6 @@ const TYPE_NAME_SPEC: PatternSpec<Record<string, never>> = {
   meta: {},
   query: `(type_identifier) @name`, // the name of a class in TypeScript
 };
-const DECLARATION_RE =
-  /declarator$|parameters?$|pattern$|^arrow_function$|^function|^(?:assignment_expression|augmented_assignment_expression|class|class_declaration|abstract_class_declaration|enum_declaration|internal_module|for_in_statement|catch_clause|import_specifier)$/;
-
 // Detect whether the file uses `loadPackageDefinition` (gRPC dynamic
 // proto loader). Matches either a bare call or an `obj.loadPackageDefinition(...)`
 // call. Plugin gates the qualified-constructor consumer on this —
@@ -357,59 +355,8 @@ function findFirstTypeAnnotationText(node: Parser.SyntaxNode): string | null {
   return null;
 }
 
-// Static initialisers and TypeScript namespaces contain even var declarations.
-// The name of a class expression is local to the class.
-const FUNCTION_SCOPE =
-  /^(?:function_declaration|function_expression|generator_function_declaration|generator_function|method_definition|arrow_function|class_static_block|internal_module)$/;
-const BLOCK_SCOPE =
-  /^(?:statement_block|for_in_statement|for_statement|catch_clause|switch_body|class)$/;
-
-function bindingOwner(node: Parser.SyntaxNode): Parser.SyntaxNode {
-  let scope = node.parent ?? node;
-  while (scope.type.endsWith('_pattern') && scope.parent) scope = scope.parent;
-  return scope;
-}
-
-function bindingScope(owner: Parser.SyntaxNode): Parser.SyntaxNode {
-  let scope = owner;
-  const hoisted =
-    (scope.type === 'variable_declarator' && scope.parent?.type === 'variable_declaration') ||
-    (scope.type === 'for_in_statement' && scope.childForFieldName('kind')?.type === 'var');
-  if (scope.type === 'function_declaration' || scope.type === 'generator_function_declaration') {
-    scope = scope.parent ?? scope;
-  }
-  while (
-    scope.parent &&
-    !FUNCTION_SCOPE.test(scope.type) &&
-    (hoisted || !BLOCK_SCOPE.test(scope.type))
-  ) {
-    scope = scope.parent;
-  }
-  return scope;
-}
-
-function bindsName(node: Parser.SyntaxNode): boolean {
-  const parent = node.parent;
-  if (!parent || parent.type === 'type_parameter' || !DECLARATION_RE.test(parent.type))
-    return false;
-  if (parent.type === 'import_specifier') {
-    return (parent.childForFieldName('alias') ?? parent.childForFieldName('name'))?.id === node.id;
-  }
-  if (parent.type === 'pair_pattern') return parent.childForFieldName('value')?.id === node.id;
-  return !['value', 'right', 'body'].some(
-    (field) => parent.childForFieldName(field)?.id === node.id,
-  );
-}
-
 type ModuleBinding = { path: string; credentials: boolean };
 type ModuleScopes = Map<number, ModuleBinding | null>;
-
-function nearestBinding(node: Parser.SyntaxNode, scopes: ModuleScopes) {
-  for (let scope = node.parent; scope; scope = scope.parent) {
-    if (scopes.has(scope.id)) return scope.id;
-  }
-  return undefined;
-}
 
 function isAssignment(owner: Parser.SyntaxNode): boolean {
   return (

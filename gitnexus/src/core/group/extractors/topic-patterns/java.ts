@@ -6,9 +6,14 @@ import type { TopicMeta } from './types.js';
 // Java translates Unicode escapes before tokenising ordinary string escapes.
 // Consume escaped backslashes in pairs so a literal \\u stays literal.
 function decodeTopic(literal: SyntaxNode): string | null {
-  const translated = literal.text.replace(/\\\\|\\u+([\da-fA-F]{4})/g, (raw, digits?: string) =>
-    digits ? String.fromCharCode(Number.parseInt(digits, 16)) : raw,
-  );
+  const translated = literal.text.replace(/\\\\|\\u+([\da-fA-F]{4})/g, (raw, digits?: string) => {
+    if (!digits) return raw;
+    const unit = Number.parseInt(digits, 16);
+    // Keep controls escaped for the JSON reader. A line break would make
+    // the Java source invalid, so leave it for the reader to reject.
+    if (unit < 32 && unit !== 10 && unit !== 13) return '\\u' + digits;
+    return String.fromCodePoint(unit);
+  });
   // Three-digit octal escapes must start with a digit below four.
   const source = translated.replace(
     /\\(\\|'|s|[0-3][0-7]{2}|[0-7]{1,2})/g,

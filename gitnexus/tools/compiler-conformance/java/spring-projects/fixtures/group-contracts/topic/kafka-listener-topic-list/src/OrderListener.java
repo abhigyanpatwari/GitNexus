@@ -1,4 +1,4 @@
 class OrderListener {
-  @KafkaListener(topics = {"order\uu002eplaced", "order\u005c056paid"}, groupId = "billing")
+  @KafkaListener(topics = {"order\uu002eplaced", "order\u005c056paid", "orders\u0009east"}, groupId = "billing")
   void on(String event) {}
 }

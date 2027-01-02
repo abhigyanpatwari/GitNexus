@@ -24,7 +24,7 @@ interface ImportedSymbol {
   providerFiles: string[];
 }
 
-type PackageSource = WorkspacePackage & { file: string };
+type PackageSource = { pkg: WorkspacePackage; file: string };
 
 async function parseGoMod(
   repoPath: string,
@@ -81,6 +81,7 @@ async function parseGoMod(
 
 // Cache the directory listing and each requested package for this discovery run.
 function workspacePackages() {
+  const releaseTrees = createTreeReleaser();
   const files = new Map<string, Map<string, string[]>>();
   const cache = new Map<string, PackageSource[]>();
   return async (repo: string, subdir: string): Promise<PackageSource[]> => {
@@ -101,9 +102,10 @@ function workspacePackages() {
     const { getProviderForFile } = await import('../../ingestion/languages/index.js');
     const result: PackageSource[] = [];
     for (const file of dirs.get(subdir || '.') ?? []) {
+      await releaseTrees();
       const source = await readSafeBounded(repo, file, getMaxFileSizeBytes());
       const pkg = source && getProviderForFile(file)?.readWorkspacePackage?.(source, file);
-      if (pkg) result.push({ ...pkg, file });
+      if (pkg) result.push({ pkg, file });
     }
     cache.set(key, result);
     return result;
@@ -117,16 +119,39 @@ function compatibleNames(
   file: string,
 ) {
   // A known incompatible package must not come back under a guessed name.
-  const names = new Map<string, string[]>();
+  const names = new Map<string, PackageSource[]>();
   if (!packages.length) names.set(importName(entry), []);
-  for (const pkg of packages) {
+  for (const source of packages) {
+    const { pkg } = source;
     if (!pkg.availableTo(content, file)) continue;
     const local = entry.alias ?? pkg.name;
     const files = names.get(local) ?? [];
-    files.push(pkg.file);
+    files.push(source);
     names.set(local, files);
   }
   return names;
+}
+
+async function findImportPackage(
+  entry: GoImport,
+  knownModules: Map<string, string>,
+  packageNames: ReturnType<typeof workspacePackages>,
+) {
+  const { matched, importPath } = entry;
+  const repo = matched && knownModules.get(matched);
+  if (!matched || !repo) return;
+  const packages = await packageNames(repo, importPath.slice(matched.length + 1));
+  if (packages.length) return { modulePath: matched, packages };
+
+  // A longer workspace prefix need not contain the package. Never look
+  // through an external module or the importing module itself.
+  for (const parent of parentModules(importPath, matched, knownModules)) {
+    const candidate = knownModules.get(parent);
+    if (!candidate) break;
+    const sources = await packageNames(candidate, importPath.slice(parent.length + 1));
+    if (sources.length) return { modulePath: parent, packages: sources };
+  }
+  return { modulePath: matched, packages };
 }
 
 async function importOwners(
@@ -136,49 +161,61 @@ async function importOwners(
   knownModules: Map<string, string>,
   packageNames: ReturnType<typeof workspacePackages>,
 ) {
-  type Owner = { modulePath: string; providerFiles: string[] };
+  type Owner = { modulePath: string; sources: PackageSource[] };
   const owners = new Map<string, Owner | null>();
   const alternatives = new Map<string, Owner | null>();
   for (const entry of imports) {
-    const { importPath } = entry;
-    let matched = entry.matched;
-    const repo = matched && knownModules.get(matched);
-    if (!matched || !repo) {
+    const resolved = await findImportPackage(entry, knownModules, packageNames);
+    if (!resolved) {
       // An outside import may own a name that is only one of several
       // build-specific alternatives in a workspace dependency.
       const reserved = entry.alias ? owners : alternatives;
       reserved.set(importName(entry), null);
       continue;
     }
-    let packages = await packageNames(repo, importPath.slice(matched.length + 1));
-    // A longer workspace prefix need not contain the package. Never look
-    // through an external module or the importing module itself.
-    if (!packages.length) {
-      for (const parent of parentModules(importPath, matched, knownModules)) {
-        const candidate = knownModules.get(parent);
-        if (!candidate) break;
-        packages = await packageNames(candidate, importPath.slice(parent.length + 1));
-        if (packages.length) {
-          matched = parent;
-          break;
-        }
-      }
-    }
+    const { modulePath, packages } = resolved;
     const names = compatibleNames(entry, packages, content, file);
     const claims = names.size > 1 ? alternatives : owners;
-    for (const [name, providerFiles] of names) {
-      claims.set(name, claims.has(name) ? null : { modulePath: matched, providerFiles });
+    for (const [name, sources] of names) {
+      claims.set(name, claims.has(name) ? null : { modulePath, sources });
     }
   }
-  for (const [name, alternative] of alternatives)
-    if (!owners.has(name)) owners.set(name, alternative);
-  return owners;
+  // A definite owner (including a reserved name) overrides a build alternative.
+  return new Map([...alternatives, ...owners]);
 }
 
 function parentModules(importPath: string, matched: string, modules: Map<string, string>) {
   return [...modules.keys()]
     .filter((name) => name.length < matched.length && importPath.startsWith(name + '/'))
     .sort((a, b) => b.length - a.length);
+}
+
+// Give each mutually exclusive declaration a distinct lookup. With incomplete
+// evidence or overlapping builds the scoped graph query must decide ambiguity.
+function providerGroups(sources: PackageSource[], name: string): string[][] {
+  const files = sources.map(({ file }) => file);
+  if (sources.length < 2 || sources.some(({ pkg }) => !pkg.declarations)) return [files];
+  const matches = sources.filter(({ pkg }) => pkg.declarations?.has(name));
+  if (!matches.length) return [files];
+  for (const [i, { pkg }] of matches.entries()) {
+    if (matches.slice(0, i).some((other) => !pkg.isAlternativeTo?.(other.pkg))) return [files];
+  }
+  return matches.map(({ file }) => [file]);
+}
+
+function* symbolProviders(
+  refs: readonly { name: string }[],
+  owners: Awaited<ReturnType<typeof importOwners>>,
+  filePath: string,
+): Generator<ImportedSymbol> {
+  for (const { name } of refs) {
+    const [pkg, symbolName] = name.split('.');
+    const owner = owners.get(pkg);
+    if (!owner) continue;
+    for (const providerFiles of providerGroups(owner.sources, symbolName)) {
+      yield { modulePath: owner.modulePath, providerFiles, symbolName, filePath };
+    }
+  }
 }
 
 /** `knownModules` maps the path of each module to the folder of its repository. */
@@ -209,11 +246,7 @@ async function scanGoImports(
       );
       if (!refs?.length) continue;
       const owners = await importOwners(imports, content, relFile, knownModules, packageNames);
-      for (const { name } of refs) {
-        const [pkg, symbolName] = name.split('.');
-        const owner = owners.get(pkg);
-        if (owner) results.push({ ...owner, symbolName, filePath: relFile });
-      }
+      for (const symbol of symbolProviders(refs, owners, relFile)) results.push(symbol);
     } catch (error) {
       if (!(error instanceof ParseTimeoutError)) throw error;
       logger.warn({ file: relFile }, 'Skipping workspace imports after parse timeout');

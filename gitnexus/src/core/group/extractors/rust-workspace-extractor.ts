@@ -199,17 +199,18 @@ function blockCommentEnd(source: string, start: number): number {
 // imports before the declaration. Record the block once after masking strings.
 function localModuleScopes(code: string, crates: ReadonlyMap<string, string>) {
   type Scope = { start: number; end: number };
-  const blocks: Scope[] = [{ start: 0, end: code.length }];
+  const root = { start: 0, end: code.length };
+  const blocks: Scope[] = [];
   const scopes = new Map<string, Scope[]>();
   for (const token of code.matchAll(/\bmod\s+(?:r#)?(\w+)(?=\s*[;{])|[{}]/g)) {
     const name = token[1];
     if (token[0] === '{') blocks.push({ start: token.index, end: code.length });
-    else if (token[0] === '}' && blocks.length > 1) {
-      blocks[blocks.length - 1].end = token.index;
-      blocks.pop();
+    else if (token[0] === '}') {
+      const block = blocks.pop();
+      if (block) block.end = token.index;
     } else if (name && crates.has(name)) {
       const list = scopes.get(name) ?? [];
-      list.push(blocks[blocks.length - 1]);
+      list.push(blocks.at(-1) ?? root);
       scopes.set(name, list);
     }
   }
@@ -225,7 +226,7 @@ function* importedNames(path: string): Iterable<string> {
     const delimiter = mark[0];
     const part = path.slice(start, mark.index);
     start = mark.index + 1;
-    const name = part.split(/\s+as\s+/, 1)[0].trim();
+    const name = part.split(/\sas\s/, 1)[0].trim();
     if (delimiter === '{') {
       parents.push(extractSymbolName(name.replace(/::$/, '')) ?? '');
       continue;

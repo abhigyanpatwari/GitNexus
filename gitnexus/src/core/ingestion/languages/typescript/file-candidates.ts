@@ -39,6 +39,15 @@ export const JS_TO_TS: ReadonlyMap<string, readonly string[]> = new Map([
   ['.cjs', ['.cts']],
 ]);
 
+/** Prefer the runtime entry before looking for an unbuilt workspace source. */
+export function resolveJavaScriptFile(stem: string, allFiles: ReadonlySet<string>): string | null {
+  if (!stem) return null;
+  for (const candidate of [stem, stem + '.js', stem + '/index.js']) {
+    if (allFiles.has(candidate)) return candidate;
+  }
+  return resolveFile(stem, allFiles);
+}
+
 /**
  * A repo-relative stem resolved to a real indexed file, or `null`.
  *

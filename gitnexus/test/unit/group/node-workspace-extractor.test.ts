@@ -399,6 +399,62 @@ describe('NodeWorkspaceExtractor', () => {
     expect(links).toEqual(['@myorg/shared::Legacy', '@myorg/shared::Open', '@myorg/shared::Props']);
   });
 
+  it.each([true, false])(
+    'breaks wildcard prefix ties by suffix length (generic first %s)',
+    async (genericFirst) => {
+      const patterns = [
+        ['./foo/*', './src/generic/*'],
+        ['./foo/*.js', './src/special/*.js'],
+      ];
+      if (!genericFirst) patterns.reverse();
+      const links = await contractsFor(
+        "import Local from '@myorg/shared/foo/a.js';",
+        {
+          'src/generic/a.js': 'export default class Fallback {}',
+          'src/special/a.js': 'export default class Specific {}',
+        },
+        { exports: Object.fromEntries(patterns) },
+      );
+      expect(links).toEqual(['@myorg/shared::Specific']);
+    },
+  );
+
+  it.each(['./index', './dir'])(
+    'keeps JS runtime and TS source resolution separate for %s',
+    async (main) => {
+      const statement = "import Local from '@myorg/shared';";
+      await writeFile('app/src/browser.js', statement);
+      const files = main === './dir' ? 'dir/index' : 'index';
+      const links = await contractsFor(
+        statement,
+        {
+          [files + '.js']: 'module.exports = class Runtime {};',
+          [files + '.ts']: 'export default class Source {}',
+        },
+        { main },
+      );
+      expect(links).toEqual(['@myorg/shared::Runtime', '@myorg/shared::Source']);
+    },
+  );
+
+  it('resolves plain require to the JavaScript module value separately from a default property', async () => {
+    await writeFile(
+      'app/src/server.js',
+      `const { default: Missing } = require('@myorg/shared');
+      const Service = require('@myorg/shared');`,
+    );
+    expect(
+      await contractsFor(
+        '',
+        {
+          'index.js': 'module.exports = class Runtime {};',
+          'index.ts': 'export default class Source {}',
+        },
+        { main: './index' },
+      ),
+    ).toEqual(['@myorg/shared::Runtime']);
+  });
+
   it('resolves only the corresponding source for unbuilt package exports', async () => {
     const links = await contractsFor(
       `import Local from '@myorg/shared';
@@ -517,6 +573,22 @@ describe('NodeWorkspaceExtractor', () => {
       new Map(['lib', 'app'].map((dir) => [dir, path.join(tmpDir, dir)])),
     );
     expect(result.links.map((link) => link.providerFile).sort()).toEqual(['a.ts', 'z.ts']);
+  });
+
+  it.each([
+    ["function load(require) { const X = require('@myorg/shared'); } load(() => Mock);", false],
+    ["const load = require => { const X = require('@myorg/shared'); };", false],
+    ["import require from './mock'; const X = require('@myorg/shared');", false],
+    ["const require = stub; const { Service } = require('@myorg/shared');", false],
+    ["function load(require) {} const X = require('@myorg/shared');", true],
+    ["function load() { const X = require('@myorg/shared'); }", true],
+  ] as const)('respects the binding of require in %s', async (source, linked) => {
+    const links = await contractsFor(
+      source,
+      { 'index.js': 'module.exports = class Service {}' },
+      { main: './index.js' },
+    );
+    expect(links).toEqual(linked ? ['@myorg/shared::Service'] : []);
   });
 
   it('distinguishes a CommonJS export assignment from a property named default', async () => {

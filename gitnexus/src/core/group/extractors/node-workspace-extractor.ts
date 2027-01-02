@@ -4,7 +4,11 @@ import type Parser from 'tree-sitter';
 import type { SyntaxNode } from 'tree-sitter';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import type { WorkspaceModuleResolver } from '../../ingestion/languages/index.js';
-import { decodeStringLiteral } from '../../ingestion/utils/ecmascript-literals.js';
+import {
+  decodeIdentifierEscapes,
+  decodeStringLiteral,
+} from '../../ingestion/utils/ecmascript-literals.js';
+import { bindingOwner, bindingScope, bindsName, nearestBinding } from './ecmascript-bindings.js';
 import type { CypherExecutor } from '../contract-extractor.js';
 import type { GroupManifestLink, ContractRole } from '../types.js';
 import { findWorkspaceFiles } from './workspace-files.js';
@@ -109,11 +113,30 @@ async function parseModule(
   }
 }
 
+type PendingExport = { item: unknown; before?: number };
+
+function queueExportAlternatives(
+  item: object,
+  pending: PendingExport[],
+  active: ReadonlySet<string>,
+  resolved: number,
+) {
+  // Push in reverse so the next pop reads the first manifest entry.
+  if (Array.isArray(item)) {
+    // Arrays can provide multiple alternatives for unindexed build output.
+    for (let i = item.length - 1; i >= 0; i--) pending.push({ item: item[i] });
+    return;
+  }
+  for (const [condition, target] of Object.entries(item).reverse()) {
+    if (active.has(condition)) pending.push({ item: target, before: resolved });
+  }
+}
+
 // Conditions are tried in manifest order until one resolves, including null.
 // An unmatched nested object lets its parent try the next active condition.
 function exportTargets(value: unknown, mode: ImportMode): string[] {
   const targets: string[] = [];
-  const pending: { item: unknown; before?: number }[] = [{ item: value }];
+  const pending: PendingExport[] = [{ item: value }];
   const active = new Set(['default', 'node', mode]);
   if (mode === 'types') active.add('import');
   let resolved = 0;
@@ -123,13 +146,8 @@ function exportTargets(value: unknown, mode: ImportMode): string[] {
     if (item === null || typeof item === 'string') {
       resolved++;
       if (typeof item === 'string' && item.startsWith('./')) targets.push(item.slice(2));
-    } else if (Array.isArray(item)) {
-      // Arrays can provide multiple alternatives for unindexed build output.
-      for (let i = item.length - 1; i >= 0; i--) pending.push({ item: item[i] });
-    } else if (item && typeof item === 'object') {
-      for (const [condition, target] of Object.entries(item).reverse()) {
-        if (active.has(condition)) pending.push({ item: target, before: resolved });
-      }
+    } else if (typeof item === 'object') {
+      queueExportAlternatives(item, pending, active, resolved);
     }
   }
   return targets;
@@ -254,6 +272,7 @@ async function readExports(
   file: string,
   name: string,
   mode: ImportMode,
+  wholeModule = false,
 ): Promise<ExportBinding[]> {
   const key = path.join(repo, file);
   let table = scan.exports.get(key);
@@ -263,6 +282,7 @@ async function readExports(
     table = root ? collectExports(root) : { named: new Map(), stars: [], commonJs: [] };
     scan.exports.set(key, table);
   }
+  if (wholeModule) return table.commonJs;
   const direct = table.named.get(name);
   if (direct) return [direct];
   // Star exports exclude default. Destructuring require() reads a property.
@@ -324,7 +344,15 @@ async function defaultExport(
     const key = file + '\0' + name;
     if (visited.has(key)) continue;
     visited.add(key);
-    for (const exported of await readExports(scan, pkg.repoPath, file, name, binding.mode)) {
+    const wholeModule = binding.wholeModule && file === entry && name === binding.name;
+    for (const exported of await readExports(
+      scan,
+      pkg.repoPath,
+      file,
+      name,
+      binding.mode,
+      wholeModule,
+    )) {
       if (!exported.source) {
         declarations.set(file + '\0' + exported.name, {
           symbolName: exported.name,
@@ -345,6 +373,7 @@ interface ImportBinding {
   name: string;
   local?: string;
   mode: ImportMode;
+  wholeModule?: boolean;
 }
 
 function importMode(node: SyntaxNode, fallback: ImportMode = 'import'): ImportMode {
@@ -387,17 +416,41 @@ function requiredModule(call: SyntaxNode | null): string | null {
   return decodeStringLiteral(arg.text);
 }
 
+function requiredPropertyName(item: SyntaxNode) {
+  return item.type === 'shorthand_property_identifier_pattern'
+    ? item.text
+    : item.childForFieldName('key')?.text;
+}
+
+function localRequireScopes(root: SyntaxNode) {
+  const scopes = new Set<number>();
+  for (const node of root.descendantsOfType([
+    'identifier',
+    'shorthand_property_identifier_pattern',
+    'type_identifier',
+  ])) {
+    if (decodeIdentifierEscapes(node.text) === 'require' && bindsName(node)) {
+      scopes.add(bindingScope(bindingOwner(node)).id);
+    }
+  }
+  return scopes;
+}
+
 function* requiredImports(root: SyntaxNode): Generator<ImportBinding> {
+  let scopes: Set<number> | undefined;
   for (const variable of root.descendantsOfType('variable_declarator')) {
     const pattern = variable.childForFieldName('name');
-    if (pattern?.type !== 'object_pattern') continue;
+    if (pattern?.type !== 'object_pattern' && pattern?.type !== 'identifier') continue;
     const modulePath = requiredModule(variable.childForFieldName('value'));
     if (!modulePath) continue;
+    scopes ??= localRequireScopes(root);
+    if (nearestBinding(variable, scopes) !== undefined) continue;
+    if (pattern.type === 'identifier') {
+      yield { modulePath, name: 'default', mode: 'require', wholeModule: true };
+      continue;
+    }
     for (const item of pattern.namedChildren) {
-      const name =
-        item.type === 'shorthand_property_identifier_pattern'
-          ? item.text
-          : item.childForFieldName('key')?.text;
+      const name = requiredPropertyName(item);
       if (name) yield { modulePath, name, mode: 'require' };
     }
   }
@@ -501,8 +554,14 @@ export async function extractNodeWorkspaceLinks(
     releaseTrees: createTreeReleaser(),
     exports: new Map(),
   };
-  const defaults = new Map<string, ResolvedExport | null>();
-  const entriesByPath = new Map<string, readonly string[]>();
+  // The same specifier can select a different file for each importing provider.
+  const byResolver = new Map<
+    WorkspaceModuleResolver,
+    {
+      defaults: Map<string, ResolvedExport | null>;
+      entriesByPath: Map<string, readonly string[]>;
+    }
+  >();
   const resolveImport = async (
     name: string,
     binding: ImportBinding,
@@ -510,6 +569,12 @@ export async function extractNodeWorkspaceLinks(
   ) => {
     const pkg = packagesByName.get(name);
     if (!pkg) return null;
+    let cache = byResolver.get(resolver);
+    if (!cache) {
+      cache = { defaults: new Map(), entriesByPath: new Map() };
+      byResolver.set(resolver, cache);
+    }
+    const { defaults, entriesByPath } = cache;
     const key = binding.mode + ':' + binding.modulePath;
     let entries = entriesByPath.get(key);
     if (!entries) {
@@ -517,7 +582,7 @@ export async function extractNodeWorkspaceLinks(
       entriesByPath.set(key, entries);
     }
     if (!entries.length) return null;
-    const lookup = key + '\0' + binding.name;
+    const lookup = key + '\0' + (binding.wholeModule ? '' : binding.name);
     if (!defaults.has(lookup)) {
       let files = sources.get(name);
       if (!files) {

@@ -486,7 +486,28 @@ end`,
     ]);
   });
 
+  it('prefers a declared dependency namespace over an inferred local app name', async () => {
+    await writeFile(
+      'one/mix.exs',
+      'defmodule Two.MixProject do\n def project, do: [app: :one]\nend',
+    );
+    await writeFile('one/lib/token.ex', 'defmodule Two.Token do\nend');
+    await writeFile(
+      'two/mix.exs',
+      'defmodule Client.MixProject do\n def project, do: [app: :two, deps: [{:one, "1"}]]\nend',
+    );
+    await writeFile('two/lib/login.ex', 'defmodule Client.Login do\n alias Two.Token\nend');
+    const result = await extractElixirWorkspaceLinks(
+      { one: 'one', two: 'two' },
+      new Map(['one', 'two'].map((name) => [name, path.join(tmpDir, name)])),
+    );
+    expect(result.links.map(({ from, to, contract }) => [from, to, contract])).toEqual([
+      ['one', 'two', 'Two.Token'],
+    ]);
+  });
+
   it.each([
+    'defp deps, do: extra_deps(Mix.env())\n  defp extra_deps(_env), do: [{:auth, "1"}]',
     'defp deps, do: common() ++ [{:auth, path: "../auth"}]',
     'def deps do\n    chosen = [{:auth, "1"}]\n    chosen\n  end',
   ])('keeps dependencies in %s and executable interpolations', async (definition) => {
