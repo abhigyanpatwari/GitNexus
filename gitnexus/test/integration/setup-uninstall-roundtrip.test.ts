@@ -82,7 +82,15 @@ describe('setup → uninstall round-trip', () => {
     process.env.USERPROFILE = tempHome;
 
     // Mark every editor as "installed" so setup configures all of them.
-    for (const dir of ['.cursor', '.claude', '.codex', '.codebuddy', '.qoder', '.factory']) {
+    for (const dir of [
+      '.cursor',
+      '.claude',
+      '.codex',
+      '.codebuddy',
+      '.qoder',
+      '.factory',
+      '.atomcode',
+    ]) {
       await fs.mkdir(path.join(tempHome, dir), { recursive: true });
     }
     await fs.mkdir(path.join(tempHome, '.gemini', 'antigravity'), { recursive: true });

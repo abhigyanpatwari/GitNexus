@@ -27,7 +27,8 @@ export type EditorId =
   | 'codebuddy'
   | 'qoder'
   | 'codex'
-  | 'droid';
+  | 'droid'
+  | 'atomcode';
 
 /** An editor whose MCP config is a JSONC document (server keyed by name). */
 export interface McpJsoncTarget {
@@ -96,7 +97,7 @@ export interface PluginFileTarget {
 }
 
 export interface EditorTargets {
-  /** JSONC-format MCP entries: Cursor, Claude Code, Antigravity, OpenCode, CodeBuddy, Qoder. */
+  /** JSONC-format MCP entries: Cursor, Claude Code, Antigravity, OpenCode, CodeBuddy, Qoder, Factory Droid, AtomCode. */
   mcpJsonc: McpJsoncTarget[];
   /** Codex MCP (TOML). */
   codex: CodexMcpTarget;
@@ -142,7 +143,7 @@ export function claudeConfigPaths(
  * tests can point HOME at a temp dir. Paths are computed at call time (not
  * module load) so a test setting `process.env.HOME` before invoking sees the
  * right locations. The environment carries per-editor config-dir overrides
- * (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`).
+ * (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ATOMCODE_HOME`).
  */
 export function getEditorTargets(
   home: string = os.homedir(),
@@ -150,6 +151,11 @@ export function getEditorTargets(
 ): EditorTargets {
   const claude = claudeConfigPaths(home, env);
   const codexHome = env.CODEX_HOME ? path.resolve(env.CODEX_HOME) : path.join(home, '.codex');
+  // AtomCode keeps its whole user-level tree under one root and, like the two
+  // above, treats an empty override as unset.
+  const atomcodeHome = env.ATOMCODE_HOME
+    ? path.resolve(env.ATOMCODE_HOME)
+    : path.join(home, '.atomcode');
 
   const mcpJsonc: McpJsoncTarget[] = [
     {
@@ -212,6 +218,13 @@ export function getEditorTargets(
       file: path.join(home, '.factory', 'mcp.json'),
       keyPath: ['mcpServers', 'gitnexus'],
     },
+    {
+      id: 'atomcode',
+      label: 'AtomCode',
+      // User-scope MCP config (https://atomcode.atomgit.com/docs/en/mcp.html).
+      file: path.join(atomcodeHome, 'mcp.json'),
+      keyPath: ['mcpServers', 'gitnexus'],
+    },
   ];
 
   const codex: CodexMcpTarget = {
@@ -239,6 +252,8 @@ export function getEditorTargets(
     // Factory Droid reads user-scope skills from ~/.factory/skills/{name}/SKILL.md
     // (https://docs.factory.ai/cli/configuration/skills).
     { id: 'droid', label: 'Factory Droid', dir: path.join(home, '.factory', 'skills') },
+    // User-scope skills (https://atomcode.atomgit.com/docs/en/skills.html).
+    { id: 'atomcode', label: 'AtomCode', dir: path.join(atomcodeHome, 'skills') },
   ];
 
   const hooks: HookTarget[] = [

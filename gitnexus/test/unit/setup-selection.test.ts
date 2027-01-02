@@ -106,7 +106,7 @@ describe('setupCommand coding-agent selection', () => {
     expect(process.exitCode).toBe(1);
     expect(stderr).toHaveBeenCalledWith(
       expect.stringContaining(
-        'Valid values: cursor, claude, antigravity, opencode, codebuddy, qoder, codex, droid',
+        'Valid values: cursor, claude, antigravity, opencode, codebuddy, qoder, codex, droid, atomcode',
       ),
     );
     await expect(

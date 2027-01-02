@@ -3,6 +3,7 @@ import * as fsSync from 'node:fs';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { parse as parseJsonc } from 'jsonc-parser';
 import { packageVersion } from '../../src/core/package-version.js';
 
 const PKG_VERSION = packageVersion();
@@ -1546,6 +1547,95 @@ describe('setupDroid (Factory)', () => {
     await setupCommand();
 
     expect(await fs.readFile(configPath(), 'utf-8')).toBe(corrupt);
+  });
+});
+
+describe('setupAtomCode', () => {
+  let tempHome: string;
+  let originalExitCode: typeof process.exitCode;
+
+  const configPath = () => path.join(tempHome, '.atomcode', 'mcp.json');
+  const runSetup = async () => {
+    const { setupCommand } = await import('../../src/cli/setup.js');
+    await setupCommand({ codingAgent: 'atomcode' });
+  };
+
+  beforeEach(async () => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    originalExitCode = process.exitCode;
+    tempHome = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-atomcode-setup-'));
+    vi.stubEnv('HOME', tempHome);
+    vi.stubEnv('USERPROFILE', tempHome);
+    await fs.mkdir(path.join(tempHome, '.atomcode'));
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    // An explicit selection that configures nothing sets exitCode 1.
+    process.exitCode = originalExitCode;
+    await fs.rm(tempHome, { recursive: true, force: true });
+  });
+
+  it('adds the MCP entry to ~/.atomcode/mcp.json, keeping comments and other servers', async () => {
+    await fs.writeFile(
+      configPath(),
+      '{\n  // my servers\n  "mcpServers": { "other": { "command": "foo" } }\n}\n',
+      'utf-8',
+    );
+
+    await runSetup();
+
+    const raw = await fs.readFile(configPath(), 'utf-8');
+    expect(raw).toContain('// my servers');
+    const { mcpServers } = parseJsonc(raw);
+    expect(mcpServers.other).toEqual({ command: 'foo' });
+    expect(mcpServers.gitnexus.args).toContain('mcp');
+  });
+
+  it('installs the bundled skills to ~/.atomcode/skills', async () => {
+    await runSetup();
+
+    await expect(
+      fs.access(path.join(tempHome, '.atomcode', 'skills', 'gitnexus-guide', 'SKILL.md')),
+    ).resolves.toBeUndefined();
+  });
+
+  it('uses $ATOMCODE_HOME for the MCP entry and skills, not ~/.atomcode', async () => {
+    const relocated = path.join(tempHome, 'relocated');
+    await fs.mkdir(relocated);
+    vi.stubEnv('ATOMCODE_HOME', relocated);
+
+    await runSetup();
+
+    const config = JSON.parse(await fs.readFile(path.join(relocated, 'mcp.json'), 'utf-8'));
+    expect(config.mcpServers.gitnexus).toBeDefined();
+    await expect(
+      fs.access(path.join(relocated, 'skills', 'gitnexus-guide', 'SKILL.md')),
+    ).resolves.toBeUndefined();
+    expect(await fs.readdir(path.join(tempHome, '.atomcode'))).toEqual([]);
+  });
+
+  it('skips when the AtomCode home does not exist', async () => {
+    await fs.rm(path.join(tempHome, '.atomcode'), { recursive: true });
+
+    await runSetup();
+
+    expect(logLines()).toContain('AtomCode (not installed)');
+    await expect(fs.access(path.join(tempHome, '.atomcode'))).rejects.toThrow();
+  });
+
+  it('leaves a corrupt ~/.atomcode/mcp.json untouched', async () => {
+    const corrupt = '{ this is not valid json !!!';
+    await fs.writeFile(configPath(), corrupt, 'utf-8');
+
+    await runSetup();
+
+    expect(await fs.readFile(configPath(), 'utf-8')).toBe(corrupt);
+    expect(logLines()).toContain('AtomCode: mcp.json is corrupt');
   });
 });
 

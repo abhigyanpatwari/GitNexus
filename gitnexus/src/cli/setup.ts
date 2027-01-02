@@ -119,6 +119,7 @@ const CODING_AGENT_IDS = {
   qoder: 'qoder',
   codex: 'codex',
   droid: 'droid',
+  atomcode: 'atomcode',
 } as const satisfies Record<EditorId, EditorId>;
 const SUPPORTED_CODING_AGENTS = Object.values(CODING_AGENT_IDS);
 
@@ -1233,6 +1234,48 @@ async function installDroidSkills(result: SetupResult): Promise<void> {
 }
 
 /**
+ * Configure the GitNexus MCP server for AtomCode in $ATOMCODE_HOME/mcp.json
+ * (default ~/.atomcode/mcp.json, https://atomcode.atomgit.com/docs/en/mcp.html).
+ * AtomCode does not read ~/.claude.json, so the Claude Code entry does not
+ * cover it.
+ */
+async function setupAtomCode(result: SetupResult): Promise<void> {
+  const { file, keyPath } = mcpTarget('atomcode');
+  if (!(await dirExists(path.dirname(file)))) {
+    result.skipped.push('AtomCode (not installed)');
+    return;
+  }
+
+  try {
+    if (await mergeJsoncFile(file, keyPath, getMcpEntry())) {
+      result.configured.push('AtomCode');
+    } else {
+      result.errors.push('AtomCode: mcp.json is corrupt — skipping to preserve existing content');
+    }
+  } catch (err) {
+    result.errors.push(`AtomCode: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * Install global AtomCode skills to $ATOMCODE_HOME/skills/{name}/SKILL.md
+ * (https://atomcode.atomgit.com/docs/en/skills.html).
+ */
+async function installAtomCodeSkills(result: SetupResult): Promise<void> {
+  const skillsDir = skillTarget('atomcode').dir;
+  if (!(await dirExists(path.dirname(skillsDir)))) return;
+
+  try {
+    const installed = await installSkillsTo(skillsDir);
+    if (installed.length > 0) {
+      result.configured.push(`AtomCode skills (${installed.length} skills → ${skillsDir})`);
+    }
+  } catch (err) {
+    result.errors.push(`AtomCode skills: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
  * Build a TOML section for Codex MCP config (~/.codex/config.toml).
  */
 function getCodexMcpTomlSection(entry: ReturnType<typeof getMcpEntry>): string {
@@ -1736,6 +1779,7 @@ export const setupCommand = async (options?: { codingAgent?: string[] | string }
   if (selected.has('qoder')) await setupQoder(result);
   if (selected.has('codex')) await setupCodex(result);
   if (selected.has('droid')) await setupDroid(result);
+  if (selected.has('atomcode')) await setupAtomCode(result);
 
   // Capture MCP configuration results before installing skills and hooks.
   const mcpConfigured = [...result.configured];
@@ -1765,6 +1809,7 @@ export const setupCommand = async (options?: { codingAgent?: string[] | string }
   // standalone gitnexus-factory-plugin instead of the setup path — add a droid
   // hook target + adapter here if setup-installed hooks are wanted.
   if (selected.has('droid')) await installDroidSkills(result);
+  if (selected.has('atomcode')) await installAtomCodeSkills(result);
 
   // Print results
   if (result.configured.length > 0) {
