@@ -55,7 +55,7 @@ describe('scanGrepFiles', () => {
     expect(out.results.map((r) => r.line)).toEqual([1, 2]);
   });
 
-  it('reports each hit immediately, without copying hits again for unrelated files', async () => {
+  it('reports each hit once even when later files have no matches', async () => {
     const dir = await mkTempDir('grep-progress-');
     await fs.writeFile(path.join(dir, 'hits.ts'), 'needle 1\nneedle 2\nhay\n');
     await fs.writeFile(path.join(dir, 'other.ts'), 'nothing here\n');
@@ -73,6 +73,29 @@ describe('scanGrepFiles', () => {
     );
     expect(seen).toEqual([1, 2]);
     expect(out.results.map((r) => r.line)).toEqual(seen);
+  });
+
+  it('publishes the first hit before a deadline interrupts the same file', async () => {
+    const dir = await mkTempDir('grep-deadline-');
+    // Leave a full deadline check interval between the two matches.
+    const contents = 'needle 1\n' + 'hay\n'.repeat(256) + 'needle 2\n';
+    await fs.writeFile(path.join(dir, 'hits.ts'), contents);
+    const input = {
+      repoRoot: dir,
+      filePaths: ['hits.ts'],
+      pattern: 'needle',
+      flags: '',
+      limit: 3,
+      deadlineMs: Number.POSITIVE_INFINITY,
+    };
+    const seen: number[] = [];
+    const out = await scanGrepFiles(input, (hit) => {
+      seen.push(hit.line);
+      input.deadlineMs = 0;
+    });
+    expect(seen).toEqual([1]);
+    expect(out.timedOut).toBe(true);
+    expect(out.results).toEqual([{ filePath: 'hits.ts', line: 1, text: 'needle 1' }]);
   });
 
   it('matches $-anchored patterns on CRLF-encoded files', async () => {
