@@ -33,7 +33,7 @@ interface RubyMethodTable {
   readonly singleton: boolean;
 }
 
-/** Direct relations of a class or module. Lists are in source order. */
+/** Direct relations of a class or module. Modules are listed in the order Ruby adds them. */
 interface RubyHierarchy {
   readonly parentClass: (ownerId: string) => string | undefined;
   readonly prepended: (ownerId: string) => readonly string[];
@@ -43,67 +43,92 @@ interface RubyHierarchy {
 
 let hierarchy: RubyHierarchy | undefined;
 const instanceOrders = new Map<string, readonly string[]>();
+const singletonOrders = new Map<string, readonly RubyMethodTable[]>();
 
 export function clearRubyMemberDispatch(): void {
   factsByFile.clear();
   singletonAncestors.clear();
   hierarchy = undefined;
   instanceOrders.clear();
+  singletonOrders.clear();
 }
 
 export function configureRubySuperAncestors(relations: RubyHierarchy): void {
   hierarchy = relations;
   instanceOrders.clear();
+  singletonOrders.clear();
 }
 
 /**
- * Ruby's `ancestors`: prepended modules, the class itself, included modules,
- * then the parent class. The last module named comes first, and a module that
- * the parent class already has is not added again.
+ * The modules that stand between a class and its parent, or before the class
+ * when they are prepended. Each new module goes to the front with its own
+ * modules behind it. One that is already here keeps its place, and the rest
+ * goes behind it. One that the parent already has is skipped. This is the
+ * insertion rule of `do_include_modules_at` in Ruby's class.c.
  */
+function moduleSection(
+  added: readonly string[],
+  inherited: ReadonlySet<string>,
+  relations: RubyHierarchy,
+): string[] {
+  const section: string[] = [];
+  for (const moduleId of added) {
+    let position = 0;
+    for (const id of instanceOrder(moduleId, relations)) {
+      const present = section.indexOf(id);
+      if (present >= position) position = present + 1;
+      if (present !== -1 || inherited.has(id)) continue;
+      section.splice(position++, 0, id);
+    }
+  }
+  return section;
+}
+
+/** Ruby's `ancestors`: prepended modules, the class, included modules, the parent class. */
 function instanceOrder(ownerId: string, relations: RubyHierarchy): readonly string[] {
   const known = instanceOrders.get(ownerId);
   if (known !== undefined) return known;
   instanceOrders.set(ownerId, []); // A cycle adds nothing.
   const parentId = relations.parentClass(ownerId);
   const inherited = parentId === undefined ? [] : instanceOrder(parentId, relations);
-  const inheritedIds = new Set(inherited);
-  const modules = (ids: readonly string[]): string[] =>
-    [...ids].reverse().flatMap((id) => instanceOrder(id, relations));
   const order = [
-    ...new Set([
-      ...modules(relations.prepended(ownerId)),
-      ownerId,
-      ...modules(relations.included(ownerId)).filter((id) => !inheritedIds.has(id)),
-      ...inherited,
-    ]),
+    ...moduleSection(relations.prepended(ownerId), new Set(), relations),
+    ownerId,
+    ...moduleSection(relations.included(ownerId), new Set(inherited), relations),
+    ...inherited,
   ];
   instanceOrders.set(ownerId, order);
   return order;
 }
 
+/** The same order for class-level methods, where `extend` adds the modules. */
+function singletonOrder(classId: string, relations: RubyHierarchy): readonly RubyMethodTable[] {
+  const known = singletonOrders.get(classId);
+  if (known !== undefined) return known;
+  singletonOrders.set(classId, []); // A cycle adds nothing.
+  const parentId = relations.parentClass(classId);
+  const inherited = parentId === undefined ? [] : singletonOrder(parentId, relations);
+  const inheritedModules = new Set(
+    inherited.filter((table) => !table.singleton).map((table) => table.ownerId),
+  );
+  const order = [
+    { ownerId: classId, singleton: true },
+    ...moduleSection(relations.extended(classId), inheritedModules, relations).map((ownerId) => ({
+      ownerId,
+      singleton: false,
+    })),
+    ...inherited,
+  ];
+  singletonOrders.set(classId, order);
+  return order;
+}
+
 /** Where `super` looks, in order, when called from a method of `ownerId`. */
-function rubySuperTables(ownerId: string, singleton: boolean): RubyMethodTable[] {
+function rubySuperTables(ownerId: string, singleton: boolean): readonly RubyMethodTable[] {
   if (hierarchy === undefined) return [];
-  const relations = hierarchy;
-  if (!singleton) {
-    const order = instanceOrder(ownerId, relations);
-    return order.slice(order.indexOf(ownerId) + 1).map((id) => ({ ownerId: id, singleton: false }));
-  }
-  const tables: RubyMethodTable[] = [];
-  const visited = new Set<string>();
-  for (
-    let classId: string | undefined = ownerId;
-    classId !== undefined && !visited.has(classId);
-    classId = relations.parentClass(classId)
-  ) {
-    visited.add(classId);
-    if (classId !== ownerId) tables.push({ ownerId: classId, singleton: true });
-    for (const moduleId of [...relations.extended(classId)].reverse())
-      for (const id of instanceOrder(moduleId, relations))
-        tables.push({ ownerId: id, singleton: false });
-  }
-  return tables;
+  if (singleton) return singletonOrder(ownerId, hierarchy).slice(1);
+  const order = instanceOrder(ownerId, hierarchy);
+  return order.slice(order.indexOf(ownerId) + 1).map((id) => ({ ownerId: id, singleton: false }));
 }
 
 /** Singleton inheritance uses class ancestors and the instance methods of extended modules. */

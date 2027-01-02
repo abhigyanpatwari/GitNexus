@@ -5,6 +5,7 @@ import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js'
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { graphRenameFamily } from '../rename-family.js';
 import { isRubySingleton } from './member-dispatch.js';
+import { rubySuperCalls } from './super-calls.js';
 import {
   createTreeSitterRenameSource,
   innermostRenameScope,
@@ -66,6 +67,11 @@ function reference(node: Parser.SyntaxNode, source: RenameSource): ReferenceSite
   };
 }
 
+/** A call that the `super` keyword makes, not a call on its result. */
+function isSuperSite(site: ReferenceSite | undefined): boolean {
+  return site?.explicitReceiver?.name === 'super';
+}
+
 const parseSource = createTreeSitterRenameSource({
   isName: (node) =>
     node.type === 'setter' ||
@@ -98,8 +104,6 @@ export const rubyRenameProvider: RenameProvider = {
       }),
     );
     const referenceSites = source.parsed.referenceSites.flatMap((site) => {
-      // `super` does not spell the method's name, so there is nothing to rename.
-      if (site.explicitReceiver?.name === 'super') return [];
       const setter = site.nameRange && setters.get(rangeKey(site.nameRange));
       if (!setter) return [site];
       if (site.kind === 'call') return [];
@@ -110,6 +114,25 @@ export const rubyRenameProvider: RenameProvider = {
           kind: 'call' as const,
           callForm: 'member' as const,
           arity: 1,
+        },
+      ];
+    });
+    const superTokens = new Map(
+      source.tree
+        ? rubySuperCalls(source.tree.rootNode).map(({ node }) => [rangeKey(nodeRange(node)), node])
+        : [],
+    );
+    // `super` does not spell the method's name, but the method it reaches must
+    // stay the same. Each one gets an occurrence, and `rewrite` leaves it alone.
+    const superOccurrences = referenceSites.flatMap((site): RenameOccurrence[] => {
+      const node = isSuperSite(site) ? superTokens.get(rangeKey(site.atRange)) : undefined;
+      if (node === undefined) return [];
+      return [
+        {
+          name: site.name,
+          range: site.atRange,
+          spans: [{ start: node.startIndex, length: node.endIndex - node.startIndex }],
+          referenceSite: site,
         },
       ];
     });
@@ -131,17 +154,21 @@ export const rubyRenameProvider: RenameProvider = {
     }
     return {
       ...source,
-      occurrences: source.occurrences.map((occurrence) =>
-        setters.has(rangeKey(occurrence.range))
-          ? {
-              ...occurrence,
-              name: `${occurrence.name}=`,
-              referenceSite: referenceSites.find(
-                (site) => site.nameRange && rangeKey(site.nameRange) === rangeKey(occurrence.range),
-              ),
-            }
-          : occurrence,
-      ),
+      occurrences: [
+        ...source.occurrences.map((occurrence) =>
+          setters.has(rangeKey(occurrence.range))
+            ? {
+                ...occurrence,
+                name: `${occurrence.name}=`,
+                referenceSite: referenceSites.find(
+                  (site) =>
+                    site.nameRange && rangeKey(site.nameRange) === rangeKey(occurrence.range),
+                ),
+              }
+            : occurrence,
+        ),
+        ...superOccurrences,
+      ],
       parsed: {
         ...source.parsed,
         referenceSites,
@@ -222,6 +249,7 @@ export const rubyRenameProvider: RenameProvider = {
     }
   },
   rewrite({ source, occurrence, newName }) {
+    if (isSuperSite(occurrence.referenceSite)) return [];
     const assignment = occurrence.node?.parent?.parent;
     const implicitSetter =
       occurrence.name.endsWith('=') &&

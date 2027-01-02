@@ -259,3 +259,108 @@ end
     expect(calls).toEqual(['load -> lib/base.rb', 'save -> lib/audit.rb']);
   });
 });
+
+/** Modules and classes around one `super`, and the method that Ruby runs next. */
+const ORDERS: ReadonlyArray<readonly [name: string, source: string, target: string | undefined]> = [
+  [
+    'keeps the place of a module that two modules share',
+    `module Shared; def go; end; end
+module First; include Shared; def go; end; end
+module Second; include Shared; end
+class Host; include First; include Second; def go; super; end; end`,
+    'First.go',
+  ],
+  [
+    'puts the modules behind a shared one after it',
+    `module Shared; end
+module Tail; def go; end; end
+module First; include Shared; end
+module Second; include Tail; include Shared; end
+module Other; def go; end; end
+class Host; include Other; include First; include Second; def go; super; end; end`,
+    'Tail.go',
+  ],
+  [
+    'takes the first module of one include',
+    `module First; def go; end; end
+module Second; def go; end; end
+class Host; include First, Second; def go; super; end; end`,
+    'First.go',
+  ],
+  [
+    'takes the module of the last include',
+    `module First; def go; end; end
+module Second; def go; end; end
+class Host; include First; include Second; def go; super; end; end`,
+    'Second.go',
+  ],
+  [
+    'takes the first module of one extend',
+    `module First; def go; end; end
+module Second; def go; end; end
+class Host; extend First, Second; def self.go; super; end; end`,
+    'First.go',
+  ],
+  [
+    'skips a module that the parent class extends too',
+    `module Tools; def go; end; end
+class Base; extend Tools; def self.go; end; end
+class Host < Base; extend Tools; def self.go; super; end; end`,
+    'Base.go',
+  ],
+  [
+    'runs a module that the parent class prepends before the parent method',
+    `module Early; def go; end; end
+class Base; prepend Early; def go; end; end
+class Host < Base; def go; super; end; end`,
+    'Early.go',
+  ],
+  [
+    'keeps the method around a singleton class header',
+    `class Base; def go; end; end
+class Host < Base; def go; class << (super); end; end; end`,
+    'Base.go',
+  ],
+  [
+    'continues a class-level method defined in another one',
+    `class Base; def self.go; end; end
+class Host < Base; def self.setup; def self.go; super; end; end; end`,
+    'Base.go',
+  ],
+  [
+    'does not take a method of one object for a class-level method',
+    `class Base; def self.go; end; end
+class Host < Base; def setup; def self.go; super; end; end; end`,
+    undefined,
+  ],
+  [
+    'does not take a method of one object in `class << self` for a class-level method',
+    `class Base; def self.go; end; end
+class Host < Base; def setup; class << self; def go; super; end; end; end; end`,
+    undefined,
+  ],
+];
+
+describe('Ruby super order', () => {
+  const result = useFixture(
+    'rb-super-order',
+    Object.fromEntries(
+      ORDERS.map(([, source], i) => [`case${i}.rb`, `module Case${i}\n${source}\nend\n`]),
+    ),
+    { skipGraphPhases: true },
+  );
+
+  ORDERS.forEach(([name, , target], i) => {
+    it(name, () => {
+      let callers = 0;
+      result().graph.forEachNode((node) => {
+        if (node.label === 'Method' && node.id.includes(`:Case${i}.Host.`)) callers++;
+      });
+      expect(callers).toBeGreaterThan(0);
+      const targets = getRelationships(result(), 'CALLS')
+        .filter(({ rel }) => rel.sourceId.includes(`:Case${i}.Host.`))
+        .map(({ rel }) => rel.targetId.replace(/^.*\.rb:/, '').replace(/#\d+$/, ''));
+      expect(targets).toEqual(target === undefined ? [] : [`Case${i}.${target}`]);
+    });
+  });
+});

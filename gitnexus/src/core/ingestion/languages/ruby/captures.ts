@@ -1378,7 +1378,8 @@ export function emitRubyScopeCaptures(
           if (ownerName) {
             const argList = callNode.childForFieldName('arguments');
             if (argList !== null) {
-              for (let ai = 0; ai < argList.namedChildCount; ai++) {
+              // Ruby adds the last argument first, so `include A, B` puts A before B.
+              for (let ai = argList.namedChildCount - 1; ai >= 0; ai--) {
                 const arg = argList.namedChild(ai);
                 if (arg !== null && (arg.type === 'constant' || arg.type === 'scope_resolution')) {
                   // Normalize a qualified mixin arg (`Outer::Mixin`) to its dotted

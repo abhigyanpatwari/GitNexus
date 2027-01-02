@@ -10,13 +10,30 @@ export interface RubySuperCall {
 }
 
 interface SuperContext {
-  /** Name of the class or module whose body a `def` here adds a method to. */
+  /** Name of the class or module that a `def` here adds a method to. */
   readonly owner: string | undefined;
+  /** Whether `self` here is that class or module. */
+  readonly selfIsOwner: boolean;
+  /** Whether a `def` here adds a class-level method (`class << self`). */
+  readonly singleton: boolean;
   /** Name of the method that a `super` here continues. */
   readonly method: string | undefined;
 }
 
-const NO_CONTEXT: SuperContext = { owner: undefined, method: undefined };
+const NO_CONTEXT: SuperContext = {
+  owner: undefined,
+  selfIsOwner: false,
+  singleton: false,
+  method: undefined,
+};
+
+/** Parts of a definition that Ruby evaluates outside of its body. */
+const HEADER_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  class: ['name', 'superclass'],
+  module: ['name'],
+  singleton_class: ['value'],
+  singleton_method: ['object'],
+};
 
 /** Blocks that become the body of another method, so `super` is not this method's. */
 const METHOD_DEFINERS: ReadonlySet<string> = new Set(['define_method', 'define_singleton_method']);
@@ -37,21 +54,25 @@ const UNCOUNTED_ARGUMENTS: ReadonlySet<string> = new Set([
  */
 export function rubySuperCalls(root: SyntaxNode): RubySuperCall[] {
   const calls: RubySuperCall[] = [];
-  const pending: Array<{ node: SyntaxNode; context: SuperContext }> = [
-    { node: root, context: NO_CONTEXT },
+  const pending: Array<{ node: SyntaxNode; context: SuperContext; outer: SuperContext }> = [
+    { node: root, context: NO_CONTEXT, outer: NO_CONTEXT },
   ];
   for (let entry = pending.pop(); entry !== undefined; entry = pending.pop()) {
-    const { node, context } = entry;
+    const { node, context, outer } = entry;
+    const headers = (HEADER_FIELDS[node.type] ?? []).map(
+      (field) => node.childForFieldName(field)?.id,
+    );
     const children = node.namedChildren;
     for (let i = children.length - 1; i >= 0; i--) {
       const child = children[i]!;
+      const around = headers.includes(child.id) ? outer : context;
       if (child.type !== 'super') {
-        pending.push({ node: child, context: childContext(child, node, context) });
-      } else if (context.method !== undefined) {
+        pending.push({ node: child, context: innerContext(child, node, around), outer: around });
+      } else if (around.method !== undefined) {
         const arity = superArity(child, node);
         calls.push({
           node: child,
-          methodName: context.method,
+          methodName: around.method,
           ...(arity !== undefined ? { arity } : {}),
         });
       }
@@ -60,29 +81,47 @@ export function rubySuperCalls(root: SyntaxNode): RubySuperCall[] {
   return calls;
 }
 
-function childContext(node: SyntaxNode, parent: SyntaxNode, context: SuperContext): SuperContext {
+/** The context in the body of `node`, which stands in `context`. */
+function innerContext(node: SyntaxNode, parent: SyntaxNode, context: SuperContext): SuperContext {
+  const isOwner = (object: SyntaxNode | null): boolean =>
+    object?.type === 'self' ? context.selfIsOwner : object?.text === context.owner;
+  const definedName = (): string | undefined =>
+    context.owner === undefined ? undefined : node.childForFieldName('name')?.text;
   switch (node.type) {
     case 'class':
     case 'module':
-      return { owner: node.childForFieldName('name')?.text, method: undefined };
+      return {
+        owner: node.childForFieldName('name')?.text,
+        selfIsOwner: true,
+        singleton: false,
+        method: undefined,
+      };
     case 'singleton_class':
-      return node.childForFieldName('value')?.type === 'self'
-        ? { owner: context.owner, method: undefined }
+      return isOwner(node.childForFieldName('value'))
+        ? { owner: context.owner, selfIsOwner: false, singleton: true, method: undefined }
         : NO_CONTEXT;
     case 'method':
-      return { owner: context.owner, method: definedName(node, context.owner) };
+      return {
+        // A `def` inside a method of `class << self` is class-level too. The
+        // recorded method facts do not say so, so nothing is claimed for it.
+        owner: context.singleton ? undefined : context.owner,
+        selfIsOwner: false,
+        singleton: false,
+        method: definedName(),
+      };
     case 'singleton_method': {
-      const object = node.childForFieldName('object');
-      const onOwner = object?.type === 'self' || object?.text === context.owner;
+      const onOwner = isOwner(node.childForFieldName('object'));
       return {
         owner: context.owner,
-        method: onOwner ? definedName(node, context.owner) : undefined,
+        selfIsOwner: onOwner,
+        singleton: false,
+        method: onOwner ? definedName() : undefined,
       };
     }
     case 'block':
     case 'do_block':
       return {
-        owner: undefined,
+        ...NO_CONTEXT,
         method: METHOD_DEFINERS.has(parent.childForFieldName('method')?.text ?? '')
           ? undefined
           : context.method,
@@ -90,10 +129,6 @@ function childContext(node: SyntaxNode, parent: SyntaxNode, context: SuperContex
     default:
       return context;
   }
-}
-
-function definedName(method: SyntaxNode, owner: string | undefined): string | undefined {
-  return owner === undefined ? undefined : method.childForFieldName('name')?.text;
 }
 
 /** `super` alone passes on the current arguments; `super(…)` passes what is written. */
