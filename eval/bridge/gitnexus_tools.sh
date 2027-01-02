@@ -16,6 +16,21 @@
 GITNEXUS_EVAL_PORT="${GITNEXUS_EVAL_PORT:-4848}"
 GITNEXUS_EVAL_URL="http://127.0.0.1:${GITNEXUS_EVAL_PORT}"
 
+# Print a string as JSON, with quotes around it.
+_gitnexus_json_string() {
+    local text="$1" code octal char escape
+    text="${text//\\/\\\\}"
+    text="${text//\"/\\\"}"
+    # JSON allows no raw control characters, such as line breaks and tabs.
+    for ((code = 1; code < 32; code++)); do
+        printf -v octal '%03o' "$code"
+        printf -v char "\\$octal"
+        printf -v escape '\\u%04x' "$code"
+        text=${text//"$char"/$escape}
+    done
+    printf '"%s"' "$text"
+}
+
 _gitnexus_call() {
     local tool="$1"
     shift
@@ -73,9 +88,9 @@ gitnexus-query() {
         return 1
     fi
 
-    local args="{\"query\": \"$query\""
-    [ -n "$task_context" ] && args="$args, \"task_context\": \"$task_context\""
-    [ -n "$goal" ] && args="$args, \"goal\": \"$goal\""
+    local args="{\"query\": $(_gitnexus_json_string "$query")"
+    [ -n "$task_context" ] && args="$args, \"task_context\": $(_gitnexus_json_string "$task_context")"
+    [ -n "$goal" ] && args="$args, \"goal\": $(_gitnexus_json_string "$goal")"
     args="$args}"
 
     _gitnexus_call query "$args"
@@ -95,8 +110,8 @@ gitnexus-context() {
         return 1
     fi
 
-    local args="{\"name\": \"$name\""
-    [ -n "$file_path" ] && args="$args, \"file_path\": \"$file_path\""
+    local args="{\"name\": $(_gitnexus_json_string "$name")"
+    [ -n "$file_path" ] && args="$args, \"file_path\": $(_gitnexus_json_string "$file_path")"
     args="$args}"
 
     _gitnexus_call context "$args"
@@ -119,7 +134,7 @@ gitnexus-impact() {
         return 1
     fi
 
-    _gitnexus_call impact "{\"target\": \"$target\", \"direction\": \"$direction\"}"
+    _gitnexus_call impact "{\"target\": $(_gitnexus_json_string "$target"), \"direction\": $(_gitnexus_json_string "$direction")}"
 }
 
 gitnexus-cypher() {
@@ -138,7 +153,7 @@ gitnexus-cypher() {
         return 1
     fi
 
-    _gitnexus_call cypher "{\"query\": \"$query\"}"
+    _gitnexus_call cypher "{\"query\": $(_gitnexus_json_string "$query")}"
 }
 
 gitnexus-overview() {
@@ -147,6 +162,7 @@ gitnexus-overview() {
 }
 
 # Export functions so they're available in subshells
+export -f _gitnexus_json_string 2>/dev/null
 export -f _gitnexus_call 2>/dev/null
 export -f gitnexus-query 2>/dev/null
 export -f gitnexus-context 2>/dev/null
