@@ -1,4 +1,5 @@
 /** The cluster and process resources show a few entries. Their totals must cover the whole index. */
+import { load } from 'js-yaml';
 import { expect, it, vi } from 'vitest';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { readResource } from '../../src/mcp/resources.js';
@@ -46,6 +47,9 @@ withTestLbugDB(
     it('counts every part of a cluster and every cluster', async () => {
       const clusters = await read('clusters');
 
+      const preview = load(clusters) as { total: number; modules: unknown[] };
+      expect(preview.total).toBe(111);
+      expect(preview.modules).toHaveLength(20);
       expect(clusters).toContain('name: "Auth"\n    symbols: 1200\n');
       expect(clusters).toContain('# Showing top 20 of 111 modules.');
     });
@@ -56,7 +60,11 @@ withTestLbugDB(
     });
 
     it('counts every process', async () => {
-      expect(await read('processes')).toContain('# Showing top 20 of 70 processes.');
+      const processes = await read('processes');
+      const preview = load(processes) as { total: number; processes: unknown[] };
+      expect(preview.total).toBe(70);
+      expect(preview.processes).toHaveLength(20);
+      expect(processes).toContain('# Showing top 20 of 70 processes.');
     });
 
     it('compares the listed members with all symbols of the cluster', async () => {

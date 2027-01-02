@@ -73,7 +73,7 @@ export function getResourceTemplates(): ResourceTemplate[] {
     {
       uriTemplate: 'gitnexus://repo/{name}/processes',
       name: 'Repo Processes',
-      description: 'Top 20 execution flows with the total when more exist',
+      description: 'Top 20 execution flows and the full process count',
       mimeType: 'text/yaml',
     },
     {
@@ -456,7 +456,7 @@ async function getClustersResource(backend: LocalBackend, repoName?: string): Pr
     const result = await backend.queryClusters(repoName, 100);
 
     if (!result.clusters || result.clusters.length === 0) {
-      return 'modules: []\n# No functional areas detected. Run: gitnexus analyze';
+      return 'modules: []\ntotal: 0\n# No functional areas detected. Run: gitnexus analyze';
     }
 
     const displayLimit = 20;
@@ -472,6 +472,7 @@ async function getClustersResource(backend: LocalBackend, repoName?: string): Pr
       }
     }
 
+    lines.push(`total: ${result.total}`);
     if (result.total > displayLimit) {
       lines.push(
         `\n# Showing top ${displayLimit} of ${result.total} modules. Use the query tool for deeper search.`,
@@ -492,7 +493,7 @@ async function getProcessesResource(backend: LocalBackend, repoName?: string): P
     const result = await backend.queryProcesses(repoName, 50);
 
     if (!result.processes || result.processes.length === 0) {
-      return 'processes: []\n# No processes detected. Run: gitnexus analyze';
+      return 'processes: []\ntotal: 0\n# No processes detected. Run: gitnexus analyze';
     }
 
     const displayLimit = 20;
@@ -506,6 +507,7 @@ async function getProcessesResource(backend: LocalBackend, repoName?: string): P
       lines.push(`    steps: ${proc.stepCount || 0}`);
     }
 
+    lines.push(`total: ${result.total}`);
     if (result.total > displayLimit) {
       lines.push(
         `\n# Showing top ${displayLimit} of ${result.total} processes. Use the query tool for deeper search.`,

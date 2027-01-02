@@ -8,6 +8,7 @@
  * - Error handling for invalid URIs
  * - Resource handlers with mocked backend
  */
+import { load } from 'js-yaml';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   getResourceDefinitions,
@@ -40,8 +41,8 @@ function createMockBackend(overrides: Partial<Record<string, any>> = {}): any {
       },
     ),
     getContext: vi.fn().mockReturnValue(overrides.context ?? null),
-    queryClusters: vi.fn().mockResolvedValue(overrides.clusters ?? { clusters: [] }),
-    queryProcesses: vi.fn().mockResolvedValue(overrides.processes ?? { processes: [] }),
+    queryClusters: vi.fn().mockResolvedValue(overrides.clusters ?? { clusters: [], total: 0 }),
+    queryProcesses: vi.fn().mockResolvedValue(overrides.processes ?? { processes: [], total: 0 }),
     queryClusterDetail: vi
       .fn()
       .mockResolvedValue(overrides.clusterDetail ?? { error: 'Not found' }),
@@ -275,17 +276,20 @@ describe('readResource', () => {
     const backend = createMockBackend({
       clusters: {
         clusters: [{ heuristicLabel: 'Auth', symbolCount: 10, cohesion: 0.9 }],
+        total: 1,
       },
     });
     const result = await readResource('gitnexus://repo/test/clusters', backend);
     expect(backend.queryClusters).toHaveBeenCalledWith('test', 100);
-    expect(result).toContain('Auth');
+    expect(load(result)).toMatchObject({ total: 1, modules: [{ name: 'Auth' }] });
   });
 
-  it('returns empty modules when no clusters', async () => {
-    const backend = createMockBackend({ clusters: { clusters: [] } });
-    const result = await readResource('gitnexus://repo/test/clusters', backend);
-    expect(result).toContain('modules: []');
+  it.each([
+    ['clusters', 'modules'],
+    ['processes', 'processes'],
+  ])('reports an empty %s preview with a numeric zero total', async (resource, key) => {
+    const result = await readResource(`gitnexus://repo/test/${resource}`, createMockBackend());
+    expect(load(result)).toEqual({ [key]: [], total: 0 });
   });
 
   it('handles cluster query error gracefully', async () => {
@@ -299,11 +303,22 @@ describe('readResource', () => {
     const backend = createMockBackend({
       processes: {
         processes: [{ heuristicLabel: 'LoginFlow', processType: 'intra_community', stepCount: 3 }],
+        total: 1,
       },
     });
     const result = await readResource('gitnexus://repo/test/processes', backend);
     expect(backend.queryProcesses).toHaveBeenCalledWith('test', 50);
-    expect(result).toContain('LoginFlow');
+    expect(load(result)).toMatchObject({ total: 1, processes: [{ name: 'LoginFlow' }] });
+  });
+
+  it('distinguishes a complete page of 20 processes from a truncated preview', async () => {
+    const processes = Array.from({ length: 20 }, (_, i) => ({ label: `Flow ${i}` }));
+    const backend = createMockBackend({ processes: { processes, total: processes.length } });
+    const result = await readResource('gitnexus://repo/test/processes', backend);
+    const preview = load(result) as { total: number; processes: unknown[] };
+    expect(preview.total).toBe(20);
+    expect(preview.processes).toHaveLength(20);
+    expect(result).not.toContain('# Showing');
   });
 
   it('handles process query error gracefully', async () => {

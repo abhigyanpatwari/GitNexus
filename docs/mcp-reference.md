@@ -85,7 +85,9 @@ A zero-finding result does not establish safety. Re-run
 | `gitnexus://group/{name}/contracts`     | A group's extracted contracts and cross-links        |
 | `gitnexus://group/{name}/status`        | Staleness of repos in a group                        |
 
-The module and process previews report the full count when more than 20 entries qualify.
+The module and process previews include a numeric `total` alongside `modules` or
+`processes`, even for empty lists. A preview is incomplete when `total` exceeds the
+number of entries returned.
 A module groups communities by name before applying the five-symbol minimum.
 A process trace includes its `id`. When several flows share a name, `same_name_count`
 and `same_name` describe the other flows. Put one of their IDs in place of the name
