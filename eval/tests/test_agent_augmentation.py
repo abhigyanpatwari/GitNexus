@@ -238,3 +238,17 @@ def test_comments_and_brace_expansion_do_not_mislead_augmentation(command, expec
 def test_quoted_commands_and_dynamic_scripts_do_not_hide_outer_searches(command, expected):
     assert GitNexusAgent._extract_search_pattern(command) == expected
     
+
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("echo ok # don't search here\nrg needle src", "needle"),
+        ("sh -c 'rg -g \"*.py\" # no pattern'; grep needle file", "needle"),
+        ("cd src && bash -c 'rg needle .'", "needle"),
+    ],
+)
+def test_shell_comments_and_wrappers_do_not_hide_searches(command, expected):
+    assert GitNexusAgent._extract_search_pattern(command) == expected
+    
