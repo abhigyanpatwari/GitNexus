@@ -88,7 +88,7 @@ function withLexicalClaims(source: RenameSource): RenameSource {
               continue;
             claims.push({
               name,
-              range: def.nameRange ?? def.declarationRange,
+              range: def.declarationRange,
               kind: 'binding',
               purpose: 'value',
               ...(scope.kind === 'Module'

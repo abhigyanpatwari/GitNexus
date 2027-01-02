@@ -1,0 +1,16 @@
+{
+  "language": "go",
+  "description": "Rename a package variable with its reads and writes; keep a parameter and a local variable that shadow it, where the initializer of the local one still reads the package variable.",
+  "categories": ["variable", "shadowing"],
+  "target": {
+    "name": "quota",
+    "kind": "Variable",
+    "file": "limits.go"
+  },
+  "newName": "ceiling",
+  "expect": {
+    "status": "success",
+    "edits": 5
+  },
+  "edges": []
+}
