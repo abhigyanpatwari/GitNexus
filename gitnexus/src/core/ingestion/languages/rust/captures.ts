@@ -31,6 +31,7 @@ import {
   type ReceiverArgument,
 } from './receiver-arguments.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { nameRustTryReceiver } from './try-receivers.js';
 import {
   isExcludedRustItem,
   rustExportsMacro,
@@ -783,6 +784,7 @@ export function emitRustScopeCaptures(
       }
     }
 
+    nameRustTryReceiver(grouped, nodeMap['@reference.receiver']);
     attachRustReferenceFacts(grouped, nodeMap, nameClaims);
     out.push(grouped);
 

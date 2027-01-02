@@ -1,6 +1,20 @@
-import type { ParsedFile, Scope, ScopeId, TypeRef } from 'gitnexus-shared';
+import type {
+  ParsedFile,
+  Range,
+  Scope,
+  ScopeId,
+  SymbolDefinition,
+  TypeBindingTakeover,
+  TypeRef,
+} from 'gitnexus-shared';
 import { lookupLexicalName } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { SemanticModel } from '../../model/semantic-model.js';
+import type { WorkspaceResolutionIndex } from '../../scope-resolution/workspace-index.js';
+import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { resolveRustQualifiedCallee } from './qualified-call.js';
+import { isRustTryName, rustTryName } from './try-receivers.js';
+import { RustValueTypes } from './value-types.js';
 import { getRustParser } from './query.js';
 import { stripDynBound } from './interpret.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -79,7 +93,9 @@ function producerAt(
   });
   if (claim.status === 'absent') return undefined;
   if (claim.status === 'blocked') return null;
-  const defs = new Map(claim.bindings.map((binding) => [binding.def.nodeId, binding.def]));
+  // A bare name never calls a method, so one in the same file is no rival of a function.
+  const callable = claim.bindings.filter(({ def }) => def.type !== 'Method');
+  const defs = new Map(callable.map(({ def }) => [def.nodeId, def]));
   if (defs.size !== 1) return null;
   return returnTypes.get(defs.keys().next().value!) ?? null;
 }
@@ -149,6 +165,9 @@ export function populateRustRangeBindings(
   parsedFiles: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
   ctx: {
+    readonly model?: SemanticModel;
+    readonly workspaceIndex?: WorkspaceResolutionIndex;
+    readonly allFilePaths?: ReadonlySet<string>;
     readonly fileContents: ReadonlyMap<string, string>;
     readonly treeCache?: { get(filePath: string): unknown };
   },
@@ -193,7 +212,10 @@ export function populateRustRangeBindings(
     const scopeRanges = scopeRangesByFile.get(parsed.filePath)!;
     const scopeMap = new Map(parsed.scopes.map((scope) => [scope.id, scope]));
 
-    for (const fn of tree.rootNode.descendantsOfType('function_item')) {
+    for (const fn of tree.rootNode.descendantsOfType([
+      'function_item',
+      'function_signature_item',
+    ])) {
       const nameNode = fn.childForFieldName('name');
       const retType = fn.childForFieldName('return_type');
       if (nameNode !== null && retType !== null) {
@@ -201,14 +223,17 @@ export function populateRustRangeBindings(
         // Ambiguity is a latch, not a toggle: once a name has two or more
         // workspace definitions it stays ambiguous for the rest of the
         // prepass, regardless of duplicate count or file order (#2514).
-        if (allReturnTypes.has(name)) {
-          allReturnTypes.delete(name);
-          ambiguousReturnTypes.add(name);
-        } else if (!ambiguousReturnTypes.has(name)) {
-          allReturnTypes.set(name, retType.text);
+        // A signature in a trait is no function that a bare name can call.
+        if (fn.type === 'function_item') {
+          if (allReturnTypes.has(name)) {
+            allReturnTypes.delete(name);
+            ambiguousReturnTypes.add(name);
+          } else if (!ambiguousReturnTypes.has(name)) {
+            allReturnTypes.set(name, retType.text);
+          }
+          // Full-generic record per defining file for import-disambiguated lookup.
+          recordByFile(returnTypeByFile, parsed.filePath, name, retType.text);
         }
-        // Full-generic record per defining file for import-disambiguated lookup.
-        recordByFile(returnTypeByFile, parsed.filePath, name, retType.text);
         const declarationScope = scopeRanges.get(nodeRangeKey(fn));
         if (declarationScope !== undefined) {
           const declaredReturn =
@@ -306,6 +331,8 @@ export function populateRustRangeBindings(
     processIdentityMethodBindings(parsed);
   }
 
+  const valueTypes = rustValueTypes(parsedFiles, indexes, ctx, producerReturns, fieldsByDefinition);
+
   for (const parsed of parsedFiles) {
     const tree = getOrParseTree(parser, parsed.filePath, ctx, treeStore);
     if (tree === null) continue;
@@ -348,8 +375,110 @@ export function populateRustRangeBindings(
       indexes,
       producerReturns,
       scopeRanges,
+      valueTypes,
     );
+    if (valueTypes) bindTryReceivers(tree.rootNode, parsed, scopeMap, valueTypes);
   }
+}
+
+function rustValueTypes(
+  parsedFiles: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+  ctx: Parameters<typeof populateRustRangeBindings>[2],
+  returns: ReadonlyMap<string, ProducerReturn>,
+  fields: ReadonlyMap<string, ReadonlyMap<string, TypeRef>>,
+): RustValueTypes | undefined {
+  const { model, workspaceIndex, allFilePaths } = ctx;
+  if (!model || !workspaceIndex || !allFilePaths) return undefined;
+  let aliases: Map<string, SymbolDefinition[]> | undefined;
+  return new RustValueTypes({
+    indexes,
+    model,
+    returnOf: (id) => returns.get(id),
+    fieldOf: (id, field) => fields.get(id)?.get(field),
+    moduleOf: (filePath) => workspaceIndex.moduleScopeByFile.get(filePath)?.id,
+    calleeAt: (path, scope) =>
+      resolveRustQualifiedCallee(path, scope, indexes, workspaceIndex, allFilePaths),
+    aliasesNamed: (name) => {
+      if (!aliases) {
+        aliases = new Map();
+        for (const def of parsedFiles.flatMap((parsed) => parsed.localDefs)) {
+          if (def.type !== 'TypeAlias') continue;
+          const key = simpleName(def.qualifiedName, '');
+          const named = aliases.get(key);
+          if (named) named.push(def);
+          else aliases.set(key, [def]);
+        }
+      }
+      return aliases.get(name) ?? [];
+    },
+  });
+}
+
+/** Binds the names the capture gave to receivers such as `find()?`. */
+function bindTryReceivers(
+  root: SyntaxNode,
+  parsed: ParsedFile,
+  scopeMap: ReadonlyMap<string, Scope>,
+  valueTypes: RustValueTypes,
+): void {
+  const scopes = new Map<string, ScopeId>();
+  for (const site of parsed.referenceSites) {
+    const name = site.receiverChain
+      ? decodeReceiverChain(site.receiverChain)?.baseReceiverName
+      : site.explicitReceiver?.name;
+    if (name && isRustTryName(name)) scopes.set(name, site.inScope);
+  }
+  if (scopes.size === 0) return;
+  const tries = root.descendantsOfType('try_expression').flatMap((node) => {
+    const scope = scopes.get(rustTryName(node));
+    return scope === undefined ? [] : [{ node, scope }];
+  });
+  valueTypes.typesOfTries(tries, (id, name, ref) => {
+    const scope = scopeMap.get(id);
+    if (scope) injectTypeBinding(scope, name, ref);
+  });
+}
+
+const rangeOfNode = (node: SyntaxNode): Range => ({
+  startLine: node.startPosition.row + 1,
+  startCol: node.startPosition.column,
+  endLine: node.endPosition.row + 1,
+  endCol: node.endPosition.column,
+});
+
+/**
+ * Types the name that `declaration` binds, from the end of that declaration on. A scope
+ * holds one fact for a name, so a name bound twice, `let u = a()?; let u = b()?;`, keeps
+ * the first fact in place and the others by position.
+ */
+function bindDeclared(scope: Scope, name: string, type: TypeRef, declaration: Range): void {
+  const ref = { ...type, bindingRange: declaration };
+  const existing = scope.typeBindings.get(name);
+  const same = (range: Range | undefined): boolean =>
+    range?.startLine === declaration.startLine && range.startCol === declaration.startCol;
+  const known = scope.typeBindingTakeovers?.get(name);
+  if (existing === undefined || same(existing.bindingRange)) {
+    (scope.typeBindings as Map<string, TypeRef>).set(name, ref);
+    if (known === undefined) return;
+  }
+  const entry = (of: Range, fact: TypeRef): TypeBindingTakeover => ({
+    from: { startLine: of.endLine, startCol: of.endCol },
+    declaration: of,
+    type: fact,
+  });
+  const index = known?.findIndex((other) => same(other.declaration)) ?? -1;
+  if (known && index >= 0) {
+    // In place: the reader keeps an index of the list, and only the type is new.
+    (known as TypeBindingTakeover[])[index] = { ...known[index], type: ref };
+    return;
+  }
+  const others = known ?? (existing?.bindingRange ? [entry(existing.bindingRange, existing)] : []);
+  const entries = [...others, entry(declaration, ref)].sort(
+    (a, b) => a.from.startLine - b.from.startLine || a.from.startCol - b.from.startCol,
+  );
+  (scope as { typeBindingTakeovers?: Scope['typeBindingTakeovers'] }).typeBindingTakeovers =
+    new Map(scope.typeBindingTakeovers ?? []).set(name, entries);
 }
 
 function processFieldTypeBindings(
@@ -927,6 +1056,7 @@ function processPendingAssignments(
   indexes: ScopeResolutionIndexes,
   producerReturns: ReadonlyMap<string, ProducerReturn>,
   scopeRanges: ReadonlyMap<string, Scope>,
+  valueTypes: RustValueTypes | undefined,
 ): void {
   for (let pass = 0; pass < 3; pass++) {
     for (const letNode of root.descendantsOfType('let_declaration')) {
@@ -939,6 +1069,13 @@ function processPendingAssignments(
       if (valueNode === null) continue;
 
       const bindingScope = lexicalScopeForNode(letNode, scopeRanges) ?? moduleScope;
+      if (valueNode.type === 'try_expression') {
+        if (letNode.childForFieldName('type') !== null) continue;
+        const value = valueTypes?.typeOf(valueNode, bindingScope.id);
+        const type = valueTypes?.typeRef(value, bindingScope.id);
+        if (type) bindDeclared(bindingScope, varName, type, rangeOfNode(letNode));
+        continue;
+      }
       const func =
         valueNode.type === 'call_expression' ? valueNode.childForFieldName('function') : null;
       if (func?.type === 'identifier' && letNode.childForFieldName('type') === null) {
