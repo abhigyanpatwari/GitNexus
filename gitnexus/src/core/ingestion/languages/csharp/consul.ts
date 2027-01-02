@@ -6,13 +6,36 @@ import { splitUsingDirective } from './import-decomposer.js';
 
 type Node = Parser.SyntaxNode;
 
-type ClientKind = 'consul' | 'discovery' | 'factory' | 'services' | 'configuration';
+type ClientKind =
+  | 'consul'
+  | 'qualifiedConsul'
+  | 'discovery'
+  | 'factory'
+  | 'services'
+  | 'configuration';
+
+function declaredType(node: Node): string {
+  let type = node.childForFieldName('type');
+  if (type?.type === 'nullable_type') type = type.childForFieldName('type');
+  return (type?.text ?? '')
+    .replace(/^global::/, '')
+    .split('.')
+    .map((part) => canonicalName(part.trim()))
+    .join('.');
+}
 
 function clientKind(node: Node): ClientKind | undefined {
-  const type = canonicalName(node.childForFieldName('type')?.text ?? '');
-  if (type === 'IConfiguration') return 'configuration';
-  if (type === 'IHttpClientFactory') return 'factory';
-  if (type === 'IServiceCollection') return 'services';
+  const type = declaredType(node);
+  if (type === 'Consul.IConsulClient' || type === 'Consul.ConsulClient') return 'qualifiedConsul';
+  if (type === 'IConfiguration' || type === 'Microsoft.Extensions.Configuration.IConfiguration')
+    return 'configuration';
+  if (type === 'IHttpClientFactory' || type === 'System.Net.Http.IHttpClientFactory')
+    return 'factory';
+  if (
+    type === 'IServiceCollection' ||
+    type === 'Microsoft.Extensions.DependencyInjection.IServiceCollection'
+  )
+    return 'services';
   if (type === 'IServiceDiscovery') return 'discovery';
   if (type === 'IConsulClient' || type === 'ConsulClient') return 'consul';
 }
@@ -30,7 +53,7 @@ function scopeBindings(scope: Node): Map<string, Binding> {
 
   if (scope.type === 'foreach_statement') {
     const left = scope.childForFieldName('left');
-    if (left) bindings.set(canonicalName(left.text), {});
+    if (left) bindings.set(canonicalName(left.text), { client: clientKind(scope) });
   }
   if (scope.type === 'catch_clause') {
     const name = scope.namedChildren
@@ -78,13 +101,19 @@ function bindingResolver(root: Node) {
   // A pattern in an if condition can outlive the if. Switch patterns, however,
   // belong to just one case or expression arm. Stop at callback boundaries.
   const patterns = new Map<number, Map<string, Binding>>();
-  for (const pattern of root.descendantsOfType('declaration_pattern')) {
+  for (const pattern of root.descendantsOfType([
+    'declaration_pattern',
+    'recursive_pattern',
+    'declaration_expression',
+  ])) {
     const name = pattern.childForFieldName('name');
     if (!name) continue;
     for (let owner = pattern.parent; owner; owner = owner.parent) {
       if (
         [
           'block',
+          'for_statement',
+          'while_statement',
           'switch_section',
           'switch_expression_arm',
           'lambda_expression',
@@ -250,7 +279,8 @@ function registrationName(
   resolve: ReturnType<typeof valueResolver>,
 ): string | undefined {
   if (value.type !== 'object_creation_expression') return;
-  if (value.childForFieldName('type')?.text !== 'AgentServiceRegistration') return;
+  const type = declaredType(value);
+  if (type !== 'AgentServiceRegistration' && type !== 'Consul.AgentServiceRegistration') return;
   const fields = value.childForFieldName('initializer')?.namedChildren ?? [];
   const name = fields.find((field) => field.childForFieldName('left')?.text === 'Name');
   return resolve(name?.childForFieldName('right') ?? null);
@@ -279,7 +309,10 @@ function discoveryRegistration(
 ): string | undefined {
   if (target.type !== 'invocation_expression') return;
   const registration = target.childForFieldName('function');
-  if (registration?.childForFieldName('name')?.text !== 'AddHttpClient') return;
+  if (!registration) return;
+  const name = registration.childForFieldName('name');
+  const method = name?.type === 'generic_name' ? name.firstNamedChild : name;
+  if (method?.text !== 'AddHttpClient') return;
   const services = registration.childForFieldName('expression');
   if (!services || resolveClient(services) !== 'services') return;
   return resolve(serviceArgument(target, 'name'));
@@ -287,13 +320,23 @@ function discoveryRegistration(
 
 export function csharpConsulEndpoints(tree: Parser.Tree, clients?: DiscoveryClients): Endpoint[] {
   const root = tree.rootNode;
-  let imported = false;
+  const importScopes = new Set<number>();
   for (const directive of root.descendantsOfType('using_directive')) {
     const spec = splitUsingDirective(directive);
     if (spec?.['@import.kind']?.text !== 'namespace' || spec['@import.source']?.text !== 'Consul')
       continue;
-    imported = true;
-    if (clients?.imports && spec['@import.global']) clients.imports.global = true;
+    const scope = directive.parent;
+    if (!scope) continue;
+    importScopes.add(scope.id);
+    if (scope.id === root.id && clients?.imports && spec['@import.global'])
+      clients.imports.global = true;
+  }
+
+  function hasConsulImport(call: Node): boolean {
+    for (let scope = call.parent; scope; scope = scope.parent) {
+      if (importScopes.has(scope.id)) return true;
+    }
+    return false;
   }
 
   const binding = bindingResolver(root);
@@ -327,12 +370,15 @@ export function csharpConsulEndpoints(tree: Parser.Tree, clients?: DiscoveryClie
       (operation === 'Service' || operation === 'ServiceAsync');
     const kv = group === 'KV' && operation === 'Get';
     const register = group === 'Agent' && operation === 'ServiceRegister';
+    let needsGlobalImport = false;
     if (discovery) {
       if (resolveClient(target) !== 'discovery') continue;
     } else {
       if (!lookup && !register && !kv) continue;
       const receiver = target.childForFieldName('expression');
-      if (!receiver || resolveClient(receiver) !== 'consul') continue;
+      const kind = receiver && resolveClient(receiver);
+      if (kind !== 'consul' && kind !== 'qualifiedConsul') continue;
+      needsGlobalImport = kind === 'consul' && !hasConsulImport(call);
     }
 
     const value = kv
@@ -349,7 +395,7 @@ export function csharpConsulEndpoints(tree: Parser.Tree, clients?: DiscoveryClie
     }
     if (!serviceName) continue;
     const endpoint: Endpoint = { serviceName, role: register ? 'provider' : 'consumer' };
-    if (discovery || imported) endpoints.push(endpoint);
+    if (!needsGlobalImport) endpoints.push(endpoint);
     else clients?.imports?.pending.push(endpoint);
   }
   return endpoints;

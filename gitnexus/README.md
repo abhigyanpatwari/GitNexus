@@ -442,7 +442,8 @@ consul_services:
 ```
 
 With `using Consul;`, group sync recognizes C# parameters and fields typed as
-`IConsulClient` or `ConsulClient`. It matches literal names in Health or Catalog
+`IConsulClient` or `ConsulClient`, including nullable types. Fully qualified types
+such as `Consul.IConsulClient` work without the import. Group sync matches literal names in Health or Catalog
 lookups (`Service` or `ServiceAsync`) with the `Name` in an inline
 `AgentServiceRegistration` passed to `Agent.ServiceRegister`. An explicit mapping
 overrides other registrations for that name. Without a matching registration
@@ -457,8 +458,10 @@ import. A matching registration or `consul_services` entry supplies the provider
 For named HTTP clients, group sync pairs
 `services.AddHttpClient("payments").AddServiceDiscovery()` on an `IServiceCollection`
 with `factory.CreateClient("payments")` on an `IHttpClientFactory`. Use typed fields or parameters. The registration and use can be in
-different files within the same group member. Matching assumes each client
-name refers to one service across that member.
+different files under the same nearest `.csproj` directory. Files with no enclosing
+project use the repository root. Both named and typed registrations such as
+`services.AddHttpClient<PaymentsClient>("payments").AddServiceDiscovery()` use
+the explicit client name as the service name.
 
 Service names can also come from a literal `const string` in the enclosing class
 or block, or a direct `IConfiguration` lookup such as

@@ -340,3 +340,120 @@ it('allows comments in namespace imports and excludes static and alias imports',
     expect(csharpConsulEndpoints(parser.parse(directive + source))).toEqual([]);
   }
 });
+
+it('keeps explicit foreach client types and skips unrelated loop variables', () => {
+  expect(
+    endpoints(`
+    foreach (IConsulClient item in clients) item.Health.Service("payments");
+    foreach (OtherClient item in others) item.Health.Service("wrong");
+  `),
+  ).toEqual([{ serviceName: 'payments', role: 'consumer' }]);
+});
+
+it('limits a namespace import to its own declaration and nested scopes', () => {
+  const tree = parser.parse(`
+    namespace A { using Consul;
+      namespace Nested { class C { void Run(IConsulClient c) { c.Health.Service("payments"); } } }
+    }
+    namespace B { class C { void Run(IConsulClient c) { c.Health.Service("wrong"); } } }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree)).toEqual([{ serviceName: 'payments', role: 'consumer' }]);
+});
+
+it('recognizes guarded calls on nullable clients', () => {
+  expect(
+    endpoints('if (client != null) client.Health.Service("payments");', 'IConsulClient?'),
+  ).toEqual([{ serviceName: 'payments', role: 'consumer' }]);
+});
+
+it('accepts qualified Consul registrations and excludes lookalikes', () => {
+  expect(
+    endpoints(`
+    client.Agent.ServiceRegister(new Consul.AgentServiceRegistration { Name = "payments" });
+    client.Agent.ServiceRegister(new Other.AgentServiceRegistration { Name = "wrong" });
+  `),
+  ).toEqual([{ serviceName: 'payments', role: 'provider' }]);
+});
+
+it('recognizes qualified Consul clients without a using directive', () => {
+  const tree = parser.parse(`
+    class C { void Run(Consul.IConsulClient c, global::Consul.ConsulClient? other, Other.IConsulClient unrelated) {
+      c.Health.Service("payments");
+      if (other != null) other.Catalog.Service("orders");
+      unrelated.Health.Service("wrong");
+    } }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree)).toEqual([
+    { serviceName: 'payments', role: 'consumer' },
+    { serviceName: 'orders', role: 'consumer' },
+  ]);
+});
+
+it.each(['while (obj is OtherClient client)', 'for (; obj is OtherClient client; )'])(
+  'restores the field after %s',
+  (loop) => {
+    const tree = parser.parse(`
+      using Consul;
+      class C { IConsulClient client; void Run(object obj) {
+        ${loop} { client.Health.Service("wrong"); break; }
+        client.Health.Service("payments");
+      } }
+    `);
+    expect(tree.rootNode.hasError).toBe(false);
+    expect(csharpConsulEndpoints(tree)).toEqual([{ serviceName: 'payments', role: 'consumer' }]);
+  },
+);
+
+it('collects named typed HTTP registrations with discovery enabled', () => {
+  const tree = parser.parse(`
+    class Startup { void Configure(IServiceCollection services) {
+      services.AddHttpClient<PaymentsClient>("payments").AddServiceDiscovery();
+      services.AddHttpClient<OtherClient>("other");
+    } }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  const clients = { registrations: new Set<string>(), lookups: new Set<string>() };
+  csharpConsulEndpoints(tree, clients);
+  expect([...clients.registrations]).toEqual(['payments']);
+});
+
+it('recognizes qualified framework types in named client discovery', () => {
+  const tree = parser.parse(`
+    class Startup { void Configure(Microsoft.Extensions.DependencyInjection.IServiceCollection services,
+                                  System.Net.Http.IHttpClientFactory? factory) {
+      services.AddHttpClient("payments").AddServiceDiscovery();
+      if (factory != null) factory.CreateClient("payments");
+    } }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  const clients = { registrations: new Set<string>(), lookups: new Set<string>() };
+  csharpConsulEndpoints(tree, clients);
+  expect([...clients.registrations]).toEqual(['payments']);
+  expect([...clients.lookups]).toEqual(['payments']);
+});
+
+it.each(['OtherClient', 'var'])('respects an out %s declaration shadowing a field', (type) => {
+  const tree = parser.parse(`
+    using Consul;
+    class C { IConsulClient client; void Run() {
+      if (TryGet(out ${type} client)) client.Health.Service("wrong");
+      this.client.Health.Service("payments");
+    } }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree)).toEqual([{ serviceName: 'payments', role: 'consumer' }]);
+});
+
+it('respects recursive patterns that hide a Consul field', () => {
+  const tree = parser.parse(`
+    using Consul;
+    class C { IConsulClient client; void Run(object obj) {
+      if (obj is OtherClient { } client) client.Health.Service("wrong");
+      this.client.Health.Service("payments");
+    } }
+  `);
+  expect(tree.rootNode.hasError).toBe(false);
+  expect(csharpConsulEndpoints(tree)).toEqual([{ serviceName: 'payments', role: 'consumer' }]);
+});

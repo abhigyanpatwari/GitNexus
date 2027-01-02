@@ -427,7 +427,11 @@ class Client {
     });
     expect(result.failedRepos).toEqual([]);
     const links = result.crossLinks.filter((link) => link.type === 'consul');
-    expect(links.map((link) => link.to.repo).sort()).toEqual(['payments', 'stock', 'users']);
+    expect(links.map((link) => [link.contractId, link.to.repo]).sort()).toEqual([
+      ['consul::accounts', 'users'],
+      ['consul::billing', 'payments'],
+      ['consul::inventory', 'stock'],
+    ]);
     expect(
       result.contracts.filter((c) => c.type === 'consul' && c.role === 'consumer'),
     ).toHaveLength(3);
