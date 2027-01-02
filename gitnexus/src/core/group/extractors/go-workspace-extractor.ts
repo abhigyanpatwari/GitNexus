@@ -72,40 +72,30 @@ async function parseGoMod(
   return { modulePath, requires: [...new Set(requires)] };
 }
 
-const BUILD_CONSTRAINT_RE = /^\/\/(?:go:build|\s*\+build)\s+(.*?)\s*$/m;
-
 /**
- * The name of the package in a folder. It can differ from the last part of the import path:
- * `github.com/org/lib/v2` is usually `lib`, and `github.com/org/go-models` can be `models`.
+ * The package names that the files in a folder declare. They can differ from the last part of the
+ * import path: `github.com/org/lib/v2` is usually `lib`, and `github.com/org/go-models` can be
+ * `models`. Mostly there is one name, but files for another system, generators and a `tools.go`
+ * can have their own. All of them are returned, because build constraints are not evaluated.
  */
-async function readPackageName(dir: string): Promise<string | null> {
-  let names: string[];
+async function readPackageNames(dir: string): Promise<string[]> {
+  let files: string[];
   try {
-    names = (await fs.readdir(dir)).sort();
+    files = await fs.readdir(dir);
   } catch {
-    return null;
+    return [];
   }
-  let constrained: string | null = null;
-  for (const name of names) {
+  const packageNames = new Set<string>();
+  for (const file of files) {
     // The Go tool skips these files, and the files of a package named `documentation`
-    if (!name.endsWith('.go') || name.endsWith('_test.go') || /^[._]/.test(name)) continue;
-    let content: string;
-    try {
-      content = await fs.readFile(path.join(dir, name), 'utf-8');
-    } catch {
-      continue;
-    }
+    if (!file.endsWith('.go') || file.endsWith('_test.go') || /^[._]/.test(file)) continue;
+    const content = await fs.readFile(path.join(dir, file), 'utf-8').catch(() => '');
     const packageName = inferGoPackageName(content);
-    if (!packageName || packageName === 'main' || packageName === 'documentation') continue;
-    // Constraints are line comments before the package name. A block comment can contain anything.
-    const lines = content.replace(/\/\*[\s\S]*?\*\//g, '');
-    const header = lines.slice(0, lines.search(/^\s*package\s/m));
-    const constraint = BUILD_CONSTRAINT_RE.exec(header)?.[1];
-    if (constraint === undefined) return packageName;
-    // A generator or a `tools.go` can have its own package name, so other files are better
-    if (constraint !== 'ignore') constrained ??= packageName;
+    if (packageName && packageName !== 'main' && packageName !== 'documentation') {
+      packageNames.add(packageName);
+    }
   }
-  return constrained;
+  return [...packageNames];
 }
 
 /** `knownModules` maps the path of each module to the folder of its repository. */
@@ -114,7 +104,7 @@ async function scanGoImports(
   knownModules: Map<string, string>,
 ): Promise<ImportedSymbol[]> {
   const results: ImportedSymbol[] = [];
-  const packageNames = new Map<string, string>();
+  const packageNames = new Map<string, string[]>();
   const sourceFiles = await findGoFiles(repoPath);
 
   for (const relFile of sourceFiles) {
@@ -130,17 +120,18 @@ async function scanGoImports(
       const matchedModule = findMatchingModule(importPath, knownModules);
       if (!matchedModule) continue;
 
-      let packageName = alias ?? packageNames.get(importPath);
-      if (packageName === undefined) {
+      let names = alias === undefined ? packageNames.get(importPath) : [alias];
+      if (names === undefined) {
         const packageDir = path.join(
           knownModules.get(matchedModule) ?? '',
           importPath.slice(matchedModule.length),
         );
-        packageName = (await readPackageName(packageDir)) ?? importPath.split('/').pop() ?? '';
-        packageNames.set(importPath, packageName);
+        names = await readPackageNames(packageDir);
+        if (names.length === 0) names = [importPath.split('/').pop() ?? ''];
+        packageNames.set(importPath, names);
       }
 
-      const symbols = extractUsedTypes(content, packageName);
+      const symbols = extractUsedTypes(content, names);
       for (const sym of symbols) {
         results.push({ modulePath: matchedModule, symbolName: sym, filePath: relFile });
       }
@@ -191,12 +182,13 @@ function findMatchingModule(importPath: string, knownModules: Map<string, string
   return longest;
 }
 
-function extractUsedTypes(content: string, pkgName: string): string[] {
-  if (!pkgName) return [];
+function extractUsedTypes(content: string, packageNames: string[]): string[] {
+  const names = packageNames.filter(Boolean).map(escapeRegex);
+  if (names.length === 0) return [];
 
   // Match pkg.TypeName where TypeName is exported. `\b` only knows ASCII letters.
   const typeRegex = new RegExp(
-    `(?<![\\p{L}\\p{Nd}_])${escapeRegex(pkgName)}\\.(\\p{Lu}[\\p{L}\\p{Nd}_]*)`,
+    `(?<![\\p{L}\\p{Nd}_])(?:${names.join('|')})\\.(\\p{Lu}[\\p{L}\\p{Nd}_]*)`,
     'gu',
   );
   const types = new Set<string>();

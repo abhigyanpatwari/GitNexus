@@ -232,10 +232,19 @@ describe('GoWorkspaceExtractor', () => {
     expect(result.links[0].contract).toBe('github.com/org/lib::Config');
   });
 
-  it('prefers files without a build constraint for the package name', async () => {
+  it.each([
+    ['a generator', { 'a_gen.go': '//go:build ignore\n\npackage gen', 'lib.go': 'package lib' }],
+    [
+      'a tools file',
+      {
+        'a_tools.go': '//go:build tools\n\npackage tools',
+        'lib.go': '//go:build linux\n\npackage lib',
+      },
+    ],
+    ['another system', { 'a_windows.go': 'package winlib', 'b_linux.go': 'package lib' }],
+  ])('finds a package next to a file with another name for %s', async (_, files) => {
     await writeFile('lib/go.mod', 'module org/lib/v2\n');
-    await writeFile('lib/a_tools.go', '//go:build tools\n\npackage tools\n');
-    await writeFile('lib/lib.go', 'package lib\n\ntype Config struct {}\n');
+    for (const [name, content] of Object.entries(files)) await writeFile(`lib/${name}`, content);
     await writeFile('app/go.mod', 'module org/app\n\nrequire org/lib/v2 v2.0.0\n');
     await writeFile('app/a.go', 'package main\n\nimport "org/lib/v2"\n\nvar c lib.Config\n');
 
@@ -245,20 +254,6 @@ describe('GoWorkspaceExtractor', () => {
     );
 
     expect(result.links.map((link) => link.contract)).toEqual(['org/lib/v2::Config']);
-  });
-
-  it('does not take a constraint in a block comment for a real one', async () => {
-    await writeFile('lib/go.mod', 'module org/lib/v2\n');
-    await writeFile('lib/lib.go', '/*\n//go:build ignore\n*/\npackage lib\n');
-    await writeFile('app/go.mod', 'module org/app\n\nrequire org/lib/v2 v2.0.0\n');
-    await writeFile('app/a.go', 'package main\n\nimport "org/lib/v2"\n\nvar c lib.Config\n');
-
-    const result = await extractGoWorkspaceLinks(
-      { lib: 'lib', app: 'app' },
-      new Map(['lib', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
-    );
-
-    expect(result.links).toHaveLength(1);
   });
 
   it('finds types through the name of the import', async () => {
