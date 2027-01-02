@@ -97,8 +97,10 @@ export class TopicExtractor implements ContractExtractor {
       for (const match of matches) {
         const valueNode = match.captures.value;
         if (!valueNode) continue;
-        const topicName = unquoteLiteral(valueNode.text);
-        if (!topicName) continue;
+        if (valueNode.namedChildren.some((child) => child.type === 'template_substitution'))
+          continue;
+        const topicName = (match.meta.decode ?? unquoteLiteral)(valueNode.text);
+        if (!topicName || (match.meta.allowsRegex && topicName.startsWith('^'))) continue;
         out.push(makeContract(topicName, match.meta, rel));
       }
     });
@@ -110,7 +112,7 @@ export class TopicExtractor implements ContractExtractor {
     const seen = new Set<string>();
     const out: ExtractedContract[] = [];
     for (const c of items) {
-      const k = `${c.contractId}|${c.role}|${c.symbolRef.filePath}`;
+      const k = `${c.contractId}|${c.role}|${c.meta.broker}|${c.symbolRef.filePath}`;
       if (seen.has(k)) continue;
       seen.add(k);
       out.push(c);

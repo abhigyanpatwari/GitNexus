@@ -134,6 +134,7 @@ export const rustProvider = defineLanguage({
   rename: rustRenameProvider,
   id: SupportedLanguages.Rust,
   extensions: ['.rs'],
+  workspaceFormat: () => 'cargo',
   isResolutionConfigFile: isRustResolutionConfigFile,
   entryPointPatterns: [/^(get|post|put|delete)_handler$/i, /^handle_/, /^new$/, /^run$/, /^spawn/],
   astFrameworkPatterns: [

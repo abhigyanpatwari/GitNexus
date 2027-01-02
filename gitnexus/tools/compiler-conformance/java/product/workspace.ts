@@ -638,6 +638,7 @@ dependencies {
   });
 
   for (const [artifactId, packageName] of [
+    ['auth-uppercase', 'com.Acme.auth'],
     ['auth-client', 'com.acme.auth'],
     ['user-service', 'com.acme.users'],
     ['acme-common', 'com.acme.common'],
@@ -664,6 +665,24 @@ dependencies {
     });
   }
 
+  it('finds a second Java type in the same package even when its file has another name', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'sdk'));
+    await writeFile(
+      'lib/src/main/java/Models.java',
+      'package org.shared;\nclass Models {}\nclass Extra {}\n',
+    );
+    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:sdk']));
+    await writeFile(
+      'app/src/main/java/Main.java',
+      'package org.shared;\nimport org.shared.Extra;\nclass Main { Extra e; }\n',
+    );
+    const result = await extractNamed(['lib', 'app']);
+    assert.deepEqual(
+      result.links.map((link) => link.contract),
+      ['sdk::Extra'],
+    );
+  });
+
   it('links annotations, records, enums and interfaces of another package', async () => {
     await writeFile('lib/pom.xml', pomTemplate('com.acme', 'commons'));
     const types = ['@interface Audited', 'record Money', 'enum Color', 'interface Shape'];
@@ -675,10 +694,8 @@ dependencies {
       );
     }
     await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:commons']));
-    await writeFile(
-      'app/src/main/java/A.java',
-      `package com.acme.app;\n${types.map((type) => `import com.acme.kit.${type.split(' ')[1]};\n`).join('')}class A {}\n`,
-    );
+    const imports = types.map((type) => `import com.acme.kit.${type.split(' ')[1]};\n`).join('');
+    await writeFile('app/src/main/java/A.java', `package com.acme.app;\n${imports}class A {}\n`);
 
     const result = await extractNamed(['lib', 'app']);
 
@@ -731,6 +748,59 @@ dependencies {
     );
 
     assert.deepEqual((await extractNamed(['lib', 'app'])).links, []);
+  });
+
+  for (const [a, b] of [
+    ['mock', 'auth'],
+    ['auth', 'mock'],
+  ]) {
+    it(`ignores test doubles for production imports with ${a} before ${b}`, async () => {
+      for (const name of [a, b]) await writeFile(`${name}/pom.xml`, pomTemplate('com.acme', name));
+      await writeFile(
+        'app/pom.xml',
+        pomTemplate('com.acme', 'app', [`com.acme:${a}`, `com.acme:${b}`]),
+      );
+      const declaration = 'package com.acme.auth; public class Token {}';
+      await writeFile('auth/src/main/java/Token.java', declaration);
+      await writeFile('mock/src/test/java/Token.java', declaration);
+      await writeFile('app/src/test/java/Token.java', declaration);
+      await writeFile(
+        'mock/src/main/kotlin/Demo.kt',
+        'package com.acme.auth\nfun demo() { class Token }',
+      );
+      await writeFile(
+        'app/src/main/java/Local.java',
+        'package com.acme.auth; public class Local {}',
+      );
+      await writeFile(
+        'app/src/main/java/Main.java',
+        'import com.acme.auth.Token;\nimport com.acme.auth.Local;\nimport com.acme.auth.Generated;\nclass Main {}',
+      );
+      const { links } = await extractNamed([a, b, 'app']);
+      assert.deepEqual(
+        links.map((l) => [l.from, l.to, l.contract]),
+        [
+          ['auth', 'app', 'auth::Token'],
+          ['auth', 'app', 'auth::Generated'],
+        ],
+      );
+    });
+  }
+
+  it('preserves dependencies with the same inferred package', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'auth-client'));
+    await writeFile('other/pom.xml', pomTemplate('com.acme.auth', 'client'));
+    await writeFile(
+      'app/pom.xml',
+      pomTemplate('com.acme', 'app', ['com.acme:auth-client', 'com.acme.auth:client']),
+    );
+    await writeFile('lib/src/main/java/Token.java', 'package com.acme.auth; public class Token {}');
+    await writeFile('app/src/main/java/Main.java', 'import com.acme.auth.Token;\nclass Main {}');
+    const { links } = await extractNamed(['lib', 'other', 'app']);
+    assert.deepEqual(
+      links.map((link) => link.from),
+      ['lib'],
+    );
   });
 
   it('deduplicates identical imports from multiple files', async () => {

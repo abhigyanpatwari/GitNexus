@@ -30,6 +30,7 @@ import { extractKratosRoutes } from './go/kratos-routes.js';
 import { resolveGoRouteHandler } from './go/route-handler.js';
 import { collectGoConstantCaptures } from './go/constant-captures.js';
 import { extractGoRouteFacts, resolveGoRouteFacts } from './go/route-facts.js';
+import { readWorkspacePackage, readWorkspaceImports } from './go/workspace.js';
 import { goPackageDir } from './go/package-clause.js';
 import { isGoResolutionConfigFile } from './go/resolution-config-files.js';
 import { createCallExtractor } from '../call-extractors/generic.js';
@@ -98,8 +99,11 @@ export const goProvider = defineLanguage({
   rename: goRenameProvider,
   id: SupportedLanguages.Go,
   extensions: ['.go'],
+  workspaceFormat: (name) => (name.endsWith('_test.go') ? null : 'gomod'),
   // Package members resolve without imports. Include internal/external test
   // packages conservatively for invalidation, including when a file is gone.
+  readWorkspacePackage,
+  readWorkspaceImports,
   incrementalResolutionGroup: goPackageDir,
   isResolutionConfigFile: isGoResolutionConfigFile,
   entryPointPatterns: [/Handler$/, /^Serve/, /^New[A-Z]/, /^Make[A-Z]/],

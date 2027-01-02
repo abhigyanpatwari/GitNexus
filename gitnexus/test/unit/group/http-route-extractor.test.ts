@@ -4843,6 +4843,40 @@ Route::delete('/users/{id}', [UserController::class, 'destroy']);
   });
 
   describe('consumer extraction — PHP', () => {
+    it('preserves a PHP function calling the same URL as a file-level request', async () => {
+      const dir = path.join(tmpDir, 'php-caller');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'client.php'),
+        `<?php
+function fetchUsers($client) {
+  return $client->get('/api/users');
+}
+Http::get("/api/users");
+`,
+      );
+      const execute = async (query: string) =>
+        query.includes('UNION ALL')
+          ? [
+              {
+                uid: 'function-users',
+                name: 'fetchUsers',
+                filePath: 'client.php',
+                startLine: 1,
+                endLine: 3,
+                labels: ['Function'],
+              },
+            ]
+          : [];
+      const contracts = await extractor.extract(execute, dir, makeRepo(dir));
+      expect(
+        contracts
+          .filter((c) => c.contractId === 'http::GET::/api/users')
+          .map((c) => c.symbolUid)
+          .sort(),
+      ).toEqual(['', 'function-users']);
+    });
+
     it('extracts Laravel Http facade calls', async () => {
       const dir = path.join(tmpDir, 'php-http-facade');
       fs.mkdirSync(path.join(dir, 'app'), { recursive: true });

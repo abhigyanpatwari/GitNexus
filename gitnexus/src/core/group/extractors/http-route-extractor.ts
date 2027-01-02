@@ -1380,11 +1380,17 @@ export class HttpRouteExtractor implements ContractExtractor {
     graphContracts: ExtractedContract[],
     sourceContracts: ExtractedContract[],
   ): ExtractedContract[] {
-    const seenContractIds = new Set(graphContracts.map((c) => c.contractId));
+    // Providers represent a route. Consumers represent individual callers of that route.
+    const key = (c: ExtractedContract) =>
+      c.role === 'provider'
+        ? c.contractId
+        : JSON.stringify([c.contractId, c.symbolRef.filePath, c.symbolUid]);
+    const seen = new Set(graphContracts.map(key));
     const out = [...graphContracts];
     for (const contract of sourceContracts) {
-      if (seenContractIds.has(contract.contractId)) continue;
-      seenContractIds.add(contract.contractId);
+      const id = key(contract);
+      if (seen.has(id)) continue;
+      seen.add(id);
       out.push(contract);
     }
     return out;

@@ -2,13 +2,17 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { CypherExecutor } from '../contract-extractor.js';
 import type { GroupManifestLink, ContractRole } from '../types.js';
-import { shouldIgnorePath, loadIgnoreRules } from '../../../config/ignore-service.js';
+import { findWorkspaceFiles } from './workspace-files.js';
 
+import { readSafeBounded } from './fs-utils.js';
+import { getMaxFileSizeBytes } from '../../ingestion/utils/max-file-size.js';
+import { parseSourceSafe, ParseTimeoutError } from '../../tree-sitter/safe-parse.js';
 import { logger } from '../../logger.js';
 interface PackageMeta {
   name: string;
   groupPath: string;
   repoPath: string;
+  entries: string[];
   workspaceDeps: string[];
 }
 
@@ -20,7 +24,7 @@ interface ImportedSymbol {
 
 async function parsePackageManifest(
   repoPath: string,
-): Promise<{ name: string; workspaceDeps: string[] } | null> {
+): Promise<Pick<PackageMeta, 'name' | 'entries' | 'workspaceDeps'> | null> {
   const pkgPath = path.join(repoPath, 'package.json');
   let content: string;
   try {
@@ -47,12 +51,64 @@ async function parsePackageManifest(
     }
   }
 
-  return { name, workspaceDeps: [...new Set(deps)] };
+  const entries = [pkg.types, pkg.typings, pkg.module, pkg.main].filter(
+    (value): value is string => typeof value === 'string',
+  );
+  return { name, entries, workspaceDeps: [...new Set(deps)] };
+}
+
+// A local default binding can be renamed freely. Resolve the declaration
+// from the package entry point, never from a same-named, unrelated export.
+async function defaultExport(pkg: PackageMeta, modulePath: string): Promise<string | null> {
+  const subpath = modulePath.slice(pkg.name.length + 1);
+  const files = await findSourceFiles(pkg.repoPath);
+  const entries = subpath
+    ? [subpath, 'src/' + subpath, subpath + '/index', 'src/' + subpath + '/index']
+    : [...pkg.entries, 'index', 'src/index'];
+  const file = entries
+    .map((entry) => {
+      const rel = entry.replace(/^\.\//, '');
+      return (
+        files.find((f) => f === rel) ??
+        files.find((f) => f.slice(0, -path.extname(f).length) === rel)
+      );
+    })
+    .find(Boolean);
+  if (!file) return null;
+  const source = await readSafeBounded(pkg.repoPath, file, getMaxFileSizeBytes());
+  if (!source) return null;
+  const { getProviderForFile } = await import('../../ingestion/languages/index.js');
+  const { createParserForLanguage } = await import('../../tree-sitter/parser-loader.js');
+  const provider = getProviderForFile(file);
+  if (!provider) return null;
+  const parser = await createParserForLanguage(provider.id, file);
+  try {
+    const root = parseSourceSafe(parser, source, undefined, undefined, file).rootNode;
+    for (const node of root.namedChildren) {
+      if (node.type !== 'export_statement') continue;
+      if (node.children.some((child) => child.type === 'default')) {
+        const value = node.childForFieldName('value');
+        return (
+          node.childForFieldName('declaration')?.childForFieldName('name')?.text ??
+          (value?.type === 'identifier' ? value.text : null)
+        );
+      }
+      for (const spec of node.descendantsOfType('export_specifier')) {
+        if (spec.childForFieldName('alias')?.text === 'default')
+          return spec.childForFieldName('name')?.text ?? null;
+      }
+    }
+    return null;
+  } catch (error) {
+    if (error instanceof ParseTimeoutError) return null;
+    throw error;
+  }
 }
 
 async function scanImports(
   repoPath: string,
   knownPackages: Set<string>,
+  resolveDefault: (name: string, module: string) => Promise<string | null>,
 ): Promise<ImportedSymbol[]> {
   const results: ImportedSymbol[] = [];
   const sourceFiles = await findSourceFiles(repoPath);
@@ -69,7 +125,8 @@ async function scanImports(
     // ES import: import { Foo, Bar } from '<pkg>'
     // Also: import { Foo as Baz } from '<pkg>'
     // Also: import type { Foo } from '<pkg>'
-    const esImportRegex = /^import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]/gm;
+    const esImportRegex =
+      /^\s*import\s+(?:type\s+)?(?:\w+\s*,\s*)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]/gm;
     let match;
     while ((match = esImportRegex.exec(content)) !== null) {
       const importClause = match[1];
@@ -87,14 +144,13 @@ async function scanImports(
 
     // ES import default: import Foo from '<pkg>'
     const defaultImportRegex =
-      /^import\s+(?:type\s+)?([A-Z][A-Za-z0-9]*)\s+from\s+['"]([^'"]+)['"]/gm;
+      /^\s*import\s+(?:type\s+)?([A-Za-z_$][\w$]*)(?:\s*,\s*(?:\{[^}]*\}|\*\s+as\s+\w+))?\s+from\s+['"]([^'"]+)['"]/gm;
     while ((match = defaultImportRegex.exec(content)) !== null) {
-      const symbolName = match[1];
       const modulePath = match[2];
       const pkgName = resolvePackageName(modulePath);
       if (!pkgName || !knownPackages.has(pkgName)) continue;
-
-      if (isExportedName(symbolName)) {
+      const symbolName = await resolveDefault(pkgName, modulePath);
+      if (symbolName && isExportedName(symbolName)) {
         results.push({ packageName: pkgName, symbolName, filePath: relFile });
       }
     }
@@ -148,37 +204,9 @@ function isExportedName(name: string): boolean {
   return /^[A-Z][A-Za-z0-9]*$/.test(name);
 }
 
-async function findSourceFiles(repoPath: string): Promise<string[]> {
-  const results: string[] = [];
+function findSourceFiles(repoPath: string): Promise<string[]> {
   const EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts']);
-  const ig = await loadIgnoreRules(repoPath);
-
-  async function walk(dir: string, rel: string): Promise<void> {
-    let entries;
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        if (shouldIgnorePath(childRel)) continue;
-        if (ig && ig.ignores(childRel + '/')) continue;
-        await walk(path.join(dir, entry.name), childRel);
-      } else {
-        const ext = path.extname(entry.name);
-        if (EXTENSIONS.has(ext)) {
-          if (shouldIgnorePath(childRel)) continue;
-          if (ig && ig.ignores(childRel)) continue;
-          results.push(childRel);
-        }
-      }
-    }
-  }
-
-  await walk(repoPath, '');
-  return results;
+  return findWorkspaceFiles(repoPath, (name) => EXTENSIONS.has(path.extname(name)));
 }
 
 export interface NodeWorkspaceResult {
@@ -203,6 +231,7 @@ export async function extractNodeWorkspaceLinks(
 
     const meta: PackageMeta = {
       name: manifest.name,
+      entries: manifest.entries,
       groupPath,
       repoPath,
       workspaceDeps: manifest.workspaceDeps,
@@ -221,12 +250,19 @@ export async function extractNodeWorkspaceLinks(
   const links: GroupManifestLink[] = [];
   const seen = new Set<string>();
 
+  const defaults = new Map<string, string | null>();
+  const resolveDefault = async (name: string, module: string) => {
+    const pkg = packagesByName.get(name);
+    if (pkg && !defaults.has(module)) defaults.set(module, await defaultExport(pkg, module));
+    return defaults.get(module) ?? null;
+  };
+
   for (const [, pkg] of packagesByGroupPath) {
     const groupPkgDeps = pkg.workspaceDeps.filter((d) => packagesByName.has(d));
     if (groupPkgDeps.length === 0) continue;
 
     const knownPackages = new Set(groupPkgDeps);
-    const imports = await scanImports(pkg.repoPath, knownPackages);
+    const imports = await scanImports(pkg.repoPath, knownPackages, resolveDefault);
 
     for (const imp of imports) {
       const providerPkg = packagesByName.get(imp.packageName);

@@ -289,6 +289,7 @@ describe('NodeWorkspaceExtractor', () => {
       'app/package.json',
       JSON.stringify({ name: '@myorg/api', dependencies: { '@myorg/shared': 'workspace:*' } }),
     );
+    await writeFile('lib/index.ts', 'export default interface User {}\nexport class Account {}\n');
     await writeFile('app/src/main.ts', appSource);
     const result = await extractNodeWorkspaceLinks(
       { lib: '@myorg/shared', app: '@myorg/api' },
@@ -309,6 +310,12 @@ describe('NodeWorkspaceExtractor', () => {
       ['Repo', 'User'],
     ],
     ['an aliased inline type', "import { type User as U } from '@myorg/shared';\n", ['User']],
+    ['a renamed type-only default', "import type Account from '@myorg/shared';\n", ['User']],
+    [
+      'a mixed default and named import',
+      "import Local, {type Account} from '@myorg/shared';\n",
+      ['Account', 'User'],
+    ],
     ['a type-only default import', "import type User from '@myorg/shared';\n", ['User']],
   ])('links %s', async (_name, source, symbols) => {
     expect(await contractsFor(source)).toEqual(symbols.map((s) => `@myorg/shared::${s}`));

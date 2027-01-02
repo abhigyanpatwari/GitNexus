@@ -3,7 +3,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { Command, CommanderError } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { _captureLogger } from '../../src/core/logger.js';
 
 const INVALID = '../team';
 
@@ -23,22 +22,16 @@ const COMMANDS: string[][] = [
 describe('group subcommands given a name that cannot name a group', () => {
   let home: string;
   let previousHome: string | undefined;
-  let previousExitCode: typeof process.exitCode;
-  let logs: ReturnType<typeof _captureLogger>;
 
   beforeEach(() => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-group-name-cli-'));
     previousHome = process.env.GITNEXUS_HOME;
-    previousExitCode = process.exitCode;
     process.env.GITNEXUS_HOME = home;
     vi.spyOn(console, 'log').mockImplementation(() => {});
-    logs = _captureLogger();
   });
 
   afterEach(() => {
-    logs.restore();
     vi.restoreAllMocks();
-    process.exitCode = previousExitCode;
     if (previousHome === undefined) delete process.env.GITNEXUS_HOME;
     else process.env.GITNEXUS_HOME = previousHome;
     fs.rmSync(home, { recursive: true, force: true });
@@ -81,13 +74,15 @@ describe('group subcommands given a name that cannot name a group', () => {
     fs.mkdirSync(path.dirname(groupFile), { recursive: true });
     fs.writeFileSync(groupFile, 'version: 1\nname: team\nrepos: {}\n', 'utf8');
 
-    await runGroup(['create', 'team']);
-
-    expect(logs.records().map((record) => [record.level, record.msg])).toEqual([
-      [50, 'Group "team" already exists. Use --force to overwrite.'],
-    ]);
-    expect(process.exitCode).toBe(1);
+    const stderr: string[] = [];
+    await expect(runGroup(['create', 'team'], stderr)).rejects.toMatchObject({ exitCode: 1 });
+    expect(stderr.join('')).toBe('error: Group "team" already exists. Use --force to overwrite.\n');
     expect(console.log).not.toHaveBeenCalled();
     expect(fs.readFileSync(groupFile, 'utf8')).toBe('version: 1\nname: team\nrepos: {}\n');
+  });
+  it('keeps embedded line breaks in one diagnostic', async () => {
+    const stderr: string[] = [];
+    await expect(runGroup(['list', 'bad\nname'], stderr)).rejects.toMatchObject({ exitCode: 1 });
+    expect(stderr.join('')).toMatch(/^error: Invalid group name "bad name".*\n$/);
   });
 });

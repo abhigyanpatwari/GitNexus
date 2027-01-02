@@ -363,4 +363,38 @@ describe('GoWorkspaceExtractor', () => {
     const contracts = result.links.map((l) => l.contract).sort();
     expect(contracts).toEqual(['github.com/org/lib::Request', 'github.com/org/lib::Response']);
   });
+  it('uses real package declarations and ignores tools, local fields, and external versions', async () => {
+    await writeFile('lib/go.mod', 'module org/lib\n');
+    await writeFile('lib/lib.go', 'package lib\n');
+    await writeFile('lib/tools.go', '//go:build tools\n\npackage tools\n');
+    await writeFile('lib/.gitnexusignore', 'hidden.go\n');
+    await writeFile('lib/hidden.go', 'package hidden\n');
+    await writeFile('tools/go.mod', 'module org/go-tools\n');
+    await writeFile('tools/tool.go', 'package tools\ntype Hammer struct{}\n');
+    await writeFile(
+      'app/go.mod',
+      'module org/app\nrequire (\norg/lib v1.0.0\norg/lib/v2 v2.0.0\norg/go-tools v1.0.0\n)\n',
+    );
+    await writeFile(
+      'app/main.go',
+      `package main
+import (
+  "org/lib"
+  "org/go-tools"
+  next "org/lib/v2"
+)
+var x tools.Hammer
+var v next.Other
+func run() { lib := lib.Config{}; _ = lib.Port; _ = hidden.Ghost }
+`,
+    );
+    const result = await extractGoWorkspaceLinks(
+      { lib: 'lib', tools: 'tools', app: 'app' },
+      new Map(['lib', 'tools', 'app'].map((n) => [n, path.join(tmpDir, n)])),
+    );
+    expect(result.links.map((link) => link.contract).sort()).toEqual([
+      'org/go-tools::Hammer',
+      'org/lib::Config',
+    ]);
+  });
 });

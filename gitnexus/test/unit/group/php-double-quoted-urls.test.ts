@@ -26,6 +26,8 @@ describe('PHP consumers with a double-quoted URL', () => {
     ['Http::get("/api/users/{$user[\'id\']}");', 'GET', '/api/users/{param}'],
     ['Http::get("/api/users/${id}");', 'GET', '/api/users/{param}'],
     ['Http::get("http://$host/api/users/$id");', 'GET', '/api/users/{param}'],
+    [String.raw`Http::get("/caf\xC3\xA9");`, 'GET', '/café'],
+    [String.raw`Http::get("/caf\303\251");`, 'GET', '/café'],
     [String.raw`Http::get("/api/us\x65rs/$id");`, 'GET', '/api/users/{param}'],
     [String.raw`Http::get("/api/us\145rs");`, 'GET', '/api/users'],
     [String.raw`Http::get("/api/us\u{65}rs");`, 'GET', '/api/users'],
@@ -41,6 +43,8 @@ describe('PHP consumers with a double-quoted URL', () => {
     'file_get_contents("/etc/$name");',
     'file_get_contents("php://input");',
     'new Request("GET", "$base/api/users");',
+    '$path = "/api/users"; $path .= "/me"; new Request("GET", $path);',
+    '$path = "/api/users"; if ($me) { $path .= "/me"; } new Request("GET", $path);',
     'Http::get("");',
   ])('skips %s', (code) => {
     expect(consumers(code)).toEqual([]);

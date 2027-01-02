@@ -942,7 +942,7 @@ const HTTP_CLIENT_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
-const HTTP_METHOD_CONSTANT = /^http\.Method(Get|Head|Post|Put|Patch|Delete|Connect|Options|Trace)$/;
+const HTTP_METHOD_CONSTANT = /^Method(Get|Head|Post|Put|Patch|Delete|Connect|Options|Trace)$/;
 
 // ─── Consumer: net/http `http.NewRequest("METHOD", "/path", ...)` ────
 // Also `http.NewRequestWithContext(ctx, "METHOD", "/path", ...)`. scan picks the
@@ -956,7 +956,7 @@ const NEW_REQUEST_PATTERNS = compilePatterns({
       query: `
         (call_expression
           function: (selector_expression
-            operand: (identifier) @pkg (#eq? @pkg "http")
+            operand: (identifier) @pkg
             field: (field_identifier) @fn (#match? @fn "^NewRequest(WithContext)?$"))
           arguments: (argument_list) @args)
       `,
@@ -965,12 +965,14 @@ const NEW_REQUEST_PATTERNS = compilePatterns({
 } satisfies LanguagePatterns<Record<string, never>>);
 
 /** The verb of `"POST"` or of the net/http constant `http.MethodPost`, or null. */
-function requestMethod(arg: Parser.SyntaxNode | undefined): string | null {
-  const verb =
-    arg?.type === 'selector_expression'
-      ? HTTP_METHOD_CONSTANT.exec(arg.text)?.[1]
-      : stringLiteral(arg);
-  return verb?.toUpperCase() ?? null;
+function requestMethod(arg: Parser.SyntaxNode | undefined, pkg: string): string | null {
+  if (arg?.type === 'selector_expression') {
+    if (arg.childForFieldName('operand')?.text !== pkg) return null;
+    const field = arg.childForFieldName('field');
+    return field ? (HTTP_METHOD_CONSTANT.exec(field.text)?.[1].toUpperCase() ?? null) : null;
+  }
+  const verb = stringLiteral(arg);
+  return verb === '' ? 'GET' : (verb?.toUpperCase() ?? null);
 }
 
 // ─── Consumer: resty `client.R().Delete("/path")` ─────────────────────
@@ -1122,11 +1124,13 @@ export const GO_HTTP_PLUGIN: HttpLanguagePlugin = {
 
     // net/http NewRequest and NewRequestWithContext
     for (const match of runCompiledPatterns(NEW_REQUEST_PATTERNS, tree)) {
+      const pkg = match.captures.pkg;
+      if (!imports.http.has(pkg.text) || isLocalName(pkg)) continue;
       const args = codeChildren(match.captures.args);
       // The context comes before the method.
       if (match.captures.fn?.text === 'NewRequestWithContext') args.shift();
       const [methodNode, pathNode] = args;
-      const method = requestMethod(methodNode);
+      const method = requestMethod(methodNode, pkg.text);
       const path = stringLiteral(pathNode);
       if (method === null || path === null) continue;
       out.push({

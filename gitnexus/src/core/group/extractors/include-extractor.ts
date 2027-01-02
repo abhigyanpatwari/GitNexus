@@ -405,12 +405,13 @@ function appendIncludeContracts(
     // locally if a file path ends with the complete include string
     // (optionally re-appending one of the C/C++ header extensions
     // when the include already omits it).
-    if (isLocalInclude(cleaned, suffixIndex)) continue;
+    const normalized = normalizeIncludePath(cleaned);
+    if (isLocalInclude(normalized, suffixIndex)) continue;
 
     // Unresolved: emit as consumer contract
     const normalizedRel = rel.replaceAll('\\', '/');
     contracts.push({
-      contractId: `include::${normalizeIncludePath(cleaned)}`,
+      contractId: `include::${normalized}`,
       type: 'include' as const,
       role: 'consumer' as const,
       symbolUid: `File:${normalizedRel}`,

@@ -153,6 +153,7 @@ export const kotlinProvider = defineLanguage({
   rename: kotlinRenameProvider,
   id: SupportedLanguages.Kotlin,
   extensions: ['.kt', '.kts'],
+  workspaceFormat: (name) => (name.endsWith('.kt') ? 'jvm' : null),
   // Same-package declarations are visible without an import, so no IMPORTS
   // edge leads the incremental importer walk to a caller whose binding
   // changes when a package sibling is added, renamed or deleted. Packages are

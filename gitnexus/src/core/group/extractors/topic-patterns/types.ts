@@ -24,4 +24,8 @@ export interface TopicMeta {
   confidence: number;
   /** Short human-readable label of the API being detected. */
   symbolName: string;
+  /** A leading caret denotes a subscription pattern in the Confluent clients. */
+  allowsRegex?: boolean;
+  /** Decode a static literal using the source language's escape rules. */
+  decode?: (literal: string) => string | null;
 }

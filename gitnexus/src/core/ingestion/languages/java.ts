@@ -188,6 +188,7 @@ export const javaProvider = defineLanguage({
   rename: javaRenameProvider,
   id: SupportedLanguages.Java,
   extensions: ['.java'],
+  workspaceFormat: () => 'jvm',
   readWorkspaceImports: readJavaWorkspaceImports,
   // Wildcard IMPORTS edges cover spelled names only. Chained/inherited lookups
   // can depend on unmentioned types, including packages split across paths.

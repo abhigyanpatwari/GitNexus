@@ -334,7 +334,7 @@ const PHP_DOUBLE_QUOTED_SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
  * sequences the quote style recognizes (single-quoted: `\\` and `\'`); any
  * other backslash stays in `string_content`, matching PHP.
  */
-export function decodePhpEscapeSequence(esc: string, doubleQuoted: boolean): string {
+function decodePhpEscapeSequence(esc: string, doubleQuoted: boolean): string {
   const body = esc.slice(1);
   if (!doubleQuoted) return body === '\\' || body === "'" ? body : esc;
   const simple = PHP_DOUBLE_QUOTED_SIMPLE_ESCAPES[body];
@@ -348,6 +348,22 @@ export function decodePhpEscapeSequence(esc: string, doubleQuoted: boolean): str
     if (codePoint <= 0x10ffff) return String.fromCodePoint(codePoint);
   }
   return esc;
+}
+
+// Hex and octal escapes denote bytes. Decode the whole path together so
+// adjacent escapes can form a single UTF-8 character.
+export function readInterpolatedPath(node: SyntaxNode): string | null {
+  const parts = node.namedChildren.map((part) => {
+    if (part.type === 'string_content') return Buffer.from(part.text);
+    if (part.type !== 'escape_sequence') return Buffer.from('{param}');
+    const byte = /^\\(?:x[\da-fA-F]{1,2}|[0-7]{1,3})$/.test(part.text);
+    return Buffer.from(decodePhpEscapeSequence(part.text, true), byte ? 'latin1' : 'utf8');
+  });
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(parts));
+  } catch {
+    return null;
+  }
 }
 
 /** Literal value of a PHP string node; `null` when it interpolates. */

@@ -2,8 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { CypherExecutor } from '../contract-extractor.js';
 import type { GroupManifestLink, ContractRole } from '../types.js';
-import { shouldIgnorePath } from '../../../config/ignore-service.js';
-import { loadIgnoreRules } from '../../../config/ignore-service.js';
+import { findWorkspaceSources } from './workspace-files.js';
 
 import { logger } from '../../logger.js';
 /**
@@ -138,7 +137,8 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
     //   use crate_name::{Type1, Type2};
     //   use crate_name::module::{Type1, Type2};
     // An unfinished declaration ends before the next one, so it can't hide it.
-    const useRegex = /^use\s+(\w+)::((?:[\p{ID_Continue}\t\r :{},*#]|\n(?!use\s))+);/gmu;
+    const useRegex =
+      /(?:^|(?<=;))[\t ]*use\s+(\w+)::((?:[\p{ID_Continue}\t\r :{},*#]|\n(?!use\s))+);/gmu;
     let match;
     while ((match = useRegex.exec(content)) !== null) {
       const crateName = match[1];
@@ -147,18 +147,9 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
 
       const importPath = match[2].trim();
 
-      // Handle grouped imports: {Type1, Type2, module::Type3}
-      const braceMatch = importPath.match(/\{([^}]+)\}/);
-      if (braceMatch) {
-        const items = braceMatch[1].split(',').map((s) => s.trim());
-        for (const item of items) {
-          const symbolName = extractSymbolName(item);
-          if (symbolName && isTypeName(symbolName)) {
-            results.push({ crateName: originalCrateName, symbolName, filePath: relFile });
-          }
-        }
-      } else {
-        const symbolName = extractSymbolName(importPath);
+      // Only the leaves name imported symbols, even for nested groups.
+      for (const item of importPath.split(/[{},]/)) {
+        const symbolName = extractSymbolName(item.split(/\s+as\s+/, 1)[0]);
         if (symbolName && isTypeName(symbolName)) {
           results.push({ crateName: originalCrateName, symbolName, filePath: relFile });
         }
@@ -170,8 +161,13 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
 }
 
 /** A line comment, the start of a block comment, a string (raw or not, closed or not) or a character. */
-const COMMENT_OR_STRING =
-  /\/\/[^\n]*|\/\*|r(#*)"[\s\S]*?(?:"\1|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\.[^'\n]*|[^\\'\n])'/g;
+const RAW_STRING = /r(#*)"[\s\S]*?(?:"\1|$)/;
+const STRING = /"(?:\\[\s\S]|[^"\\])*(?:"|$)/;
+const CHARACTER = /'(?:\\.[^'\n]*|[^\\'\n])'/;
+const COMMENT_OR_STRING = new RegExp(
+  [/\/\/[^\n]*|\/\*/.source, RAW_STRING.source, STRING.source, CHARACTER.source].join('|'),
+  'g',
+);
 
 /** Rust source with each comment and string replaced by a space: a `use` in one is not an import. */
 function codeOnly(source: string): string {
@@ -217,33 +213,8 @@ function isTypeName(name: string): boolean {
   return /^[A-Z][A-Za-z0-9]*$/.test(name);
 }
 
-async function findRustFiles(repoPath: string): Promise<string[]> {
-  const results: string[] = [];
-  const ig = await loadIgnoreRules(repoPath);
-
-  async function walk(dir: string, rel: string): Promise<void> {
-    let entries;
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        if (shouldIgnorePath(childRel)) continue;
-        if (ig && ig.ignores(childRel + '/')) continue;
-        await walk(path.join(dir, entry.name), childRel);
-      } else if (entry.name.endsWith('.rs')) {
-        if (shouldIgnorePath(childRel)) continue;
-        if (ig && ig.ignores(childRel)) continue;
-        results.push(childRel);
-      }
-    }
-  }
-
-  await walk(repoPath, '');
-  return results;
+function findRustFiles(repoPath: string): Promise<string[]> {
+  return findWorkspaceSources(repoPath, 'cargo');
 }
 
 export interface RustWorkspaceResult {

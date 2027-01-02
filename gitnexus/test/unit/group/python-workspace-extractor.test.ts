@@ -339,6 +339,11 @@ describe('PythonWorkspaceExtractor', () => {
 
   it.each([
     [
+      'pyproject.toml, literal strings before the project name',
+      'pyproject.toml',
+      "[project]\ndependencies = ['datalib[postgres]']\nname = 'myapp'\n",
+    ],
+    [
       'pyproject.toml, no extras (control)',
       'pyproject.toml',
       '[project]\nname = "myapp"\ndependencies = [\n  "uvicorn>=0.30",\n  "datalib>=1.0",\n]\n',
@@ -409,4 +414,12 @@ describe('PythonWorkspaceExtractor', () => {
   ])('ignores a commented-out dependency in %s', async (manifest, text) => {
     expect(await contractsFor(manifest, text)).toEqual([]);
   });
+  it.each(['# dependencies = ["datalib"]', '[tool.example]\ndependencies = ["datalib"]'])(
+    'skips dependencies outside the project table in %s',
+    async (setting) => {
+      expect(await contractsFor('pyproject.toml', `[project]\nname = "app"\n${setting}\n`)).toEqual(
+        [],
+      );
+    },
+  );
 });

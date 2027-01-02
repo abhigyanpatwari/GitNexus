@@ -12,6 +12,7 @@ const SEED = [
   `CREATE (:Method {id:'method:health', name:'health', filePath:'src/health.resolver.ts', startLine:4, endLine:4, content:'', description:''})`,
   `CREATE (:Method {id:'method:save', name:'save', filePath:'src/health.resolver.ts', startLine:6, endLine:6, content:'', description:''})`,
   `CREATE (:Const {id:'const:health-document', name:'HealthDocument', filePath:'src/generated.ts', startLine:0, endLine:0, content:'', description:''})`,
+  `CREATE (:Variable {id:'var:uninitialized', name:'Get_UserDocument', filePath:'src/decoy.ts', startLine:0, endLine:0, content:'', description:''})`,
 ];
 
 withTestLbugDB(
@@ -26,6 +27,26 @@ withTestLbugDB(
       } catch {
         /* best-effort */
       }
+    });
+
+    it('rejects a local initializer that belongs to a different declaration', async () => {
+      const dir = path.join(handle.tmpHandle.dbPath, 'unindexed-local');
+      await fs.mkdir(path.join(dir, 'src'), { recursive: true });
+      await fs.writeFile(path.join(dir, 'src/decoy.graphql'), 'query get_user { getWidget }');
+      await fs.writeFile(
+        path.join(dir, 'src/decoy.ts'),
+        `export let Get_UserDocument: unknown;
+function load() { const Get_UserDocument = 'query get_user { getWidget }'; }`,
+      );
+      const execute = (query: string, params: Record<string, unknown> = {}) =>
+        executeParameterized(handle.repoId, query, params);
+      const contracts = await new GraphqlExtractor().extract(execute, dir, {
+        id: handle.repoId,
+        path: 'ui',
+        repoPath: dir,
+        storagePath: handle.tmpHandle.dbPath,
+      });
+      expect(contracts).toEqual([]);
     });
 
     it('anchors provider and generated Document consumer through real LadybugDB queries', async () => {

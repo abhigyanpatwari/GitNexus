@@ -255,15 +255,18 @@ int main() { return 0; }`,
       expect(consumers[0].contractId).toBe('include::ext/api.h');
     });
 
-    it('still suppresses a local include when the FULL path matches', async () => {
-      writeFile('ext/api.h', '#pragma once');
-      writeFile('src/main.cpp', '#include "ext/api.h"\nint main(){return 0;}');
+    it.each(['ext/api.h', './ext/api.h', './ext//api.h'])(
+      'suppresses a local include spelled %s',
+      async (file) => {
+        writeFile('ext/api.h', '#pragma once');
+        writeFile('src/main.cpp', `#include "${file}"\nint main(){return 0;}`);
 
-      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
+        const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+        const consumers = contracts.filter((c) => c.role === 'consumer');
 
-      expect(consumers).toHaveLength(0);
-    });
+        expect(consumers).toHaveLength(0);
+      },
+    );
 
     it('scans .cu files for includes and resolves local .cuh headers', async () => {
       writeFile('include/kernel.cuh', '#pragma once\nvoid launchKernel();');

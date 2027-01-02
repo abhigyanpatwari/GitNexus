@@ -140,7 +140,10 @@ matching:
   // a misconfiguration, not a feature. Keeping the file user-only also
   // satisfies CodeQL's `isSecureMode` predicate (low 6 bits == 0) and
   // closes the js/insecure-temporary-file alert at this site.
-  const handle = await fsp.open(yamlPath, 'wx', 0o600);
+  const handle = await fsp.open(yamlPath, 'wx', 0o600).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'EEXIST' && !force) throw new GroupExistsError(groupName);
+    throw error;
+  });
   try {
     await handle.writeFile(template, 'utf-8');
   } finally {

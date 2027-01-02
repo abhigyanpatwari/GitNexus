@@ -9,6 +9,7 @@ import {
   type LanguagePatterns,
   type PatternSpec,
 } from '../tree-sitter-scanner.js';
+import { decodeStringLiteral } from '../../../ingestion/utils/ecmascript-literals.js';
 import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
 
 /**
@@ -28,7 +29,7 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  * `Parser.Query` is not portable across grammar objects.
  */
 
-const GRPC_CREDENTIALS_RE = /credentials\s*\.\s*create(?:Insecure|Ssl)$/i;
+const GRPC_CREDENTIALS_RE = /(?:^|\.\s*)credentials\s*\.\s*create(?:Insecure|Ssl)$/;
 const SERVICE_CLIENT_RE = /^(\w+Service)Client$/;
 const CAPITALIZED_SERVICE_RE = /^[A-Z]\w+$/;
 
@@ -209,12 +210,9 @@ const TSX_BUNDLE = compileBundle(TypeScript.tsx, 'tsx-grpc');
 
 /** The text of a string without `${...}` and escapes, or null for any other expression. */
 function staticString(node: Parser.SyntaxNode): string | null {
-  const isStatic =
-    (node.type === 'string' || node.type === 'template_string') &&
-    !node.namedChildren.some(
-      (child) => child.type === 'template_substitution' || child.type === 'escape_sequence',
-    );
-  return isStatic ? unquoteLiteral(node.text) : null;
+  if (node.type !== 'string' && node.type !== 'template_string') return null;
+  if (node.namedChildren.some((child) => child.type === 'template_substitution')) return null;
+  return decodeStringLiteral(node.text);
 }
 
 /**
@@ -225,7 +223,7 @@ function staticString(node: Parser.SyntaxNode): string | null {
 function resolveGrpcMethodNames(
   decoratorNode: Parser.SyntaxNode,
   argsNode: Parser.SyntaxNode,
-): { service: string; method: string } | null {
+): { service: string; method: string; symbol: string } | null {
   const [serviceArg, methodArg] = argsNode.namedChildren.filter((arg) => arg.type !== 'comment');
 
   // JavaScript puts the decorator inside the method, TypeScript in front of it.
@@ -242,13 +240,19 @@ function resolveGrpcMethodNames(
   const handlerName =
     nameNode?.type === 'property_identifier' ? nameNode.text : nameNode && staticString(nameNode);
 
-  const service = serviceArg
-    ? staticString(serviceArg)
-    : handler?.parent?.parent?.childForFieldName('name')?.text;
-  const method = methodArg
-    ? staticString(methodArg)
-    : handlerName && handlerName.charAt(0).toUpperCase() + handlerName.slice(1);
-  return service && method ? { service, method } : null;
+  const className = handler?.parent?.parent?.childForFieldName('name')?.text;
+  const service =
+    serviceArg && serviceArg.type !== 'undefined' ? staticString(serviceArg) : className;
+  const method =
+    methodArg && methodArg.type !== 'undefined'
+      ? staticString(methodArg)
+      : handlerName && handlerName.charAt(0).toUpperCase() + handlerName.slice(1);
+  if (!service || !method) return null;
+  const symbol =
+    className && handlerName
+      ? `${className}.${handlerName}`
+      : (handlerName ?? `${service}.${method}`);
+  return { service, method, symbol };
 }
 
 /**
@@ -317,36 +321,77 @@ function findFirstTypeAnnotationText(node: Parser.SyntaxNode): string | null {
   return null;
 }
 
-/**
- * Local names of the whole modules in a file, and the path each one comes from.
- * A name that the file also gives to something else is left out, because it is
- * unclear which one a constructor call means.
- */
-function moduleSources(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): Map<string, string> {
-  const sources = new Map<string, string>();
+const FUNCTION_SCOPE =
+  /^(?:function_declaration|function_expression|generator_function_declaration|generator_function|method_definition|arrow_function)$/;
+const BLOCK_SCOPE = /^(?:statement_block|for_in_statement|for_statement|catch_clause|switch_body)$/;
+
+function bindingScope(node: Parser.SyntaxNode): Parser.SyntaxNode {
+  let scope = node.parent ?? node;
+  const hoisted =
+    scope.type === 'variable_declarator' && scope.parent?.type === 'variable_declaration';
+  if (scope.type === 'function_declaration' || scope.type === 'generator_function_declaration') {
+    scope = scope.parent ?? scope;
+  }
+  while (
+    scope.parent &&
+    !FUNCTION_SCOPE.test(scope.type) &&
+    (hoisted || !BLOCK_SCOPE.test(scope.type))
+  ) {
+    scope = scope.parent;
+  }
+  return scope;
+}
+
+function bindsName(node: Parser.SyntaxNode): boolean {
+  const parent = node.parent;
+  if (!parent || !DECLARATION_RE.test(parent.type)) return false;
+  if (parent.type === 'import_specifier') {
+    return (parent.childForFieldName('alias') ?? parent.childForFieldName('name'))?.id === node.id;
+  }
+  if (parent.type === 'pair_pattern') return parent.childForFieldName('value')?.id === node.id;
+  return !['value', 'right', 'body'].some(
+    (field) => parent.childForFieldName(field)?.id === node.id,
+  );
+}
+
+// Resolve each receiver at its use site. Only a declaration in an enclosing
+// lexical scope can hide an imported module. Conflicting bindings are unknown.
+function moduleSources(bundle: NodeGrpcPatternBundle, tree: Parser.Tree) {
+  const bindings = new Map<string, Map<number, string | null>>();
   const moduleNodes = new Set<number>();
-  const ambiguous = new Set<string>();
   for (const { captures } of runCompiledPatterns(bundle.modules, tree)) {
-    if (!captures.name || !captures.source) continue;
-    const name = captures.name.text;
-    const source = unquoteLiteral(captures.source.text) ?? '';
-    if ((sources.get(name) ?? source) !== source) ambiguous.add(name);
-    sources.set(name, source);
-    moduleNodes.add(captures.name.startIndex);
+    const { name, source } = captures;
+    if (!name || !source) continue;
+    const scopes = bindings.get(name.text) ?? new Map<number, string | null>();
+    const id = bindingScope(name).id;
+    const path = staticString(source);
+    scopes.set(id, scopes.has(id) && scopes.get(id) !== path ? null : path);
+    bindings.set(name.text, scopes);
+    moduleNodes.add(name.id);
   }
-  for (const { captures } of runCompiledPatterns(bundle.names, tree)) {
-    const node = captures.name;
-    if (!node?.parent || !sources.has(node.text) || moduleNodes.has(node.startIndex)) continue;
-    // `const copy = services`, `(api = services) => 1` and `() => services` use the name, they do
-    // not declare it. In `{ api: services }` the value is the new name.
-    const fields = node.parent.type === 'pair_pattern' ? [] : ['value', 'right', 'body'];
-    const isValue = fields.some(
-      (field) => node.parent?.childForFieldName(field)?.startIndex === node.startIndex,
-    );
-    if (DECLARATION_RE.test(node.parent.type) && !isValue) ambiguous.add(node.text);
+  if (bindings.size) {
+    for (const { captures } of runCompiledPatterns(bundle.names, tree)) {
+      const node = captures.name;
+      if (!node || moduleNodes.has(node.id) || !bindsName(node)) continue;
+      bindings.get(node.text)?.set(bindingScope(node).id, null);
+    }
   }
-  for (const name of ambiguous) sources.delete(name);
-  return sources;
+  return (receiver: Parser.SyntaxNode): string | null => {
+    const scopes = bindings.get(receiver.text);
+    if (!scopes) return null;
+    for (let scope = receiver.parent; scope; scope = scope.parent) {
+      if (scopes.has(scope.id)) return scopes.get(scope.id) ?? null;
+    }
+    return null;
+  };
+}
+
+function hasChannelCredentials(args: Parser.SyntaxNode | undefined): boolean {
+  const channel = args?.namedChildren.filter((arg) => arg.type !== 'comment')[1];
+  return (
+    channel?.type === 'call_expression' &&
+    GRPC_CREDENTIALS_RE.test(channel.childForFieldName('function')?.text ?? '')
+  );
 }
 
 function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetection[] {
@@ -362,7 +407,7 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
     out.push({
       role: 'provider',
       serviceName: svc,
-      symbolName: `${svc}.${mth}`,
+      symbolName: names.symbol,
       source: 'ts_grpc_method',
       methodName: mth,
       // @GrpcMethod hard-coded confidence 0.8 in the original code
@@ -409,19 +454,15 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
 
   // ─── Consumer: new XxxServiceClient(...), new services.XxxServiceClient(...) ──
   const qualifiedCtors = runCompiledPatterns(bundle.newQualifiedCtor, tree);
-  const modules = qualifiedCtors.some(({ captures }) => SERVICE_CLIENT_RE.test(captures.ctor?.text))
+  const resolveModule = qualifiedCtors.some(({ captures }) =>
+    SERVICE_CLIENT_RE.test(captures.ctor?.text),
+  )
     ? moduleSources(bundle, tree)
-    : new Map<string, string>();
+    : undefined;
   const isGeneratedClient = ({ captures }: (typeof qualifiedCtors)[number]) => {
-    const source = modules.get(captures.object?.text);
-    if (source === undefined || !SERVICE_CLIENT_RE.test(captures.ctor?.text)) return false;
-    // `./auth_grpc_pb`, or `./auth` with `credentials.createInsecure()` as an argument
-    return (
-      /grpc/i.test(source) ||
-      (captures.args?.descendantsOfType('call_expression') ?? []).some((call) =>
-        GRPC_CREDENTIALS_RE.test(call.childForFieldName('function')?.text ?? ''),
-      )
-    );
+    if (!captures.object || !SERVICE_CLIENT_RE.test(captures.ctor?.text)) return false;
+    const source = resolveModule?.(captures.object);
+    return !!source && (/grpc/i.test(source) || hasChannelCredentials(captures.args));
   };
   for (const match of [
     ...runCompiledPatterns(bundle.newSimpleCtor, tree),

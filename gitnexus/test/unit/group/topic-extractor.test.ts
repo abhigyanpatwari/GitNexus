@@ -397,6 +397,24 @@ producer.send('payment.processed', value=msg)`,
   describe('consumers that list several topics', () => {
     const cases: [string, string, string, string][] = [
       [
+        'quoted JavaScript keys and escaped literals',
+        'src/consumer.js',
+        "consumer.subscribe({'topics': ['order\\u002eplaced', `order\\u002epaid`]});",
+        'kafka',
+      ],
+      [
+        'Python keyword argument',
+        'app/consumer.py',
+        "consumer.subscribe(listener=['unrelated'], topics=['order.placed', 'order.paid'])",
+        'kafka',
+      ],
+      [
+        'mixed raw and interpreted Go literals',
+        'app/main.go',
+        'package app\nfunc run(){ group.Consume(ctx, []string{`order.placed`, "order.paid"}, handler) }',
+        'kafka',
+      ],
+      [
         'kafkajs subscribe',
         'src/consumer.ts',
         `await consumer.subscribe({ topics: ['order.placed', \`order.paid\`], fromBeginning: true });`,
@@ -447,6 +465,34 @@ var r = kafka.NewReader(kafka.ReaderConfig{GroupID: "billing", GroupTopics: []st
         ['consumer', 'topic::order.placed', broker],
         ['consumer', 'topic::order.paid', broker],
       ]);
+    });
+
+    it('keeps subscriptions to the same name on different brokers', async () => {
+      writeFile(
+        'src/listeners.ts',
+        "channel.consume('orders', cb); consumer.subscribe({topics: ['orders', 'orders']});",
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.meta.broker).sort()).toEqual(['kafka', 'rabbitmq']);
+    });
+
+    it('does not emit Confluent subscription patterns as exact topic names', async () => {
+      writeFile('orders.py', `consumer.subscribe(['^orders.*','orders.paid'])`);
+      writeFile(
+        'workers.go',
+        `package app
+func run(){ c.SubscribeTopics([]string{"^orders.*","orders.shipped"},nil) }`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::orders.paid',
+        'topic::orders.shipped',
+      ]);
+    });
+
+    it('requires a Sarama handler argument', async () => {
+      writeFile('src/main.go', 'package app\nfunc run(){ q.Consume(ctx, []string{"billing"}) }');
+      expect(await extractor.extract(null, tmpDir, makeRepo(tmpDir))).toEqual([]);
     });
 
     it('does not read string options as topics', async () => {

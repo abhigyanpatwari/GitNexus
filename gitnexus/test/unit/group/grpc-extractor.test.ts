@@ -880,12 +880,19 @@ export default class {
         expect(contracts.map((c) => `${c.role} ${c.contractId}`).sort()).toEqual([
           'provider grpc::HeroService/Bracketed',
           'provider grpc::HeroService/FindOne',
+          'provider grpc::HeroService/G',
           'provider grpc::HeroService/Quoted',
           'provider grpc::HeroService/RemoveOne',
           'provider grpc::HeroService/Upload',
           'provider grpc::HeroService/Watch',
           'provider grpc::OtherService/FindMany',
         ]);
+        expect(contracts.find((c) => c.contractId.endsWith('/FindMany'))?.symbolRef.name).toBe(
+          'HeroService.findMany',
+        );
+        expect(contracts.find((c) => c.contractId.endsWith('/RemoveOne'))?.symbolRef.name).toBe(
+          'HeroService.removeOne',
+        );
       },
     );
 
@@ -1008,14 +1015,22 @@ const services = grpc.loadPackageDefinition(definition);`,
         'services',
         ['consumer grpc::AuthServiceClient/*'],
       ],
-      ["import * as auth from './auth_grpc_pb';\nfunction one(auth: Rest) {}", 'auth', []],
+      [
+        "import * as auth from './auth_grpc_pb';\nfunction one(auth: Rest) {}",
+        'auth',
+        ['consumer grpc::AuthService/*'],
+      ],
       [
         `function one() { const api = require('./rest'); }
 function two() { const api = require('./auth_grpc_pb'); }`,
         'api',
         [],
       ],
-      ["import * as auth from './auth_grpc_pb';\nconst one = auth => 1;", 'auth', []],
+      [
+        "import * as auth from './auth_grpc_pb';\nconst one = auth => 1;",
+        'auth',
+        ['consumer grpc::AuthService/*'],
+      ],
       // Not a module
       ["import * as grpc from '@grpc/grpc-js';", 'services', []],
       // A service that is really named like this, loaded at runtime
@@ -1025,7 +1040,7 @@ function two() { const api = require('./auth_grpc_pb'); }`,
         ['consumer grpc::AuthServiceClient/*'],
       ],
     ])(
-      'does not take %s with new %s.AuthServiceClient() for a generated client',
+      'resolves the module in %s at new %s.AuthServiceClient()',
       async (imports, object, expected) => {
         writeFile('src/client.ts', `${imports}\nnew ${object}.AuthServiceClient('localhost:1');`);
 
@@ -1044,6 +1059,8 @@ function two() { const api = require('./auth_grpc_pb'); }`,
 import * as auth from './generated/auth';
 import * as rest from './rest';
 new auth.AuthServiceClient('localhost:1', grpc.credentials.createInsecure());
+new rest.OtherServiceClient('localhost:3', httpCredentials.createSsl());
+new rest.OrderServiceClient({auth: new auth.AuthServiceClient('localhost:1', grpc.credentials.createInsecure())});
 new rest.UserServiceClient('localhost:2', { credentials: 'include', ssl: helper.createSsl() });
 new rest.OrderServiceClient('credentials.createSsl()' /* credentials.createInsecure() */);`,
         );
@@ -1055,28 +1072,27 @@ new rest.OrderServiceClient('credentials.createSsl()' /* credentials.createInsec
     );
 
     it.each([
-      ['ts', 'function one(services?: Rest) {}'],
-      ['ts', 'function one(services: Rest = rest) {}'],
-      ['js', 'function one(services = rest) {}'],
-      ['js', 'function one(first, ...services) {}'],
+      ['ts', 'function one(services?: Rest) { USE }'],
+      ['ts', 'function one(services: Rest = rest) { USE }'],
+      ['js', 'function one(services = rest) { USE }'],
+      ['js', 'function one(first, ...services) { USE }'],
       ['js', 'const { services } = rest;'],
       ['js', 'const { api: services } = rest;'],
       ['js', 'const [services] = rest;'],
-      ['js', 'for (const services of rest) {}'],
+      ['js', 'for (const services of rest) { USE }'],
       ['js', 'services = rest;'],
       ['js', 'services &&= rest;'],
-      ['js', '{ class services {} }'],
-      ['ts', '{ class services {} }'],
-      ['ts', '{ abstract class services {} }'],
-      ['ts', '{ enum services {} }'],
+      ['js', '{ class services {} USE }'],
+      ['ts', '{ class services {} USE }'],
+      ['ts', '{ abstract class services {} USE }'],
+      ['ts', '{ enum services {} USE }'],
       ['js', 'function services() {}'],
       ['js', "import { rest as services } from './rest';"],
-      ['js', 'try {} catch (services) {}'],
+      ['js', 'try {} catch (services) { USE }'],
     ])('does not guess when the module name is declared again (.%s, %s)', async (ext, line) => {
-      writeFile(
-        `src/client.${ext}`,
-        `import * as services from './auth_grpc_pb';\n${line}\nnew services.AuthServiceClient(1);`,
-      );
+      const call = 'new services.AuthServiceClient(1);';
+      const body = line.includes('USE') ? line.replace('USE', call) : `${line}\n${call}`;
+      writeFile(`src/client.${ext}`, `import * as services from './auth_grpc_pb';\n${body}`);
 
       expect(await extractor.extract(null, tmpDir, makeRepo(tmpDir))).toEqual([]);
     });
@@ -1085,6 +1101,8 @@ new rest.OrderServiceClient('credentials.createSsl()' /* credentials.createInsec
       writeFile(
         `src/client.${extension}`,
         `import * as services from './auth_grpc_pb';
+import { services as restServices } from './rest';
+function unrelated(services) { return services; }
 const copy = services;
 this.copy = services;
 const getServices = () => services;

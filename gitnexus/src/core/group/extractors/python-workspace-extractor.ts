@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { parse as parseToml } from 'smol-toml';
 import type { CypherExecutor } from '../contract-extractor.js';
 import type { GroupManifestLink, ContractRole } from '../types.js';
 import { getPythonParser } from '../../ingestion/languages/python/query.js';
@@ -53,73 +54,65 @@ async function parsePythonManifest(
   return parseSetupPy(content);
 }
 
-/**
- * A quoted string, or a triple-quoted one that may span lines and, in TOML, end in one or two
- * quotes of its own. The lookaheads leave only one way to read each quote, so a list without its
- * closing `]` fails fast.
- */
-const STRING = [
-  String.raw`"""(?:\\[\s\S]|"(?!"")|[^"\\])*"{3,5}(?!")`,
-  String.raw`'''(?:\\[\s\S]|'(?!'')|[^'\\])*'{3,5}(?!')`,
-  String.raw`"(?!"")(?:\\[\s\S]|[^"\\\n])*"`,
-  String.raw`'(?!'')(?:\\[\s\S]|[^'\\\n])*'`,
-].join('|');
-/** Strings and comments are consumed whole: the `]` in "uvicorn[standard]" does not end the list. */
-const LIST = String.raw`\[((?:[^\]"'#]|${STRING}|#[^\n]*\n)*)\]`;
-const PROJECT_DEPENDENCIES = new RegExp(
-  String.raw`^\[project\]\s*\n[\s\S]*?dependencies\s*=\s*${LIST}`,
-  'm',
-);
-const INSTALL_REQUIRES = new RegExp(String.raw`install_requires\s*=\s*${LIST}`);
-const STRING_OR_COMMENT = new RegExp(String.raw`(${STRING})|#[^\n]*`, 'g');
-
 function parsePyproject(
   content: string,
 ): { name: string; importName: string; deps: string[] } | null {
-  const nameMatch = content.match(/^\[project\]\s*\n(?:[^\n\[]*\n)*?name\s*=\s*"([^"]+)"/m);
-  if (!nameMatch) return null;
-  const name = nameMatch[1];
-  const importName = toPythonImportName(name);
-
-  const deps: string[] = [];
-  const depsMatch = content.match(PROJECT_DEPENDENCIES);
-  if (depsMatch) {
-    for (const dep of listedStrings(depsMatch[1], '"')) deps.push(extractPepName(dep));
+  let project;
+  try {
+    project = parseToml(content).project;
+  } catch {
+    return null;
   }
-
-  const optMatch = content.match(/\[project\.optional-dependencies\]\s*\n([\s\S]*?)(?=\n\[|$)/);
-  if (optMatch) {
-    const optDeps = optMatch[1].matchAll(/"([^"]+)"/g);
-    for (const m of optDeps) {
-      deps.push(extractPepName(m[1]));
+  if (
+    !project ||
+    typeof project !== 'object' ||
+    !('name' in project) ||
+    typeof project.name !== 'string'
+  )
+    return null;
+  const deps = new Set<string>();
+  function collect(list: unknown) {
+    if (!Array.isArray(list)) return;
+    for (const spec of list) {
+      if (typeof spec === 'string') deps.add(extractPepName(spec));
     }
   }
-
-  return { name, importName, deps: [...new Set(deps)] };
+  collect(project.dependencies);
+  const optional = project['optional-dependencies'];
+  if (optional && typeof optional === 'object') {
+    for (const list of Object.values(optional)) collect(list);
+  }
+  return { name: project.name, importName: toPythonImportName(project.name), deps: [...deps] };
 }
 
 function parseSetupPy(
   content: string,
 ): { name: string; importName: string; deps: string[] } | null {
-  const nameMatch = content.match(/name\s*=\s*['"]([^'"]+)['"]/);
-  if (!nameMatch) return null;
-  const name = nameMatch[1];
-  const importName = toPythonImportName(name);
-
-  const deps: string[] = [];
-  const installMatch = content.match(INSTALL_REQUIRES);
-  if (installMatch) {
-    for (const dep of listedStrings(installMatch[1], `"'`)) deps.push(extractPepName(dep));
+  let tree;
+  try {
+    tree = parseSourceSafe(getPythonParser(), content, undefined, undefined, 'setup.py');
+  } catch (error) {
+    if (error instanceof ParseTimeoutError) return null;
+    throw error;
   }
-
-  return { name, importName, deps: [...new Set(deps)] };
-}
-
-/** The text of each string in a dependency list that uses one of `quotes`. Comments are skipped. */
-function listedStrings(list: string, quotes: string): string[] {
-  return [...list.matchAll(STRING_OR_COMMENT)]
-    .filter((match) => match[1] && quotes.includes(match[1][0]))
-    .map((match) => match[1].replace(/^("""|'''|["'])([\s\S]*)\1$/, '$2'));
+  const setup = tree.rootNode.descendantsOfType('call').find((call) => {
+    const fn = call.childForFieldName('function')?.text;
+    return fn === 'setup' || fn === 'setuptools.setup';
+  });
+  const args = setup?.childForFieldName('arguments')?.namedChildren ?? [];
+  const argument = (key: string) =>
+    args
+      .find((arg) => arg.type === 'keyword_argument' && arg.childForFieldName('name')?.text === key)
+      ?.childForFieldName('value');
+  const literal = (text: string) => /^(['"]{3}|['"])([\s\S]*)\1$/.exec(text)?.[2].trim();
+  const name = literal(argument('name')?.text ?? '');
+  if (!name) return null;
+  const deps = new Set<string>();
+  for (const item of argument('install_requires')?.namedChildren ?? []) {
+    const spec = item.type === 'string' && literal(item.text);
+    if (spec) deps.add(extractPepName(spec));
+  }
+  return { name, importName: toPythonImportName(name), deps: [...deps] };
 }
 
 function extractPepName(spec: string): string {

@@ -2,8 +2,16 @@ import Java from 'tree-sitter-java';
 import { compilePatterns, type LanguagePatterns } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
 
-/** A listed name without `${…}` or `#{…}`: Spring only knows the value of those at run time. */
-const STATIC_ITEM = '(string_literal) @value @item (#not-match? @item "[$#][{]")';
+// JSON and ordinary Java string literals share the Unicode and control
+// escapes. Decline unsupported Java-only escapes instead of emitting raw text.
+function decodeTopic(literal: string): string | null {
+  try {
+    const name: unknown = JSON.parse(literal);
+    return typeof name === 'string' && !/[$#]\{/.test(name) ? name : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Java topic extraction patterns.
@@ -22,6 +30,7 @@ const JAVA_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
   patterns: [
     {
       meta: {
+        decode: decodeTopic,
         role: 'consumer',
         broker: 'kafka',
         confidence: 0.8,
@@ -35,12 +44,13 @@ const JAVA_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
               key: (identifier) @key (#eq? @key "topics")
               value: [
                 (string_literal) @value
-                (element_value_array_initializer ${STATIC_ITEM})
+                (element_value_array_initializer (string_literal) @value)
               ])))
       `,
     },
     {
       meta: {
+        decode: decodeTopic,
         role: 'consumer',
         broker: 'rabbitmq',
         confidence: 0.8,
@@ -54,12 +64,13 @@ const JAVA_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
               key: (identifier) @key (#eq? @key "queues")
               value: [
                 (string_literal) @value
-                (element_value_array_initializer ${STATIC_ITEM})
+                (element_value_array_initializer (string_literal) @value)
               ])))
       `,
     },
     {
       meta: {
+        decode: decodeTopic,
         role: 'provider',
         broker: 'kafka',
         confidence: 0.8,
@@ -74,6 +85,7 @@ const JAVA_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
     },
     {
       meta: {
+        decode: decodeTopic,
         role: 'provider',
         broker: 'rabbitmq',
         confidence: 0.8,

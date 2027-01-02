@@ -73,7 +73,7 @@ describe('ElixirWorkspaceExtractor', () => {
     await writeFile('auth/mix.exs', 'defmodule Auth.MixProject do\n  [app: :auth]\nend\n');
     await writeFile(
       'web/mix.exs',
-      `defmodule Web.MixProject do\n  [app: :web]\n  [\n${dependency}\n  ]\nend\n`,
+      `defmodule Web.MixProject do\n  [app: :web]\n  defp deps, do: [\n${dependency}\n  ]\nend\n`,
     );
     await writeFile('web/lib/login.ex', 'defmodule Web.Login do\n  alias Auth.Token\nend\n');
 
@@ -116,7 +116,10 @@ describe('ElixirWorkspaceExtractor', () => {
       'web/mix.exs',
       `defmodule Web.MixProject do\n  def project, do: [app: :web, deps: deps()]\n  defp deps, do: [{:acme, "~> 1.0"}, {:${app}, "~> 1.0"}]\nend\n`,
     );
-    await writeFile('web/lib/alias.ex', `defmodule Web.A do\n  alias ${module}\nend\n`);
+    await writeFile(
+      'web/lib/alias.ex',
+      `defmodule Web.A do\n  alias ${contract.split('.').slice(0, -1).join('.')}.Other\nend\n`,
+    );
     await writeFile('web/lib/acme.ex', 'defmodule Web.C do\n  alias Acme.Money\nend\n');
     await writeFile('web/lib/direct.ex', `defmodule Web.B do\n  def b, do: ${module}.new()\nend\n`);
 
@@ -125,10 +128,13 @@ describe('ElixirWorkspaceExtractor', () => {
       new Map(['acme', 'lib', 'web'].map((repo) => [repo, path.join(tmpDir, repo)])),
     );
 
-    expect(result.links.map((link) => `${link.from} ${link.contract}`).sort()).toEqual([
-      'acme Acme.Money',
-      `lib ${contract}`,
-    ]);
+    expect(result.links.map((link) => `${link.from} ${link.contract}`).sort()).toEqual(
+      [
+        'acme Acme.Money',
+        `lib ${contract}`,
+        `lib ${contract.split('.').slice(0, -1).join('.')}.Other`,
+      ].sort(),
+    );
   });
 
   it('handles grouped alias (alias MyApp.{ModA, ModB})', async () => {
@@ -333,5 +339,57 @@ describe('ElixirWorkspaceExtractor', () => {
 
     expect(result.links).toHaveLength(1);
     expect(result.links[0].contract).toBe('Utils.Helper');
+  });
+  it('ignores settings, release tuples, comments and unrelated build modules', async () => {
+    await writeFile('auth/mix.exs', 'defmodule Build.MixProject do\n [app: :auth]\nend');
+    await writeFile(
+      'web/mix.exs',
+      `defmodule Web.MixProject do
+      def project, do: [app: :web, releases: [{:web, [include_executables_for: [:unix]]}],
+        custom: {:auth, [enabled: true]}, deps: []] # {:auth, github: "other/auth"}
+    end`,
+    );
+    await writeFile('web/lib/login.ex', 'defmodule Web.Login do\n alias Auth.Token\nend');
+    const paths = new Map(['auth', 'web'].map((repo) => [repo, path.join(tmpDir, repo)]));
+    const scan = () => extractElixirWorkspaceLinks({ auth: 'auth', web: 'web' }, paths);
+    expect((await scan()).links).toEqual([]);
+    await writeFile('web/mix.exs', '[app: :web, deps: [{:auth, github: "org/auth"}]]');
+    await writeFile('web/lib/login.ex', 'alias Build.Controller');
+    expect((await scan()).links).toEqual([]);
+  });
+
+  it('preserves references to the consuming app even if a dependency claims the same namespace', async () => {
+    await writeFile('auth/mix.exs', 'defmodule Web.MixProject do\n [app: :auth]\nend');
+    await writeFile('auth/lib/utils.ex', 'defmodule Web.Utils do\nend');
+    await writeFile('web/mix.exs', '[app: :web, deps: [{:auth,"1"}]]');
+    await writeFile('web/lib/login.ex', 'defmodule Web.Login do\n Web.Router.run()\nend');
+    const result = await extractElixirWorkspaceLinks(
+      { auth: 'auth', web: 'web' },
+      new Map(['auth', 'web'].map((n) => [n, path.join(tmpDir, n)])),
+    );
+    expect(result.links).toEqual([]);
+  });
+
+  it('uses the longest full module name for root calls and never links its suffix', async () => {
+    const names = ['acme', 'auth', 'acme_auth', 'web'];
+    await writeFile('acme/mix.exs', '[app: :acme]');
+    await writeFile('auth/mix.exs', '[app: :auth]');
+    await writeFile(
+      'acme_auth/mix.exs',
+      'defmodule Acme.Auth.MixProject do\n [app: :acme_auth]\nend',
+    );
+    await writeFile(
+      'web/mix.exs',
+      '[app: :web, deps: [{:auth, "1"}, {:acme, "1"}, {:acme_auth, "1"}]]',
+    );
+    await writeFile('web/lib/login.ex', 'alias Acme.Auth.Token\nAcme.Auth.verify()\n');
+    const result = await extractElixirWorkspaceLinks(
+      Object.fromEntries(names.map((n) => [n, n])),
+      new Map(names.map((n) => [n, path.join(tmpDir, n)])),
+    );
+    expect(result.links.map((l) => [l.from, l.contract])).toEqual([
+      ['acme_auth', 'Acme.Auth.Token'],
+      ['acme_auth', 'Acme.Auth'],
+    ]);
   });
 });

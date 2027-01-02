@@ -265,6 +265,18 @@ service LoopB extends LoopA { void b() }`,
     expect(servicesByName.get('UserService')?.[0].methods).toEqual(methods);
   });
 
+  it('does not replace an ignored local include with an unrelated file', async () => {
+    writeFile('.gitnexusignore', 'idl/base.thrift\n');
+    writeFile('idl/base.thrift', 'service Base { void ping() }');
+    writeFile('legacy/base.thrift', 'service Base { void obsolete() }');
+    writeFile(
+      'idl/client.thrift',
+      'include "base.thrift"\nservice Client extends base.Base { void own() }',
+    );
+    const { servicesByName } = await buildThriftContext(tmpDir);
+    expect(servicesByName.get('Client')?.[0].methods).toEqual(['own']);
+  });
+
   it('test_extract_thrift_malformed_unclosed_service_is_skipped', async () => {
     writeFile(
       'idl/broken.thrift',

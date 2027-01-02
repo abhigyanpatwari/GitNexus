@@ -96,7 +96,8 @@ export function registerGroupCommands(program: Command): void {
     try {
       validateGroupName(name);
     } catch (error) {
-      subcommand.error(`error: ${(error as Error).message}`);
+      const message = (error as Error).message.replaceAll(/[\r\n\u2028\u2029]/g, ' ');
+      subcommand.error(`error: ${message}`);
     }
   });
 
@@ -104,7 +105,7 @@ export function registerGroupCommands(program: Command): void {
     .command('create <name>')
     .description('Create a new group with template group.yaml')
     .option('--force', 'Overwrite existing group')
-    .action(async (name: string, opts: { force?: boolean }) => {
+    .action(async (name: string, opts: { force?: boolean }, command: Command) => {
       const { createGroupDir, getDefaultGitnexusDir, GroupExistsError } =
         await import('../core/group/storage.js');
       let dir: string;
@@ -112,9 +113,7 @@ export function registerGroupCommands(program: Command): void {
         dir = await createGroupDir(getDefaultGitnexusDir(), name, opts.force);
       } catch (error) {
         if (!(error instanceof GroupExistsError)) throw error;
-        logger.error(error.message);
-        process.exitCode = 1;
-        return;
+        command.error(`error: ${error.message}`);
       }
       console.log(`Created group "${name}" at ${dir}`);
       console.log('Edit group.yaml to add repos, then run: gitnexus group sync ' + name);

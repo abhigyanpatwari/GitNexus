@@ -1,6 +1,45 @@
 import Go from 'tree-sitter-go';
-import { compilePatterns, type LanguagePatterns } from '../tree-sitter-scanner.js';
+import {
+  compilePatterns,
+  type LanguagePatterns,
+  type PatternSpec,
+} from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
+
+const TOPIC_ELEMENT =
+  '(literal_element [(interpreted_string_literal) (raw_string_literal)] @value)';
+
+// Both Kafka libraries carry the topic in a keyed struct literal.
+function kafkaStruct(
+  pkg: string,
+  type: string,
+  role: TopicMeta['role'],
+  group = false,
+): PatternSpec<TopicMeta> {
+  const names = type === 'ProducerMessage' || group ? type : `(${type}|${type}Config)`;
+  const field = group ? 'GroupTopics' : 'Topic';
+  const value = group
+    ? `(literal_element (composite_literal body: (literal_value ${TOPIC_ELEMENT})))`
+    : TOPIC_ELEMENT;
+  return {
+    meta: {
+      role,
+      broker: 'kafka',
+      confidence: 0.75,
+      symbolName: `${pkg}.${group ? 'Reader' : type}`,
+    },
+    query: `
+      (composite_literal
+        type: (qualified_type
+          package: (package_identifier) @pkg (#eq? @pkg "${pkg}")
+          name: (type_identifier) @ty (#match? @ty "^${names}$"))
+        body: (literal_value
+          (keyed_element
+            (literal_element (identifier) @field (#eq? @field "${field}"))
+            ${value})))
+    `,
+  };
+}
 
 /**
  * Go topic extraction patterns.
@@ -54,7 +93,8 @@ const GO_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
             (composite_literal
               type: (slice_type element: (type_identifier) @ty (#eq? @ty "string"))
               body: (literal_value
-                (literal_element (interpreted_string_literal) @value)))))
+                ${TOPIC_ELEMENT}))
+            . (comment)* . (_) @handler (#not-match? @handler "^/[/*]")))
       `,
     },
     {
@@ -62,6 +102,7 @@ const GO_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
         role: 'consumer',
         broker: 'kafka',
         confidence: 0.75,
+        allowsRegex: true,
         symbolName: 'SubscribeTopics',
       },
       query: `
@@ -71,84 +112,13 @@ const GO_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
           arguments: (argument_list . (comment)* .
             (composite_literal
               body: (literal_value
-                (literal_element (interpreted_string_literal) @value)))))
+                ${TOPIC_ELEMENT}))))
       `,
     },
-    {
-      meta: {
-        role: 'provider',
-        broker: 'kafka',
-        confidence: 0.75,
-        symbolName: 'sarama.ProducerMessage',
-      },
-      query: `
-        (composite_literal
-          type: (qualified_type
-            package: (package_identifier) @pkg (#eq? @pkg "sarama")
-            name: (type_identifier) @ty (#eq? @ty "ProducerMessage"))
-          body: (literal_value
-            (keyed_element
-              (literal_element (identifier) @field (#eq? @field "Topic"))
-              (literal_element (interpreted_string_literal) @value))))
-      `,
-    },
-    {
-      meta: {
-        role: 'provider',
-        broker: 'kafka',
-        confidence: 0.75,
-        symbolName: 'kafka.Writer',
-      },
-      query: `
-        (composite_literal
-          type: (qualified_type
-            package: (package_identifier) @pkg (#eq? @pkg "kafka")
-            name: (type_identifier) @ty (#match? @ty "^(Writer|WriterConfig)$"))
-          body: (literal_value
-            (keyed_element
-              (literal_element (identifier) @field (#eq? @field "Topic"))
-              (literal_element (interpreted_string_literal) @value))))
-      `,
-    },
-    {
-      meta: {
-        role: 'consumer',
-        broker: 'kafka',
-        confidence: 0.75,
-        symbolName: 'kafka.Reader',
-      },
-      query: `
-        (composite_literal
-          type: (qualified_type
-            package: (package_identifier) @pkg (#eq? @pkg "kafka")
-            name: (type_identifier) @ty (#match? @ty "^(Reader|ReaderConfig)$"))
-          body: (literal_value
-            (keyed_element
-              (literal_element (identifier) @field (#eq? @field "Topic"))
-              (literal_element (interpreted_string_literal) @value))))
-      `,
-    },
-    {
-      meta: {
-        role: 'consumer',
-        broker: 'kafka',
-        confidence: 0.75,
-        symbolName: 'kafka.Reader',
-      },
-      query: `
-        (composite_literal
-          type: (qualified_type
-            package: (package_identifier) @pkg (#eq? @pkg "kafka")
-            name: (type_identifier) @ty (#eq? @ty "ReaderConfig"))
-          body: (literal_value
-            (keyed_element
-              (literal_element (identifier) @field (#eq? @field "GroupTopics"))
-              (literal_element
-                (composite_literal
-                  body: (literal_value
-                    (literal_element (interpreted_string_literal) @value)))))))
-      `,
-    },
+    kafkaStruct('sarama', 'ProducerMessage', 'provider'),
+    kafkaStruct('kafka', 'Writer', 'provider'),
+    kafkaStruct('kafka', 'Reader', 'consumer'),
+    kafkaStruct('kafka', 'ReaderConfig', 'consumer', true),
     {
       meta: {
         role: 'consumer',

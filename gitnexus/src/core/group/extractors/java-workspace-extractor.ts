@@ -2,12 +2,15 @@ import { inSeries } from '../../../lib/utils.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
+import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import type { SyntaxNode } from 'tree-sitter';
 import { ParseTimeoutError, parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import type { CypherExecutor } from '../contract-extractor.js';
 import type { GroupManifestLink, ContractRole } from '../types.js';
-import { shouldIgnorePath, loadIgnoreRules } from '../../../config/ignore-service.js';
+import { findWorkspaceSources } from './workspace-files.js';
 
+import { readSafeBounded } from './fs-utils.js';
+import { getMaxFileSizeBytes } from '../../ingestion/utils/max-file-size.js';
 import { logger } from '../../logger.js';
 interface JavaProjectMeta {
   groupId: string;
@@ -357,12 +360,19 @@ function deriveBasePackage(groupId: string, artifactId: string): string {
   return `${groupId}.${sanitized}`;
 }
 
+function isTestSource(file: string): boolean {
+  return /(?:^|[/\\])src[/\\](?:test|testFixtures|androidTest|integrationTest|commonTest)[/\\]/.test(
+    file,
+  );
+}
+
 /** Whether a repository declares a type, top-level or member, with this qualified name.
  * Parse only files that can declare a name of the import. */
 function workspaceMemberTypeLookup() {
   const sources = new Map<string, Map<string, string[]>>();
   const typesByFile = new Map<string, Set<string>>();
-  return async (repoPath: string, imported: string): Promise<boolean> => {
+  const releaseTrees = createTreeReleaser();
+  return async (repoPath: string, imported: string, allowTests = false): Promise<boolean> => {
     let files = sources.get(repoPath);
     if (!files) {
       files = new Map();
@@ -378,8 +388,10 @@ function workspaceMemberTypeLookup() {
     }
     for (const owner of imported.split('.')) {
       for (const file of files.get(owner) ?? []) {
+        if (!allowTests && isTestSource(path.relative(repoPath, file))) continue;
         let types = typesByFile.get(file);
         if (!types) {
+          await releaseTrees();
           types = await readJavaMemberTypes(file);
           typesByFile.set(file, types);
         }
@@ -390,18 +402,29 @@ function workspaceMemberTypeLookup() {
   };
 }
 
-/** A public Java type has the name of its file. A Kotlin file can declare any types. */
+// Java package-private and Kotlin declarations can share a file. Only the
+// language provider can confirm that a candidate owns the qualified name.
 async function typeNamesOf(file: string): Promise<Set<string>> {
-  if (!file.endsWith('.kt')) return new Set([path.parse(file).name]);
-  const content = await fs.readFile(file, 'utf8').catch(() => '');
-  const declarations = content.matchAll(/\b(?:class|interface|object)\s+(\w+)/g);
-  return new Set([...declarations].map((match) => match[1]));
+  const names = new Set([path.parse(file).name]);
+  const content = await readSafeBounded(
+    path.dirname(file),
+    path.basename(file),
+    getMaxFileSizeBytes(),
+  );
+  if (!content) return names;
+  for (const match of content.matchAll(/\b(?:class|interface|object|enum|record)\s+(\w+)/g))
+    names.add(match[1]);
+  return names;
 }
 
 async function readJavaMemberTypes(file: string): Promise<Set<string>> {
   const names = new Set<string>();
-  const content = await fs.readFile(file, 'utf8').catch(() => undefined);
-  if (content === undefined) return names;
+  const content = await readSafeBounded(
+    path.dirname(file),
+    path.basename(file),
+    getMaxFileSizeBytes(),
+  );
+  if (!content) return names;
   const { getProviderForFile } = await import('../../ingestion/languages/index.js');
   const provider = getProviderForFile(file);
   const extractor = provider?.classExtractor;
@@ -419,7 +442,11 @@ async function readJavaMemberTypes(file: string): Promise<Set<string>> {
   }
   const pending = [root];
   while (pending.length) {
-    const node = pending.pop()!;
+    const node = pending.pop();
+    if (!node) break;
+    // A local class in a function or initializer cannot be imported.
+    if (node.type === 'block' || node.type === 'function_body' || node.type === 'lambda_literal')
+      continue;
     const name = node.childForFieldName('name');
     const qualifiedName =
       node.type === 'annotation_type_declaration' && name
@@ -435,7 +462,11 @@ async function workspaceImports(file: string, content: string) {
   const { getProviderForFile } = await import('../../ingestion/languages/index.js');
   const provider = getProviderForFile(file);
   try {
-    return provider?.readWorkspaceImports?.(content, file) ?? [];
+    return (
+      provider
+        ?.readWorkspaceImports?.(content, file)
+        .filter(({ name }) => !provider.isExternalModuleSpecifier?.(name)) ?? []
+    );
   } catch (error) {
     logger.warn({ err: error, filePath: file }, 'Could not read workspace imports from this file');
     return [];
@@ -444,7 +475,7 @@ async function workspaceImports(file: string, content: string) {
 
 async function scanJavaImports(
   repoPath: string,
-  knownPackages: Map<string, JavaProjectMeta>,
+  dependencies: JavaProjectMeta[],
   declaresType: ReturnType<typeof workspaceMemberTypeLookup>,
 ): Promise<ImportedSymbol[]> {
   const results: ImportedSymbol[] = [];
@@ -452,16 +483,32 @@ async function scanJavaImports(
 
   // A package often differs from the coordinates: `com.acme:auth-client` can contain `com.acme.auth`.
   // So look for the declared type first. Generated types have no source, for them the name decides.
-  async function findProvider(importedName: string): Promise<JavaProjectMeta | undefined> {
-    const topLevelType = /^(?:[^.]+\.)+?[A-Z]\w*(?=\.|$)/.exec(importedName)?.[0];
-    if (topLevelType) {
-      for (const provider of knownPackages.values()) {
-        if (!(await declaresType(provider.repoPath, topLevelType))) continue;
-        // A copy in the importing project itself wins
-        return (await declaresType(repoPath, topLevelType)) ? undefined : provider;
-      }
+  const owners = new Map<string, JavaProjectMeta | undefined>();
+  async function findProvider(
+    importedName: string,
+    testSource: boolean,
+  ): Promise<JavaProjectMeta | undefined> {
+    const type = importedName;
+    if (!type.includes('.')) return undefined;
+    const key = `${testSource}:${type}`;
+    if (!owners.has(key)) owners.set(key, await resolveOwner(type, testSource));
+    return owners.get(key);
+  }
+
+  async function resolveOwner(
+    type: string,
+    testSource: boolean,
+  ): Promise<JavaProjectMeta | undefined> {
+    if (await declaresType(repoPath, type, testSource)) return undefined;
+    let owner: JavaProjectMeta | undefined;
+    for (const dep of dependencies) {
+      if (!(await declaresType(dep.repoPath, type))) continue;
+      if (owner) return undefined; // ambiguous declaration
+      owner = dep;
     }
-    return [...knownPackages].find(([basePkg]) => importedName.startsWith(basePkg + '.'))?.[1];
+    if (owner) return owner;
+    const candidates = dependencies.filter((dep) => type.startsWith(dep.basePackage + '.'));
+    return candidates.length === 1 ? candidates[0] : undefined;
   }
 
   for (const relFile of sourceFiles) {
@@ -474,7 +521,12 @@ async function scanJavaImports(
     }
 
     for (const { name: importedName, isStatic } of await workspaceImports(absPath, content)) {
-      const provider = await findProvider(importedName);
+      // A package may have upper-case segments. Resolve the full type, or
+      // the declaring type for a static member, without guessing that boundary.
+      const declaringType = isStatic
+        ? importedName.slice(0, importedName.lastIndexOf('.'))
+        : importedName;
+      const provider = await findProvider(declaringType, isTestSource(relFile));
       if (!provider) continue;
       const dot = importedName.lastIndexOf('.');
       const member = importedName.slice(dot + 1);
@@ -500,33 +552,8 @@ function isPascalCase(name: string): boolean {
   return /^[A-Z][A-Za-z0-9]*$/.test(name);
 }
 
-async function findJavaFiles(repoPath: string): Promise<string[]> {
-  const results: string[] = [];
-  const ig = await loadIgnoreRules(repoPath);
-
-  async function walk(dir: string, rel: string): Promise<void> {
-    let entries;
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        if (shouldIgnorePath(childRel)) continue;
-        if (ig && ig.ignores(childRel + '/')) continue;
-        await walk(path.join(dir, entry.name), childRel);
-      } else if (entry.name.endsWith('.java') || entry.name.endsWith('.kt')) {
-        if (shouldIgnorePath(childRel)) continue;
-        if (ig && ig.ignores(childRel)) continue;
-        results.push(childRel);
-      }
-    }
-  }
-
-  await walk(repoPath, '');
-  return results;
+function findJavaFiles(repoPath: string): Promise<string[]> {
+  return findWorkspaceSources(repoPath, 'jvm');
 }
 
 export interface JavaWorkspaceResult {
@@ -605,15 +632,10 @@ function* projectImportScans(
 ) {
   const declaresType = workspaceMemberTypeLookup();
   for (const proj of projects) {
-    const groupDeps = proj.deps.filter((d) => projectsByKey.has(d));
-    if (groupDeps.length === 0) continue;
-
-    const knownPackages = new Map<string, JavaProjectMeta>();
-    for (const dep of groupDeps) {
-      const depMeta = projectsByKey.get(dep);
-      if (depMeta) knownPackages.set(depMeta.basePackage, depMeta);
-    }
-
-    yield { proj, scan: scanJavaImports(proj.repoPath, knownPackages, declaresType) };
+    const dependencies = proj.deps
+      .map((dep) => projectsByKey.get(dep))
+      .filter((dep) => dep !== undefined);
+    if (dependencies.length === 0) continue;
+    yield { proj, scan: scanJavaImports(proj.repoPath, dependencies, declaresType) };
   }
 }

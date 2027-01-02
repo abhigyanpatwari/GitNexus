@@ -1,5 +1,5 @@
 import PHP from 'tree-sitter-php';
-import { decodePhpEscapeSequence } from '../../../ingestion/route-extractors/laravel.js';
+import { readInterpolatedPath } from '../../../ingestion/route-extractors/laravel.js';
 import {
   compilePatterns,
   runCompiledPatterns,
@@ -140,15 +140,7 @@ const PHP_PATTERNS: PhpPatternBundle = {
  * (`encapsed_string`) becomes `{param}`.
  */
 function phpStringText(node: import('tree-sitter').SyntaxNode): string | null {
-  if (node.type === 'encapsed_string') {
-    return node.namedChildren
-      .map((part) => {
-        if (part.type === 'string_content') return part.text;
-        if (part.type === 'escape_sequence') return decodePhpEscapeSequence(part.text, true);
-        return '{param}';
-      })
-      .join('');
-  }
+  if (node.type === 'encapsed_string') return readInterpolatedPath(node);
   const direct = unquoteLiteral(node.text);
   if (direct !== null && direct !== node.text) return direct;
   for (const child of node.children) {
@@ -233,7 +225,11 @@ function lastConcatVariable(
  * itself).
  */
 function containsAssignmentTo(node: import('tree-sitter').SyntaxNode, target: string): boolean {
-  if (node.type === 'assignment_expression') {
+  if (
+    node.type === 'assignment_expression' ||
+    node.type === 'augmented_assignment_expression' ||
+    node.type === 'reference_assignment_expression'
+  ) {
     const lhs = node.childForFieldName('left');
     if (lhs && lhs.type === 'variable_name' && lhs.text === target) return true;
   }
@@ -331,7 +327,8 @@ function resolveLocalStringLiteral(varNode: import('tree-sitter').SyntaxNode): s
             return rhs && isPhpString(rhs) ? phpStringText(rhs) : null;
           }
         }
-      } else if (containsAssignmentTo(sibling, target)) {
+      }
+      if (containsAssignmentTo(sibling, target)) {
         return null; // reassigned somewhere inside a conditional/loop/try
       }
       sibling = sibling.previousNamedSibling;

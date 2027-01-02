@@ -1,3 +1,4 @@
+import { decodeStringLiteral } from '../../../ingestion/utils/ecmascript-literals.js';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
 import {
@@ -27,64 +28,30 @@ import type { TopicMeta } from './types.js';
  *
  * Every query MUST bind `@value` to the topic literal node.
  */
+function kafkaTopic(role: TopicMeta['role'], key: 'topic' | 'topics'): PatternSpec<TopicMeta> {
+  const [object, property] = role === 'provider' ? ['producer', 'send'] : ['consumer', 'subscribe'];
+  const literal = '[(string) (template_string)] @value';
+  const value = key === 'topics' ? `(array ${literal})` : literal;
+  return {
+    meta: { role, broker: 'kafka', confidence: 0.8, symbolName: `${object}.${property}` },
+    query: `
+      (call_expression
+        function: (member_expression
+          object: (identifier) @obj (#eq? @obj "${object}")
+          property: (property_identifier) @prop (#eq? @prop "${property}"))
+        arguments: (arguments
+          (object
+            (pair
+              key: [(property_identifier) @key (string (string_fragment) @key)] (#eq? @key "${key}")
+              value: ${value}))))
+    `,
+  };
+}
+
 const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
-  {
-    meta: {
-      role: 'provider',
-      broker: 'kafka',
-      confidence: 0.8,
-      symbolName: 'producer.send',
-    },
-    query: `
-      (call_expression
-        function: (member_expression
-          object: (identifier) @obj (#eq? @obj "producer")
-          property: (property_identifier) @prop (#eq? @prop "send"))
-        arguments: (arguments
-          (object
-            (pair
-              key: (property_identifier) @key (#eq? @key "topic")
-              value: [(string) (template_string)] @value))))
-    `,
-  },
-  {
-    meta: {
-      role: 'consumer',
-      broker: 'kafka',
-      confidence: 0.8,
-      symbolName: 'consumer.subscribe',
-    },
-    query: `
-      (call_expression
-        function: (member_expression
-          object: (identifier) @obj (#eq? @obj "consumer")
-          property: (property_identifier) @prop (#eq? @prop "subscribe"))
-        arguments: (arguments
-          (object
-            (pair
-              key: (property_identifier) @key (#eq? @key "topic")
-              value: [(string) (template_string)] @value))))
-    `,
-  },
-  {
-    meta: {
-      role: 'consumer',
-      broker: 'kafka',
-      confidence: 0.8,
-      symbolName: 'consumer.subscribe',
-    },
-    query: `
-      (call_expression
-        function: (member_expression
-          object: (identifier) @obj (#eq? @obj "consumer")
-          property: (property_identifier) @prop (#eq? @prop "subscribe"))
-        arguments: (arguments
-          (object
-            (pair
-              key: (property_identifier) @key (#eq? @key "topics")
-              value: (array [(string) (template_string . (string_fragment) .)] @value)))))
-    `,
-  },
+  kafkaTopic('provider', 'topic'),
+  kafkaTopic('consumer', 'topic'),
+  kafkaTopic('consumer', 'topics'),
   {
     meta: {
       role: 'consumer',
@@ -162,22 +129,27 @@ const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
   },
 ];
 
+const decodedPatterns = NODE_TOPIC_PATTERNS.map(({ query, meta }) => ({
+  query,
+  meta: { ...meta, decode: decodeStringLiteral },
+}));
+
 const JAVASCRIPT_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
   name: 'javascript-topic',
   language: JavaScript,
-  patterns: NODE_TOPIC_PATTERNS,
+  patterns: decodedPatterns,
 };
 
 const TYPESCRIPT_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
   name: 'typescript-topic',
   language: TypeScript.typescript,
-  patterns: NODE_TOPIC_PATTERNS,
+  patterns: decodedPatterns,
 };
 
 const TSX_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
   name: 'tsx-topic',
   language: TypeScript.tsx,
-  patterns: NODE_TOPIC_PATTERNS,
+  patterns: decodedPatterns,
 };
 
 export const JAVASCRIPT_TOPIC_PROVIDER = compilePatterns(JAVASCRIPT_TOPIC_SPEC);

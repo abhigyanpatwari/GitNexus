@@ -73,6 +73,25 @@ describe('runExactMatch', () => {
     repo,
   });
 
+  it('does not match different brokers sharing a topic name', () => {
+    const id = 'topic::orders';
+    const provider: StoredContract = {
+      ...makeContract(id, 'provider', 'orders'),
+      type: 'topic',
+      meta: { broker: 'rabbitmq' },
+    };
+    const consumer: StoredContract = {
+      ...makeContract(id, 'consumer', 'billing'),
+      type: 'topic',
+      meta: { broker: 'kafka' },
+    };
+    const kafka = { ...provider, meta: { broker: 'kafka' } };
+    const result = runExactMatch([provider, kafka, consumer]);
+    expect(result.matched).toHaveLength(1);
+    expect(result.unmatched).toEqual([provider]);
+    expect(runExactMatch([provider, { ...consumer, meta: {} }]).matched).toHaveLength(1);
+  });
+
   it('matches provider and consumer with same contract ID', () => {
     const contracts: StoredContract[] = [
       makeContract('http::GET::/api/users', 'provider', 'backend'),
@@ -311,6 +330,30 @@ describe('headers in an include folder', () => {
     expect(matched.map((link) => link.to.symbolRef.filePath)).toEqual([file]);
     expect(unmatched).toEqual([]);
     expect(findLinkedContracts(contracts, matched)).toEqual(new Set(contracts));
+  });
+
+  it('prefers an exact path and avoids inferring aliases from a manifest', () => {
+    const exact = header('provider', 'acme/auth.h');
+    const alias = header('provider', 'include/acme/auth.h');
+    const consumer = header('consumer', 'acme/auth.h');
+    const contracts = [alias, exact, consumer];
+    const { matched, unmatched } = runExactMatch(contracts);
+    expect(matched.map((link) => link.to.symbolUid)).toEqual([exact.symbolUid]);
+    expect(unmatched).toEqual([alias]);
+    expect(findLinkedContracts(contracts, matched)).toEqual(new Set([exact, consumer]));
+    const declared = { ...consumer, meta: { source: 'manifest', providerRepo: 'lib' } };
+    expect(runExactMatch([declared, alias]).matched).toEqual([]);
+    expect(runExactMatch([consumer, { ...alias, meta: { source: 'manifest' } }]).matched).toEqual(
+      [],
+    );
+  });
+
+  it('leaves ambiguous search roots unresolved', () => {
+    const consumer = header('consumer', 'acme/auth.h');
+    const paths = ['include/acme/auth.h', 'libs/inc/acme/auth.h'];
+    expect(runExactMatch([consumer, ...paths.map((p) => header('provider', p))]).matched).toEqual(
+      [],
+    );
   });
 
   it.each([

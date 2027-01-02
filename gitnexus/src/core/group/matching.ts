@@ -215,6 +215,13 @@ function declaredProviderRepo(consumer: StoredContract): string | undefined {
 }
 
 function isAllowedProvider(consumer: StoredContract, provider: StoredContract): boolean {
+  if (
+    consumer.type === 'topic' &&
+    consumer.meta.broker &&
+    provider.meta.broker &&
+    consumer.meta.broker !== provider.meta.broker
+  )
+    return false;
   const declared = declaredProviderRepo(consumer);
   return declared === undefined || provider.repo === declared;
 }
@@ -253,6 +260,53 @@ export function buildProviderIndex(
   return index;
 }
 
+function crossesBoundary(consumer: StoredContract, provider: StoredContract): boolean {
+  return (
+    provider.repo !== consumer.repo ||
+    Boolean(provider.service && consumer.service && provider.service !== consumer.service)
+  );
+}
+
+function matchedLink(
+  consumer: StoredContract,
+  provider: StoredContract,
+  matchType: 'exact' | 'wildcard',
+): CrossLink {
+  const endpoint = ({
+    repo,
+    service,
+    symbolUid,
+    symbolRef,
+  }: StoredContract): CrossLinkEndpoint => ({ repo, service, symbolUid, symbolRef });
+  return {
+    from: endpoint(consumer),
+    to: endpoint(provider),
+    type: consumer.type,
+    contractId: consumer.contractId,
+    matchType,
+    confidence: matchType === 'exact' ? 1 : Math.min(provider.confidence, consumer.confidence),
+  };
+}
+
+// An explicit declaration names a path verbatim. For inferred includes,
+// try the literal path before a unique include-directory alias.
+function exactProviders(
+  consumer: StoredContract,
+  index: Map<string, StoredContract[]>,
+): StoredContract[] {
+  const providers = findMatchingKeys(consumer.contractId, index)
+    .flatMap((key) => index.get(key) ?? [])
+    .filter(
+      (provider) => isAllowedProvider(consumer, provider) && crossesBoundary(consumer, provider),
+    );
+  if (consumer.type !== 'include') return providers;
+  const path = normalizeContractId(consumer.contractId);
+  const exact = providers.filter((provider) => normalizeContractId(provider.contractId) === path);
+  if (exact.length || consumer.meta.source === 'manifest') return exact;
+  const inferred = providers.filter((provider) => provider.meta.source !== 'manifest');
+  return inferred.length === 1 ? inferred : [];
+}
+
 export function runExactMatch(
   contracts: StoredContract[],
   providerIndex?: Map<string, StoredContract[]>,
@@ -271,42 +325,13 @@ export function runExactMatch(
   // can share that key and still end differently, because a link consumer only
   // matches the repo its link names.
   const matchedConsumers = new Set<StoredContract>();
-  const matchedProviderIds = new Set<string>();
+  const matchedProviders = new Set<StoredContract>();
 
   for (const consumer of consumers) {
-    const matchingKeys = findMatchingKeys(consumer.contractId, index);
-    if (matchingKeys.length === 0) continue;
-
-    const allMatchingProviders = matchingKeys.flatMap((k) => index.get(k) || []);
-    for (const provider of allMatchingProviders) {
-      if (!isAllowedProvider(consumer, provider)) continue;
-      if (provider.repo === consumer.repo) {
-        if (!provider.service || !consumer.service || provider.service === consumer.service) {
-          continue;
-        }
-      }
-
-      matched.push({
-        from: {
-          repo: consumer.repo,
-          service: consumer.service,
-          symbolUid: consumer.symbolUid,
-          symbolRef: consumer.symbolRef,
-        },
-        to: {
-          repo: provider.repo,
-          service: provider.service,
-          symbolUid: provider.symbolUid,
-          symbolRef: provider.symbolRef,
-        },
-        type: consumer.type,
-        contractId: consumer.contractId,
-        matchType: 'exact',
-        confidence: 1.0,
-      });
-
+    for (const provider of exactProviders(consumer, index)) {
+      matched.push(matchedLink(consumer, provider, 'exact'));
       matchedConsumers.add(consumer);
-      matchedProviderIds.add(`${provider.repo}::${provider.contractId}`);
+      matchedProviders.add(provider);
     }
   }
 
@@ -315,7 +340,7 @@ export function runExactMatch(
     if (isServiceWildcard(c.contractId)) return false; // excluded from exact, handled separately
     if (isNoisy(c.contractId)) return false; // excluded from matching — don't surface as unmatched
     if (c.role !== 'provider') return !matchedConsumers.has(c);
-    return !matchedProviderIds.has(`${c.repo}::${c.contractId}`);
+    return !matchedProviders.has(c);
   });
 
   // Re-add service wildcard contracts — they were never in exact matching
@@ -457,31 +482,8 @@ export function runWildcardMatch(
     }
 
     for (const provider of candidateProviders) {
-      // Skip same-repo same-service (same logic as runExactMatch)
-      if (provider.repo === consumer.repo) {
-        if (!provider.service || !consumer.service || provider.service === consumer.service) {
-          continue;
-        }
-      }
-
-      matched.push({
-        from: {
-          repo: consumer.repo,
-          service: consumer.service,
-          symbolUid: consumer.symbolUid,
-          symbolRef: consumer.symbolRef,
-        },
-        to: {
-          repo: provider.repo,
-          service: provider.service,
-          symbolUid: provider.symbolUid,
-          symbolRef: provider.symbolRef,
-        },
-        type: consumer.type,
-        contractId: consumer.contractId, // consumer's wildcard ID
-        matchType: 'wildcard',
-        confidence: Math.min(provider.confidence, consumer.confidence),
-      });
+      if (!crossesBoundary(consumer, provider)) continue;
+      matched.push(matchedLink(consumer, provider, 'wildcard'));
       matchedConsumers.add(consumer);
     }
   }

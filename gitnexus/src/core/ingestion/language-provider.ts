@@ -577,6 +577,12 @@ interface LanguageProviderConfig {
    *  Default: undefined (no preprocessing). */
   readonly importPathPreprocessor?: (cleaned: string, importNode: SyntaxNode) => string;
 
+  /** Project format that can own a source file in workspace discovery. */
+  readonly workspaceFormat?: (fileName: string) => 'gomod' | 'jvm' | 'cargo' | null;
+
+  /** Importable package declared by a workspace source, if any. */
+  readonly readWorkspacePackage?: (source: string, filePath: string) => string | null;
+
   /** Source imports used to link projects in a workspace manifest. */
   readonly readWorkspaceImports?: (
     source: string,

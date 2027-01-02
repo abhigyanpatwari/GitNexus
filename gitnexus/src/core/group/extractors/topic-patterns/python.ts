@@ -42,6 +42,7 @@ const PYTHON_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
         role: 'consumer',
         broker: 'kafka',
         confidence: 0.7,
+        allowsRegex: true,
         symbolName: 'consumer.subscribe',
       },
       query: `
@@ -49,7 +50,12 @@ const PYTHON_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
           function: (attribute
             object: (identifier) @obj (#eq? @obj "consumer")
             attribute: (identifier) @method (#eq? @method "subscribe"))
-          arguments: (argument_list . (comment)* . (list ${STATIC_STRING} @value)))
+          arguments: [
+            (argument_list . (comment)* . (list ${STATIC_STRING} @value))
+            (argument_list (keyword_argument
+              name: (identifier) @key (#eq? @key "topics")
+              value: (list ${STATIC_STRING} @value)))
+          ])
       `,
     },
     {

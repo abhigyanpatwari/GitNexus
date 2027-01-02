@@ -64,7 +64,7 @@ LIMIT 2`;
 // The real-db integration test executes this exact query and guards that dialect contract.
 export const RESOLVE_GENERATED_SYMBOL_QUERY = `
 MATCH (n)
-WHERE labels(n) IN ['Const','Variable','Function','Method','CodeElement']
+WHERE labels(n) IN ['Const','Variable','CodeElement']
   AND n.name = $name AND n.filePath <> '' AND n.id <> ''
 RETURN n.id AS uid, n.name AS name, n.filePath AS filePath, n.startLine AS startLine
 ORDER BY n.id ASC
@@ -616,10 +616,10 @@ async function generatedDocumentMatches(
   }
   const index = await pendingIndex;
   const values = index?.get(symbol.name) ?? [];
-  // The graph may omit a shadowing local. When names collide, require a
+  // The graph may omit a shadowing local. When a row is known, require a
   // single declaration at the indexed row before inspecting its initializer.
   const candidates =
-    values.length > 1
+    symbol.startLine !== undefined
       ? values.filter((value) => value.parent?.parent?.startPosition.row === symbol.startLine)
       : values;
   if (candidates.length !== 1) return false;
