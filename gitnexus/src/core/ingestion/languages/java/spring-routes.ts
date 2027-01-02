@@ -4,7 +4,7 @@
  * Extracts `@GetMapping`, `@PostMapping`, `@PutMapping`, `@DeleteMapping`,
  * `@PatchMapping`, and `@RequestMapping` annotations from Java source files
  * and returns `ExtractedDecoratorRoute[]` with class-level `@RequestMapping`
- * prefixes already resolved per-class.
+ * prefixes resolved per-class. A prefix written through a constant is folded later.
  *
  * This module is the ingestion-layer counterpart of
  * `group/extractors/http-patterns/java.ts` (which extracts HTTP contracts
@@ -114,7 +114,7 @@ let routeAnnotationQuery: Parser.Query | undefined;
 
 type MethodContext = {
   ownerStart: number;
-  prefixes: readonly string[];
+  prefixes: NonNullable<ReturnType<typeof ingestionPrefixes>>;
   methods: readonly string[];
   permitsEmptyFold: boolean;
   prefixedByArray: boolean;
@@ -134,10 +134,15 @@ function springMethodContexts(bind: AnnotationBinder) {
     if (!ownerServes(owner, mappings)) return null;
     const prefixes = ingestionPrefixes(mapping.prefix);
     if (prefixes === null) return null;
+    // A constant arm can still fold to the root or to nothing, so it establishes no file root.
+    const literals = prefixes.filter((arm) => !arm.prefixOperands);
     return {
       ownerStart: owner.startIndex,
       prefixes,
-      prefixedByArray: mapping.prefix?.fromArray === true && prefixes.every(Boolean),
+      prefixedByArray:
+        mapping.prefix?.fromArray === true &&
+        literals.length > 0 &&
+        literals.every((arm) => arm.prefix),
       methods: typeRequestMethods(owner, bind),
       permitsEmptyFold: mapping.permitsEmptyFold,
     };
@@ -191,7 +196,7 @@ function methodRoutes(
       lineNumber: annotation.startPosition.row + lineOffset,
       ownerStart: context.ownerStart,
       methodStart: method.startIndex,
-      ...(prefix && { prefix }),
+      ...prefix,
       ...(handlerName && { handlerName }),
     })),
   );
@@ -224,6 +229,7 @@ function useExistingFileRoot(routes: ExtractedDecoratorRoute[], rootMethods: Set
     if (
       route.emptyPathTarget === 'unresolved' &&
       !route.prefix &&
+      !route.prefixOperands &&
       rootMethods.has(route.httpMethod)
     ) {
       route.emptyPathTarget = 'file';
@@ -400,6 +406,7 @@ export function extractSpringTypes(
       name,
       classPrefixes: prefix?.paths ?? [],
       ...(emptyFoldPrefix && { emptyFoldPrefix }),
+      ...(prefix?.constants?.length && { classPrefixOperands: prefix.constants }),
       ...(prefix && !prefix.complete && { prefixUnreadable: true }),
       implementedInterfaces: kind === 'class' ? implementedInterfaceNames(typeNode) : [],
       isController,

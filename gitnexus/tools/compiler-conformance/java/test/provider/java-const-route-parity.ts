@@ -10,16 +10,16 @@
  *
  * Asserted:
  *   • a constant-valued mapping resolves to the SAME path on both sides;
- *   • a CONSTANT class prefix suppresses the method route on both sides — the
- *     prefix cannot be folded at extraction time, and emitting the route
- *     unprefixed would publish a path the application does not serve;
+ *   • a CONSTANT class prefix folds to the SAME prefix on both sides, and one that
+ *     cannot be folded suppresses the method route, since emitting it unprefixed
+ *     would publish a path the application does not serve;
  *   • without a repo context the group side emits nothing (the documented skip
  *     floor, and the branch that makes the 1-arg guards blind);
  *   • an empty-valued constant uses the verified prefix of its owning type;
  *   • OpenFeign rejects a type-level MVC mapping even with a literal client
  *     path. A client with an unreadable path also yields no consumer;
  *   • ingestion can use a known root arm or a single graph identity from a
- *     prefix array. The group scan emits every readable literal arm;
+ *     prefix array. The group scan emits every readable arm;
  *   • constant arrays under non-route members (`produces`, …) change nothing;
  *   • a type-level mapping the extractors cannot read (a record or enum
  *     carrying one, a parenthesized or ternary element, `@FeignClient(path =
@@ -48,7 +48,10 @@ import {
   extractJavaModuleConstants,
   foldJavaOperands,
 } from '../../../../../dist/core/ingestion/route-extractors/java-const-resolver.js';
-import { resolveInheritedSpringRoutes } from '../../../../../dist/core/ingestion/route-extractors/spring-shared.js';
+import {
+  readableSpringPrefix,
+  resolveInheritedSpringRoutes,
+} from '../../../../../dist/core/ingestion/route-extractors/spring-shared.js';
 import { normalizeExtractedRoutePath } from '../../../../../dist/core/ingestion/route-extractors/route-path.js';
 import { runPipelineFromRepo } from '../../../../../dist/core/ingestion/pipeline.js';
 import { writeFixtureRepo } from '../../../../../test/helpers/resolution-graph.js';
@@ -110,8 +113,12 @@ function ingestionRoutes(files: Record<string, string>): string[] {
       const path = route.routePathOperands
         ? foldJavaOperands(rel, route.routePathOperands, repo)
         : route.routePath;
-      if (path === null || (path === '' && route.emptyPathTarget === 'unresolved')) continue;
-      out.push(`${route.httpMethod} ${normalizeExtractedRoutePath(path, route.prefix ?? null)}`);
+      const prefix = route.prefixOperands
+        ? readableSpringPrefix(foldJavaOperands(rel, route.prefixOperands, repo))
+        : (route.prefix ?? '');
+      if (path === null || prefix === null) continue;
+      if (path === '' && route.emptyPathTarget === 'unresolved') continue;
+      out.push(`${route.httpMethod} ${normalizeExtractedRoutePath(path, prefix)}`);
     }
   }
   return out.sort(compareCodeUnits);
@@ -141,12 +148,7 @@ public class OrderController {
     assert.deepEqual(ingestionRoutes(files), await groupProviders(files));
   });
 
-  it('suppresses the method route under a CONSTANT class prefix on both sides', async () => {
-    // The class prefix needs the repo-wide constant map, which does not exist
-    // at extraction time on either side. Emitting the method route would drop
-    // the prefix and publish `GET /api/v1/orders`-without-its-base — a path the
-    // application never serves. On base such a route was not emitted at all, so
-    // shipping it unprefixed would turn a missing fact into a wrong one.
+  it('joins a CONSTANT class prefix to each method route on both sides', async () => {
     const files = {
       [CONSTS]: CONSTS_SRC,
       [CTL]: `package com.example;
@@ -160,8 +162,9 @@ public class OrderController {
   public void literal() {}
 }`,
     };
-    assert.deepEqual(await groupProviders(files), []);
-    assert.deepEqual(ingestionRoutes(files), []);
+    const expected = ['GET /api/v1/api/v1/orders', 'GET /api/v1/literal'];
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
   });
 
   it('still applies a LITERAL class prefix', async () => {
@@ -195,23 +198,28 @@ public class OrderController {
     );
   });
 
-  it('suppresses a NO-ARGUMENT mapping under a constant class prefix on both sides', async () => {
+  it('maps a NO-ARGUMENT mapping to its constant class prefix, or to nothing, on both sides', async () => {
     // A bare `@GetMapping` IS the class prefix, so an unfoldable class prefix
     // leaves nothing to emit. Ingestion routes these through a separate loop
     // from the path-carrying ones, and that loop needs the same guard — without
     // it ingestion emitted an empty-path Route where the group emitted nothing.
-    const files = {
-      [CONSTS]: CONSTS_SRC,
-      [CTL]: `package com.example;
+    for (const [constant, expected] of [
+      ['BASE', ['GET /api/v1', 'POST /api/v1']],
+      ['MISSING', []],
+    ] as const) {
+      const files = {
+        [CONSTS]: CONSTS_SRC,
+        [CTL]: `package com.example;
 import com.example.ApiPaths;
-@RequestMapping(ApiPaths.BASE)
+@RequestMapping(ApiPaths.${constant})
 public class OrderController {
   @GetMapping public void list() {}
   @PostMapping public void create() {}
 }`,
-    };
-    assert.deepEqual(ingestionRoutes(files), []);
-    assert.deepEqual(await groupProviders(files), []);
+      };
+      assert.deepEqual(ingestionRoutes(files), expected);
+      assert.deepEqual(await groupProviders(files), expected);
+    }
   });
 
   it('measures import ambiguity over the same candidate set on both sides', async () => {
@@ -427,10 +435,9 @@ public class RootController {
     assert.deepEqual(ingestionRoutes(constant), ['GET /']);
   });
 
-  it('suppresses the empty constant under a CONSTANT class prefix on both sides', async () => {
-    // `ROOT = ""` resolves to the class prefix itself, and that prefix is a
-    // constant neither side can fold at extraction time, so the route must not
-    // ship as `GET /`.
+  it('maps the empty constant to its CONSTANT class prefix on both sides', async () => {
+    // `ROOT = ""` resolves to the class prefix itself, so the route must not
+    // ship as `GET /`, whether the prefix folds or not.
     const consts = `package com.example;
 public class ApiPaths {
   public static final String BASE = "/api/v1";
@@ -443,14 +450,15 @@ public class RootController {
   @GetMapping(ApiPaths.ROOT)
   public void root() {}
 }`;
-    // Premise: under a literal prefix the same route is emitted on each side.
-    const literal = { [CONSTS]: consts, [CTL]: controller('"/api/v1"') };
-    assert.deepEqual(await groupProviders(literal), ['GET /api/v1']);
-    assert.deepEqual(ingestionRoutes(literal), ['GET /api/v1']);
-
-    const files = { [CONSTS]: consts, [CTL]: controller('ApiPaths.BASE') };
-    assert.deepEqual(await groupProviders(files), []);
-    assert.deepEqual(ingestionRoutes(files), []);
+    for (const [prefix, expected] of [
+      ['"/api/v1"', ['GET /api/v1']],
+      ['ApiPaths.BASE', ['GET /api/v1']],
+      ['ApiPaths.MISSING', []],
+    ] as const) {
+      const files = { [CONSTS]: consts, [CTL]: controller(prefix) };
+      assert.deepEqual(await groupProviders(files), expected);
+      assert.deepEqual(ingestionRoutes(files), expected);
+    }
   });
 });
 
@@ -656,12 +664,19 @@ public class BooksController {
 
 describe('an array-form class prefix publishes a route under each readable arm', () => {
   // `@RequestMapping({...})` registers every method under each element. Both
-  // sides emit that cross-product for the literal elements; a constant element
-  // is unknown, so its half is missing, and when every element is a constant
+  // sides emit that cross-product for the elements they can read; the half of a
+  // constant they cannot fold is missing, and when no element is readable
   // nothing is emitted. Neither side emits a method unprefixed, whatever the
   // method path shape.
 
-  it('suppresses every route under an array of constants on both sides', async () => {
+  const under = (prefix: string): string[] =>
+    ['DELETE /x', 'GET ', 'PATCH /items', 'POST ', 'PUT '].map((route) =>
+      route.replace(' ', ` ${prefix}`),
+    );
+  const underEach = (...prefixes: string[]): string[] =>
+    prefixes.flatMap(under).sort(compareCodeUnits);
+
+  it('emits the cross-product of an array of constants on both sides', async () => {
     // Premise: the same controller without a prefix emits all five routes.
     const unprefixed = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController('') };
     assert.equal((await groupProviders(unprefixed)).length, 5);
@@ -671,21 +686,32 @@ describe('an array-form class prefix publishes a route under each readable arm',
       [CONSTS]: SHAPES_CONSTS,
       [CTL]: shapesController('@RequestMapping({ApiPaths.V1, ApiPaths.V2})'),
     };
+    const expected = underEach('/api/v1', '/api/v2');
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
+  });
+
+  it('suppresses every route under an array of constants it cannot fold on both sides', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController('@RequestMapping({ApiPaths.V3, Unknown.V4})'),
+    };
     assert.deepEqual(await groupProviders(files), []);
     assert.deepEqual(ingestionRoutes(files), []);
   });
 
-  for (const mapping of [
-    '@RequestMapping({"/a", ApiPaths.V2})',
-    '@RequestMapping({ApiPaths.V2, "/a"})',
-    '@RequestMapping(path = {"/a", ApiPaths.V2})',
-  ]) {
-    it(`keeps the literal arm of ${mapping} on both sides`, async () => {
-      // Spring serves every method under `/a`, so both sides keep that arm, as
-      // `main` does on the group side; only the constant's half stays missing.
-      // Element order and the named key must not change the answer.
+  for (const [mapping, expected] of [
+    ['@RequestMapping({"/a", ApiPaths.V2})', underEach('/a', '/api/v2')],
+    ['@RequestMapping({ApiPaths.V2, "/a"})', underEach('/a', '/api/v2')],
+    ['@RequestMapping(path = {"/a", ApiPaths.V2})', underEach('/a', '/api/v2')],
+    ['@RequestMapping({"/a", ApiPaths.V3})', underEach('/a')],
+    ['@RequestMapping({ApiPaths.V3, "/a"})', underEach('/a')],
+  ] as const) {
+    it(`keeps every readable arm of ${mapping} on both sides`, async () => {
+      // Spring serves every method under `/a`, so both sides keep that arm when
+      // the constant beside it is unknown. Element order and the named key must
+      // not change the answer.
       const files = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController(mapping) };
-      const expected = ['DELETE /a/x', 'GET /a', 'PATCH /a/items', 'POST /a', 'PUT /a'];
       assert.deepEqual(await groupProviders(files), expected);
       assert.deepEqual(ingestionRoutes(files), expected);
     });
@@ -843,8 +869,11 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
   // mapping from the AST and skips when that prefix exists but was not read.
 
   for (const [name, annotations] of [
-    ['a constant prefix', '@RestController\n@RequestMapping(ApiPaths.V1)'],
-    ['an array of constants', '@RestController\n@RequestMapping({ApiPaths.V1, ApiPaths.V2})'],
+    ['an unknown constant prefix', '@RestController\n@RequestMapping(ApiPaths.V3)'],
+    [
+      'an array of unknown constants',
+      '@RestController\n@RequestMapping({ApiPaths.V3, Unknown.V4})',
+    ],
   ]) {
     it(`emits nothing from a record controller under ${name}`, async () => {
       const files = {
@@ -856,25 +885,27 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
     });
   }
 
-  it('serves a record controller under its literal prefix, as a class controller', async () => {
+  it('serves a record controller under its known prefix, as a class controller', async () => {
     // A record is a class (JLS 8.10): the type-level prefix applies to every handler, so the
     // five shapes sit under `/api/v1`, the empty constant where the empty literal does.
-    const files = {
-      [CONSTS]: SHAPES_CONSTS,
-      [CTL]: shapesType(
-        '@RestController\n@RequestMapping("/api/v1")',
-        'record BooksController(int x)',
-      ),
-    };
-    const expected = [
-      'DELETE /api/v1/x',
-      'GET /api/v1',
-      'PATCH /api/v1/items',
-      'POST /api/v1',
-      'PUT /api/v1',
-    ];
-    assert.deepEqual(ingestionRoutes(files), expected);
-    assert.deepEqual(await groupProviders(files), expected);
+    for (const prefix of ['"/api/v1"', 'ApiPaths.V1']) {
+      const files = {
+        [CONSTS]: SHAPES_CONSTS,
+        [CTL]: shapesType(
+          `@RestController\n@RequestMapping(${prefix})`,
+          'record BooksController(int x)',
+        ),
+      };
+      const expected = [
+        'DELETE /api/v1/x',
+        'GET /api/v1',
+        'PATCH /api/v1/items',
+        'POST /api/v1',
+        'PUT /api/v1',
+      ];
+      assert.deepEqual(ingestionRoutes(files), expected);
+      assert.deepEqual(await groupProviders(files), expected);
+    }
   });
 
   it('keeps a record controller without a mapping, the empty constant as the literal', async () => {
@@ -1208,11 +1239,22 @@ class Foreign {
     assert.deepEqual(ingestionRoutes(files), ['GET /{id}']);
   });
 
-  // The root arm publishes the method-relative routes; another literal arm publishes its own
-  // prefixed copies, and a constant arm, which ingestion cannot fold, publishes none.
+  // The root arm publishes the method-relative routes; another arm publishes its own prefixed
+  // copies, and a constant arm that ingestion cannot fold publishes none.
   for (const [other, expected] of [
     ['"/v2"', ['DELETE /', 'DELETE /v2', 'GET /health', 'GET /v2/health', 'POST /', 'POST /v2']],
-    ['ApiPaths.BASE', ['DELETE /', 'GET /health', 'POST /']],
+    [
+      'ApiPaths.BASE',
+      [
+        'DELETE /',
+        'DELETE /external',
+        'GET /external/health',
+        'GET /health',
+        'POST /',
+        'POST /external',
+      ],
+    ],
+    ['ApiPaths.MISSING', ['DELETE /', 'GET /health', 'POST /']],
   ] as const) {
     for (const arms of [`"", ${other}`, `${other}, ""`]) {
       it(`retains the root arm of {${arms}} for literal, folded and omitted method paths`, () => {
@@ -1465,7 +1507,7 @@ class Repeated96 { @GetMapping("/ok") public void repeated() {} }`;
   });
 });
 
-describe('a constant of a same-package class in another file (#4541)', () => {
+describe('a route constant declared outside the controller (#4541)', () => {
   // The reproduction from #4541. Spring MVC 6.1.14 registers GET /x, DELETE /x
   // and DELETE /x/y; `Consts` is not imported because it shares B3's package.
   const web = 'org.springframework.web.bind.annotation';
@@ -1681,25 +1723,152 @@ ${imports}public class Consts {
     }
   });
 
-  it('still records nothing under a class prefix written through a same-package constant', async () => {
-    // Spring registers GET /api/x. Neither side folds a class-level prefix
-    // constant yet (a separate part of #4541), so both decline rather than
-    // publish the unprefixed GET /x.
+  // Each expected list is what `RequestMappingHandlerMapping` of Spring MVC 6.1.14 registers.
+  const PATHS7 = `package api;
+public final class Paths {
+  public static final String API = "/api";
+  public static final String USERS = API + "/users";
+  public static final String BASE = "/imported";
+  public static final String EMPTY = "";
+  public static final String ROOT = "/";
+  public static final class V2 { public static final String ORDERS = "/v2/orders"; }
+  public interface Admin { String HOME = "/admin"; }
+  public interface Old { interface Admin { String HOME = "/old"; } }
+}`;
+  const prefixed = (mapping: string, body = '@GetMapping("/m") public void m() {}') =>
+    `@RestController @RequestMapping(${mapping}) class Ctl { ${body} }`;
+  for (const [label, source, expected] of [
+    [
+      'the controller itself',
+      prefixed(
+        'Ctl.OWN',
+        'static final String OWN = "/own"; @GetMapping("/m") public void m() {} @PostMapping public void root() {}',
+      ),
+      ['GET /own/m', 'POST /own'],
+    ],
+    ['an imported class', prefixed('Paths.USERS'), ['GET /api/users/m']],
+    ['a nested type of an imported class', prefixed('Paths.V2.ORDERS'), ['GET /v2/orders/m']],
+    [
+      'a statically imported nested type',
+      prefixed('Admin.HOME', '@GetMapping(Admin.HOME) public void m() {}'),
+      ['GET /admin/admin'],
+    ],
+    ['a class named in full', prefixed('api.Paths.API'), ['GET /api/m']],
+    ['a class of the same package', prefixed('Consts.X'), ['GET /x/m']],
+    ['a concatenation', prefixed('path = Paths.API + "/concat"'), ['GET /api/concat/m']],
+    ['two arms of an array', prefixed('{Paths.API, "/lit"}'), ['GET /api/m', 'GET /lit/m']],
+    ['an arm that repeats a literal', prefixed('{"/api", Paths.API}'), ['GET /api/m']],
+    ['an empty constant', prefixed('Paths.EMPTY'), ['GET /m']],
+    ['a root constant', prefixed('Paths.ROOT'), ['GET /m']],
+    // A type's members are not in scope in its own annotation (JLS 6.3), so the name below is
+    // the imported one, and the nested controller's is the enclosing type's.
+    [
+      'a static import that the controller redeclares',
+      prefixed('BASE', 'static final String BASE = "/own"; @GetMapping("/m") public void m() {}'),
+      ['GET /imported/m'],
+    ],
+    [
+      'an enclosing type that the controller shadows',
+      `class Outer {
+  static final String IN = "/outer";
+  @RestController @RequestMapping(IN) static class Ctl {
+    static final String IN = "/inner";
+    @GetMapping("/m") public void m() {}
+  }
+}`,
+      ['GET /outer/m'],
+    ],
+  ] as const) {
+    it(`joins a class prefix written through ${label}`, async () => {
+      await assertWorkerAndGroup(
+        {
+          [CONSTS7]: PROBE[CONSTS7],
+          'src/main/java/api/Paths.java': PATHS7,
+          'src/main/java/probe7/Ctl.java': `package probe7;
+import ${web}.*;
+import api.Paths;
+import static api.Paths.BASE;
+import static api.Paths.Admin;
+${source}`,
+        },
+        [...expected],
+      );
+    });
+  }
+
+  it('records no route under a class prefix it cannot read', async () => {
     const files = {
+      'svc-a/src/main/java/twice/Paths.java': `package twice;
+public class Paths { public static final String API = "/a"; }`,
+      'svc-b/src/main/java/twice/Paths.java': `package twice;
+public class Paths { public static final String API = "/b"; }`,
       'src/main/java/probe7/Paths.java': `package probe7;
-public class Paths { public static final String API = "/api"; }`,
-      [CONSTS7]: PROBE[CONSTS7],
-      'src/main/java/probe7/Prefixed.java': `package probe7;
+public class Paths {
+  static final String DYNAMIC = System.getProperty("base");
+  static String MUTABLE = "/mutable";
+  static final String PLACEHOLDER = "\${api.base}/v1";
+}`,
+      ...Object.fromEntries(
+        [
+          'Paths.DYNAMIC',
+          'Paths.MUTABLE',
+          'Paths.PLACEHOLDER',
+          'Paths.MISSING',
+          'twice.Paths.API',
+          'OWN',
+        ].map((constant, i) => [
+          `src/main/java/probe7/C${i}.java`,
+          `package probe7;
 import ${web}.*;
 @RestController
-@RequestMapping(Paths.API)
-public class Prefixed {
-    @GetMapping("/x") public String literal() { return ""; }
-    @GetMapping(Consts.X) public String constant() { return ""; }
+@RequestMapping(${constant})
+class C${i} {
+  static final String OWN = "/own";
+  @GetMapping("/m${i}") public void literal() {}
+  @PostMapping public void omitted() {}
+}`,
+        ]),
+      ),
+    };
+    await assertWorkerAndGroup(files, []);
+  });
+
+  it('records no route when a scope around the controller can hide the prefix', async () => {
+    // Spring serves `/inherited/a` and `/inherited/b`: the member `Outer` inherits hides the import.
+    // javac gives the local class `/inner` and the class of the anonymous body `/inherited`.
+    const nested = (name: string, supertype: string) => `class ${name} ${supertype} {
+  @RestController @RequestMapping(BASE) static class C { @GetMapping("/a") public void a() {} }
+  @RestController @RequestMapping(Paths.API) static class D { @GetMapping("/b") public void b() {} }
+  @RestController @RequestMapping("/lit") static class E { @GetMapping("/${name}") public void e() {} }
+}`;
+    const files = {
+      'src/main/java/api/Paths.java': PATHS7,
+      'src/main/java/probe7/Super.java': `package probe7;
+class Super { static final String BASE = "/inherited"; static class Paths { static final String API = "/inherited"; } }
+interface Face { String BASE = "/inherited"; class Paths { static final String API = "/inherited"; } }`,
+      'src/main/java/probe7/Outer.java': `package probe7;
+import ${web}.*;
+import api.Paths;
+import static api.Paths.BASE;
+${nested('Outer1', 'extends Super')}
+${nested('Outer2', 'implements Face')}
+class Outer3 {
+  static final String BASE = "/outer";
+  Object local() {
+    final String BASE = "/inner";
+    @RestController @RequestMapping(BASE) class C { @GetMapping("/c") public void c() {} }
+    return new C();
+  }
+  Object anonymous = new Super() {
+    @RestController @RequestMapping(BASE) class D { @GetMapping("/d") public void d() {} }
+  };
+  enum Kind {
+    ONE;
+    @RestController @RequestMapping(BASE) static class E { @GetMapping("/e") public void e() {} }
+  }
 }`,
     };
-    assert.deepEqual(await groupProviders(files), []);
-    assert.deepEqual(ingestionRoutes(files), []);
+    await assertWorkerAndGroup(files, ['GET /lit/Outer1', 'GET /lit/Outer2', 'GET /outer/e']);
   });
 
   it('publishes the Route nodes through the analysis pipeline', async () => {

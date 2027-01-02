@@ -436,6 +436,11 @@ export interface ExtractedDecoratorRoute {
    */
   prefix?: string | null;
   /**
+   * Operands of a prefix written through a constant (`@RequestMapping(Paths.API)`). The parse
+   * phase folds them into `prefix`, or drops the route when it cannot read the constant.
+   */
+  prefixOperands?: Operand[];
+  /**
    * The value `prefix` had before a mount declared in another file was joined
    * to it: a NestJS controller prefix before `app.setGlobalPrefix()`. Present
    * only on a route such a mount moved. The route is served under `prefix`;

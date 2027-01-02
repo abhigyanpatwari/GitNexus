@@ -281,12 +281,50 @@ export function parseJavaConstOperands(
  * enclosing type on references, without changing other languages' operands. */
 type JavaOperand = Operand & { readonly javaOwner?: string };
 
-export function parseJavaRouteOperands(node: Parser.SyntaxNode | undefined): JavaOperand[] | null {
+export const SUPERTYPE_CLAUSES = new Set(['superclass', 'super_interfaces', 'extends_interfaces']);
+
+const MEMBER_SCOPES = new Set([
+  'program',
+  'class_body',
+  'interface_body',
+  'enum_body',
+  'enum_body_declarations',
+  'annotation_type_body',
+]);
+
+/**
+ * Whether every scope around `type` is a type declaration without a supertype. A supertype can
+ * pass on a member, and a local or anonymous class can see a variable, that hides the declaration
+ * found by name.
+ */
+function hasOnlyDeclaredNames(type: Parser.SyntaxNode): boolean {
+  for (let scope = type.parent; scope; scope = scope.parent) {
+    if (MEMBER_SCOPES.has(scope.type)) continue;
+    if (
+      !JAVA_TYPE_DECLARATIONS.has(scope.type) ||
+      scope.namedChildren.some((child) => SUPERTYPE_CLAUSES.has(child.type))
+    )
+      return false;
+  }
+  return true;
+}
+
+/**
+ * `annotatedType` is the type whose own annotation holds `node`. A type's members are in
+ * scope in its body only (JLS 6.3), so its annotation resolves names outside that type.
+ * A prefix taken from the wrong declaration would move every route of the type, so it stays
+ * unknown when a scope around the type can hide the name.
+ */
+export function parseJavaRouteOperands(
+  node: Parser.SyntaxNode | undefined,
+  annotatedType?: Parser.SyntaxNode,
+): JavaOperand[] | null {
   const operands = parseJavaConstOperands(node);
   if (!node || !operands?.some((op) => op.kind === 'ref')) return operands;
+  if (annotatedType && !hasOnlyDeclaredNames(annotatedType)) return null;
   const names: string[] = [];
   const types = [...JAVA_TYPE_DECLARATIONS];
-  for (let type = node.closest(types); type; type = type.closest(types)) {
+  for (let type = (annotatedType ?? node).closest(types); type; type = type.closest(types)) {
     const name = type.childForFieldName('name')?.text;
     if (!name) return null;
     names.push(name);
@@ -553,7 +591,7 @@ function resolveImportedMember(
   if (!imp) return undefined;
   const targetFile = state.index.byModule.get(imp.module);
   if (!targetFile) return null;
-  return resolveWithState(targetFile, `${head}.${tail}`, state, depth + 1);
+  return resolveWithState(targetFile, `${imp.originalName}.${tail}`, state, depth + 1);
 }
 
 /** Keep the complete owner: Paths.Api.X and Paths.Internal.Api.X are distinct. */

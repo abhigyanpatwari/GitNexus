@@ -126,6 +126,7 @@ import {
   type RouteRetention,
 } from '../language-provider.js';
 import {
+  readableSpringPrefix,
   resolveInheritedSpringRoutes,
   type SharedSpringType,
 } from '../route-extractors/spring-shared.js';
@@ -480,6 +481,18 @@ export function handleWorkerStartupFailure(err: Error): never {
       `worker-startup regression as a 2-hour "stuck" run in #1741). Fix:\n` +
       `  • ${fixHint}`,
   );
+}
+
+/** Fold a class prefix written through a constant. Its route is not served without it. */
+function resolveDecoratorRoutePrefix(
+  route: ExtractedDecoratorRoute,
+  constants: RepoConstants,
+): ExtractedDecoratorRoute | null {
+  const { prefixOperands, ...resolved } = route;
+  if (!prefixOperands) return route;
+  const fold = getProviderForFile(route.filePath)?.foldRoutePathOperands ?? resolveOperands;
+  const prefix = readableSpringPrefix(fold(route.filePath, prefixOperands, constants));
+  return prefix === null ? null : { ...resolved, prefix };
 }
 
 function resolveDecoratorRoutePath(
@@ -1834,10 +1847,11 @@ export async function runChunkedParseAndResolve(
     // provider without naming a language in the shared parse phase.
     prepareRouteConstantsByProvider(repoConstants, getProviderForFile);
   }
-  if (allDecoratorRoutes.some((dr) => dr.routePathExpr !== undefined)) {
+  if (allDecoratorRoutes.some((dr) => dr.routePathExpr !== undefined || dr.prefixOperands)) {
     const resolvedRoutes: ExtractedDecoratorRoute[] = [];
     for (const route of allDecoratorRoutes) {
-      const resolved = resolveDecoratorRoutePath(route, repoConstants);
+      const prefixed = resolveDecoratorRoutePrefix(route, repoConstants);
+      const resolved = prefixed && resolveDecoratorRoutePath(prefixed, repoConstants);
       if (resolved) resolvedRoutes.push(resolved);
     }
     const skipped = allDecoratorRoutes.length - resolvedRoutes.length;

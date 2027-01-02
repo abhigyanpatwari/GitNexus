@@ -1,8 +1,14 @@
 import type Parser from 'tree-sitter';
-import { javaRouteStringLiteral } from '../../route-extractors/java-const-resolver.js';
+import type { ExtractedDecoratorRoute } from '../../workers/parse-worker.js';
+import type { Operand } from '../../route-extractors/constant-resolver.js';
+import {
+  javaRouteStringLiteral,
+  parseJavaRouteOperands,
+} from '../../route-extractors/java-const-resolver.js';
 import { normalizeExtractedRoutePath } from '../../route-extractors/route-path.js';
 import {
   isClassLevelMappingAnnotation,
+  readableSpringPrefix,
   springAnnotationHttpMethods,
 } from '../../route-extractors/spring-shared.js';
 import {
@@ -115,42 +121,16 @@ interface PrefixArms {
   paths: string[];
   complete: boolean;
   fromArray: boolean;
-  expressions?: string[];
+  /** Every written element, kept when one of them is not a readable literal. */
+  elements?: Parser.SyntaxNode[];
+  /** Constant arms the caller still has to fold, once it knows every file's constants. */
+  constants?: Operand[][];
 }
 
 const unread: PrefixArms = { paths: [], complete: false, fromArray: false };
 
-/** Match the method reader's source spelling for escaped regexes in
- * {variable:pattern}. Ordinary Java string escapes still need decoding. */
-function unsupportedPathEscape(path: string): boolean {
-  if (!path.includes('\\')) return false;
-  let depth = 0;
-  let pattern = false;
-  let i = 0;
-  while (i < path.length) {
-    const char = path[i++];
-    if (char === '{') depth++;
-    else if (char === '}' && depth > 0) {
-      depth--;
-      if (!depth) pattern = false;
-    } else if (char === ':' && depth === 1) pattern = true;
-    else if (char === '\\') {
-      if (!pattern || path[i] !== '\\') return true;
-      i++;
-    }
-  }
-  return depth !== 0;
-}
-
 function literalPrefix(node: Parser.SyntaxNode): string | null {
-  return readablePrefix(javaRouteStringLiteral(node));
-}
-
-function readablePrefix(path: string | null): string | null {
-  // A property placeholder or SpEL expression needs the application's value resolver.
-  if (path === null || path.includes('${') || path.includes('#{') || unsupportedPathEscape(path))
-    return null;
-  return path;
+  return readableSpringPrefix(javaRouteStringLiteral(node));
 }
 
 function readPrefixArms(value: Parser.SyntaxNode): PrefixArms | undefined {
@@ -163,7 +143,7 @@ function readPrefixArms(value: Parser.SyntaxNode): PrefixArms | undefined {
     paths,
     complete,
     fromArray,
-    ...(!complete && { expressions: elements.map((element) => element.text) }),
+    ...(!complete && { elements }),
   };
 }
 
@@ -195,11 +175,30 @@ function readMappingMembers(args: Parser.SyntaxNode, feign: boolean) {
 }
 
 function sameAliasValue(left: PrefixArms, right: PrefixArms): boolean {
-  const a = left.expressions ?? left.paths;
-  const b = right.expressions ?? right.paths;
+  const a = left.elements?.map((element) => element.text) ?? left.paths;
+  const b = right.elements?.map((element) => element.text) ?? right.paths;
   return (
     left.complete === right.complete && a.length === b.length && a.every((arm, i) => arm === b[i])
   );
+}
+
+type FoldConstant = (operands: readonly Operand[]) => string | null;
+
+/** Fold the constant arms of a type's prefix, or keep their operands for a later project pass. */
+function readConstantArms(
+  prefix: PrefixArms,
+  owner: Parser.SyntaxNode,
+  fold: FoldConstant | undefined,
+): PrefixArms {
+  const constants = (prefix.elements ?? [])
+    .filter((element) => element.type !== 'string_literal')
+    .map((element) => parseJavaRouteOperands(element, owner))
+    .filter((operands) => operands !== null);
+  if (!fold) return { ...prefix, constants };
+  const folded = constants
+    .map((operands) => readableSpringPrefix(fold(operands)))
+    .filter((path) => path !== null);
+  return { ...prefix, paths: [...new Set([...prefix.paths, ...folded])] };
 }
 
 /** The explicit empty array is the Spring default. A supplied, unreadable expression
@@ -273,19 +272,24 @@ function composedPrefix(
   let result: PrefixArms | undefined;
   for (const paths of candidates) {
     if (paths === undefined || paths?.length === 0) continue;
-    if (result || paths === null || paths.some((path) => readablePrefix(path) === null))
+    if (result || paths === null || paths.some((path) => readableSpringPrefix(path) === null))
       return unread;
     result = { paths: [...paths], complete: true, fromArray: paths.length > 1 };
   }
   return result;
 }
 
-function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
+function readTypeMapping(
+  owner: Parser.SyntaxNode,
+  bind: AnnotationBinder,
+  fold: FoldConstant | undefined,
+) {
   const annotations = declarationAnnotations(owner);
   const mvc = annotations.find((ann) => isTypeMapping(ann, bind));
   const client = annotations.find((ann) => isNamed(ann, 'FeignClient', bind));
   const candidates = mvc ? [] : annotations.map((ann) => bind.mappingPaths?.(ann));
-  const prefix = mvc ? readMemberPrefixes(mvc, false) : composedPrefix(candidates);
+  const written = mvc ? readMemberPrefixes(mvc, false) : composedPrefix(candidates);
+  const prefix = written?.elements ? readConstantArms(written, owner, fold) : written;
   const clientPrefix = client && readMemberPrefixes(client, true);
   const inheritsPrefix =
     owner.childForFieldName('superclass') ||
@@ -323,33 +327,41 @@ function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
 
 export type SpringTypeMapping = ReturnType<typeof readTypeMapping>;
 
-/** Syntax node IDs and their inferred prefixes are local to one parsed tree. */
-export function springTypeMappings(bind: AnnotationBinder) {
+/**
+ * Syntax node IDs and their inferred prefixes are local to one parsed tree. A caller that
+ * already holds the project's constants passes `fold`; the others fold `prefix.constants` later.
+ */
+export function springTypeMappings(bind: AnnotationBinder, fold?: FoldConstant) {
   const mappings = new Map<number, SpringTypeMapping>();
   return (owner: Parser.SyntaxNode): SpringTypeMapping => {
     let mapping = mappings.get(owner.id);
     if (!mapping) {
-      mapping = readTypeMapping(owner, bind);
+      mapping = readTypeMapping(owner, bind, fold);
       mappings.set(owner.id, mapping);
     }
     return mapping;
   };
 }
 
+type RoutePrefix = Pick<ExtractedDecoratorRoute, 'prefix' | 'prefixOperands'>;
+
 /**
  * The class prefixes a method route is published under, one per distinct readable arm, as Spring
  * registers a handler under every path of a class-level mapping. A Route node is keyed by method
  * and URL, so several prefixes for one handler are several nodes, as for a method path array.
  * Spellings of one arm (`"/a"`, `"a/"`) are one prefix, and a root arm (`""`, `"/"`) publishes the
- * method-relative route. An arm the file cannot read (a constant, a placeholder) is left out, never
- * guessed; with no readable arm the type publishes nothing, since the route would lose its prefix.
+ * method-relative route. A constant arm keeps its operands for the parse phase, which folds it or
+ * drops its routes. Any other arm the file cannot read (a placeholder) is left out, never guessed;
+ * with no arm left the type publishes nothing, since the route would lose its prefix.
  */
-export function ingestionPrefixes(prefix: PrefixArms | undefined): string[] | null {
-  if (!prefix) return [''];
-  const arms = new Map<string, string>();
+export function ingestionPrefixes(prefix: PrefixArms | undefined): RoutePrefix[] | null {
+  if (!prefix) return [{}];
+  const literals = new Map<string, RoutePrefix>();
   for (const path of prefix.paths) {
     const identity = normalizeExtractedRoutePath('', path);
-    if (!arms.has(identity)) arms.set(identity, identity === '/' ? '' : path);
+    if (!literals.has(identity)) literals.set(identity, identity === '/' ? {} : { prefix: path });
   }
-  return arms.size ? [...arms.values()] : null;
+  const constants = (prefix.constants ?? []).map((prefixOperands) => ({ prefixOperands }));
+  const arms = [...literals.values(), ...constants];
+  return arms.length ? arms : null;
 }
