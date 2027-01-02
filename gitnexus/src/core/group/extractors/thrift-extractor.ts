@@ -220,8 +220,9 @@ function findParentService(
   const exact = candidates.find((info) => relative.includes(info.thriftPath));
   if (exact) return exact;
   // The compiler also searches the folders of its `-I` option, which are unknown here.
+  const ends = matching.map((entry) => `/${entry.replace(/^(?:\.\.\/)+/, '')}`);
   const searched = candidates.filter((info) =>
-    matching.some((entry) => `/${info.thriftPath}`.endsWith(`/${entry}`)),
+    ends.some((end) => `/${info.thriftPath}`.endsWith(end)),
   );
   return searched.length === 1 ? searched[0] : undefined;
 }

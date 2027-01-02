@@ -231,6 +231,7 @@ service LoopB extends LoopA { void b() }`,
 
   it.each([
     ['found through a search folder', 'include "common/base.thrift"', ['own', 'ping']],
+    ['found with ../ from a search folder', 'include "../common/base.thrift"', ['own', 'ping']],
     ['found with ./ in the path', 'include "./common/base.thrift"', ['own', 'ping']],
     [
       'in one of two included files',
