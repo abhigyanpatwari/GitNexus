@@ -92,7 +92,7 @@ import {
   fixedNodeModuleFormat,
   isShadowedCjsExportAssignment,
   isUnexportedMemberAssignmentValue,
-  isUndeclarableThisMemberValue,
+  keepThisMemberDeclaration,
 } from '../typescript/cjs-export-assignment.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
@@ -1412,7 +1412,11 @@ export function emitJsScopeCaptures(
   sourceText: string,
   filePath: string,
   cachedTree?: unknown,
-  sourceMeta?: { scriptLanguage?: string; parseContext?: string },
+  sourceMeta?: {
+    scriptLanguage?: string;
+    parseContext?: string;
+    thisMemberUsesFunctionLabel?: boolean;
+  },
   isElementIndex?: ElementIndexEvidence,
 ): readonly CaptureMatch[] {
   const grammarPath = sourceMeta?.scriptLanguage === 'jsx' ? `${filePath}.jsx` : filePath;
@@ -1602,19 +1606,25 @@ export function emitJsScopeCaptures(
         continue;
       }
 
-      // A `this.X = fn` declares a module symbol ONLY at the top level of a
-      // CommonJS file, where `this` is `module.exports`. Inside a function it
-      // is an instance member (a Method with an owner, no module binding), and
-      // in ESM top-level `this` is undefined and exports nothing.
-      if (arrowNode !== null && isUndeclarableThisMemberValue(arrowNode, tree.rootNode)) {
+      if (
+        arrowNode !== null &&
+        !keepThisMemberDeclaration(
+          arrowNode,
+          tree.rootNode,
+          grouped,
+          groupedNodes,
+          sourceMeta?.thisMemberUsesFunctionLabel,
+        )
+      ) {
         continue;
       }
     }
 
-    if (fnDeclAnchor !== undefined) {
+    const exportAnchor = grouped['@declaration.function'];
+    if (exportAnchor !== undefined) {
       const fnNode = findFunctionNode(
         tree.rootNode,
-        fnDeclAnchor.range,
+        exportAnchor.range,
         groupedNodes['@declaration.function'],
       );
       if (fnNode !== null && isDefaultExportHocFunctionNode(fnNode)) {

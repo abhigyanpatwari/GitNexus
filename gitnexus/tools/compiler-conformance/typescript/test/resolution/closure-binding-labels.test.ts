@@ -6,6 +6,12 @@ import {
 } from '../../../support/worker.js';
 import { describe, expect, it } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { assertThisMethodCallSources } from '../../../../../test/helpers/this-method-call-sources.js';
+
+it('attributes deferred instance methods and direct constructor calls in .ts', async () => {
+  await assertThisMethodCallSources('widget.ts', assertCachedCalls);
+}, 120_000);
+
 describe('closure bindings emit a single Function node in every language', () => {
   it('TypeScript: a NON-closure class field stays a Property', async () => {
     // The closure rule must key on the initializer, not the field syntax —

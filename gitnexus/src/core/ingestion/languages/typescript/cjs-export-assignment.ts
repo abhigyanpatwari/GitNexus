@@ -34,7 +34,8 @@
  * root node it derives from, so it cannot outlive its tree.
  */
 
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import type { Capture } from 'gitnexus-shared';
+import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
 
 /**
@@ -486,21 +487,38 @@ export function cjsExportedNameFor(node: SyntaxNode, root: SyntaxNode): string |
 }
 
 /**
- * True when `node` is the value of a `this.X = fn` assignment that declares
- * NOTHING at module scope — either because a function encloses it (an instance
- * member, which gets a Method + owner edge instead) or because the file is not
- * CommonJS (top-level `this` is undefined in ESM).
+ * Keep `this.X = fn` as a Method on its function scope, with no bare-name
+ * binding. Module-level assignments retain their CommonJS export rules.
  */
-export function isUndeclarableThisMemberValue(node: SyntaxNode, root: SyntaxNode): boolean {
+export function keepThisMemberDeclaration(
+  node: SyntaxNode,
+  root: SyntaxNode,
+  captures: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  keepFunctionLabel = false,
+): boolean {
   const assignment = node.parent;
-  if (assignment === null || assignment.type !== 'assignment_expression') return false;
-  if (assignment.childForFieldName('right')?.id !== node.id) return false;
+  if (assignment === null || assignment.type !== 'assignment_expression') return true;
+  if (assignment.childForFieldName('right')?.id !== node.id) return true;
 
   const left = assignment.childForFieldName('left');
-  if (left === null || left.type !== 'member_expression') return false;
-  if (left.childForFieldName('object')?.type !== 'this') return false;
+  if (left === null || left.type !== 'member_expression') return true;
+  if (left.childForFieldName('object')?.type !== 'this') return true;
 
-  return !isModuleLevelThisExport(assignment, root);
+  if (isModuleLevelThisAssignment(assignment)) return isCommonJsModule(root);
+
+  if (!keepFunctionLabel) {
+    captures['@declaration.method'] = {
+      ...captures['@declaration.function'],
+      name: '@declaration.method',
+    };
+    nodes['@declaration.method'] = node;
+    delete captures['@declaration.function'];
+    delete nodes['@declaration.function'];
+  }
+  // Emit the binding override after the declaration anchor when their ranges match.
+  captures['@declaration.binding-name'] = syntheticCapture('@declaration.binding-name', node, '');
+  return true;
 }
 
 /**
