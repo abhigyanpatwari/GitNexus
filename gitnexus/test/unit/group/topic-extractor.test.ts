@@ -520,6 +520,33 @@ producer.send({"\u0074opic": "placed", "prefix\u002etopic": "skipped"});`,
       ]);
     });
 
+    it('uses the final value for duplicate decoded KafkaJS keys', async () => {
+      writeFile(
+        'src/consumer.ts',
+        String.raw`
+consumer.subscribe({topics: ['stale'], 'top\u0069cs': ['live']});
+consumer.subscribe({topic: 'stale-single', topic: chosen});
+producer.send({topic: 'old', 'topic': 'new'});`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual(['topic::live', 'topic::new']);
+    });
+
+    it('requires the string slice and callback arguments of SubscribeTopics', async () => {
+      writeFile(
+        'src/consumer.go',
+        `package consumer
+type Options struct { Name string }
+func run() {
+  catalog.SubscribeTopics(Options{"billing"})
+  catalog.SubscribeTopics([]string{"absent"})
+  c.SubscribeTopics([]string{"live"}, nil)
+}`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId)).toEqual(['topic::live']);
+    });
+
     it('keeps subscriptions to the same name on different brokers', async () => {
       writeFile(
         'src/listeners.ts',

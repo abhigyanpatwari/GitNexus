@@ -9,7 +9,7 @@ import { GoRouteBindings } from './route-bindings.js';
 export function readWorkspacePackage(source: string, file: string): WorkspacePackage | null {
   if (file.endsWith('_test.go') || /(?:^|[/\\])[._]/.test(file)) return null;
   const terms = goFileBuildConstraint(file, source);
-  if (terms?.every((term) => term.get('ignore') || term.get('tools'))) return null;
+  if (terms?.every((term) => term.get('ignore'))) return null;
   const name = inferGoPackageName(source);
   if (!name || name === 'main' || name === 'documentation') return null;
   return {

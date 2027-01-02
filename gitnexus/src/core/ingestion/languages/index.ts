@@ -16,8 +16,6 @@ import {
 import type { LanguageProvider } from '../language-provider.js';
 
 import { typescriptProvider, javascriptProvider } from './typescript.js';
-import { resolveFile } from './typescript/file-candidates.js';
-import { matchSubpathMap } from './typescript/workspace-packages.js';
 import { pythonProvider } from './python.js';
 import { javaProvider } from './java.js';
 import { kotlinProvider } from './kotlin.js';
@@ -85,15 +83,11 @@ export function getProviderForFile(filePath: string): LanguageProvider | null {
   return extensionMap.get(ext) ?? extensionMap.get(basename) ?? null;
 }
 
-const packageModuleResolver = { resolveFile, matchSubpathMap };
-export type WorkspaceModuleResolver = typeof packageModuleResolver;
+export type WorkspaceModuleResolver = NonNullable<LanguageProvider['workspaceModuleResolver']>;
 
 /** Resolve package entry points and re-exports using the importing file's provider. */
 export function getWorkspaceModuleResolver(filePath: string): WorkspaceModuleResolver | null {
-  const provider = getProviderForFile(filePath);
-  return provider === typescriptProvider || provider === javascriptProvider
-    ? packageModuleResolver
-    : null;
+  return getProviderForFile(filePath)?.workspaceModuleResolver ?? null;
 }
 
 /** Return the provider whose content classifier confidently claims this file. */

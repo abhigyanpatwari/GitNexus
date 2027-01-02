@@ -128,8 +128,14 @@ export class GoRouteBindings {
         else assignments.push({ name, value: null });
       }
     } else if (node.type === 'type_switch_statement') {
-      for (const name of node.childForFieldName('alias')?.namedChildren ?? []) {
-        this.declare(name, node, name.endIndex)?.values.push(null);
+      // The guard declares a distinct variable in each clause's implicit
+      // block. The guard expression and case types see the outer binding.
+      const names = node.childForFieldName('alias')?.namedChildren ?? [];
+      for (const clause of node.namedChildren) {
+        if (clause.type !== 'type_case' && clause.type !== 'default_case') continue;
+        const body = clause.namedChildren.find((child) => child.type === 'statement_list');
+        if (!body) continue;
+        for (const name of names) this.declare(name, clause, body.startIndex)?.values.push(null);
       }
     } else if (node.type === 'type_spec' || node.type === 'type_alias') {
       const name = node.childForFieldName('name');

@@ -143,6 +143,26 @@ requests.request("GET", path, "/params")
 
   it.each([
     [
+      'a class reference before a class binding',
+      `import httpx
+class Api:
+    c = httpx.Client()
+    httpx = None
+    c.get('/items')
+`,
+    ],
+    [
+      'a client initialised in another method',
+      `import httpx
+class Gateway:
+    async def __aenter__(self):
+        self.client = httpx.AsyncClient()
+        return self
+    async def load(self):
+        await self.client.get('/items')
+`,
+    ],
+    [
       'a class-body client',
       `import httpx
 class Api:
@@ -173,6 +193,80 @@ class Api:
   ])('tracks %s in the right scope', (_, code) => {
     expect(consumers(code)).toEqual([['python-httpx', 'GET', '/items']]);
   });
+
+  it.each(["c = c.get('/items')", "c = consume(c.get('/items'))", "c, _ = c.get('/items'), 1"])(
+    'uses the previous client while evaluating %s',
+    (assignment) => {
+      expect(consumers(`import httpx\nc = httpx.Client()\n${assignment}\nc.get('/bad')\n`)).toEqual(
+        [['python-httpx', 'GET', '/items']],
+      );
+    },
+  );
+
+  it('distinguishes loop and comprehension bindings from their iterables', () => {
+    expect(
+      consumers(`import requests
+s = requests.Session()
+cache = [s.get('/cache') for s in rows]
+s.get('/real')
+for s in s.get('/rows'):
+    s.get('/field')
+`),
+    ).toEqual([
+      ['python-requests', 'GET', '/real'],
+      ['python-requests', 'GET', '/rows'],
+    ]);
+  });
+
+  it.each(['self.client = None', 'self.client: httpx.AsyncClient'])(
+    'uses a unique async setup after a constructor placeholder %s',
+    (placeholder) => {
+      expect(
+        consumers(`import httpx
+class Api:
+    def __init__(self):
+        ${placeholder}
+    async def __aenter__(self):
+        self.client = httpx.AsyncClient()
+        return self
+    async def read(self):
+        await self.client.get('/items')
+`),
+      ).toEqual([['python-httpx', 'GET', '/items']]);
+    },
+  );
+
+  it('does not infer a client from a later local or conflicting setup methods', () => {
+    expect(
+      consumers(`import httpx
+def unbound():
+    c = httpx.Client()
+    httpx = None
+    c.get('/local')
+class Api:
+    def setup(self):
+        self.client = httpx.Client()
+    def reset(self):
+        self.client = {}
+    def read(self):
+        self.client.get('/ambiguous')
+`),
+    ).toEqual([]);
+  });
+
+  it.each(['def Session(): return {}', 'class Session: pass'])(
+    'honours a local definition shadowing a client factory in %s',
+    (definition) => {
+      expect(
+        consumers(`from requests import Session
+def load():
+    ${definition}
+    s = Session()
+    s.get('/cache')
+`),
+      ).toEqual([]);
+    },
+  );
 
   it('prefers same-method assignments over a constructor and skips class shadow aliases', () => {
     expect(

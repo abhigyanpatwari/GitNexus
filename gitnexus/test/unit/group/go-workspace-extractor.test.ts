@@ -66,6 +66,80 @@ var _ lib.Other
     expect(contracts).toEqual([]);
   });
 
+  it('keeps a package selected by the tools tag when the importing file can use it', async () => {
+    expect(
+      await contractsFor({
+        'lib/tool.go': '//go:build tools\n\npackage toolkit\ntype Config struct{}\n',
+        'app/main.go': '//go:build tools\n\npackage main\nimport "org/lib"\nvar _ toolkit.Config\n',
+        'app/other.go':
+          '//go:build !tools\n\npackage main\nimport "org/lib"\nvar _ toolkit.Other\n',
+      }),
+    ).toEqual(['org/lib::Config']);
+  });
+
+  it('does not capture an unrelated implicit import under an alternative package name', async () => {
+    expect(
+      await contractsFor({
+        'lib/lib_linux.go': 'package lib\ntype Native struct{}\n',
+        'lib/lib_windows.go': 'package winlib\ntype Windows struct{}\n',
+        'app/main.go':
+          'package main\nimport "org/lib"\nimport "other/winlib"\nvar _ lib.Native\nvar _ winlib.External\n',
+      }),
+    ).toEqual(['org/lib::Native']);
+  });
+
+  it('binds a type-switch variable in the case body after evaluating each case type', async () => {
+    expect(
+      await contractsFor({
+        'lib/config.go': 'package lib\ntype Config struct{}\n',
+        'app/main.go': `package main
+import "org/lib"
+func f(x any) {
+  switch lib := x.(type) {
+  case lib.Config: _ = lib.Field
+  default: _ = lib.Other
+  }
+}`,
+      }),
+    ).toEqual(['org/lib::Config']);
+  });
+
+  it('retains the selected subpackage and build-compatible files for aliased imports', async () => {
+    await contractsFor({
+      'lib/a/decoy.go': 'package a\ntype Token struct{}\n',
+      'lib/z/token.go': 'package z\ntype Token struct{}\n',
+      'lib/z/other_windows.go': 'package z\ntype Other struct{}\n',
+      'app/main_linux.go': 'package main\nimport api "org/lib/z"\nvar _ api.Token\n',
+    });
+    const result = await extractGoWorkspaceLinks(
+      { lib: 'lib', app: 'app' },
+      new Map(['lib', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
+    );
+    expect(result.links).toMatchObject([
+      { contract: 'org/lib::Token', providerFile: 'z/token.go' },
+    ]);
+  });
+
+  it('selects the parent module when the longer workspace prefix lacks the imported directory', async () => {
+    await writeFile('lib/go.mod', 'module org/lib\n');
+    await writeFile('lib/nested/legacy/model.go', 'package legacy\ntype Config struct{}\n');
+    await writeFile('sub/go.mod', 'module org/lib/nested\n');
+    await writeFile('sub/current/decoy.go', 'package current\ntype Config struct{}\n');
+    await writeFile(
+      'app/go.mod',
+      'module org/app\nrequire (\norg/lib v1.0.0\norg/lib/nested v1.0.0\n)\n',
+    );
+    await writeFile(
+      'app/main.go',
+      'package main\nimport "org/lib/nested/legacy"\nvar _ legacy.Config\n',
+    );
+    const result = await extractGoWorkspaceLinks(
+      { lib: 'lib', sub: 'sub', app: 'app' },
+      new Map(['lib', 'sub', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
+    );
+    expect(result.links).toMatchObject([{ from: 'lib', contract: 'org/lib::Config' }]);
+  });
+
   it('reads import declarations without treating block comments or strings as imports', async () => {
     const contracts = await contractsFor({
       'lib/lib.go': 'package lib\ntype Schema struct{}\n',
@@ -159,6 +233,7 @@ func f(value struct{ Field int }, x any) {
       to: 'services/api',
       type: 'custom',
       contract: 'github.com/org/models::Schema',
+      providerFile: 'schema.go',
       role: 'provider',
     });
   });

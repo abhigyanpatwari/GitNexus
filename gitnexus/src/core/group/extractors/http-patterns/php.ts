@@ -217,32 +217,77 @@ function lastConcatVariable(
   return null;
 }
 
-// Only a by-reference capture lets a write in a nested closure affect this binding.
-function containsAssignmentTo(node: import('tree-sitter').SyntaxNode, target: string): boolean {
-  if (node.type === 'anonymous_function') {
-    const uses = node.namedChildren.find((child) => child.type === 'anonymous_function_use_clause');
-    if (
-      !uses?.namedChildren.some(
-        (child) => child.type === 'by_ref' && child.firstNamedChild?.text === target,
-      )
-    )
-      return false;
+function capturesMutableVariable(
+  node: import('tree-sitter').SyntaxNode,
+  target: string,
+  fileScope: boolean,
+): boolean {
+  if (
+    fileScope &&
+    node
+      .descendantsOfType('global_declaration')
+      .some((declaration) => declaration.namedChildren.some((variable) => variable.text === target))
+  )
+    return true;
+  const uses = node.namedChildren.find((child) => child.type === 'anonymous_function_use_clause');
+  return (
+    uses?.namedChildren.some(
+      (child) => child.type === 'by_ref' && child.firstNamedChild?.text === target,
+    ) ?? false
+  );
+}
+
+function containsAssignmentTo(
+  node: import('tree-sitter').SyntaxNode,
+  target: string,
+  fileScope: boolean,
+  writers?: ReadonlySet<string>,
+): boolean {
+  if (node.type === 'function_definition') return false;
+  if (node.type === 'function_call_expression' && writers) {
+    const name = node.childForFieldName('function')?.text;
+    if (name && writers.has(name.replace(/^\\/, '').toLowerCase())) return true;
   }
-  if (['arrow_function', 'function_definition', 'method_declaration'].includes(node.type))
-    return false;
+  if (node.type === 'method_declaration' || node.type === 'anonymous_function') {
+    if (!capturesMutableVariable(node, target, fileScope)) return false;
+  }
+  if (node.type === 'arrow_function') return false;
   if (
     node.type === 'assignment_expression' ||
     node.type === 'augmented_assignment_expression' ||
     node.type === 'reference_assignment_expression'
   ) {
     const lhs = node.childForFieldName('left');
-    if (lhs && lhs.type === 'variable_name' && lhs.text === target) return true;
+    if (lhs?.type === 'variable_name' && lhs.text === target) return true;
   }
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
-    if (child && containsAssignmentTo(child, target)) return true;
+  return node.namedChildren.some((child) =>
+    containsAssignmentTo(child, target, fileScope, writers),
+  );
+}
+
+// Named PHP functions can be called before or after their declaration. A
+// declaration alone does not write the global, but an intervening call may.
+function globalWriters(root: import('tree-sitter').SyntaxNode) {
+  const byVariable = new Map<string, Set<string>>();
+  for (const declaration of root.descendantsOfType('global_declaration')) {
+    const owner = declaration.closest([
+      'function_definition',
+      'method_declaration',
+      'anonymous_function',
+    ]);
+    if (owner?.type !== 'function_definition') continue;
+    const name = owner.childForFieldName('name')?.text;
+    const body = owner.childForFieldName('body');
+    if (!body || !name) continue;
+    for (const variable of declaration.namedChildren) {
+      if (variable.type !== 'variable_name' || !containsAssignmentTo(body, variable.text, false))
+        continue;
+      const writers = byVariable.get(variable.text) ?? new Set<string>();
+      writers.add(name.toLowerCase());
+      byVariable.set(variable.text, writers);
+    }
   }
-  return false;
+  return byVariable;
 }
 
 /**
@@ -267,6 +312,37 @@ function anonymousFunctionCaptures(
     return false; // has a use(...) clause, but $target isn't in it
   }
   return false; // no use(...) clause at all — nothing is captured
+}
+
+// undefined continues the search in the enclosing block. null stops it at
+// the nearest write, even if the new value cannot be resolved.
+function literalFromSiblings(
+  statement: import('tree-sitter').SyntaxNode,
+  target: string,
+  fileScope: boolean,
+  writers?: ReadonlySet<string>,
+): string | null | undefined {
+  let sibling = statement.previousNamedSibling;
+  while (sibling) {
+    const expression = sibling.firstNamedChild;
+    if (sibling.type === 'expression_statement' && expression?.type === 'assignment_expression') {
+      const lhs = expression.childForFieldName('left');
+      if (lhs?.type === 'variable_name' && lhs.text === target) {
+        const rhs = expression.childForFieldName('right');
+        return rhs && isPhpString(rhs) ? phpStringText(rhs) : null;
+      }
+    }
+    if (containsAssignmentTo(sibling, target, fileScope, writers)) return null;
+    sibling = sibling.previousNamedSibling;
+  }
+  return undefined;
+}
+
+function isOuterScopeVisible(scope: import('tree-sitter').SyntaxNode, target: string): boolean {
+  if (scope.type === 'program') return false;
+  const enclosing = scope.parent;
+  if (enclosing?.type === 'anonymous_function') return anonymousFunctionCaptures(enclosing, target);
+  return enclosing?.type !== 'function_definition' && enclosing?.type !== 'method_declaration';
 }
 
 /**
@@ -305,7 +381,10 @@ function anonymousFunctionCaptures(
  * undetected, never a wrong one: this is exactly the class of case the
  * module docblock flags as in-scope only for one local scope.
  */
-function resolveLocalStringLiteral(varNode: import('tree-sitter').SyntaxNode): string | null {
+function resolveLocalStringLiteral(
+  varNode: import('tree-sitter').SyntaxNode,
+  globals: ReturnType<typeof globalWriters>,
+): string | null {
   const target = varNode.text; // includes the `$` sigil, e.g. "$resourcePath"
   let cursor: import('tree-sitter').SyntaxNode = varNode;
 
@@ -318,43 +397,13 @@ function resolveLocalStringLiteral(varNode: import('tree-sitter').SyntaxNode): s
     }
     if (!scope) return null;
 
-    let sibling = stmt.previousNamedSibling;
-    while (sibling) {
-      if (sibling.type === 'expression_statement') {
-        const inner = sibling.namedChild(0);
-        if (inner && inner.type === 'assignment_expression') {
-          const lhs = inner.childForFieldName('left');
-          if (lhs && lhs.type === 'variable_name' && lhs.text === target) {
-            // The NEAREST assignment to this variable wins, full stop — an
-            // older literal further back is shadowed by this one even when
-            // this one isn't itself a resolvable string (`$v = f();`).
-            const rhs = inner.childForFieldName('right');
-            return rhs && isPhpString(rhs) ? phpStringText(rhs) : null;
-          }
-        }
-      }
-      if (containsAssignmentTo(sibling, target)) {
-        return null; // reassigned somewhere inside a conditional/loop/try
-      }
-      sibling = sibling.previousNamedSibling;
-    }
-
-    if (scope.type === 'program') return null;
-    const enclosing = scope.parent;
-    if (enclosing && enclosing.type === 'anonymous_function') {
-      // Closures capture nothing automatically — only what's use()'d.
-      if (!anonymousFunctionCaptures(enclosing, target)) return null;
-    } else if (
-      enclosing &&
-      (enclosing.type === 'function_definition' || enclosing.type === 'method_declaration')
-    ) {
-      // A regular function or method boundary — NOT a closure. PHP gives
-      // these no access to anything outside their own body (no automatic
-      // capture, no implicit global): widening past one into the
-      // containing class body or file-level scope would resolve a
-      // variable the call site could never actually see at runtime.
-      return null;
-    }
+    const fileScope =
+      scope.type === 'program' ||
+      !scope.closest(['function_definition', 'method_declaration', 'anonymous_function']);
+    const writers = fileScope ? globals.get(target) : undefined;
+    const literal = literalFromSiblings(stmt, target, fileScope, writers);
+    if (literal !== undefined) return literal;
+    if (!isOuterScopeVisible(scope, target)) return null;
     cursor = scope; // one block up: search resumes from this block's own position
   }
 }
@@ -365,6 +414,7 @@ export const PHP_HTTP_PLUGIN: HttpLanguagePlugin = {
   // Laravel `Route::<verb>(...)` definitions are emitted as Route nodes by
   // ingestion, so the graph is authoritative for PHP providers (#2138 Part 2).
   routeCoverage: 'complete',
+  frameworkGetAcceptsHead: true,
   // Consumer signals scan() can detect: Laravel `Http::<verb>`, Guzzle client
   // `->get/post/.../request(...)`, `file_get_contents` of an HTTP URL, and a
   // generated-client `new ...Request(...)` constructor call. A provider-covered
@@ -379,6 +429,11 @@ export const PHP_HTTP_PLUGIN: HttpLanguagePlugin = {
   },
   scan(tree) {
     const out: HttpDetection[] = [];
+    let globals: ReturnType<typeof globalWriters> | undefined;
+    const resolveRequestVariable = (variable: import('tree-sitter').SyntaxNode) => {
+      globals ??= globalWriters(tree.rootNode);
+      return resolveLocalStringLiteral(variable, globals);
+    };
 
     for (const match of runCompiledPatterns(PHP_PATTERNS.laravelRoute, tree)) {
       const methodNode = match.captures.method;
@@ -395,10 +450,12 @@ export const PHP_HTTP_PLUGIN: HttpLanguagePlugin = {
       // (routes/web.php) has no enclosing function and PHP closures are not yet
       // indexed as symbols, so it still degrades to file-level (see #2276).
       const closureNode = match.captures.closure;
+      const method = methodNode.text.toUpperCase();
       out.push({
         role: 'provider',
         framework: 'laravel',
-        method: methodNode.text.toUpperCase(),
+        method,
+        ...(method === 'GET' ? { acceptsHead: true } : {}),
         path,
         name: closureNode ? null : 'route',
         line: (closureNode ?? pathNode).startPosition.row + 1,
@@ -477,7 +534,7 @@ export const PHP_HTTP_PLUGIN: HttpLanguagePlugin = {
         path = phpStringText(pathArg);
       } else {
         const lastVar = lastConcatVariable(pathArg);
-        path = lastVar ? resolveLocalStringLiteral(lastVar) : null;
+        path = lastVar ? resolveRequestVariable(lastVar) : null;
       }
       if (path === null || !isHttpClientPath(path)) continue;
 
@@ -493,7 +550,7 @@ export const PHP_HTTP_PLUGIN: HttpLanguagePlugin = {
       if (isPhpString(methodArg)) {
         method = phpStringText(methodArg);
       } else if (methodArg.type === 'variable_name') {
-        method = resolveLocalStringLiteral(methodArg);
+        method = resolveRequestVariable(methodArg);
       }
       // `"$verb"` does not pin the verb either.
       if (method?.includes('{param}')) method = null;

@@ -289,4 +289,53 @@ kotlin {
       { contract: 'auth-client::Token', providerFile: 'src/main/kotlin/z/Token.kt' },
     ]);
   });
+
+  it('keeps a proven declaration ahead of a method with the same name in another file', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'auth'));
+    await writeFile('lib/src/main/kotlin/Models.kt', 'package p\nclass Token\n');
+    await writeFile('lib/src/main/kotlin/Another.kt', 'package a\nfun Token() = 1\n');
+    await writeFile('app/pom.xml', pomTemplate('org.example', 'app', ['com.acme:auth']));
+    await writeFile('app/src/main/kotlin/App.kt', 'package app\nimport p.Token\nclass App\n');
+    expect((await extractNamed(['lib', 'app'])).links).toMatchObject([
+      { contract: 'auth::Token', providerFile: 'src/main/kotlin/Models.kt' },
+    ]);
+  });
+
+  it('distinguishes nested classes declared in one file and keeps generated member owners', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'auth'));
+    await writeFile(
+      'lib/src/main/kotlin/Models.kt',
+      'package p\nclass A { class Token }\nclass Z { class Token }\n',
+    );
+    await writeFile('app/pom.xml', pomTemplate('org.example', 'app', ['com.acme:auth']));
+    await writeFile(
+      'app/src/main/kotlin/App.kt',
+      'package app\nimport p.A.Token as First\nimport p.Z.Token as Last\nimport com.acme.auth.Generated.parse\nclass App\n',
+    );
+    const { links } = await extractNamed(['lib', 'app']);
+    expect(
+      links
+        .filter((l) => l.contract === 'auth::Token')
+        .map((l) => l.providerLine)
+        .sort(),
+    ).toEqual([1, 2]);
+    expect(links.map((l) => l.contract)).toContain('auth::Generated');
+  });
+
+  it('blocks coordinate fallback for local and ambiguous Kotlin owners', async () => {
+    for (const lib of ['auth', 'other']) {
+      await writeFile(`${lib}/pom.xml`, pomTemplate('com.acme', lib));
+      await writeFile(`${lib}/src/main/kotlin/Models.kt`, 'package com.acme.auth\nclass Shared\n');
+    }
+    await writeFile(
+      'app/pom.xml',
+      pomTemplate('org.example', 'app', ['com.acme:auth', 'com.acme:other']),
+    );
+    await writeFile('app/src/main/kotlin/Local.kt', 'package com.acme.auth\nclass Local\n');
+    await writeFile(
+      'app/src/main/kotlin/App.kt',
+      'package app\nimport com.acme.auth.Local\nimport com.acme.auth.Shared\nclass App\n',
+    );
+    expect((await extractNamed(['auth', 'other', 'app'])).links).toEqual([]);
+  });
 });

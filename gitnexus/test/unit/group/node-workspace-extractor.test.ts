@@ -61,6 +61,7 @@ describe('NodeWorkspaceExtractor', () => {
       type: 'custom',
       contract: '@myorg/shared::Config',
       role: 'provider',
+      providerFile: 'src/index.ts',
     });
   });
 
@@ -417,6 +418,118 @@ describe('NodeWorkspaceExtractor', () => {
       },
     );
     expect(links).toEqual(['@myorg/shared::Button', '@myorg/shared::Tabs']);
+  });
+
+  it('falls through unmatched nested conditions and stops at an explicit exclusion', async () => {
+    const links = await contractsFor(
+      `import Local from '@myorg/shared';
+       import { Blocked } from '@myorg/shared/blocked';
+       import { Missing } from '@myorg/shared/missing';`,
+      { 'index.js': 'export default class Button {}' },
+      {
+        exports: {
+          '.': { node: { require: './index.cjs' }, default: './index.js' },
+          './blocked': { node: { import: null }, default: './index.js' },
+          './missing': { node: { require: './index.cjs' } },
+        },
+      },
+    );
+    expect(links).toEqual(['@myorg/shared::Button']);
+  });
+
+  it.each(['ts', 'mts', 'cts'])(
+    'maps an unbuilt .d.%s entry to the declared source',
+    async (suffix) => {
+      expect(
+        await contractsFor(
+          "import type Local from '@myorg/shared';",
+          {
+            [`src/models/item.${suffix}`]: 'export default interface Item {}',
+            'src/index.ts': 'export default class Wrong {}',
+          },
+          { exports: { types: `./dist/models/item.d.${suffix}`, import: './dist/index.js' } },
+        ),
+      ).toEqual(['@myorg/shared::Item']);
+    },
+  );
+
+  it('reads the export table only once for several imports from one entry', async () => {
+    const parse = vi.spyOn(safeParse, 'parseSourceSafe');
+    try {
+      expect(
+        await contractsFor("import { User, Account, type Token } from '@myorg/shared';", {
+          'index.ts': 'export class User {} export class Account {} export type Token = string;',
+        }),
+      ).toEqual(['@myorg/shared::Account', '@myorg/shared::Token', '@myorg/shared::User']);
+      expect(parse.mock.calls.filter((args) => args[4] === 'index.ts')).toHaveLength(1);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
+  it('keeps the declaration when a public type alias has a private spelling', async () => {
+    expect(
+      await contractsFor("import type { Api } from '@myorg/shared';", {
+        'index.ts': "export { api_v1 as Api } from './model';",
+        'model.ts': 'export interface api_v1 {}',
+      }),
+    ).toEqual(['@myorg/shared::api_v1']);
+  });
+
+  it('pins named value and type imports to separate exported subpaths', async () => {
+    await contractsFor(
+      "import { Client } from '@myorg/shared/a'; import type { Client as Z } from '@myorg/shared/z';",
+      { 'a.ts': 'export class Client {}', 'z.ts': 'export class Client {}' },
+      { exports: { './a': './a.ts', './z': './z.ts' } },
+    );
+    const result = await extractNodeWorkspaceLinks(
+      { lib: '@myorg/shared', app: '@myorg/api' },
+      new Map(['lib', 'app'].map((dir) => [dir, path.join(tmpDir, dir)])),
+    );
+    expect(result.links.map((link) => link.providerFile).sort()).toEqual(['a.ts', 'z.ts']);
+  });
+
+  it('uses the declaration behind a named type export and rejects conflicting star exports', async () => {
+    expect(
+      await contractsFor(
+        "import type { PublicModel as Local, Conflict } from '@myorg/shared';",
+        {
+          'index.ts':
+            "export { Model as PublicModel } from './a'; export * from './a'; export * from './b';",
+          'a.ts': 'export class Model {} export class Conflict {}',
+          'b.ts': 'export class Conflict {}',
+        },
+        { exports: './index.ts' },
+      ),
+    ).toEqual(['@myorg/shared::Model']);
+  });
+
+  it('keeps separate default declarations when two subpaths export the same name', async () => {
+    expect(
+      await contractsFor(
+        "import type A from '@myorg/shared/a'; import type Z from '@myorg/shared/z';",
+        { 'a.ts': 'export default class Client {}', 'z.ts': 'export default class Client {}' },
+        { exports: { './a': './a.ts', './z': './z.ts' } },
+      ),
+    ).toEqual(['@myorg/shared::Client', '@myorg/shared::Client']);
+    const result = await extractNodeWorkspaceLinks(
+      { lib: '@myorg/shared', app: '@myorg/api' },
+      new Map(['lib', 'app'].map((dir) => [dir, path.join(tmpDir, dir)])),
+    );
+    expect(result.links.map((link) => link.providerFile).sort()).toEqual(['a.ts', 'z.ts']);
+  });
+
+  it('distinguishes a CommonJS export assignment from a property named default', async () => {
+    const links = await contractsFor(
+      `import type Local from '@myorg/shared';
+       const { default: Missing } = require('@myorg/shared');`,
+      {
+        'index.d.ts': 'declare class Model {} export = Model;',
+        'index.js': 'class Runtime {} module.exports = Runtime;',
+      },
+      { types: './index.d.ts', main: './index.js' },
+    );
+    expect(links).toEqual(['@myorg/shared::Model']);
   });
 
   it('selects legacy package entries according to the import mode', async () => {

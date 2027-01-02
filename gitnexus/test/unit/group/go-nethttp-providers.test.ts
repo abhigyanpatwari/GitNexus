@@ -307,6 +307,150 @@ func routes() {
     },
   );
 
+  it.each([true, false])(
+    'combines the same handler’s registrations when ServeMux comes first=%s',
+    async (first) => {
+      const lines = [
+        'm.HandleFunc("GET /items", shared)',
+        'g.HandleFunc("/items", shared).Methods("GET")',
+      ];
+      fs.writeFileSync(
+        path.join(tmpDir, 'routes.go'),
+        `package main
+import ("net/http"; "github.com/gorilla/mux")
+func routes() {
+  m := http.NewServeMux()
+  g := mux.NewRouter()
+  ${(first ? lines : lines.reverse()).join('\n  ')}
+}
+`,
+      );
+      const contracts = await new HttpRouteExtractor().extract(
+        null,
+        tmpDir,
+        repoHandle(tmpDir, 'backend'),
+      );
+      expect(contracts).toMatchObject([{ symbolName: 'shared', meta: { acceptsHead: true } }]);
+    },
+  );
+
+  it('limits explicit HEAD precedence to the declaring router and retains independent handlers', async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, 'routes.go'),
+      `package main
+import ("net/http"; "github.com/gorilla/mux")
+func routes() {
+  m := http.NewServeMux()
+  m.HandleFunc("GET /items", list)
+  m.HandleFunc("GET /items2", list2)
+  other := http.NewServeMux()
+  other.HandleFunc("GET /items", overridden)
+  other.HandleFunc("HEAD /items", status)
+  g := mux.NewRouter()
+  g.HandleFunc("/items2", status2).Methods("HEAD")
+  http.Head("/items")
+  http.Head("/items2")
+}
+`,
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, 'separate.go'),
+      'package main\nimport "net/http"\nfunc separate(){ http.HandleFunc("GET /items", separateList) }\n',
+    );
+    const contracts = await new HttpRouteExtractor().extract(
+      null,
+      tmpDir,
+      repoHandle(tmpDir, 'backend'),
+    );
+    const all = contracts.map((c) => ({
+      ...c,
+      repo: c.role === 'provider' ? 'backend' : 'client',
+    }));
+    const { matched } = runExactMatch(all);
+    const linked = findLinkedContracts(all, matched);
+    const expected = ['list', 'list2', 'separateList', 'status', 'status2'];
+    expect(matched.map((l) => l.to.symbolRef.name).sort()).toEqual(expected);
+    expect(
+      all
+        .filter((c) => c.role === 'provider' && linked.has(c))
+        .map((c) => c.symbolName)
+        .sort(),
+    ).toEqual(expected);
+  });
+
+  it('does not copy HEAD support to ambiguous graph handlers with the same name', async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, 'main.go'),
+      `package main
+import ("net/http"; "github.com/gorilla/mux")
+func routes() {
+  m := http.NewServeMux()
+  m.HandleFunc("GET /items", a.List)
+  g := mux.NewRouter()
+  g.HandleFunc("/items", b.List).Methods("GET")
+}
+`,
+    );
+    const ids = ['a.List', 'b.List'];
+    const contracts = await new HttpRouteExtractor().extract(
+      async (query) => {
+        if (query.includes('HANDLES_ROUTE'))
+          return ids.map((handlerSymbolId) => ({
+            filePath: 'main.go',
+            routePath: '/items',
+            routeMethod: 'GET',
+            handlerSymbolId,
+          }));
+        if (query.includes('FETCHES')) return [];
+        return ids.map((uid) => ({
+          uid,
+          filePath: 'main.go',
+          name: 'List',
+          startLine: 10,
+          endLine: 11,
+          labels: ['Method'],
+        }));
+      },
+      tmpDir,
+      repoHandle(tmpDir, 'backend'),
+    );
+    expect(
+      contracts
+        .filter((c) => c.symbolUid)
+        .map((c) => c.symbolUid)
+        .sort(),
+    ).toEqual(ids);
+    expect(contracts.filter((c) => c.meta.acceptsHead).map((c) => c.symbolUid)).toEqual(['']);
+  });
+
+  it('keeps muxes declared in a grouped parameter list distinct', async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, 'routes.go'),
+      `package main
+import "net/http"
+func routes(a, b *http.ServeMux) {
+  a.HandleFunc("GET /items", list)
+  b.HandleFunc("HEAD /items", status)
+  http.Head("/items")
+}
+`,
+    );
+    const contracts = await new HttpRouteExtractor().extract(
+      null,
+      tmpDir,
+      repoHandle(tmpDir, 'backend'),
+    );
+    const all = contracts.map((c) => ({
+      ...c,
+      repo: c.role === 'provider' ? 'backend' : 'client',
+    }));
+    expect(
+      runExactMatch(all)
+        .matched.map((l) => l.to.symbolRef.name)
+        .sort(),
+    ).toEqual(['list', 'status']);
+  });
+
   it('preserves implicit HEAD support when a graph route supplies the handler', async () => {
     fs.writeFileSync(
       path.join(tmpDir, 'main.go'),

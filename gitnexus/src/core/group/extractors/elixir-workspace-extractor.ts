@@ -32,10 +32,20 @@ interface QuotedText {
 
 function quoteAt(content: string, offset: number): QuotedText | undefined {
   const char = content[offset];
-  if (char === '"' || char === "'") return { end: char, interpolate: true, start: offset + 1 };
+  const start = char === '~' ? offset + 2 : offset;
+  const opener = content[start];
+  if (opener === '"' || opener === "'") {
+    const end = content.startsWith(opener.repeat(3), start) ? opener.repeat(3) : opener;
+    if (char !== '~' || /[a-zA-Z]/.test(content[offset + 1])) {
+      return {
+        end,
+        interpolate: char !== '~' || /[a-z]/.test(content[offset + 1]),
+        start: start + end.length,
+      };
+    }
+  }
   if (char !== '~') return;
   const letter = content[offset + 1];
-  const opener = content[offset + 2];
   const pairs: Record<string, string> = {
     '<': '>',
     '{': '}',
@@ -43,8 +53,6 @@ function quoteAt(content: string, offset: number): QuotedText | undefined {
     '[': ']',
     '/': '/',
     '|': '|',
-    '"': '"',
-    "'": "'",
   };
   if (!pairs[opener] || !/[a-zA-Z]/.test(letter)) return;
   return { end: pairs[opener], interpolate: letter === letter.toLowerCase(), start: offset + 3 };
@@ -54,7 +62,8 @@ function quotedEnd(text: string, quote: QuotedText, resumeAt?: number): number {
   let i = resumeAt ?? quote.start;
   while (i < text.length) {
     if (text[i] === '\\') i += 2;
-    else if (text[i] === quote.end || (quote.interpolate && text.startsWith('#{', i))) return i;
+    else if (text.startsWith(quote.end, i)) return i + quote.end.length - 1;
+    else if (quote.interpolate && text.startsWith('#{', i)) return i;
     else i++;
   }
   return text.length;
@@ -65,7 +74,10 @@ function nonCodeEnd(content: string, i: number) {
     const newline = content.indexOf('\n', i);
     return newline < 0 ? content.length : newline;
   }
-  if (content[i] === '?' && /["'#]/.test(content[i + 1])) return i + 2;
+  if (content[i] === '?') {
+    if (content[i + 1] === '\\') return i + 3;
+    if (/["'#]/.test(content[i + 1])) return i + 2;
+  }
   return i;
 }
 
@@ -105,23 +117,40 @@ function elixirCode(content: string): string {
 }
 
 function* depsBodies(code: string): Iterable<string> {
-  const markers = /\bdefp?\s+(\w+)|\bdo\b(?!:)|\bfn\b|\bend\b/g;
-  let start = -1;
+  const definitions = new Map<string, string[]>();
+  const markers = /\bdefp?\s+(\w+)|^[\t ]*(@\w+)\s+(?=\[)|\bdo\b(?!:)|\bfn\b|\bend\b/gm;
+  let current: string | undefined;
+  let start = 0;
   let blocks = 0;
+  function finish(end: number) {
+    if (!current) return;
+    const bodies = definitions.get(current) ?? [];
+    bodies.push(code.slice(start, end));
+    definitions.set(current, bodies);
+    current = undefined;
+  }
   for (const token of code.matchAll(markers)) {
-    if (token[1]) {
-      if (start >= 0) yield code.slice(start, token.index);
-      start = token[1] === 'deps' ? token.index + token[0].length : -1;
+    if (token[1] || token[2]) {
+      finish(token.index);
+      current = token[1] ?? token[2];
+      start = token.index + token[0].length;
       blocks = 0;
     } else if (token[0] !== 'end') blocks++;
-    else if (start >= 0) {
-      blocks--;
-      if (blocks > 0) continue;
-      yield code.slice(start, token.index);
-      start = -1;
+    else if (--blocks <= 0) finish(token.index);
+  }
+  finish(code.length);
+
+  // Follow references from the project's deps option. Some manifests only
+  // expose the conventional deps function. A cycle must never revisit a body.
+  const pending = new Set<string>();
+  for (const match of code.matchAll(/\bdeps\s*:\s*(@?\w+)/g)) pending.add(match[1]);
+  if (!/\bdeps\s*:/.test(code)) pending.add('deps');
+  for (const name of pending) {
+    for (const body of definitions.get(name) ?? []) {
+      yield body;
+      for (const ref of body.matchAll(/(?<![\w.:])(@\w+|\w+(?=\s*\(\s*\)))/g)) pending.add(ref[1]);
     }
   }
-  if (start >= 0) yield code.slice(start);
 }
 
 function* dependencyLists(code: string): Iterable<[string, number]> {
@@ -237,14 +266,44 @@ function resolveModule(expr: string, aliases: Map<string, string>): string {
 
 // Advance to each reference in order so a nested alias cannot escape its block.
 function aliasScopes(code: string) {
-  const markers = /(?<![\w.:])(?:do|fn|end)\b(?!:)/g;
+  const markers = /(?<![\w.:])(?:defp?|do:?|fn|end)(?![\w:])|[()[\]{};\n]/g;
   let marker = markers.exec(code);
   let aliases = new Map<string, string>();
   const parents: Map<string, string>[] = [];
+  let inline: { parent: Map<string, string>; depth: number; brackets: number } | undefined;
+  let defining = false;
   return (position: number) => {
     while (marker && marker.index < position) {
-      if (marker[0] === 'end') aliases = parents.pop() ?? aliases;
-      else {
+      const token = marker[0];
+      if (token.length === 1) {
+        if (inline && parents.length === inline.depth) {
+          if ('([{'.includes(token)) inline.brackets++;
+          else if (')]}'.includes(token)) inline.brackets--;
+          else if (inline.brackets === 0) {
+            // End a one-line definition at its expression boundary. The next
+            // statement may be a module-level alias, before the next def.
+            const previous = code.slice(Math.max(0, marker.index - 80), marker.index).trimEnd();
+            if (token === ';' || !/[,:.|+*/=<>\\-]$/.test(previous)) {
+              aliases = inline.parent;
+              inline = undefined;
+            }
+          }
+        }
+      } else if (token === 'def' || token === 'defp') {
+        aliases = inline?.parent ?? aliases;
+        inline = undefined;
+        defining = true;
+      } else if (token === 'do:') {
+        if (defining) {
+          inline = { parent: aliases, depth: parents.length, brackets: 0 };
+          aliases = new Map(aliases);
+          defining = false;
+        }
+      } else if (token === 'end') {
+        aliases = parents.pop() ?? aliases;
+        if (inline && parents.length < inline.depth) inline = undefined;
+      } else {
+        defining = false;
         parents.push(aliases);
         aliases = new Map(aliases);
       }
@@ -256,7 +315,7 @@ function aliasScopes(code: string) {
 
 // Capture a full module path so a suffix is never a new root.
 function* referencedModules(code: string): Iterable<string> {
-  const refs = /(?<![\w.])([A-Z]\w*(?:\.[A-Z]\w*)*(?:\.\{[^}]+\})?)/g;
+  const refs = /(?<![\w.:])([A-Z]\w*(?:\.[A-Z]\w*)*(?:\.\{[^}]+\})?)/g;
   const asName = /\s*,\s*as:\s*([A-Z]\w*)/y;
   const scopeAt = aliasScopes(code);
   for (const match of code.matchAll(refs)) {
@@ -364,14 +423,14 @@ export async function extractElixirWorkspaceLinks(
       .filter((dep) => dep !== undefined);
     if (groupDeps.length === 0) continue;
 
-    // The prefix from the app name is set last: it wins when two projects have the same name
+    // A verified project namespace takes precedence over an inferred app name.
     const appsByPrefix = new Map<string, string>();
+    for (const dep of groupDeps) appsByPrefix.set(dep.modulePrefix, dep.appName);
     for (const dep of groupDeps) {
       if (!prefixes.has(dep.appName)) prefixes.set(dep.appName, await projectNamespace(dep));
       const prefix = prefixes.get(dep.appName);
       if (prefix) appsByPrefix.set(prefix, dep.appName);
     }
-    for (const dep of groupDeps) appsByPrefix.set(dep.modulePrefix, dep.appName);
     // The current application's namespace also participates in longest-prefix lookup.
     appsByPrefix.set(app.modulePrefix, app.appName);
     if (!prefixes.has(app.appName)) prefixes.set(app.appName, await projectNamespace(app));

@@ -26,6 +26,7 @@ interface ImportedSymbol {
   artifactKey: string;
   symbolName: string;
   providerFile?: string;
+  providerLine?: number;
 }
 
 type XmlNode = Record<string, unknown>;
@@ -398,7 +399,7 @@ async function indexWorkspaceTypes(
 
 function workspaceMemberTypeLookup(consumers: Set<string>) {
   const sources = new Map<string, SourceIndex>();
-  const typesByFile = new Map<string, Set<string>>();
+  const typesByFile = new Map<string, Map<string, number | undefined>>();
   const releaseTrees = createTreeReleaser();
   async function index(repoPath: string) {
     let result = sources.get(repoPath);
@@ -423,14 +424,11 @@ function workspaceMemberTypeLookup(consumers: Set<string>) {
     const candidates = new Set(imported.split('.').flatMap((name) => files.get(name) ?? []));
     for (const file of candidates) {
       if (!allowTests && isTestSource(path.relative(repoPath, file))) continue;
-      if (!(await memberTypes(repoPath, file)).has(imported)) continue;
-      const name = imported.slice(imported.lastIndexOf('.') + 1);
-      // Keep the proven file only when a bare-name graph query could select a different type.
-      const providerFile =
-        (files.get(name)?.length ?? 0) > 1
-          ? path.relative(repoPath, file).split(path.sep).join('/')
-          : undefined;
-      return { providerFile };
+      const types = await memberTypes(repoPath, file);
+      if (!types.has(imported)) continue;
+      // Other graph labels, including methods, can share this type's name.
+      const providerFile = path.relative(repoPath, file).split(path.sep).join('/');
+      return { providerFile, providerLine: types.get(imported) };
     }
     return undefined;
   }
@@ -444,8 +442,8 @@ function typeNamesOf(file: string, content: string): Set<string> {
   return names;
 }
 
-async function readJavaMemberTypes(repoPath: string, file: string): Promise<Set<string>> {
-  const names = new Set<string>();
+async function readJavaMemberTypes(repoPath: string, file: string) {
+  const names = new Map<string, number | undefined>();
   const content = await readSafeBounded(
     repoPath,
     path.relative(repoPath, file),
@@ -476,8 +474,18 @@ async function readJavaMemberTypes(repoPath: string, file: string): Promise<Set<
   return declaredTypes(root, extractor);
 }
 
-function declaredTypes(root: SyntaxNode, extractor: ClassExtractor): Set<string> {
-  const names = new Set<string>();
+function typeDeclarationName(node: SyntaxNode, extractor: ClassExtractor) {
+  if (node.type === 'annotation_type_declaration') {
+    const name = node.childForFieldName('name');
+    if (name) return extractor.qualifyScopeName?.(node, name.text);
+  }
+  return extractor.extract(node)?.qualifiedName;
+}
+
+function declaredTypes(root: SyntaxNode, extractor: ClassExtractor) {
+  const names = new Map<string, number | undefined>();
+  const bySimpleName = new Map<string, string>();
+  const duplicates = new Set<string>();
   const pending = [root];
   while (pending.length) {
     const node = pending.pop();
@@ -485,13 +493,17 @@ function declaredTypes(root: SyntaxNode, extractor: ClassExtractor): Set<string>
     // A local class in a function or initializer cannot be imported.
     if (node.type === 'block' || node.type === 'function_body' || node.type === 'lambda_literal')
       continue;
-    const name = node.childForFieldName('name');
-    const qualifiedName =
-      node.type === 'annotation_type_declaration' && name
-        ? extractor.qualifyScopeName?.(node, name.text)
-        : extractor.extract(node)?.qualifiedName;
-    if (qualifiedName) names.add(qualifiedName);
+    const qualifiedName = typeDeclarationName(node, extractor);
+    if (qualifiedName) {
+      const simple = qualifiedName.slice(qualifiedName.lastIndexOf('.') + 1);
+      if (bySimpleName.has(simple)) duplicates.add(simple);
+      bySimpleName.set(simple, qualifiedName);
+      names.set(qualifiedName, node.startPosition.row);
+    }
     for (const child of node.namedChildren) pending.push(child);
+  }
+  for (const [simple, qualified] of bySimpleName) {
+    if (!duplicates.has(simple)) names.set(qualified, undefined);
   }
   return names;
 }
@@ -566,22 +578,30 @@ async function scanJavaImports(
     let provider = await findProvider(owner, testSource);
     if (provider === undefined && ref.mayImportMembers && dot > 0) {
       const enclosing = await findProvider(parent, testSource);
-      if (enclosing !== undefined) {
+      // Generated code can be absent from the checkout. A member such as
+      // Generated.parse then belongs to the enclosing type, if identifiable.
+      if (
+        enclosing !== undefined ||
+        (isPascalCase(parent.slice(parent.lastIndexOf('.') + 1)) &&
+          !isPascalCase(name.slice(dot + 1)))
+      ) {
         owner = parent;
         provider = enclosing;
       }
     }
-    if (provider === undefined) provider = coordinateOwner(owner);
+    // null records a local or ambiguous declaration. Never guess its owner.
+    if (provider === null) return;
+    provider ??= coordinateOwner(owner);
     if (!provider) return;
     if (isStatic && !name.endsWith('.*') && (await declaresType(provider.repoPath, name)))
       owner = name;
     const symbolName = owner.slice(owner.lastIndexOf('.') + 1);
-    if (!isPascalCase(symbolName)) return;
     const declaration = await declaresType(provider.repoPath, owner);
+    if (!declaration && !isPascalCase(symbolName)) return;
     return {
       artifactKey: provider.groupId + ':' + provider.artifactId,
       symbolName,
-      providerFile: declaration?.providerFile,
+      ...declaration,
     };
   }
 
@@ -647,7 +667,7 @@ export async function extractJavaWorkspaceLinks(
       if (!providerProj) continue;
 
       const qualifiedContract = `${providerProj.artifactId}::${imp.symbolName}`;
-      const dedupKey = `${proj.groupPath}→${providerProj.groupPath}::${qualifiedContract}\0${imp.providerFile ?? ''}`;
+      const dedupKey = `${proj.groupPath}→${providerProj.groupPath}::${qualifiedContract}\0${imp.providerFile ?? ''}\0${imp.providerLine ?? ''}`;
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
 
@@ -658,6 +678,7 @@ export async function extractJavaWorkspaceLinks(
         contract: qualifiedContract,
         role: 'provider' as ContractRole,
         ...(imp.providerFile ? { providerFile: imp.providerFile } : {}),
+        ...(imp.providerLine === undefined ? {} : { providerLine: imp.providerLine }),
       };
       links.push(link);
     }

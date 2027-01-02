@@ -293,19 +293,11 @@ interface ResolvedSymbol {
 function resolveContainingSymbol(
   rows: Record<string, unknown>[],
   line: number,
+  role: HttpDetection['role'],
 ): ResolvedSymbol | null {
   const norm = (x: unknown): string => String(x ?? '');
-  // Detection lines are 1-based (`HttpDetection.line`); symbol spans are stored
-  // 0-based for the languages indexed today (parse-worker records
-  // `startPosition.row`). So the base-correct probe is `toZeroBasedLine(line)` —
-  // the same named 1-based→graph-space conversion the ingestion emitters use
-  // (#2377), rather than a bare literal. Pick the INNERMOST (smallest-span)
-  // symbol whose span contains the probe. Only if nothing contains the 0-based
-  // probe do we retry with the raw `line` — a defensive fallback for any future
-  // language that stores 1-based spans. Probing 0-based first (rather than
-  // OR-ing both) avoids the +1 slack mis-picking a one-line sibling that sits on
-  // `line`. The helper's `Math.max(0, …)` clamp is inert here: every plugin sets
-  // `line` from `startPosition.row + 1`, so it is always >= 1.
+  // A provider's decorator can precede its declaration by one line. For
+  // consumers the next line may belong to an entirely different function.
   const pick = (probe: number): ResolvedSymbol | null => {
     let best: ResolvedSymbol | null = null;
     let bestSpan = Number.POSITIVE_INFINITY;
@@ -328,7 +320,7 @@ function resolveContainingSymbol(
     }
     return best && best.uid ? best : null;
   };
-  return pick(toZeroBasedLine(line)) ?? pick(line);
+  return pick(toZeroBasedLine(line)) ?? (role === 'provider' ? pick(line) : null);
 }
 
 /** A Function/Method in the file matching `name` exactly (for named handlers). */
@@ -486,11 +478,14 @@ function requestsForFetchContract(
   const sites = [...reason.matchAll(/\|site:(\d+:\d+):([A-Z]*):([^|]*)(?=\||$)/g)];
   if (!sites.length) {
     const candidates = requestsOfEdge(consumers, pathNorm, basesOfEdge(reason));
-    // A legacy edge can represent multiple direct calls, even with different
-    // verbs. Keep each proven call instead of inventing an aggregate GET.
+    // Split a legacy edge only when the scan proves distinct call sites.
+    // Different verb guesses for a single site remain ambiguous.
     if (
       candidates.length > 1 &&
-      candidates.every((d) => normalizeConsumerPath(d.path) === pathNorm)
+      candidates.every(
+        (d) => normalizeConsumerPath(d.path) === pathNorm && (d.requestSite || d.line != null),
+      ) &&
+      new Set(candidates.map((d) => d.requestSite ?? d.line)).size === candidates.length
     ) {
       return candidates.map((detection) => ({ method: detection.method, detection }));
     }
@@ -952,7 +947,7 @@ export class HttpRouteExtractor implements ContractExtractor {
       // (d.name === null) DO resolve by containment — there the enclosing symbol
       // is the right one.
       if (syms.length === 0 || d.line == null) return null;
-      return resolveContainingSymbol(syms, d.line);
+      return resolveContainingSymbol(syms, d.line, d.role);
     };
 
     // Run the graph provider pass FIRST. After #2138 Part 2 it reads handler
@@ -1183,7 +1178,12 @@ export class HttpRouteExtractor implements ContractExtractor {
           path: pathNorm,
           pathSegments: pathNorm.split('/').filter(Boolean),
           extractionStrategy: 'graph_assisted',
-          ...(method === 'GET' && servesHeadViaGet(routeSource) ? { acceptsHead: true } : {}),
+          ...(method === 'GET' &&
+          (servesHeadViaGet(routeSource) ||
+            (routeSource === 'framework-route' &&
+              getPluginForFile(filePath)?.frameworkGetAcceptsHead))
+            ? { acceptsHead: true }
+            : {}),
           routeSource,
         },
       });
@@ -1275,6 +1275,7 @@ export class HttpRouteExtractor implements ContractExtractor {
           extractionStrategy: resolved ? 'source_scan_resolved' : 'source_scan',
           framework: d.framework,
           ...(d.acceptsHead ? { acceptsHead: true } : {}),
+          ...(d.routerId ? { headRouters: [d.routerId] } : {}),
         },
       });
     }
@@ -1391,17 +1392,16 @@ export class HttpRouteExtractor implements ContractExtractor {
   }
 
   private dedupeContracts(items: ExtractedContract[]): ExtractedContract[] {
-    const seen = new Set<string>();
-    const out: ExtractedContract[] = [];
+    const seen = new Map<string, ExtractedContract>();
     for (const c of items) {
       // Two functions of one name in one file (a method in each of two classes) are two symbols:
       // the uid, where the contract has one, tells them apart.
       const k = `${c.contractId}|${c.symbolRef.filePath}|${c.symbolRef.name}|${c.symbolUid}`;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      out.push(c);
+      const existing = seen.get(k);
+      if (existing) mergeHeadSupport(existing, c);
+      else seen.set(k, c);
     }
-    return out;
+    return [...seen.values()];
   }
 }
 
@@ -1413,17 +1413,11 @@ function mergeConsumers(
   graph: ExtractedContract[],
   source: ExtractedContract[],
 ): ExtractedContract[] {
-  const group = (c: ExtractedContract) => JSON.stringify([c.contractId, c.symbolRef.filePath]);
-  const callers = new Set(source.filter((c) => c.symbolUid).map(group));
-  // A legacy edge can summarize several resolved callers. Only keep its
-  // file-level fallback when the source cannot account for the request.
-  const resolved = graph.filter(
-    (c) =>
-      c.symbolUid ||
-      (typeof c.meta.fetchReason === 'string' && c.meta.fetchReason.includes('|site:')) ||
-      !callers.has(group(c)),
+  // A resolved caller cannot stand in for a module-level request or an
+  // ambiguous base expansion. Direct calls were split at their sites above.
+  return supplement(graph, source, (c) =>
+    JSON.stringify([c.contractId, c.symbolRef.filePath, c.symbolUid]),
   );
-  return supplement(resolved, source, (c) => JSON.stringify([group(c), c.symbolUid]));
 }
 
 function providersByFile(contracts: ExtractedContract[]) {
@@ -1439,8 +1433,19 @@ function providersByFile(contracts: ExtractedContract[]) {
 
 function sameProvider(graph: ExtractedContract, source: ExtractedContract, unique: boolean) {
   if (graph.symbolUid && source.symbolUid) return graph.symbolUid === source.symbolUid;
-  if (graph.symbolName === source.symbolName) return true;
-  return unique && graph.symbolName === path.basename(graph.symbolRef.filePath);
+  return (
+    unique &&
+    (graph.symbolName === source.symbolName ||
+      graph.symbolName === path.basename(graph.symbolRef.filePath))
+  );
+}
+
+function mergeHeadSupport(target: ExtractedContract, source: ExtractedContract) {
+  if (source.meta.acceptsHead) target.meta.acceptsHead = true;
+  if (Array.isArray(source.meta.headRouters)) {
+    const existing = Array.isArray(target.meta.headRouters) ? target.meta.headRouters : [];
+    target.meta.headRouters = [...new Set([...existing, ...source.meta.headRouters])];
+  }
 }
 
 function mergeProviders(
@@ -1450,20 +1455,17 @@ function mergeProviders(
   // A graph edge can lack router semantics. Propagate them only to its
   // handler, never to another service registering the same path.
   const graphGroups = providersByFile(graph);
-  for (const [key, sources] of providersByFile(
-    source.filter((c) => c.contractId.startsWith('http::GET::')),
-  )) {
-    const targets = graphGroups.get(key);
-    if (!targets) continue;
+  const out = [...graph];
+  for (const [key, sources] of providersByFile(source)) {
+    const targets = graphGroups.get(key) ?? [];
     const unique = sources.length === 1 && targets.length === 1;
-    for (const target of targets) {
-      if (sources.some((c) => c.meta.acceptsHead && sameProvider(target, c, unique)))
-        target.meta.acceptsHead = true;
+    for (const candidate of sources) {
+      const target = targets.find((c) => sameProvider(c, candidate, unique));
+      if (target) mergeHeadSupport(target, candidate);
+      else out.push(candidate);
     }
   }
-  return supplement(graph, source, (c) =>
-    JSON.stringify([c.contractId, c.meta.acceptsHead === true]),
-  );
+  return out;
 }
 
 function supplement(

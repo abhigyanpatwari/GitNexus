@@ -589,6 +589,15 @@ interface LanguageProviderConfig {
   /** Importable package declared by a workspace source, if any. */
   readonly readWorkspacePackage?: (source: string, filePath: string) => WorkspacePackage | null;
 
+  /** Resolve package entry points and re-exports against known workspace files. */
+  readonly workspaceModuleResolver?: {
+    resolveFile(stem: string, files: ReadonlySet<string>): string | null;
+    matchSubpathMap(
+      paths: ReadonlyMap<string, readonly string[]>,
+      specifier: string,
+    ): readonly string[] | null;
+  };
+
   /** Source imports used to link projects in a workspace manifest. Providers that
    * return qualified member uses may report declarations first. A false return for
    * every declaration lets them skip the member-use scan. */

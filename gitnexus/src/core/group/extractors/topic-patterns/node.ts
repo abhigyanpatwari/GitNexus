@@ -18,6 +18,16 @@ function staticTopic(value: SyntaxNode): string | null {
   return decodeStringLiteral(value.text);
 }
 
+function effectiveKey(node: SyntaxNode, key: string) {
+  if (prototypePropertyKey(node.text) !== key) return false;
+  for (let next = node.parent?.nextNamedSibling; next; next = next.nextNamedSibling) {
+    const property = next.childForFieldName('key');
+    if (property && prototypePropertyKey(property.text) === key) return false;
+    if (next.type === 'shorthand_property_identifier' && next.text === key) return false;
+  }
+  return true;
+}
+
 /**
  * Node.js / TypeScript topic extraction patterns.
  *
@@ -48,8 +58,7 @@ function kafkaTopic(role: TopicMeta['role'], key: 'topic' | 'topics'): PatternSp
       broker: 'kafka',
       confidence: 0.8,
       symbolName: `${object}.${property}`,
-      decode: (node, captures) =>
-        prototypePropertyKey(captures.key.text) === key ? staticTopic(node) : null,
+      decode: (node, captures) => (effectiveKey(captures.key, key) ? staticTopic(node) : null),
     },
     query: `
       (call_expression

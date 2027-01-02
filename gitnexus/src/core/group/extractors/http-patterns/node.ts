@@ -538,6 +538,9 @@ function frameworkDetection(route: FrameworkRoute, facts: FrameworkRouteFacts): 
       ? { acceptsHead: true }
       : {}),
     framework: route.decoratorName?.startsWith('hono.') ? 'hono' : 'express',
+    ...(route.frameworkReceiverId && (route.httpMethod === 'GET' || route.httpMethod === 'HEAD')
+      ? { routerId: route.frameworkReceiverId }
+      : {}),
     method: route.httpMethod ?? '*',
     path: route.routePath,
     name,
@@ -554,6 +557,8 @@ function nestDetection(route: ReturnType<typeof extractNestRoutes>[number]): Htt
     role: 'provider',
     framework: 'nest',
     method: route.httpMethod,
+    ...(route.httpMethod === 'GET' ? { acceptsHead: true } : {}),
+    strictHandlerResolution: true,
     // The prefix travels separately at the ingestion layer, so the join is
     // ours to do — with ingestion's own joiner, so the two layers cannot
     // disagree about the URL either.

@@ -7,7 +7,7 @@ import Parser from 'tree-sitter';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
 import type { ExtractedContract, RepoHandle } from '../types.js';
-import { readSafe } from './fs-utils.js';
+import { outsideRepository, readSafe } from './fs-utils.js';
 import { parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import {
@@ -169,13 +169,32 @@ function searchIncludePaths(repoPath: string) {
   return async (suffixes: string[], candidate: string) => {
     if (!pathsByName) {
       pathsByName = new Map();
-      const paths = await glob('**/*.thrift', {
+      const paths = await glob('**/*', {
         cwd: await resolveGlobRoot(repoPath),
-        nodir: true,
+        dot: true,
         follow: false,
+        withFileTypes: true,
+        ignore: {
+          childrenIgnored: (entry) => entry.name === '.git' || entry.isSymbolicLink(),
+          ignored: (entry) => !entry.isSymbolicLink() && !entry.name.endsWith('.thrift'),
+        },
       });
-      for (const rel of paths) {
-        const file = normalizeThriftPath(rel);
+      for (const entry of paths) {
+        // A linked directory could hide a matching IDL. For a link to a
+        // regular file in this checkout, only the link's own name matters.
+        if (entry.isSymbolicLink()) {
+          const target = await entry.readlink();
+          if (
+            !target ||
+            outsideRepository(target.relative()) ||
+            !(await target.lstat())?.isFile()
+          ) {
+            pathsByName.clear();
+            return false;
+          }
+          if (!entry.name.endsWith('.thrift')) continue;
+        } else if (!entry.isFile()) continue;
+        const file = normalizeThriftPath(entry.relative());
         const key = path.posix.basename(file);
         const group = pathsByName.get(key) ?? [];
         group.push(file);

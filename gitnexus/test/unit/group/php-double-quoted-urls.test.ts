@@ -73,7 +73,35 @@ describe('PHP consumers with a double-quoted URL', () => {
     const tree = parser.parse(`Route::get(${expr},handler);`);
     expect(extractRouteUriArg(tree.rootNode.descendantsOfType('arguments')[0])).toBe(value);
   });
+  it.each([
+    ['global $other, $path;', []],
+    ['global $other;', [['GET', '/api/users']]],
+  ] as const)('checks the global names used by a function with %s', (declaration, expected) => {
+    expect(
+      consumers(`$path='/api/users';
+function changePath() { ${declaration} $path='/api/orders'; }
+changePath();
+new Request('GET', $path);`),
+    ).toEqual(expected);
+  });
+  it.each([
+    ['changePath();', []],
+    ['if ($ok) { CHANGEPATH(); }', []],
+    ['unrelated();', [['GET', '/api/users']]],
+  ] as const)('checks calls to previously declared global writers in %s', (call, expected) => {
+    expect(
+      consumers(`function changePath() { global $path; $path='/api/orders'; }
+$path='/api/users';
+${call}
+new Request('GET', $path);`),
+    ).toEqual(expected);
+  });
   it('ignores writes local to an unrelated callback', () => {
+    expect(
+      consumers(`$path='/api/users';
+if (true) { (function () { global $path; $path='/api/admin'; })(); }
+new Request('GET', $path);`),
+    ).toEqual([]);
     expect(
       consumers(
         `$path='/api/users'; $f=function () { $path='/wrong'; }; new Request('GET', $path);`,

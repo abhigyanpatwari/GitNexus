@@ -100,10 +100,10 @@ export const goProvider = defineLanguage({
   id: SupportedLanguages.Go,
   extensions: ['.go'],
   workspaceFormat: (name) => (name.endsWith('.go') && !name.endsWith('_test.go') ? 'gomod' : null),
-  // Package members resolve without imports. Include internal/external test
-  // packages conservatively for invalidation, including when a file is gone.
   readWorkspacePackage,
   readWorkspaceImports,
+  // Package members resolve without imports. Include internal/external test
+  // packages conservatively for invalidation, including when a file is gone.
   incrementalResolutionGroup: goPackageDir,
   isResolutionConfigFile: isGoResolutionConfigFile,
   entryPointPatterns: [/Handler$/, /^Serve/, /^New[A-Z]/, /^Make[A-Z]/],

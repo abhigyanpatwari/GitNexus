@@ -7,6 +7,7 @@ import type { WorkspacePackage } from '../../ingestion/language-provider.js';
 import { getMaxFileSizeBytes } from '../../ingestion/utils/max-file-size.js';
 import { readSafeBounded } from './fs-utils.js';
 import { ParseTimeoutError } from '../../tree-sitter/safe-parse.js';
+import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 
 import { logger } from '../../logger.js';
 interface GoModuleMeta {
@@ -20,7 +21,10 @@ interface ImportedSymbol {
   modulePath: string;
   symbolName: string;
   filePath: string;
+  providerFiles: string[];
 }
+
+type PackageSource = WorkspacePackage & { file: string };
 
 async function parseGoMod(
   repoPath: string,
@@ -78,8 +82,8 @@ async function parseGoMod(
 // Cache the directory listing and each requested package for this discovery run.
 function workspacePackages() {
   const files = new Map<string, Map<string, string[]>>();
-  const cache = new Map<string, WorkspacePackage[]>();
-  return async (repo: string, subdir: string): Promise<WorkspacePackage[]> => {
+  const cache = new Map<string, PackageSource[]>();
+  return async (repo: string, subdir: string): Promise<PackageSource[]> => {
     const key = `${repo}\0${subdir}`;
     const cached = cache.get(key);
     if (cached) return cached;
@@ -95,11 +99,11 @@ function workspacePackages() {
       files.set(repo, dirs);
     }
     const { getProviderForFile } = await import('../../ingestion/languages/index.js');
-    const result: WorkspacePackage[] = [];
+    const result: PackageSource[] = [];
     for (const file of dirs.get(subdir || '.') ?? []) {
       const source = await readSafeBounded(repo, file, getMaxFileSizeBytes());
       const pkg = source && getProviderForFile(file)?.readWorkspacePackage?.(source, file);
-      if (pkg) result.push(pkg);
+      if (pkg) result.push({ ...pkg, file });
     }
     cache.set(key, result);
     return result;
@@ -108,16 +112,19 @@ function workspacePackages() {
 
 function compatibleNames(
   entry: GoImport,
-  packages: readonly WorkspacePackage[],
+  packages: readonly PackageSource[],
   content: string,
   file: string,
 ) {
   // A known incompatible package must not come back under a guessed name.
-  if (!packages.length) return [importName(entry)];
-  const names = new Set<string>();
+  const names = new Map<string, string[]>();
+  if (!packages.length) names.set(importName(entry), []);
   for (const pkg of packages) {
+    if (!pkg.availableTo(content, file)) continue;
     const local = entry.alias ?? pkg.name;
-    if (!names.has(local) && pkg.availableTo(content, file)) names.add(local);
+    const files = names.get(local) ?? [];
+    files.push(pkg.file);
+    names.set(local, files);
   }
   return names;
 }
@@ -129,22 +136,49 @@ async function importOwners(
   knownModules: Map<string, string>,
   packageNames: ReturnType<typeof workspacePackages>,
 ) {
-  const owners = new Map<string, string | null>();
+  type Owner = { modulePath: string; providerFiles: string[] };
+  const owners = new Map<string, Owner | null>();
+  const alternatives = new Map<string, Owner | null>();
   for (const entry of imports) {
     const { importPath } = entry;
-    const matched = entry.matched;
+    let matched = entry.matched;
     const repo = matched && knownModules.get(matched);
     if (!matched || !repo) {
-      if (entry.alias) owners.set(entry.alias, null);
+      // An outside import may own a name that is only one of several
+      // build-specific alternatives in a workspace dependency.
+      const reserved = entry.alias ? owners : alternatives;
+      reserved.set(importName(entry), null);
       continue;
     }
-    const subdir = importPath.slice(matched.length + 1);
-    const packages = await packageNames(repo, subdir);
-    for (const name of compatibleNames(entry, packages, content, file)) {
-      owners.set(name, owners.has(name) ? null : matched);
+    let packages = await packageNames(repo, importPath.slice(matched.length + 1));
+    // A longer workspace prefix need not contain the package. Never look
+    // through an external module or the importing module itself.
+    if (!packages.length) {
+      for (const parent of parentModules(importPath, matched, knownModules)) {
+        const candidate = knownModules.get(parent);
+        if (!candidate) break;
+        packages = await packageNames(candidate, importPath.slice(parent.length + 1));
+        if (packages.length) {
+          matched = parent;
+          break;
+        }
+      }
+    }
+    const names = compatibleNames(entry, packages, content, file);
+    const claims = names.size > 1 ? alternatives : owners;
+    for (const [name, providerFiles] of names) {
+      claims.set(name, claims.has(name) ? null : { modulePath: matched, providerFiles });
     }
   }
+  for (const [name, alternative] of alternatives)
+    if (!owners.has(name)) owners.set(name, alternative);
   return owners;
+}
+
+function parentModules(importPath: string, matched: string, modules: Map<string, string>) {
+  return [...modules.keys()]
+    .filter((name) => name.length < matched.length && importPath.startsWith(name + '/'))
+    .sort((a, b) => b.length - a.length);
 }
 
 /** `knownModules` maps the path of each module to the folder of its repository. */
@@ -156,10 +190,12 @@ async function scanGoImports(
   const results: ImportedSymbol[] = [];
   const { getProviderForFile } = await import('../../ingestion/languages/index.js');
   const sourceFiles = await findGoFiles(repoPath);
+  const releaseTrees = createTreeReleaser();
 
   for (const relFile of sourceFiles) {
     const content = await readSafeBounded(repoPath, relFile, getMaxFileSizeBytes());
     if (!content?.includes('import')) continue;
+    await releaseTrees();
     try {
       const imports: GoImport[] = [];
       const refs = getProviderForFile(relFile)?.readWorkspaceImports?.(
@@ -175,8 +211,8 @@ async function scanGoImports(
       const owners = await importOwners(imports, content, relFile, knownModules, packageNames);
       for (const { name } of refs) {
         const [pkg, symbolName] = name.split('.');
-        const modulePath = owners.get(pkg);
-        if (modulePath) results.push({ modulePath, symbolName, filePath: relFile });
+        const owner = owners.get(pkg);
+        if (owner) results.push({ ...owner, symbolName, filePath: relFile });
       }
     } catch (error) {
       if (!(error instanceof ParseTimeoutError)) throw error;
@@ -281,7 +317,7 @@ export async function extractGoWorkspaceLinks(
       if (!providerMod) continue;
 
       const qualifiedContract = `${imp.modulePath}::${imp.symbolName}`;
-      const key = `${mod.groupPath}→${providerMod.groupPath}::${qualifiedContract}`;
+      const key = `${mod.groupPath}→${providerMod.groupPath}::${qualifiedContract}\0${imp.providerFiles.join('\0')}`;
       if (seen.has(key)) continue;
       seen.add(key);
 
@@ -291,6 +327,8 @@ export async function extractGoWorkspaceLinks(
         type: 'custom',
         contract: qualifiedContract,
         role: 'provider' as ContractRole,
+        ...(imp.providerFiles.length === 1 && { providerFile: imp.providerFiles[0] }),
+        ...(imp.providerFiles.length > 1 && { providerFiles: imp.providerFiles }),
       };
       links.push(link);
     }

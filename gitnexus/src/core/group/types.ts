@@ -35,6 +35,10 @@ export interface GroupManifestLink {
   role: ContractRole;
   /** Optional in-memory declaration evidence from workspace discovery. */
   providerFile?: string;
+  /** Zero-based declaration line for same-named types in the same file. */
+  providerLine?: number;
+  /** Build-compatible source files when an import identifies a package. */
+  providerFiles?: readonly string[];
 }
 
 export interface DetectConfig {

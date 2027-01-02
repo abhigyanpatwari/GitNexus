@@ -131,6 +131,7 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
       continue;
     }
 
+    const local = localModuleScopes(content, normalizedCrates);
     // Match patterns, also when rustfmt wraps the group over several lines:
     //   use crate_name::Type;
     //   use crate_name::module::Type;
@@ -143,7 +144,7 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
     while ((match = useRegex.exec(content)) !== null) {
       const crateName = match[1];
       const originalCrateName = normalizedCrates.get(crateName);
-      if (!originalCrateName) continue;
+      if (!originalCrateName || local(crateName, match.index)) continue;
 
       const importPath = match[2].trim();
 
@@ -194,6 +195,28 @@ function blockCommentEnd(source: string, start: number): number {
   return mark.lastIndex;
 }
 
+// A mod item shadows a crate throughout its enclosing block, including
+// imports before the declaration. Record the block once after masking strings.
+function localModuleScopes(code: string, crates: ReadonlyMap<string, string>) {
+  type Scope = { start: number; end: number };
+  const blocks: Scope[] = [{ start: 0, end: code.length }];
+  const scopes = new Map<string, Scope[]>();
+  for (const token of code.matchAll(/\bmod\s+(?:r#)?(\w+)(?=\s*[;{])|[{}]/g)) {
+    const name = token[1];
+    if (token[0] === '{') blocks.push({ start: token.index, end: code.length });
+    else if (token[0] === '}' && blocks.length > 1) {
+      blocks[blocks.length - 1].end = token.index;
+      blocks.pop();
+    } else if (name && crates.has(name)) {
+      const list = scopes.get(name) ?? [];
+      list.push(blocks[blocks.length - 1]);
+      scopes.set(name, list);
+    }
+  }
+  return (name: string, offset: number) =>
+    scopes.get(name)?.some(({ start, end }) => start <= offset && offset < end);
+}
+
 /** Track each enclosing group so that Color::{self, Red} imports Color and Red. */
 function* importedNames(path: string): Iterable<string> {
   const parents: string[] = [];
@@ -202,7 +225,7 @@ function* importedNames(path: string): Iterable<string> {
     const delimiter = mark[0];
     const part = path.slice(start, mark.index);
     start = mark.index + 1;
-    const name = part.split(/(?<!#)\bas\b/, 1)[0].trim();
+    const name = part.split(/\s+as\s+/, 1)[0].trim();
     if (delimiter === '{') {
       parents.push(extractSymbolName(name.replace(/::$/, '')) ?? '');
       continue;

@@ -111,8 +111,10 @@ const GO_TOPIC_SPEC: LanguagePatterns<Omit<TopicMeta, 'decode'>> = {
             field: (field_identifier) @method (#eq? @method "SubscribeTopics"))
           arguments: (argument_list . (comment)* .
             (composite_literal
+              type: (slice_type element: (type_identifier) @ty (#eq? @ty "string"))
               body: (literal_value
-                ${TOPIC_ELEMENT}))))
+                ${TOPIC_ELEMENT}))
+            . (comment)* . (_) @callback (#not-match? @callback "^/[/*]")))
       `,
     },
     kafkaStruct('sarama', 'ProducerMessage', 'provider'),

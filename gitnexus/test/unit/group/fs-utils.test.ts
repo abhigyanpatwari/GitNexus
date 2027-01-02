@@ -13,6 +13,22 @@ describe('group extractor readSafe', () => {
     await Promise.all(tempDirs.splice(0).map((dir) => cleanupTempDir(dir)));
   });
 
+  it('uses nested ignore rules and honours explicit inclusions of default exclusions', async () => {
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-workspace-'));
+    tempDirs.push(repo);
+    await fs.mkdir(path.join(repo, 'src', 'scratch'), { recursive: true });
+    await fs.mkdir(path.join(repo, 'build'));
+    await fs.writeFile(path.join(repo, '.gitnexusignore'), '!build/\n');
+    await fs.writeFile(path.join(repo, 'build/keep.ts'), '');
+    await fs.writeFile(path.join(repo, 'src/.gitignore'), 'scratch/\n');
+    await fs.writeFile(path.join(repo, 'src/scratch/skip.ts'), '');
+    await fs.writeFile(path.join(repo, 'src/client.ts'), '');
+    expect((await findWorkspaceFiles(repo, (name) => name.endsWith('.ts'))).sort()).toEqual([
+      'build/keep.ts',
+      'src/client.ts',
+    ]);
+  });
+
   it.skipIf(process.platform === 'win32')(
     'keeps in-repo source symlinks and skips directories, ignored and external targets',
     async () => {
@@ -20,12 +36,16 @@ describe('group extractor readSafe', () => {
       tempDirs.push(root);
       const repo = path.join(root, 'repo');
       await fs.mkdir(repo);
-      await fs.writeFile(path.join(repo, 'source.txt'), 'class Config {}');
+      await fs.mkdir(path.join(repo, '..project'));
+      await fs.writeFile(path.join(repo, '..project/source.txt'), 'class Config {}');
+      await fs.writeFile(path.join(repo, '..project/.gitignore'), 'ignored.txt\n');
+      await fs.writeFile(path.join(repo, '..project/ignored.txt'), 'ignored');
       await fs.writeFile(path.join(repo, 'skip.txt'), 'ignored');
       await fs.writeFile(path.join(repo, '.gitnexusignore'), 'skip.txt\n');
       await fs.writeFile(path.join(root, 'other.txt'), 'external');
       for (const [name, target] of [
-        ['included', 'source.txt'],
+        ['included', '..project/source.txt'],
+        ['nested', '..project/ignored.txt'],
         ['gone', 'missing'],
         ['dir', '.'],
         ['out', '../other.txt'],
@@ -35,6 +55,8 @@ describe('group extractor readSafe', () => {
       expect(await findWorkspaceFiles(repo, (name) => name.endsWith('.ts'))).toEqual([
         'included.ts',
       ]);
+      expect(await readSafeBounded(repo, 'included.ts', 100)).toBe('class Config {}');
+      expect(readSafe(repo, '..project/source.txt')).toBe('class Config {}');
     },
   );
   it('rejects a path whose canonical target escapes through a directory symlink', async () => {

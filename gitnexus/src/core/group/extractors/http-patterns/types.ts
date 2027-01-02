@@ -30,6 +30,8 @@ export interface HttpDetection {
   method: string;
   /** A GET registration that also handles HEAD unless a HEAD handler takes precedence. */
   acceptsHead?: boolean;
+  /** Stable within a repository, shared by the GET and HEAD registrations on one router. */
+  routerId?: string;
   /** Raw path literal as seen in source (template placeholders intact). */
   path: string;
   /**
@@ -130,6 +132,8 @@ export interface HttpLanguagePlugin {
    * languages whose route ingestion is provably complete.
    */
   routeCoverage?: 'complete' | 'partial';
+  /** GET registrations recorded as `framework-route` also handle HEAD. */
+  frameworkGetAcceptsHead?: boolean;
   /**
    * Cheap, parse-free pre-check used by the parse-skip optimization (#2138
    * Part 2). Given a file's raw source text, return `false` ONLY when the file

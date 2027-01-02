@@ -400,6 +400,66 @@ end`,
     );
     expect(result.links.map((l) => l.contract).sort()).toEqual(['Auth.User', 'Auth.Visible']);
   });
+  it.each([
+    [
+      '@libraries [{:auth, path: "../auth"}]\n def project, do: [app: :web, deps: @libraries]',
+      true,
+    ],
+    [
+      'def project, do: [app: :web, deps: common_deps()]\n defp common_deps, do: [{:auth, "~> 1"}]',
+      true,
+    ],
+    [
+      'def project, do: [app: :web, deps: deps()]\n defp deps, do: common() ++ extra()\n defp common, do: [{:auth, "~> 1"}]\n defp extra, do: []',
+      true,
+    ],
+    [
+      'def project, do: [app: :web, deps: deps()]\n defp deps, do: helper()\n defp helper, do: deps()\n defp unused, do: [{:auth, "~> 1"}]',
+      false,
+    ],
+    ['@unused [{:auth, "~> 1"}]\n def project, do: [app: :web, deps: []]', false],
+  ] as const)('follows only reachable Mix dependencies in %s', async (body, matched) => {
+    await writeFile('auth/mix.exs', '[app: :auth]');
+    await writeFile('web/mix.exs', `defmodule Web.MixProject do\n ${body}\nend`);
+    await writeFile('web/lib/login.ex', 'alias Auth.Token');
+    const result = await extractNamed(['auth', 'web']);
+    expect(result.links.map((l) => l.contract)).toEqual(matched ? ['Auth.Token'] : []);
+  });
+
+  async function extractNamed(names: string[]) {
+    return extractElixirWorkspaceLinks(
+      Object.fromEntries(names.map((n) => [n, n])),
+      new Map(names.map((n) => [n, path.join(tmpDir, n)])),
+    );
+  }
+
+  it.each([
+    '@moduledoc """\n A literal " quote and Auth.Hidden\n """\n alias Auth.Token',
+    '@doc ~S"""\n " Auth.Hidden.call() "\n """\n alias Auth.Token',
+    String.raw`@quote ?\"` + '\n alias Auth.Token',
+    'def first, do: (alias Other.Auth; Auth.ignore())\n def second, do: Auth.Token.check()',
+    'def state, do: :Auth\n alias Auth.Token',
+  ])('only links executable, in-scope references in %s', async (source) => {
+    await writeFile('auth/mix.exs', '[app: :auth]');
+    await writeFile('web/mix.exs', '[app: :web, deps: [{:auth, "~> 1"}]]');
+    await writeFile('web/lib/login.ex', `defmodule Web.Login do\n ${source}\nend`);
+    expect((await extractNamed(['auth', 'web'])).links.map((l) => l.contract)).toEqual([
+      'Auth.Token',
+    ]);
+  });
+
+  it('prefers a declared project namespace over another dependency’s inferred prefix', async () => {
+    await writeFile('one/mix.exs', 'defmodule Two.MixProject do\n [app: :one]\nend');
+    await writeFile('one/lib/token.ex', 'defmodule Two.Token do\nend');
+    await writeFile('two/mix.exs', 'defmodule Other.MixProject do\n [app: :two]\nend');
+    await writeFile('two/lib/helper.ex', 'defmodule Other.Helper do\nend');
+    await writeFile('web/mix.exs', '[app: :web, deps: [{:one,"1"}, {:two,"1"}]]');
+    await writeFile('web/lib/login.ex', 'alias Two.Token');
+    expect((await extractNamed(['one', 'two', 'web'])).links).toMatchObject([
+      { from: 'one', contract: 'Two.Token' },
+    ]);
+  });
+
   it('uses the longest full module name for root calls and never links its suffix', async () => {
     const names = ['acme', 'auth', 'acme_auth', 'web'];
     await writeFile('acme/mix.exs', '[app: :acme]');
@@ -447,6 +507,27 @@ end`,
       new Map(['auth', 'web'].map((n) => [n, path.join(tmpDir, n)])),
     );
     expect(result.links.map((l) => l.contract).sort()).toEqual(['Auth.Token', 'Auth.User']);
+  });
+
+  it.each([
+    'def first, do: :ok',
+    'def first, do: (\n alias Web.Auth\n Auth.Hidden.check()\n)',
+    'def first, do: :ok; :done',
+  ])('keeps module aliases after %s', async (definition) => {
+    await writeFile('auth/mix.exs', '[app: :auth]');
+    await writeFile('web/mix.exs', '[app: :web, deps: [{:auth, "1"}]]');
+    await writeFile(
+      'web/lib/login.ex',
+      `defmodule Web.Login do
+  ${definition}
+  alias Web.Auth
+  def second, do: Auth.Token.check()
+  def third, do: Elixir.Auth.Real.check()
+end`,
+    );
+    expect((await extractNamed(['auth', 'web'])).links.map((l) => l.contract)).toEqual([
+      'Auth.Real',
+    ]);
   });
 
   it('scopes implicit aliases and preserves explicit root references', async () => {

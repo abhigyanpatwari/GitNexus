@@ -394,6 +394,36 @@ describe('PythonWorkspaceExtractor', () => {
       "import distutils.core\ndistutils.core.setup(name='myapp', install_requires=['datalib'])\n",
     ],
     [
+      'setup.py, aliased distutils function after an unrelated setup',
+      'setup.py',
+      "from distutils.core import setup as configure\nsetup()\nconfigure(name='myapp', install_requires=['datalib'])\n",
+    ],
+    [
+      'setup.py, aliased distutils module',
+      'setup.py',
+      "import distutils.core as core\ncore.setup(name='myapp', install_requires=['datalib'])\n",
+    ],
+    [
+      'setup.py, literal list passed by name',
+      'setup.py',
+      "from setuptools import setup\ninstall_requires = ['datalib>=1']\nsetup(name='myapp', install_requires=install_requires)\n",
+    ],
+    [
+      'setup.py, implicit string literal concatenation',
+      'setup.py',
+      "project = 'myapp'\nsetup(name=project, install_requires=['data' 'lib>=1.0'])\n",
+    ],
+    [
+      'setup.py, options inside the main guard',
+      'setup.py',
+      "from setuptools import setup\nif __name__ == '__main__':\n    opts = dict(name='myapp', install_requires=['datalib'])\n    setup(**opts)\n",
+    ],
+    [
+      'setup.py, unrelated nested call before project metadata',
+      'setup.py',
+      "from setuptools import setup as configure\ndef unused():\n    setup(name='unrelated')\nconfigure(name='myapp', install_requires=['datalib'])\n",
+    ],
+    [
       'setup.py, extras on an earlier entry',
       'setup.py',
       "from setuptools import setup\nsetup(\n    name='myapp',\n    install_requires=['uvicorn[standard]>=0.30', 'datalib>=1.0'],\n)\n",
@@ -444,6 +474,27 @@ describe('PythonWorkspaceExtractor', () => {
   ])('ignores a commented-out dependency in %s', async (manifest, text) => {
     expect(await contractsFor(manifest, text)).toEqual([]);
   });
+  it.each([
+    "install_requires = ['datalib']\nsetup(name='myapp')",
+    "if other:\n    opts = {'install_requires':['datalib']}\nsetup(name='myapp', **opts)",
+    "deps = ['datalib']\ndeps = []\nsetup(name='myapp', install_requires=deps)",
+  ])('does not infer unused or out-of-scope dependencies from %s', async (source) => {
+    expect(await contractsFor('setup.py', source)).toEqual([]);
+  });
+  it.each(['main()', "if __name__ == '__main__':\n    main()"])(
+    'follows a setup wrapper invoked by %s and skips dormant functions',
+    async (entry) => {
+      const source = `from setuptools import setup
+def unused():
+    setup(name='unused')
+def main():
+    deps = ['datalib']
+    setup(name='myapp', install_requires=deps)
+`;
+      expect(await contractsFor('setup.py', source)).toEqual([]);
+      expect(await contractsFor('setup.py', source + entry)).toEqual(['datalib::Record']);
+    },
+  );
   it.each(['# dependencies = ["datalib"]', '[tool.example]\ndependencies = ["datalib"]'])(
     'skips dependencies outside the project table in %s',
     async (setting) => {

@@ -32,7 +32,7 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  * `Parser.Query` is not portable across grammar objects.
  */
 
-const GRPC_CREDENTIALS_RE = /(?:^|\.\s*)credentials\s*\.\s*create(?:Insecure|Ssl)$/;
+const GRPC_CREDENTIALS_RE = /^create(?:Insecure|Ssl)$/;
 const SERVICE_CLIENT_RE = /^(\w+Service)Client$/;
 const CAPITALIZED_SERVICE_RE = /^[A-Z]\w+$/;
 
@@ -90,8 +90,32 @@ const NEW_QUALIFIED_CTOR_SPEC: PatternSpec<Record<string, never>> = {
   `,
 };
 
-// Whole modules the file loads: the local name and where it comes from.
+// Whole modules and named channel credentials bound by imports or require().
 const MODULE_SPECS: PatternSpec<Record<string, never>>[] = [
+  {
+    meta: {},
+    query: `
+      (variable_declarator
+        name: (object_pattern [
+          (shorthand_property_identifier_pattern) @credential
+          (pair_pattern
+            key: (property_identifier) @credential
+            value: (identifier) @credentialAlias)
+        ] (#eq? @credential "credentials"))
+        value: (call_expression
+          function: (identifier) @fn (#eq? @fn "require")
+          arguments: (arguments . (string) @source)))
+    `,
+  },
+  {
+    meta: {},
+    query: `
+      (import_statement
+        (import_clause (named_imports
+          (import_specifier name: (identifier) @credential (#eq? @credential "credentials"))))
+        source: (string) @source)
+    `,
+  },
   {
     meta: {},
     query: `
@@ -333,10 +357,10 @@ function findFirstTypeAnnotationText(node: Parser.SyntaxNode): string | null {
   return null;
 }
 
-// A static initialization block contains even var declarations. The name
-// of a class expression, unlike a class declaration, is local to the class.
+// Static initialisers and TypeScript namespaces contain even var declarations.
+// The name of a class expression is local to the class.
 const FUNCTION_SCOPE =
-  /^(?:function_declaration|function_expression|generator_function_declaration|generator_function|method_definition|arrow_function|class_static_block)$/;
+  /^(?:function_declaration|function_expression|generator_function_declaration|generator_function|method_definition|arrow_function|class_static_block|internal_module)$/;
 const BLOCK_SCOPE =
   /^(?:statement_block|for_in_statement|for_statement|catch_clause|switch_body|class)$/;
 
@@ -366,7 +390,8 @@ function bindingScope(owner: Parser.SyntaxNode): Parser.SyntaxNode {
 
 function bindsName(node: Parser.SyntaxNode): boolean {
   const parent = node.parent;
-  if (!parent || !DECLARATION_RE.test(parent.type)) return false;
+  if (!parent || parent.type === 'type_parameter' || !DECLARATION_RE.test(parent.type))
+    return false;
   if (parent.type === 'import_specifier') {
     return (parent.childForFieldName('alias') ?? parent.childForFieldName('name'))?.id === node.id;
   }
@@ -376,7 +401,8 @@ function bindsName(node: Parser.SyntaxNode): boolean {
   );
 }
 
-type ModuleScopes = Map<number, string | null>;
+type ModuleBinding = { path: string; credentials: boolean };
+type ModuleScopes = Map<number, ModuleBinding | null>;
 
 function nearestBinding(node: Parser.SyntaxNode, scopes: ModuleScopes) {
   for (let scope = node.parent; scope; scope = scope.parent) {
@@ -423,18 +449,26 @@ function moduleSources(bundle: NodeGrpcPatternBundle, tree: Parser.Tree) {
   const bindings = new Map<string, ModuleScopes>();
   const moduleNodes = new Set<number>();
   for (const { captures } of runCompiledPatterns(bundle.modules, tree)) {
-    const { name, source } = captures;
+    const { credential, source } = captures;
+    const name =
+      captures.credentialAlias ??
+      credential?.parent?.childForFieldName('alias') ??
+      credential ??
+      captures.name;
     if (!name || !source) continue;
     const key = decodeIdentifierEscapes(name.text);
-    const scopes = bindings.get(key) ?? new Map<number, string | null>();
+    const scopes: ModuleScopes = bindings.get(key) ?? new Map();
     const id = bindingScope(bindingOwner(name)).id;
     const path = staticString(source);
-    scopes.set(id, scopes.has(id) && scopes.get(id) !== path ? null : path);
+    const prior = scopes.get(id);
+    const credentials = !!credential;
+    const conflict = scopes.has(id) && (prior?.path !== path || prior?.credentials !== credentials);
+    scopes.set(id, path && !conflict ? { path, credentials } : null);
     bindings.set(key, scopes);
     moduleNodes.add(name.id);
   }
   if (bindings.size) recordShadows(bundle, tree, bindings, moduleNodes);
-  return (receiver: Parser.SyntaxNode): string | null => {
+  return (receiver: Parser.SyntaxNode): ModuleBinding | null => {
     const scopes = bindings.get(decodeIdentifierEscapes(receiver.text));
     if (!scopes) return null;
     const id = nearestBinding(receiver, scopes);
@@ -442,12 +476,21 @@ function moduleSources(bundle: NodeGrpcPatternBundle, tree: Parser.Tree) {
   };
 }
 
-function hasChannelCredentials(args: Parser.SyntaxNode | undefined): boolean {
+function hasChannelCredentials(
+  args: Parser.SyntaxNode | undefined,
+  resolve: ReturnType<typeof moduleSources>,
+): boolean {
   const channel = args?.namedChildren.filter((arg) => arg.type !== 'comment')[1];
-  return (
-    channel?.type === 'call_expression' &&
-    GRPC_CREDENTIALS_RE.test(channel.childForFieldName('function')?.text ?? '')
-  );
+  if (channel?.type !== 'call_expression') return false;
+  const fn = channel.childForFieldName('function');
+  if (!GRPC_CREDENTIALS_RE.test(fn?.childForFieldName('property')?.text ?? '')) return false;
+  const receiver = fn?.childForFieldName('object');
+  if (!receiver) return false;
+  const named = receiver.type === 'identifier';
+  if (!named && receiver.childForFieldName('property')?.text !== 'credentials') return false;
+  const owner = named ? receiver : receiver.childForFieldName('object');
+  const binding = owner && resolve(owner);
+  return binding?.credentials === named && ['@grpc/grpc-js', 'grpc'].includes(binding.path);
 }
 
 function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetection[] {
@@ -517,8 +560,13 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
     : undefined;
   const isGeneratedClient = ({ captures }: (typeof qualifiedCtors)[number]) => {
     if (!captures.object || !SERVICE_CLIENT_RE.test(captures.ctor?.text)) return false;
-    const source = resolveModule?.(captures.object);
-    return !!source && (/grpc/i.test(source) || hasChannelCredentials(captures.args));
+    if (!resolveModule) return false;
+    const source = resolveModule(captures.object);
+    return (
+      !!source &&
+      !source.credentials &&
+      (/grpc/i.test(source.path) || hasChannelCredentials(captures.args, resolveModule))
+    );
   };
   for (const match of [
     ...runCompiledPatterns(bundle.newSimpleCtor, tree),

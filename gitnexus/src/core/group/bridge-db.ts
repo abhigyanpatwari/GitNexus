@@ -1217,6 +1217,7 @@ export async function writeBridgeUnlocked(
       // endpoints — see ContractLookupIndex.
       const lookupIndex = createContractLookupIndex();
       const insertedNodes = new Set<string>();
+      const implicitHead = new Map<string, string>();
 
       // Insert contracts — tolerate individual failures (e.g., a corrupt meta
       // that can't be serialized). The whole sync must not fail because one
@@ -1265,6 +1266,21 @@ export async function writeBridgeUnlocked(
           // resolve to a row that isn't actually in the DB.
           indexContract(lookupIndex, c, id);
           insertedNodes.add(id);
+          if (
+            c.role === 'provider' &&
+            c.meta.acceptsHead &&
+            c.contractId.startsWith('http::GET::')
+          ) {
+            const headId = contractNodeId(
+              c.repo,
+              c.contractId.replace(/^http::GET::/, 'http::HEAD::'),
+              c.role,
+              c.symbolRef.filePath,
+              c.symbolUid,
+              c.symbolRef.name,
+            );
+            implicitHead.set(headId, id);
+          }
         } catch (err) {
           report.contractsFailed++;
           recordError('contract', id, err);
@@ -1322,6 +1338,10 @@ export async function writeBridgeUnlocked(
           endpoint.symbolRef.name,
         );
         if (insertedNodes.has(id)) return id;
+        // A single handler may serve several paths. An implicit HEAD link
+        // belongs to the GET row for its path, before any symbol-only fallback.
+        const getId = implicitHead.get(id);
+        if (getId) return getId;
         // Several Socket.IO contracts can share an indexed File UID, so only the
         // row for this direction, channel and event belongs to this link.
         if (link.type === 'socketio') return null;

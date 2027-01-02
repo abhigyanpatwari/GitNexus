@@ -24,6 +24,7 @@ import {
 } from '../../../src/core/group/bridge-db.js';
 import { getGroupSyncLockDir, withGroupSyncLock } from '../../../src/core/group/group-lock.js';
 import { BRIDGE_SCHEMA_VERSION } from '../../../src/core/group/bridge-schema.js';
+import { runExactMatch } from '../../../src/core/group/matching.js';
 import { retryRename } from '../../../src/storage/fs-atomic.js';
 import type { BridgeHandle, CrossLink } from '../../../src/core/group/types.js';
 import { makeContract } from './fixtures.js';
@@ -523,6 +524,37 @@ describe('writeBridge + read', () => {
           'MATCH (a:Contract)-[:ContractLink]->(:Contract) RETURN a.symbolUid AS uid ORDER BY uid',
         );
         expect(rows).toEqual([{ uid: 'a' }, { uid: 'b' }]);
+      } finally {
+        await closeBridgeDb(handle);
+      }
+    },
+  );
+
+  itLbugReopen(
+    'stores an implicit HEAD link on the matching GET route of a shared handler',
+    async () => {
+      const contracts = [
+        makeContract({ repo: 'client', role: 'consumer', contractId: 'http::HEAD::/items' }),
+        makeContract({ contractId: 'http::GET::/items', meta: { acceptsHead: true } }),
+        makeContract({ contractId: 'http::POST::/save' }),
+      ];
+      const { matched } = runExactMatch(contracts);
+      const report = await writeBridge(tmpDir, {
+        contracts,
+        crossLinks: matched,
+        missingRepos: [],
+        repoSnapshots: {},
+      });
+      expect(report.linksInserted).toBe(1);
+      const handle = await openBridgeDbReadOnly(tmpDir);
+      if (!handle) throw new Error('Expected the bridge to open');
+      try {
+        expect(
+          await queryBridge(
+            handle,
+            'MATCH (a:Contract)-[:ContractLink]->(b:Contract) RETURN a.contractId AS source, b.contractId AS target',
+          ),
+        ).toEqual([{ source: 'http::HEAD::/items', target: 'http::GET::/items' }]);
       } finally {
         await closeBridgeDb(handle);
       }

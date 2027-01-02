@@ -213,11 +213,13 @@ function isAllowedProvider(consumer: StoredContract, provider: StoredContract): 
   )
     return false;
   const declared = declaredProviderRepo(consumer);
-  return declared === undefined || provider.repo === declared;
+  if (declared === undefined) return true;
+  const uid = consumer.meta.providerUid;
+  return provider.repo === declared && (uid === undefined || provider.symbolUid === uid);
 }
 
 /**
- * Drop the matching-only provider name (#1188). Keep the fact that the
+ * Drop the matching-only provider name and UID (#1188). Keep the fact that the
  * provider was unreadable on that declaration. Another consumer can have
  * the same id and symbol but name a healthy provider.
  */
@@ -227,6 +229,7 @@ export function withoutDeclaredProvider(
 ): StoredContract {
   if (contract.meta.source !== 'manifest' || !('providerRepo' in contract.meta)) return contract;
   const { providerRepo, ...meta } = contract.meta;
+  delete meta.providerUid;
   if (typeof providerRepo === 'string' && unreadable?.has(providerRepo)) {
     meta.providerUnreadable = true;
   }
@@ -278,9 +281,16 @@ function matchedLink(
   };
 }
 
-function headRouteKey(provider: StoredContract): string {
+function headRouteKey(provider: StoredContract, router?: string): string {
   const path = normalizeContractId(provider.contractId).replace(/^http::(?:HEAD|GET)::/, '');
-  return JSON.stringify([provider.repo, provider.service, path]);
+  return JSON.stringify([provider.repo, provider.service, path, router]);
+}
+
+function headRoutes(provider: StoredContract): string[] {
+  const routers = provider.meta.headRouters;
+  return Array.isArray(routers) && routers.length
+    ? routers.map((router) => headRouteKey(provider, router))
+    : [headRouteKey(provider)];
 }
 
 function explicitHeadRoutes(contracts: StoredContract[]): Set<string> {
@@ -292,14 +302,14 @@ function explicitHeadRoutes(contracts: StoredContract[]): Set<string> {
           p.type === 'http' &&
           normalizeContractId(p.contractId).startsWith('http::HEAD::'),
       )
-      .map(headRouteKey),
+      .flatMap(headRoutes),
   );
 }
 
 function servesHead(provider: StoredContract, explicit: Set<string>): boolean {
   return (
     !normalizeContractId(provider.contractId).startsWith('http::GET::') ||
-    (provider.meta.acceptsHead === true && !explicit.has(headRouteKey(provider)))
+    (provider.meta.acceptsHead === true && headRoutes(provider).some((key) => !explicit.has(key)))
   );
 }
 

@@ -1,6 +1,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+/** Test path components, so a repository directory named "..project" stays valid. */
+export function outsideRepository(relative: string): boolean {
+  return relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative);
+}
+
 /**
  * Safely read a file inside a repo, rejecting any path that escapes
  * `repoPath` via `..` traversal or absolute segments. Returns `null` if
@@ -14,7 +19,7 @@ export function readSafe(repoPath: string, rel: string): string | null {
   const abs = path.resolve(repoPath, rel);
   const base = path.resolve(repoPath);
   const relToBase = path.relative(base, abs);
-  if (relToBase.startsWith('..') || path.isAbsolute(relToBase)) return null;
+  if (outsideRepository(relToBase)) return null;
   try {
     return fs.readFileSync(abs, 'utf-8');
   } catch {
@@ -42,13 +47,13 @@ export async function readSafeBoundedBytes(
   const abs = path.resolve(repoPath, rel);
   const base = path.resolve(repoPath);
   const relToBase = path.relative(base, abs);
-  if (relToBase.startsWith('..') || path.isAbsolute(relToBase)) return null;
+  if (outsideRepository(relToBase)) return null;
 
   try {
     const canonicalBase = await fs.promises.realpath(base);
     const canonicalFile = await fs.promises.realpath(abs);
     const canonicalRelative = path.relative(canonicalBase, canonicalFile);
-    if (canonicalRelative.startsWith('..') || path.isAbsolute(canonicalRelative)) return null;
+    if (outsideRepository(canonicalRelative)) return null;
     const beforeOpen = await fs.promises.lstat(canonicalFile);
     if (!beforeOpen.isFile() || beforeOpen.size > maxBytes) return null;
     if (maxBytes === 0) return beforeOpen.size === 0 ? Buffer.alloc(0) : null;
@@ -85,8 +90,7 @@ export async function readSafeBoundedBytes(
           const currentRelative = path.relative(canonicalBase, currentCanonical);
           const current = fs.statSync(currentCanonical);
           if (
-            currentRelative.startsWith('..') ||
-            path.isAbsolute(currentRelative) ||
+            outsideRepository(currentRelative) ||
             opened.dev !== current.dev ||
             opened.ino !== current.ino
           ) {

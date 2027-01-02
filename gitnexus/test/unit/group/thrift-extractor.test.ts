@@ -286,7 +286,7 @@ service LoopB extends LoopA { void b() }`,
     const { servicesByName } = await buildThriftContext(tmpDir);
     expect(servicesByName.get('Client')?.[0].methods).toEqual(['own']);
   });
-  it.each(['vendor', 'ignored'])(
+  it.each(['vendor', 'ignored', '.shadow'])(
     'does not mistake a qualified search suffix for a unique include with %s shadowing it',
     async (folder) => {
       writeFile('.gitnexusignore', 'ignored/\n');
@@ -302,16 +302,45 @@ service LoopB extends LoopA { void b() }`,
   );
 
   it('does not replace an ignored local include with an unrelated file', async () => {
-    writeFile('.gitnexusignore', 'idl/base.thrift\n');
-    writeFile('idl/base.thrift', 'service Base { void ping() }');
-    writeFile('legacy/base.thrift', 'service Base { void obsolete() }');
+    writeFile('.gitnexusignore', 'idl/common/base.thrift\n');
+    writeFile('idl/common/base.thrift', 'service Base { void ping() }');
+    writeFile('legacy/common/base.thrift', 'service Base { void obsolete() }');
     writeFile(
       'idl/client.thrift',
-      'include "base.thrift"\nservice Client extends base.Base { void own() }',
+      'include "common/base.thrift"\nservice Client extends base.Base { void own() }',
     );
     const { servicesByName } = await buildThriftContext(tmpDir);
     expect(servicesByName.get('Client')?.[0].methods).toEqual(['own']);
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'preserves a unique include when an unrelated file is symlinked',
+    async () => {
+      writeFile('notes.md', 'docs');
+      await fsp.symlink('notes.md', path.join(tmpDir, 'README.md'), 'file');
+      writeFile('idl/common/base.thrift', 'service Base { void ping() }');
+      writeFile(
+        'services/user.thrift',
+        'include "common/base.thrift"\nservice UserService extends base.Base { void own() }',
+      );
+      const { servicesByName } = await buildThriftContext(tmpDir);
+      expect(servicesByName.get('UserService')?.[0].methods).toEqual(['own', 'ping']);
+    },
+  );
+  it.skipIf(process.platform === 'win32')(
+    'declines search inference when a symlinked include directory may shadow it',
+    async () => {
+      writeFile('external/common/base.thrift', 'service Base { void ping() }');
+      writeFile('repo/legacy/common/base.thrift', 'service Base { void obsolete() }');
+      writeFile(
+        'repo/idl/client.thrift',
+        'include "common/base.thrift"\nservice Client extends base.Base { void own() }',
+      );
+      await fsp.symlink('../external', path.join(tmpDir, 'repo/vendor'), 'dir');
+      const { servicesByName } = await buildThriftContext(path.join(tmpDir, 'repo'));
+      expect(servicesByName.get('Client')?.[0].methods).toEqual(['own']);
+    },
+  );
 
   it('test_extract_thrift_malformed_unclosed_service_is_skipped', async () => {
     writeFile(

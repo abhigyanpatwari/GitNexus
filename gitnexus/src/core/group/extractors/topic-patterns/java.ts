@@ -3,10 +3,14 @@ import Java from 'tree-sitter-java';
 import { compilePatterns, type LanguagePatterns } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
 
-// Translate Java-only escapes to JSON Unicode escapes, preserving escaped
-// backslashes. Three-digit octal escapes must start with a digit below four.
+// Java translates Unicode escapes before tokenising ordinary string escapes.
+// Consume escaped backslashes in pairs so a literal \\u stays literal.
 function decodeTopic(literal: SyntaxNode): string | null {
-  const source = literal.text.replace(
+  const translated = literal.text.replace(/\\\\|\\u+([\da-fA-F]{4})/g, (raw, digits?: string) =>
+    digits ? String.fromCharCode(Number.parseInt(digits, 16)) : raw,
+  );
+  // Three-digit octal escapes must start with a digit below four.
+  const source = translated.replace(
     /\\(\\|'|s|[0-3][0-7]{2}|[0-7]{1,2})/g,
     (match, escape: string) => {
       if (escape === '\\') return match;

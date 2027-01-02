@@ -88,23 +88,33 @@ function parsePyproject(
 
 function setupNames(root: SyntaxNode): Set<string> {
   const names = new Set(['setup', 'setuptools.setup', 'distutils.core.setup']);
+  const modules = new Set(['setuptools', 'distutils.core']);
   for (const node of root.descendantsOfType('aliased_import')) {
     const imported = node.childForFieldName('name')?.text;
     const alias = node.childForFieldName('alias')?.text;
-    if (!alias) continue;
-    if (node.parent?.type === 'import_statement' && imported === 'setuptools')
-      names.add(`${alias}.setup`);
+    if (!alias || !imported) continue;
+    const from = node.parent?.childForFieldName('module_name')?.text;
     if (
-      node.parent?.childForFieldName('module_name')?.text === 'setuptools' &&
-      imported === 'setup'
+      (node.parent?.type === 'import_statement' && modules.has(imported)) ||
+      (from === 'distutils' && imported === 'core')
     )
-      names.add(alias);
+      names.add(`${alias}.setup`);
+    if (from && modules.has(from) && imported === 'setup') names.add(alias);
   }
   return names;
 }
 
 function setupLiteral(text: string) {
   return /^[rRuU]?(['"]{3}|['"])([\s\S]*)\1$/.exec(text)?.[2].trim();
+}
+
+function dependencyLiteral(item: SyntaxNode) {
+  if (item.type === 'string') return setupLiteral(item.text);
+  if (item.type !== 'concatenated_string') return;
+  const parts = item.namedChildren
+    .filter((child) => child.type !== 'comment')
+    .map((child) => setupLiteral(child.text));
+  return parts.includes(undefined) ? undefined : parts.join('');
 }
 
 function expandedSetupArguments(splat: SyntaxNode, assignments: Map<string, SyntaxNode>) {
@@ -117,16 +127,26 @@ function expandedSetupArguments(splat: SyntaxNode, assignments: Map<string, Synt
   return [];
 }
 
-function setupArguments(root: SyntaxNode, setup: SyntaxNode) {
+function setupAssignments(setup: SyntaxNode) {
   const assignments = new Map<string, SyntaxNode>();
-  for (const statement of root.namedChildren) {
-    if (statement.startIndex >= setup.startIndex) break;
-    const expr = statement.firstNamedChild;
-    if (expr?.type !== 'assignment') continue;
-    const value = expr.childForFieldName('right');
-    const name = expr.childForFieldName('left');
-    if (name?.type === 'identifier' && value) assignments.set(name.text, value);
+  // Walk backwards through the enclosing blocks, including a main guard.
+  // Assignments in sibling branches cannot supply a value here.
+  for (let node: SyntaxNode | null = setup; node; node = node.parent) {
+    if (node.parent?.type !== 'module' && node.parent?.type !== 'block') continue;
+    for (let s = node.previousNamedSibling; s; s = s.previousNamedSibling) {
+      const expr = s.firstNamedChild;
+      if (expr?.type !== 'assignment') continue;
+      const value = expr.childForFieldName('right');
+      const name = expr.childForFieldName('left');
+      if (name?.type === 'identifier' && value && !assignments.has(name.text))
+        assignments.set(name.text, value);
+    }
   }
+  return assignments;
+}
+
+function setupArguments(setup: SyntaxNode) {
+  const assignments = setupAssignments(setup);
   const values = new Map<string, SyntaxNode>();
   const args = setup.childForFieldName('arguments')?.namedChildren ?? [];
   const expanded = args.flatMap((arg) =>
@@ -136,7 +156,8 @@ function setupArguments(root: SyntaxNode, setup: SyntaxNode) {
     const key =
       arg.childForFieldName('name')?.text ?? setupLiteral(arg.childForFieldName('key')?.text ?? '');
     const value = arg.childForFieldName('value');
-    if (key && value) values.set(key, value);
+    if (key && value)
+      values.set(key, value.type === 'identifier' ? (assignments.get(value.text) ?? value) : value);
   }
   return values;
 }
@@ -153,6 +174,32 @@ function* dependencyItems(value: SyntaxNode | undefined): Iterable<SyntaxNode> {
       for (const child of node.namedChildren) pending.push(child);
     }
   }
+}
+
+// setup.py often puts the setup call in main() and invokes it from a main
+// guard. Only consider a top-level wrapper we actually see being called.
+function invokedSetupWrappers(root: SyntaxNode) {
+  const definitions = new Map<string, number>();
+  const invoked = new Set<number>();
+  const fields: Record<string, string> = {
+    function_definition: 'name',
+    call: 'function',
+    assignment: 'left',
+  };
+  for (const node of root.descendantsOfType(Object.keys(fields))) {
+    if (node.closest(['class_definition', 'function_definition', 'lambda'])) continue;
+    const target = node.childForFieldName(fields[node.type]);
+    if (target?.type !== 'identifier') continue;
+    if (node.type === 'function_definition') {
+      definitions.set(target.text, node.id);
+    } else if (node.type === 'assignment') {
+      definitions.delete(target.text);
+    } else {
+      const id = definitions.get(target.text);
+      if (id !== undefined) invoked.add(id);
+    }
+  }
+  return invoked;
 }
 
 function parseSetupPy(
@@ -173,20 +220,23 @@ function parseSetupPy(
     throw error;
   }
   const names = setupNames(tree.rootNode);
-  const setup = tree.rootNode.descendantsOfType('call').find((call) => {
+  const wrappers = invokedSetupWrappers(tree.rootNode);
+  for (const call of tree.rootNode.descendantsOfType('call')) {
     const fn = call.childForFieldName('function')?.text;
-    return fn !== undefined && names.has(fn);
-  });
-  if (!setup) return null;
-  const args = setupArguments(tree.rootNode, setup);
-  const name = setupLiteral(args.get('name')?.text ?? '');
-  if (!name) return null;
-  const deps = new Set<string>();
-  for (const item of dependencyItems(args.get('install_requires'))) {
-    const spec = item.type === 'string' && setupLiteral(item.text);
-    if (spec) deps.add(extractPepName(spec));
+    if (!fn || !names.has(fn)) continue;
+    const scope = call.closest(['class_definition', 'function_definition', 'lambda']);
+    if (scope && !wrappers.has(scope.id)) continue;
+    const args = setupArguments(call);
+    const name = setupLiteral(args.get('name')?.text ?? '');
+    if (!name) continue;
+    const deps = new Set<string>();
+    for (const item of dependencyItems(args.get('install_requires'))) {
+      const spec = dependencyLiteral(item);
+      if (spec) deps.add(extractPepName(spec));
+    }
+    return { name, importName: toPythonImportName(name), deps: [...deps] };
   }
-  return { name, importName: toPythonImportName(name), deps: [...deps] };
+  return null;
 }
 
 function extractPepName(spec: string): string {

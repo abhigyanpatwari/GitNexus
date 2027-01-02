@@ -567,7 +567,7 @@ function bindingKey(scope: Parser.SyntaxNode | null, name: string) {
 
 type ClientBinding = {
   offset: number;
-  kind: 'module' | 'factory' | 'client' | 'other';
+  kind: 'module' | 'factory' | 'client' | 'placeholder' | 'other';
   module?: string;
   factory?: Parser.SyntaxNode;
 };
@@ -577,19 +577,33 @@ function recordBinding(
   bindings: ClientBindings,
   target: Parser.SyntaxNode,
   kind: ClientBinding['kind'],
-
   moduleName?: string,
   factory?: Parser.SyntaxNode,
+  offset = target.startIndex,
 ) {
-  const scope = enclosingScope(target.parent);
+  const parent = target.parent;
+  const definition = parent?.type === 'function_definition' || parent?.type === 'class_definition';
+  const scope = enclosingScope(definition ? parent.parent : parent);
   const key = bindingKey(scope, target.text);
   const list = bindings.get(key) ?? [];
-  const binding = { offset: target.startIndex, kind, module: moduleName, factory };
+  const binding = { offset, kind, module: moduleName, factory };
   list.push(binding);
   bindings.set(key, list);
-  if (target.type === 'attribute' && scope?.childForFieldName('name')?.text === '__init__') {
-    const owner = enclosingScope(scope.parent);
-    if (owner?.type === 'class_definition') bindings.set(bindingKey(owner, target.text), [binding]);
+  if (target.type !== 'attribute' || scope?.type !== 'function_definition') return;
+  const owner = enclosingScope(scope.parent);
+  if (owner?.type !== 'class_definition') return;
+  const receiver = scope.childForFieldName('parameters')?.firstNamedChild;
+  const parameter = receiver?.type === 'typed_parameter' ? receiver.firstNamedChild : receiver;
+  if (target.childForFieldName('object')?.text !== parameter?.text) return;
+  const attribute = bindingKey(owner, target.text);
+  if (scope.childForFieldName('name')?.text === '__init__') {
+    bindings.set(attribute, [binding]);
+  } else {
+    // A unique setup method can also initialise the instance. Keep it separate
+    // so a method-local reassignment cannot override a known constructor.
+    const candidates = bindings.get(attribute + ':setup') ?? [];
+    candidates.push(binding);
+    bindings.set(attribute + ':setup', candidates);
   }
 }
 
@@ -623,7 +637,10 @@ function lookupFactory(
   for (let scope = enclosingScope(name.parent); ; scope = enclosingScope(scope.parent)) {
     if (deferred && scope?.type === 'class_definition') continue;
     const list = bindings.get(bindingKey(scope, name.text));
-    if (list) return deferred ? list.at(-1) : precedingBinding(list, name.startIndex);
+    if (list) {
+      const binding = deferred ? list.at(-1) : precedingBinding(list, name.startIndex);
+      if (binding || scope?.type !== 'class_definition') return binding;
+    }
     if (!scope) break;
     if (scope.type === 'function_definition') deferred = true;
   }
@@ -651,10 +668,15 @@ function clientFactoryModule(
   return HTTP_CLIENT_FACTORIES.get(imported.module)?.has(member.text) ? imported.module : undefined;
 }
 
-function shadowDestructuredNames(bindings: ClientBindings, target: Parser.SyntaxNode) {
-  if (!['tuple_pattern', 'list_pattern', 'pattern_list'].includes(target.type)) return;
-  for (const part of target.namedChildren) {
-    if (part.type === 'identifier') recordBinding(bindings, part, 'other');
+function shadowDestructuredNames(
+  bindings: ClientBindings,
+  target: Parser.SyntaxNode,
+  offset: number,
+) {
+  if (target.type === 'identifier') {
+    recordBinding(bindings, target, 'other', undefined, undefined, offset);
+  } else if (['tuple_pattern', 'list_pattern', 'pattern_list'].includes(target.type)) {
+    for (const part of target.namedChildren) shadowDestructuredNames(bindings, part, offset);
   }
 }
 
@@ -665,13 +687,19 @@ function recordAssignment(bindings: ClientBindings, node: Parser.SyntaxNode) {
     ? node.childForFieldName('alias')?.firstNamedChild
     : node.childForFieldName('left');
   if (!target) return;
+  // Python evaluates the right side (or iterable) before rebinding the target.
+  const value = withAlias ? node.firstNamedChild : node.childForFieldName('right');
+  const offset = value?.endIndex ?? target.endIndex;
   if (target.type !== 'identifier' && target.type !== 'attribute') {
-    shadowDestructuredNames(bindings, target);
+    shadowDestructuredNames(bindings, target, offset);
     return;
   }
-  const value = withAlias ? node.firstNamedChild : node.childForFieldName('right');
-  if (value?.type === 'call') recordBinding(bindings, target, 'client', undefined, value);
-  else recordBinding(bindings, target, 'other');
+  if (node.type === 'assignment' && (!value || value.type === 'none')) {
+    recordBinding(bindings, target, 'placeholder', undefined, undefined, offset);
+    return;
+  }
+  const factory = node.type !== 'for_statement' && value?.type === 'call' ? value : undefined;
+  recordBinding(bindings, target, factory ? 'client' : 'other', undefined, factory, offset);
 }
 
 function shadowParameters(bindings: ClientBindings, node: Parser.SyntaxNode) {
@@ -689,21 +717,49 @@ function collectHttpClients(tree: Parser.Tree): ClientBindings {
   for (const node of tree.rootNode.descendantsOfType([
     'import_statement',
     'import_from_statement',
+    'function_definition',
+    'class_definition',
     'assignment',
+    'for_statement',
     'as_pattern',
     'parameters',
   ])) {
-    if (node.type === 'parameters') shadowParameters(bindings, node);
+    if (node.type.endsWith('_definition')) {
+      const name = node.childForFieldName('name');
+      if (name) recordBinding(bindings, name, 'other');
+    } else if (node.type === 'parameters') shadowParameters(bindings, node);
     else if (node.type.startsWith('import')) recordImport(bindings, node);
     else recordAssignment(bindings, node);
   }
   return bindings;
 }
 
+function shadowsInComprehension(client: Parser.SyntaxNode) {
+  const types = [
+    'list_comprehension',
+    'dictionary_comprehension',
+    'set_comprehension',
+    'generator_expression',
+  ];
+  for (let scope = client.closest(types); scope; scope = scope.parent?.closest(types) ?? null) {
+    const body = scope.childForFieldName('body');
+    for (const clause of scope.namedChildren) {
+      if (clause.type !== 'for_in_clause') continue;
+      // The body is evaluated after every clause despite appearing first.
+      if (client.endIndex > (body?.endIndex ?? 0) && client.startIndex < clause.endIndex) break;
+      const target = clause.childForFieldName('left');
+      if (target?.text === client.text || target?.namedChildren.some((n) => n.text === client.text))
+        return true;
+    }
+  }
+  return false;
+}
+
 function trackedHttpClientModule(
   bindings: ClientBindings,
   clientNode: Parser.SyntaxNode,
 ): string | undefined {
+  if (shadowsInComprehension(clientNode)) return;
   const scope = enclosingScope(clientNode.parent);
   const local = bindings.get(bindingKey(scope, clientNode.text));
   let entry = local && precedingBinding(local, clientNode.startIndex);
@@ -714,8 +770,17 @@ function trackedHttpClientModule(
     scope.childForFieldName('name')?.text !== '__init__'
   ) {
     const owner = enclosingScope(scope.parent);
-    if (owner?.type === 'class_definition')
-      entry = bindings.get(bindingKey(owner, clientNode.text))?.at(-1);
+    if (owner?.type === 'class_definition') {
+      const attribute = bindingKey(owner, clientNode.text);
+      entry = bindings.get(attribute)?.at(-1);
+      const candidates = bindings.get(attribute + ':setup');
+      if (
+        (!entry || entry.kind === 'placeholder') &&
+        candidates?.length === 1 &&
+        !local?.includes(candidates[0])
+      )
+        entry = candidates[0];
+    }
   }
   return entry?.factory ? clientFactoryModule(bindings, entry.factory) : undefined;
 }

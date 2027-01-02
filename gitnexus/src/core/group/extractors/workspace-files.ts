@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { loadIgnoreRules, shouldIgnorePath } from '../../../config/ignore-service.js';
+import { createWatchIgnorePredicate } from '../../../config/ignore-service.js';
+import { outsideRepository } from './fs-utils.js';
 
 export async function findWorkspaceSources(repoPath: string, format: 'gomod' | 'jvm' | 'cargo') {
   const { getProviderForFile } = await import('../../ingestion/languages/index.js');
@@ -18,12 +19,7 @@ async function regularTarget(
   try {
     const canonical = await fs.realpath(path.join(repoPath, child));
     const relative = path.relative(await fs.realpath(repoPath), canonical);
-    if (
-      path.isAbsolute(relative) ||
-      relative.startsWith('..') ||
-      ignored(relative.split(path.sep).join('/'))
-    )
-      return false;
+    if (outsideRepository(relative) || ignored(relative.split(path.sep).join('/'))) return false;
     return (await fs.stat(canonical)).isFile();
   } catch {
     return false;
@@ -36,8 +32,7 @@ export async function findWorkspaceFiles(
   accepts: (name: string) => boolean,
 ): Promise<string[]> {
   const results: string[] = [];
-  const rules = await loadIgnoreRules(repoPath);
-  const ignored = (name: string) => shouldIgnorePath(name) || !!rules?.ignores(name);
+  const ignored = await createWatchIgnorePredicate(repoPath);
 
   async function walk(dir: string, rel: string): Promise<void> {
     let entries;
@@ -50,7 +45,7 @@ export async function findWorkspaceFiles(
       const directory = entry.isDirectory();
       if (!directory && !accepts(entry.name)) continue;
       const child = rel ? `${rel}/${entry.name}` : entry.name;
-      if (shouldIgnorePath(child) || rules?.ignores(directory ? child + '/' : child)) continue;
+      if (ignored(child, directory)) continue;
       if (directory) await walk(path.join(dir, entry.name), child);
       else if (
         entry.isFile() ||

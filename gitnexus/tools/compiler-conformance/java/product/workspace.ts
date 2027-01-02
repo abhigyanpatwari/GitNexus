@@ -51,6 +51,24 @@ describe('JavaWorkspaceExtractor', () => {
     </project>`;
   };
 
+  it('accepts a declared static member type whose name contains an underscore', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'auth'));
+    await writeFile(
+      'lib/src/main/java/Types.java',
+      'package com.acme.auth; public class Types { public static class Api_V1 {} }',
+    );
+    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:auth']));
+    await writeFile(
+      'app/src/main/java/App.java',
+      'import static com.acme.auth.Types.Api_V1; class App {}',
+    );
+    const result = await extractNamed(['lib', 'app']);
+    assert.deepEqual(
+      result.links.map((l) => l.contract),
+      ['auth::Api_V1'],
+    );
+  });
+
   it('discovers cross-project imports via Maven pom.xml', async () => {
     await writeFile('models/pom.xml', pomTemplate('com.acme', 'models'));
     await writeFile(
@@ -78,6 +96,7 @@ describe('JavaWorkspaceExtractor', () => {
       to: 'api',
       type: 'custom',
       contract: 'models::User',
+      providerFile: 'src/main/java/com/acme/models/User.java',
       role: 'provider',
     });
   });
@@ -131,6 +150,7 @@ describe('JavaWorkspaceExtractor', () => {
         to: 'service-a',
         type: 'custom',
         contract: 'shared-lib::SharedType',
+        providerFile: 'src/main/java/com/example/shared/lib/SharedType.java',
         role: 'provider',
       },
       {
@@ -138,6 +158,7 @@ describe('JavaWorkspaceExtractor', () => {
         to: 'service-b',
         type: 'custom',
         contract: 'shared-lib::SharedType',
+        providerFile: 'src/main/java/com/example/shared/lib/SharedType.java',
         role: 'provider',
       },
     ]);
@@ -286,6 +307,7 @@ describe('JavaWorkspaceExtractor', () => {
         to: 'lib',
         type: 'custom',
         contract: 'models::User',
+        providerFile: 'src/main/java/com/acme/models/User.java',
         role: 'provider',
       },
     ]);
@@ -376,6 +398,7 @@ describe('JavaWorkspaceExtractor', () => {
         to: 'svc',
         type: 'custom',
         contract: 'core::Config',
+        providerFile: 'src/main/java/com/acme/core/Config.java',
         role: 'provider',
       },
     ]);
@@ -408,6 +431,7 @@ describe('JavaWorkspaceExtractor', () => {
         to: 'svc',
         type: 'custom',
         contract: 'core::Config',
+        providerFile: 'src/main/java/com/acme/core/Config.java',
         role: 'provider',
       },
     ]);
@@ -444,6 +468,7 @@ describe('JavaWorkspaceExtractor', () => {
         to: 'app',
         type: 'custom',
         contract: 'shared-core::Flag',
+        providerFile: 'src/main/java/com/acme/shared/core/Flag.java',
         role: 'provider',
       },
     ]);
@@ -611,6 +636,7 @@ dependencies {
         to: 'gradle-app',
         type: 'custom',
         contract: 'shared-lib::SharedType',
+        providerFile: 'src/main/java/com/example/shared/lib/SharedType.java',
         role: 'provider',
       },
     ]);

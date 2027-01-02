@@ -378,6 +378,17 @@ describe('RustWorkspaceExtractor', () => {
     ['through a raw identifier', 'use shared::r#as::Foo as Other;', ['Foo']],
     ['on the same line as another import', 'use shared::Foo; use shared::Bar;', ['Bar', 'Foo']],
     ['through a module with a non-ASCII name', 'use shared::módulo::Foo;\n', ['Foo']],
+    ['through a Unicode identifier ending in as', 'use shared::caféas::Foo as Local;\n', ['Foo']],
+    [
+      'without confusing a local module with a dependency',
+      'mod shared { pub struct Local; }\nfn main() {\n use shared::Local;\n let _ = Local;\n}\n',
+      [],
+    ],
+    [
+      'outside the scope of a local module',
+      'mod example { mod shared { pub struct Local; }\n use shared::Local;\n}\nuse shared::Foo;',
+      ['Foo'],
+    ],
     [
       'between unfinished ones',
       'use other::{\n    Thing,\n\nuse shared::Foo;\nuse shared::{\n\nfn main() { let a = Foo::Ghost; }\n',

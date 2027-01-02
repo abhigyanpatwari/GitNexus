@@ -1134,6 +1134,68 @@ new rest.OrderServiceClient('credentials.createSsl()' /* credentials.createInsec
       expect(contracts.map((c) => c.contractId)).toEqual(expected);
     });
 
+    it.each(['ts', 'tsx'])(
+      'keeps type parameters out of runtime module bindings (.%s)',
+      async (ext) => {
+        writeFile(
+          `src/client.${ext}`,
+          `import * as Services from './auth_grpc_pb';
+function connect<Services>() {
+  return new Services.AuthServiceClient('localhost:1');
+}`,
+        );
+        const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+        expect(contracts.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
+      },
+    );
+
+    it('only accepts channel credentials bound to a gRPC library', async () => {
+      writeFile(
+        'src/client.ts',
+        `import * as api from './rest';
+import { credentials as channel } from '@grpc/grpc-js';
+const credentials = { createSsl: () => ({}) };
+new api.AuthServiceClient('localhost:1', credentials.createSsl());
+new api.OrderServiceClient('localhost:2', channel.createInsecure());
+function demo(channel: any) { new api.UserServiceClient('localhost:3', channel.createSsl()); }`,
+      );
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.map((c) => c.contractId)).toEqual(['grpc::OrderService/*']);
+    });
+
+    it.each(['js', 'ts'])(
+      'recognises CommonJS credential bindings and aliases (.%s)',
+      async (ext) => {
+        writeFile(
+          `src/client.${ext}`,
+          `const { credentials } = require('@grpc/grpc-js');
+const { credentials: channel } = require('grpc');
+const { credentials: fake } = require('./rest');
+const api = require('./generated/auth');
+new api.AuthServiceClient('localhost:1', credentials.createInsecure());
+new api.OrderServiceClient('localhost:2', channel.createSsl());
+new api.UserServiceClient('localhost:3', fake.createSsl());
+function demo(credentials) { new api.FakeServiceClient('localhost:4', credentials.createSsl()); }`,
+        );
+        const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+        expect(contracts.map((c) => c.contractId).sort()).toEqual([
+          'grpc::AuthService/*',
+          'grpc::OrderService/*',
+        ]);
+      },
+    );
+
+    it('keeps var declarations inside a TypeScript namespace', async () => {
+      writeFile(
+        'src/client.ts',
+        `import * as services from './auth_grpc_pb';
+namespace Helpers { var services = rest; }
+new services.AuthServiceClient(1);`,
+      );
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
+    });
+
     it.each(['ts', 'js'])(
       'keeps class expressions and static var bindings local (.%s)',
       async (extension) => {

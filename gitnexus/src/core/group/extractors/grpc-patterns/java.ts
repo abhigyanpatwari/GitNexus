@@ -229,6 +229,11 @@ export const JAVA_GRPC_PLUGIN: GrpcLanguagePlugin = {
       if (!grpcClsNode) continue;
       const grpcMatch = GRPC_SUFFIX_RE.exec(grpcClsNode.text);
       if (!grpcMatch) continue;
+      // A parameter can shadow an imported stub class in this method only.
+      const method = grpcClsNode.closest(['method_declaration', 'constructor_declaration']);
+      const params = method?.childForFieldName('parameters');
+      if (params?.namedChildren.some((p) => p.childForFieldName('name')?.text === grpcClsNode.text))
+        continue;
       // All generated factories take a single Channel. Ignore comments around it.
       const args = match.captures.arguments.namedChildren.filter((node) => !node.isExtra);
       if (args.length !== 1) continue;

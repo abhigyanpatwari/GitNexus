@@ -749,6 +749,8 @@ interface StdlibRouter {
   prefix: string;
   /** net/http's ServeMux, the only one that reads `[METHOD ][HOST]/PATH`. */
   serveMux: boolean;
+  /** Offset of the factory call or parameter, absent for http.DefaultServeMux. */
+  binding?: number;
 }
 
 /**
@@ -835,7 +837,9 @@ function stdlibRouter(
     const field = fn?.type === 'selector_expression' ? fn.childForFieldName('field')?.text : '';
     const parent = fn?.childForFieldName('operand');
     if (!call || !parent || (field !== 'Route' && field !== 'Group')) {
-      return routerType(value.param.childForFieldName('type'), imports);
+      const router = routerType(value.param.childForFieldName('type'), imports);
+      const name = value.param.childrenForFieldName('name').find((n) => n.text === receiver.text);
+      return router && { ...router, binding: name?.startIndex ?? value.param.startIndex };
     }
     const args = codeChildren(call.childForFieldName('arguments'));
     const prefix = field === 'Route' ? stringLiteral(args[0]) : '';
@@ -848,7 +852,8 @@ function stdlibRouter(
   const operand = fn?.childForFieldName('operand');
   if (fn?.type !== 'selector_expression' || !operand) return null;
   const pkg = operand.type === 'identifier' && !isLocalName(operand) ? operand.text : '';
-  if (field === 'NewServeMux' && imports.http.has(pkg)) return { prefix: '', serveMux: true };
+  if (field === 'NewServeMux' && imports.http.has(pkg))
+    return { prefix: '', serveMux: true, binding: value.startIndex };
   if (
     (field === 'NewRouter' && (imports.gorilla.has(pkg) || imports.chi.has(pkg))) ||
     (field === 'NewMux' && imports.chi.has(pkg))
@@ -1097,6 +1102,14 @@ export const GO_HTTP_PLUGIN: HttpLanguagePlugin = {
           method,
           // Only ServeMux gives GET registrations implicit HEAD coverage.
           ...(router.serveMux && method === 'GET' ? { acceptsHead: true } : {}),
+          ...(router.serveMux && (method === 'GET' || method === 'HEAD')
+            ? {
+                routerId:
+                  router.binding === undefined
+                    ? 'http.DefaultServeMux'
+                    : `${fileRel}:${router.binding}`,
+              }
+            : {}),
           path: joinRoutePath(router.prefix, route.path),
           confidence: 0.8,
           ...handlerDetection(handler, declaredNames),
