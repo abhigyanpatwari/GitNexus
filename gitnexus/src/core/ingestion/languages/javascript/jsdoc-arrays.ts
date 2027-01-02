@@ -97,7 +97,6 @@ function* lexicalArrayNames(text: string, root: SyntaxNode) {
 // A tag may touch the opening comment or a line's leading star.
 // Punctuation and letters adjacent to an @ are part of the prose.
 const TAG_START = String.raw`(?:^/\*\*|^[ \t]*\*|^|\s)@`;
-const JSDOC_ALIAS = new RegExp(String.raw`${TAG_START}(typedef|callback)\s+`, 'gmu');
 const ALIAS_NAME = new RegExp(String.raw`\s*(${IDENTIFIER})(?=\s|\*/|$)`, 'uy');
 
 // Quoted export keys can themselves contain `@` or `from './decoy.js'`.
@@ -445,13 +444,17 @@ function leadingDocumentation(doc: SyntaxNode, context: DocImportContext) {
   return false;
 }
 
-function standaloneTypeDeclaration(tags: string) {
-  // Use the same tag boundaries as the import scanner. A quoted tag in
-  // an unattached type does not turn the comment into a declaration.
-  for (const { kind } of docImportTags(joinJsDocLines(tags, true))) {
-    if (kind === 'typedef' || kind === 'callback') return true;
+// Quoted type text cannot declare an alias, shadow another type, or
+// turn an unattached comment into a standalone declaration.
+function* aliasTags(text: string) {
+  if (!text.includes('@typedef') && !text.includes('@callback')) return;
+  for (const tag of docImportTags(joinJsDocLines(text, true))) {
+    if (tag.kind === 'typedef' || tag.kind === 'callback') yield tag;
   }
-  return false;
+}
+
+function standaloneTypeDeclaration(tags: string) {
+  return !aliasTags(tags).next().done;
 }
 
 function attachedTypeImport(doc: SyntaxNode, tags: string, context: DocImportContext) {
@@ -496,15 +499,17 @@ function jsDocArrayNames(doc: SyntaxNode, imports?: DocImportContext) {
   const tags = imported?.tags ?? raw;
   if (imports && tags.includes('import')) recordTypeImports(doc, tags, imports);
   let locals: (DocName & { at: number })[] | undefined;
-  for (const tag of tags.matchAll(JSDOC_ALIAS)) {
-    const start = tag.index + tag[0].length;
-    const type =
-      tag[1] === 'typedef' && tags[start] === '{' ? extractBalancedBraces(tags, start) : undefined;
-    if (type === null) continue;
-    ALIAS_NAME.lastIndex = type?.end ?? start;
+  for (const { kind, at, start, group } of aliasTags(tags)) {
+    if (
+      kind === 'typedef' &&
+      tags[start] === '{' &&
+      (!group || !hasValidBraceCloseFollow(tags, group.end - 1))
+    )
+      continue;
+    ALIAS_NAME.lastIndex = group?.end ?? start;
     const name = ALIAS_NAME.exec(tags)?.[1];
     if (!name) continue;
-    const local = { name, at: tag.index + tag[0].indexOf('@') };
+    const local = { name, at };
     locals ??= [];
     locals.push(local);
     names.push(local);
@@ -969,7 +974,7 @@ function* templateTag(text: string, start: number) {
 
 export function* templateParameters(text: string) {
   // A typedef or callback declares its own parameters independently of a following class.
-  if (!text.matchAll(JSDOC_ALIAS).next().done) return;
+  if (!aliasTags(text).next().done) return;
   for (const tag of text.matchAll(TEMPLATE_TAG))
     yield* templateTag(text, tag.index + tag[0].length);
 }

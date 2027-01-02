@@ -93,8 +93,7 @@ export function getterExpression(getter: SyntaxNode) {
   if (result) return propertyValueNode(result);
   const pair = returnAfterConst(getter.childForFieldName('body'));
   if (
-    !pair ||
-    pair.returned.type !== 'identifier' ||
+    pair?.returned.type !== 'identifier' ||
     canonicalTypeScriptName(pair.returned.text) !== pair.local
   )
     return;

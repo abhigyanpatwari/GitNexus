@@ -366,8 +366,8 @@ function resolveWithOptions(
 
   const internal = specifier.startsWith('#');
 
-  if (project) {
-    const alias = resolveCompilerAlias(specifier, ctx, project, files, nativeScript);
+  if (project && !nativeScript) {
+    const alias = resolveCompilerAlias(specifier, ctx, project, files);
     if (alias !== null) return alias;
   }
 
@@ -405,23 +405,11 @@ function resolveCompilerAlias(
   ctx: TsModuleResolutionContext,
   config: TsconfigScope,
   files: FileResolutionOptions,
-  nativeScript: boolean,
 ) {
   if (!config.paths.length && config.baseUrl === null) return null;
-  let aliases = files;
-  if (nativeScript) {
-    const { node, loader } = packageConditions(ctx, config, true);
-    aliases = {
-      typescript: true,
-      substituteDeclarations: true,
-      moduleSuffixes: config.moduleSuffixes,
-      extensions: NODE_TS_EXTENSIONS,
-      exact: node && loader === 'import',
-    };
-  }
-  const mapped = resolveViaPaths(specifier, config.paths, ctx.allFilePaths, aliases);
+  const mapped = resolveViaPaths(specifier, config.paths, ctx.allFilePaths, files);
   if (mapped !== null || config.baseUrl === null) return mapped;
-  return resolveFile(joinRepo(config.baseUrl, specifier), ctx.allFilePaths, aliases);
+  return resolveFile(joinRepo(config.baseUrl, specifier), ctx.allFilePaths, files);
 }
 
 /**

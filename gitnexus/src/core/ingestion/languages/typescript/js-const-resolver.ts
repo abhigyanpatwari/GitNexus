@@ -783,6 +783,54 @@ function commonJsImportTarget(
     return source;
 }
 
+// Enumerate possible keys only at a dynamic access. Resolve each spelling
+// from the original namespace so that shadows and ambiguous stars still apply.
+function namespaceKeys(source: string, key: string, facts: JsRepoFacts) {
+  if (key !== '*') return [key];
+  const pending = new Set([source]);
+  const names = new Set<string>();
+  for (const module of pending) {
+    const file = facts.byFile.get(module);
+    if (!file) continue;
+    for (const name of file.exports.keys()) names.add(name);
+    for (const spec of file.starExports) {
+      const next = facts.resolveImport(module, spec, facts.keys);
+      if (next) pending.add(next);
+    }
+  }
+  return names;
+}
+
+function nestedNamespaces(sources: Set<string>, key: string, facts: JsRepoFacts) {
+  const next = new Set<string>();
+  for (const source of sources) {
+    for (const name of namespaceKeys(source, key, facts)) {
+      const target = resolveExportedMember(source, name, facts, 0, new Set());
+      if (target?.namespace) next.add(target.namespace.file);
+    }
+  }
+  return next;
+}
+
+function blockDynamicObjects(key: string, ref: string, facts: JsRepoFacts, blocked: Set<string>) {
+  const [local, ...members] = ref.split('.');
+  const binding = facts.byFile.get(key)?.constants.imports.get(local);
+  if (!binding) return;
+  const source = facts.resolveImport(key, binding.module, facts.keys);
+  if (!source) return;
+  const last = members.pop();
+  if (!last) return;
+  if (binding.originalName !== '*') members.unshift(binding.originalName);
+  let sources = new Set([source]);
+  for (const member of members) sources = nestedNamespaces(sources, member, facts);
+  for (const module of sources) {
+    for (const name of namespaceKeys(module, last, facts)) {
+      const target = resolveExportedPath(module, name, '', facts, 0);
+      if (target?.originalName === COMMONJS_OBJECT) blocked.add(target.module);
+    }
+  }
+}
+
 function aliasedObjectImports(key: string, file: JsModuleFacts, facts: JsRepoFacts) {
   const blocked = new Set<string>();
   const qualified = new Set<string>();
@@ -790,6 +838,10 @@ function aliasedObjectImports(key: string, file: JsModuleFacts, facts: JsRepoFac
     const dot = ref.indexOf('.');
     if (dot < 0) continue;
     qualified.add(ref.slice(0, dot));
+    if (ref.includes('.*')) {
+      blockDynamicObjects(key, ref, facts, blocked);
+      continue;
+    }
     const target = resolveJsValueBinding(key, ref, facts);
     if (target?.originalName === COMMONJS_OBJECT) blocked.add(target.module);
   }
@@ -863,8 +915,8 @@ function unsafeObjectViews(
     // The receiver ends before the method key, even if that key is dynamic.
     if (read && isInvokedProperty(parent)) return ref;
     const value = importedMemberName(parent);
-    if (!value || value.includes('.')) return;
-    ref += '.' + value;
+    // A dynamic key may select any object exported by this namespace.
+    ref += '.' + (value && !value.includes('.') ? value : '*');
     if (!read) written.add(ref);
     current = outerParenthesizedExpression(parent);
   }

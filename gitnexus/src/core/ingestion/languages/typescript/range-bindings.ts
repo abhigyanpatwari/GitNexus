@@ -910,8 +910,9 @@ export function bindSavedArrayElement(
   )
     return false;
   const path = facts?.indexedResults?.[sourceRangeKey(site.atRange)];
-  const key = path?.length === 1 && path[0].kind === 'literal' && path[0].value;
-  if (!key || !key.startsWith('n:p:')) return false;
+  if (path?.length !== 1 || path[0].kind !== 'literal') return false;
+  const key = path[0].value;
+  if (!key.startsWith('n:p:')) return false;
   const index = Number(key.slice(4));
   if (!isArrayElementIndex(index)) return false;
   const source = findReceiverTypeBinding(site.inScope, name, indexes, {

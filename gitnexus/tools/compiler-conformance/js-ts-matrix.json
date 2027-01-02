@@ -476,6 +476,7 @@
             "decodes only native ESM subpaths inside a package without exports",
             "rejects mixed exports maps for the whole package under both Node loaders",
             "keeps Node self-references inside their package with legacy compiler settings",
+            "keeps native launchers outside baseUrl even when included in a JavaScript project",
             "uses Node require without a package type outside the compiler project",
             "uses implicit Bundler resolution for included JavaScript under Preserve",
             "uses implicit Bundler resolution for included JavaScript under ESNext",
@@ -2305,6 +2306,7 @@
         {
           "test": "javascript/controls.test.mjs",
           "cases": [
+            "checkJs selects encoded literal names for both declarations and element calls",
             "checkJs rejects erased JSDoc imports before accepting recovery signatures",
             "checkJs follows saved and returned calls by declaration beside direct calls"
           ]

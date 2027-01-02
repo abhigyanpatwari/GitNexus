@@ -836,10 +836,9 @@ function savedIndexGuard(access: SyntaxNode) {
   const local = declaration.childForFieldName('name');
   if (local?.type !== 'identifier') return;
   const base = access.childForFieldName('object');
-  const call = base?.type === 'call_expression' && base;
-  const method = call && call.childForFieldName('function');
-  const receiver =
-    method && method.type === 'member_expression' ? method.childForFieldName('object') : base;
+  const call = base?.type === 'call_expression' ? base : undefined;
+  const method = call?.childForFieldName('function');
+  const receiver = method?.type === 'member_expression' ? method.childForFieldName('object') : base;
   if (receiver?.type !== 'identifier') return;
   const statement = leadingStatement(access);
   if (!statement) return;
@@ -860,7 +859,7 @@ function savedIndexGuard(access: SyntaxNode) {
     )
       return;
   } else if (!guard) return;
-  return { position: positionOf(call || local), guard: guard ?? false };
+  return { position: positionOf(call ?? local), guard: guard ?? false };
 }
 
 /** A nullable parameter field may be dereferenced at an optional access or after an explicit guard. */

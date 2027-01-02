@@ -524,7 +524,10 @@ function constructorNamespaceChain(node: SyntaxNode) {
     current = unwrapTransparentReceiver(object);
   }
   const root = constructorIdentifier(current);
-  if (root) return [root, ...path.reverse()].join('.');
+  if (!root) return;
+  path.push(root);
+  path.reverse();
+  return path.join('.');
 }
 
 function constructorMember(target: SyntaxNode) {

@@ -946,6 +946,58 @@ axios.get(safe.BASE+'/stable');`,
   );
 
   it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
+    '$name invalidates CommonJS objects reached through a dynamic namespace key',
+    async (plugin) => {
+      const paths = "const BASE_URL='/old'; module.exports={BASE_URL};";
+      for (const change of [
+        "ns[key].BASE_URL = '/new';",
+        "const obj = ns[key]; obj.BASE_URL = '/new';",
+        'delete ns[key].BASE_URL;',
+      ]) {
+        const files = {
+          'paths.cjs': paths,
+          'safe.cjs': paths,
+          'paths.mjs': "export {default as paths, BASE_URL as copy} from './paths.cjs';",
+          'api.mjs': "export * from './paths.mjs';",
+          'writer.mjs': "import * as ns from './api.mjs'; const key = 'paths'; " + change,
+          'entry.mjs': `import './writer.mjs';
+import * as ns from './api.mjs';
+import same from './paths.cjs';
+import safe from './safe.cjs';
+axios.get(ns.paths.BASE_URL);
+axios.get(same.BASE_URL);
+axios.get(ns.copy + '/snapshot');
+axios.get(safe.BASE_URL + '/safe');`,
+        };
+        const calls = consumers(await scanRepo(files, 'entry.mjs', plugin));
+        expect(
+          calls.map(({ path }) => path),
+          change,
+        ).toEqual(['/old/snapshot', '/old/safe']);
+      }
+    },
+  );
+
+  it('keeps namespace reads and invalidates writes only within the selected namespace', async () => {
+    const files = {
+      'paths.cjs': "const BASE_URL='/old'; module.exports={BASE_URL};",
+      'safe.cjs': "const BASE_URL='/safe'; module.exports={BASE_URL};",
+      'barrel.mjs': "export {default as paths} from './paths.cjs';",
+      'api.mjs':
+        "export * as routes from './barrel.mjs'; export {default as stable} from './safe.cjs';",
+      'entry.mjs': `import * as ns from './api.mjs';
+const key = 'paths';
+void ns[key];
+ns.routes[key].BASE_URL = '/new';
+axios.get(ns.routes.paths.BASE_URL);
+axios.get(ns.stable.BASE_URL);`,
+    };
+    expect(consumers(await scanRepo(files, 'entry.mjs')).map(({ path }) => path)).toEqual([
+      '/safe',
+    ]);
+  });
+
+  it.each([JAVASCRIPT_HTTP_PLUGIN, TYPESCRIPT_HTTP_PLUGIN])(
     '$name invalidates methods on the producer and its namespace view',
     async (plugin) => {
       const source = "const BASE='/old'; module.exports={ BASE, update(){ this.BASE='/new' } };";

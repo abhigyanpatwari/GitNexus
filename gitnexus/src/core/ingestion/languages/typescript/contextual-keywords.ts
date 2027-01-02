@@ -418,7 +418,7 @@ function separateLetBinding(
   const word = root.descendantForIndex(at);
   if (word.startIndex !== at) return;
   if (separated && word.type === 'identifier' && singleStatementLet(head, root, source)) {
-    changes.push({ at: index, end: head.endIndex, token: 'l\\u0065t;' });
+    changes.push({ at: index, end: head.endIndex, token: String.raw`l\u0065t;` });
     return;
   }
   if (head.type !== 'identifier') return;

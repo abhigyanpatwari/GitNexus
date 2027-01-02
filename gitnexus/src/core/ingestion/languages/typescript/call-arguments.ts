@@ -717,9 +717,10 @@ function initializedFunction(
   // function or parameter with the same spelling.
   const moduleId = indexes.moduleScopes.get(owner.filePath);
   if (scope !== moduleId) {
-    const bindings =
-      moduleId && indexes.scopeTree.getScope(moduleId)?.bindings.get(def.qualifiedName);
-    if (!bindings || !bindings.some((binding) => binding.def.nodeId === def.nodeId)) return false;
+    const bindings = moduleId
+      ? indexes.scopeTree.getScope(moduleId)?.bindings.get(def.qualifiedName)
+      : undefined;
+    if (!bindings?.some((binding) => binding.def.nodeId === def.nodeId)) return false;
   }
   const writes = projectionDeclarations(indexes)?.get(def.filePath)?.returnedCallables
     ?.moduleWrites;

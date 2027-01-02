@@ -140,15 +140,17 @@ export function computedLiteralName(node, checker) {
     return key.text;
 }
 
-// The TypeScript and checkJs reports identify the same property whether
-// it declares a method or a function-valued class field.
+// Use one graph spelling for a declaration and its literal element calls.
+// Checker lookups still use the raw property name from computedLiteralName.
 export function declarationKey(key, checker) {
-  const computed = key?.kind === SyntaxKind.ComputedPropertyName;
+  const access = key?.kind === SyntaxKind.ElementAccessExpression;
+  const computed = access || key?.kind === SyntaxKind.ComputedPropertyName;
   const name = computed ? computedLiteralName(key, checker) : key?.text;
   // Graph keys distinguish a literal spelling from a private name or
   // symbol. Only encode strings. An expression or private identifier
   // retains its declaration spelling and exact source position.
-  if (name === undefined) return key?.getText();
+  if (name === undefined)
+    return access ? '[' + key.argumentExpression.getText() + ']' : key?.getText();
   if (
     (computed || key?.kind === SyntaxKind.StringLiteral) &&
     (name.startsWith('#') || name.startsWith('[Symbol.') || name.startsWith('["'))

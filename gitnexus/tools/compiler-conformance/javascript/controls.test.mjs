@@ -62,6 +62,34 @@ test('detects a missing or unexpected JavaScript call even when the edge set is 
   assert.throws(() => checkReports(project, reference, extra), /GitNexus sites/);
 });
 
+test('checkJs selects encoded literal names for both declarations and element calls', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-js-literals-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const keys = ['[Symbol.iterator]', '#secret', '["quoted"]'];
+  const methods = keys.map((key) => '[' + JSON.stringify(key) + '](){return 1;}');
+  const calls = keys.map((key) => 'obj[' + JSON.stringify(key) + ']();');
+  writeFileSync(
+    path.join(root, 'app.js'),
+    `class Store {${methods.join('\n')}}
+export function read(){const obj=new Store(); ${calls.join('\n')}}`,
+  );
+  const names = new Set(keys.map((key) => '[' + JSON.stringify(key) + ']'));
+  const files = ['app.js'];
+  const fixture = {
+    project: 'literal keys',
+    root,
+    names,
+    files,
+    sites: keys.length,
+    edges: keys.length,
+  };
+  const expected = javascriptReport(fixture);
+  const observed = await javascriptGraphReport(root, names, files);
+  checkReports(fixture, expected, observed);
+  checkJavaScriptPublications(expected, observed);
+  assert.deepEqual(javascriptReport({ root, names: new Set(keys), files }).sites, []);
+});
+
 test('checkJs identifies the local declaration that owns an alias invocation', async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-js-alias-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

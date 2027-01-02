@@ -11,7 +11,6 @@ import { compilerReport } from '../native/report.mjs';
 import { comparePublishedCalls } from '../typescript/check.mjs';
 import {
   callableClassField,
-  computedLiteralName,
   declarationKey,
   diagnosticKey,
   invocationBase,
@@ -72,7 +71,7 @@ function collect(project, { root, files, names }) {
     const key = callee.argumentExpression ?? callee.name ?? callee;
     const spelling =
       callee.kind === SyntaxKind.ElementAccessExpression
-        ? (computedLiteralName(callee, checker) ?? '[' + key.getText() + ']')
+        ? declarationKey(callee, checker)
         : (key.text ?? key.getText());
     const selected = selectedInvocation(node, callee, spelling);
     if (!selected) return;

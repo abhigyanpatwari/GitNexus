@@ -439,6 +439,9 @@ it.each(['module', undefined])('limits aliases to selected scripts with type %s'
           module: 'ESNext',
           moduleSuffixes: ['.native', ''],
           paths,
+          noEmit: true,
+          types: [],
+          rootDir: '.',
         },
         include: ['typed/**/*'],
       }),
@@ -449,6 +452,9 @@ it.each(['module', undefined])('limits aliases to selected scripts with type %s'
       'app.js': use,
       'app.cjs': "const { draw } = require('palette'); function render() { return draw(); }",
       'typed/app.mjs': use,
+      'typed/launch.cjs':
+        "const { draw } = require('palette'); function render() { return draw(); }",
+      'typed/client.js': use,
       'plain/tsconfig.json': JSON.stringify({ compilerOptions: { paths } }),
       'plain/alias.js': draw,
       'plain/app.js': use,
@@ -460,12 +466,22 @@ it.each(['module', undefined])('limits aliases to selected scripts with type %s'
       ['actual.js', 'actual.js'],
       ['node:fs', 'node:fs'],
     ]);
+    const trace = compilerImportTrace(root, 'tsconfig.json');
+    assert.equal(
+      trace.get(path.join(root, 'typed/app.mjs'))?.get('palette'),
+      path.join(root, 'alias.native.js'),
+    );
+    assert.deepEqual(nodeTargets(path.join(root, 'typed'), ['palette']), [
+      ['../actual.js', '../actual.js'],
+    ]);
     const { graph } = await runPipelineFromRepo(root, () => {});
     const expected = [
       ['app.mjs', 'actual.js'],
       ['app.js', 'actual.js'],
       ['app.cjs', 'actual.js'],
-      ['typed/app.mjs', 'alias.native.js'],
+      ['typed/app.mjs', 'actual.js'],
+      ['typed/launch.cjs', 'actual.js'],
+      ['typed/client.js', 'alias.native.js'],
       ['plain/app.js', 'actual.js'],
       ['owned/app.js', 'owned/alias.js'],
     ];
@@ -998,6 +1014,29 @@ it('ignores JavaScript glob matches in a TS-only solution project', async () => 
     const { graph } = await runPipelineFromRepo(root, () => {});
     assert.deepEqual(Array.from(graph.iterRelationshipsByType('CALLS')), []);
     assert.deepEqual(Array.from(graph.iterRelationshipsByType('IMPORTS')), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('keeps native launchers outside baseUrl even when included in a JavaScript project', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gitnexus-js-baseurl-'));
+  try {
+    const draw = 'export function draw() {}';
+    const use = "import {draw} from 'palette'; export function render(){draw()}";
+    writeFixtureRepo(root, {
+      ...bundledJsFiles('allowJs', { baseUrl: './src' }),
+      'src/palette.js': draw,
+      'entry.mjs': use,
+      'require.cjs': "const {draw}=require('palette'); function render(){draw()}",
+      'client.js': use,
+    });
+    assert.deepEqual(nodeTargets(root, ['palette']), [['node.js', 'node.js']]);
+    await assertModuleCalls(root, [
+      ['entry.mjs', 'node.js'],
+      ['require.cjs', 'node.js'],
+      ['client.js', 'src/palette.js'],
+    ]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

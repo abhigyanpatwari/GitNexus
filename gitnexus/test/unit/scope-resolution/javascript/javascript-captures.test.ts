@@ -51,6 +51,33 @@ const { field: named } = source;`);
   ).toEqual(['item', 'nested', 'fallback', 'rest', 'mutable', 'named']);
 });
 
+it.each(['typedef', 'callback'])(
+  'keeps a class reference after quoted @%s text in a JSDoc type',
+  (tag) => {
+    const captures = matchesFor(
+      [
+        'class User {}',
+        `/** @param {' @${tag} User '} label */`,
+        'function labelText(label){}',
+        '/** @param {User} value */',
+        'function read(value){}',
+      ].join('\n'),
+    );
+    const refs = captures
+      .filter((m) => m['@reference.type_reference'])
+      .map((m) => m['@reference.name'].text);
+    expect(refs).toEqual(['User']);
+  },
+);
+
+it('keeps real aliases after quoted JSDoc tags at their original offsets', () => {
+  const declaration = '@typedef {Item} Row';
+  const src = `/** @import {Item} from './model.js' @typedef {" @typedef Row "} Label ${declaration} */\nexport const value=0;`;
+  const aliases = matchesFor(src).filter((m) => m['@declaration.type_alias']);
+  expect(aliases.map((m) => m['@declaration.name'].text)).toEqual(['Row']);
+  expect(aliases[0]['@declaration.name'].range.startCol).toBe(src.lastIndexOf('Row'));
+});
+
 it('keeps adjacent JSDoc declarations inside their own source spans', () => {
   const source =
     "/** @import {Item, Other} from './model.js' @typedef {Item} Row @typedef {Other} Pair */\nexport const value=0;";

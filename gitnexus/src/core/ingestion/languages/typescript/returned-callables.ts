@@ -1291,7 +1291,8 @@ function collectCallbackFields(
   for (const arg of args) {
     if (use && arg.name !== use.site.name) continue;
     const field = needed.get(arg.source) ?? { name: arg.owner ?? '', uses: [] };
-    if (use && arg.index === use.index) field.uses.push(use);
+    const match = use?.index === arg.index ? use : undefined;
+    if (match) field.uses.push(match);
     needed.set(arg.source, field);
   }
 }

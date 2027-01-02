@@ -5,7 +5,7 @@ import { indexTopLevelExportsByName, makeScopeId } from 'gitnexus-shared';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { canonicalModuleExportName, canonicalTypeScriptName } from './identifiers.js';
 import { declarationScope } from './module-kind.js';
-import { rememberExportedType } from './merge-bindings.js';
+import { exportedTypeCompanion, rememberExportedType } from './merge-bindings.js';
 import type { ReceiverFacts } from './awaited.js';
 import type { ConditionalEsmExports } from '../../ts-js-export-marker.js';
 import {
@@ -57,6 +57,8 @@ function markChangedExports(
     if (names && !names.has(canonicalTypeScriptName(def.qualifiedName))) continue;
     // A snapshot and a live export can share the identical declaration ID.
     const live = { ...def };
+    const companion = exportedTypeCompanion(def);
+    if (companion) rememberExportedType(live, companion);
     changedExports.add(live);
     exports.set(name, live);
   }
