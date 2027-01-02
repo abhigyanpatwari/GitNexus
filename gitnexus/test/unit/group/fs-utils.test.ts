@@ -1,16 +1,40 @@
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readSafe, readSafeBounded } from '../../../src/core/group/extractors/fs-utils.js';
 import { findWorkspaceFiles } from '../../../src/core/group/extractors/workspace-files.js';
 import { cleanupTempDir } from '../../helpers/test-db.js';
 
 const tempDirs: string[] = [];
+const isJavaFile = (name: string) => name.endsWith('.java');
 
 describe('group extractor readSafe', () => {
   afterEach(async () => {
     await Promise.all(tempDirs.splice(0).map((dir) => cleanupTempDir(dir)));
+  });
+
+  it('follows the index coverage for hidden sources', async function respectsDotDirectories() {
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-workspace-'));
+    tempDirs.push(repo);
+    await fs.mkdir(path.join(repo, 'src/.extra'), { recursive: true });
+    await fs.mkdir(path.join(repo, '.hidden'));
+    await fs.writeFile(path.join(repo, '.hidden/Widget.java'), '');
+    await fs.writeFile(path.join(repo, 'src/.extra/Included.java'), '');
+    await fs.writeFile(path.join(repo, 'src/.extra/.Hidden.java'), '');
+    await fs.writeFile(path.join(repo, 'src/App.java'), '');
+    await fs.writeFile(path.join(repo, '.gitnexusignore'), '!src/.extra/\n');
+    try {
+      vi.stubEnv('GITNEXUS_INCLUDE_DOT_DIRS', '');
+      expect(await findWorkspaceFiles(repo, isJavaFile)).toEqual(['src/App.java']);
+      vi.stubEnv('GITNEXUS_INCLUDE_DOT_DIRS', '.extra');
+      expect((await findWorkspaceFiles(repo, isJavaFile)).sort()).toEqual([
+        'src/.extra/Included.java',
+        'src/App.java',
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('uses nested ignore rules and honours explicit inclusions of default exclusions', async () => {

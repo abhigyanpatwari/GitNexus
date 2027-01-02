@@ -1120,6 +1120,20 @@ export interface WriteBridgeReport {
 
 const MAX_SAMPLE_ERRORS = 10;
 
+// A name-only HEAD selection can gain a UID during contract deduplication.
+// Resolve it against the selected contract only, and only for a unique UID.
+function indexSelectedProvider(contracts: StoredContract[]) {
+  const ids = new Map<string, string | null>();
+  for (const { repo, contractId, type, role, symbolRef, symbolUid } of contracts) {
+    if (role !== 'provider' || type !== 'http' || !symbolUid) continue;
+    const { filePath, name } = symbolRef;
+    const key = contractNodeId(repo, contractId, role, filePath, '', name);
+    const id = contractNodeId(repo, contractId, role, filePath, symbolUid);
+    ids.set(key, ids.has(key) ? null : id);
+  }
+  return ids;
+}
+
 function errMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   try {
@@ -1230,6 +1244,7 @@ export async function writeBridgeUnlocked(
       // endpoints — see ContractLookupIndex.
       const lookupIndex = createContractLookupIndex();
       const insertedNodes = new Set<string>();
+      let selectedProviderIds: Map<string, string | null> | undefined;
 
       // Insert contracts — tolerate individual failures (e.g., a corrupt meta
       // that can't be serialized). The whole sync must not fail because one
@@ -1336,6 +1351,11 @@ export async function writeBridgeUnlocked(
           endpoint.symbolRef.name,
         );
         if (insertedNodes.has(id)) return id;
+        if (selected && !endpoint.symbolUid) {
+          selectedProviderIds ??= indexSelectedProvider(contracts);
+          const resolved = selectedProviderIds.get(id);
+          return resolved && insertedNodes.has(resolved) ? resolved : null;
+        }
         // Several Socket.IO contracts can share an indexed File UID, so only the
         // row for this direction, channel and event belongs to this link.
         if (selected || link.type === 'socketio') return null;

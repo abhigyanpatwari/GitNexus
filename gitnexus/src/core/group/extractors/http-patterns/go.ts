@@ -988,6 +988,16 @@ function addMuxHelperAliases(packages: Map<string, MuxHelpers>, aliases: MuxPack
   }
 }
 
+function localMuxHelpers(root: Parser.SyntaxNode, caller: MuxFile) {
+  const helpers = serveMuxParameters(root, caller.imports, caller.file);
+  if (helpers.size) {
+    const variables: MuxPackageAliases = new Map();
+    collectMuxAliases(root, caller.file, variables);
+    addMuxHelperAliases(new Map([[caller.file, helpers]]), variables);
+  }
+  return helpers;
+}
+
 function muxProgramIds(programs: string[]) {
   return programs.map((key) => `${DEFAULT_MUX}:${key}`);
 }
@@ -1084,7 +1094,7 @@ function muxAliasWrites(stmt: Parser.SyntaxNode, helpers: MuxHelpers, aliases: M
 function sharedMuxParameters(
   root: Parser.SyntaxNode,
   caller: MuxFile,
-  helpers = serveMuxParameters(root, caller.imports, caller.file),
+  helpers = localMuxHelpers(root, caller),
   aliases: MuxAliases = new Map(),
 ) {
   if (!helpers.size) return aliases;
@@ -1288,7 +1298,7 @@ async function prepareGoMuxes(args: GoPrepareArgs): Promise<GoMuxContext | undef
         const source = args.readFile(file);
         if (!source) return;
         const checkHelpers = /\bServeMux\b/.test(source);
-        if (files.length > 1 && /\bvar\b/.test(source)) variableFiles.push(file);
+        if (/\bvar\b/.test(source)) variableFiles.push(file);
         if (!checkHelpers && !muxProgramImports(source, mod)) return;
         const root = await parseMuxSource(file, source);
         if (!root) return;
@@ -1382,8 +1392,14 @@ function recordMuxRoutes(
   // Only ServeMux gives GET registrations implicit HEAD coverage.
   if (detection.method === 'GET') detection.acceptsHead = true;
   const ids = binding === DEFAULT_MUX ? muxProgramIds(programs) : binding;
+  // Canonical paths drop the trailing slash, but ServeMux dispatches it separately.
+  const trailingSlash = detection.path !== '/' && detection.path.endsWith('/');
   for (const id of typeof ids === 'string' ? [ids] : ids) {
-    out.push({ ...detection, routerId: host ? JSON.stringify([id, host]) : id });
+    const routerId = host ? JSON.stringify([id, host]) : id;
+    out.push({
+      ...detection,
+      routerId: trailingSlash ? JSON.stringify([routerId, '/']) : routerId,
+    });
   }
 }
 

@@ -1170,6 +1170,19 @@ function demo(channel: any) { new api.UserServiceClient('localhost:3', channel.c
       expect(contracts.map((c) => c.contractId)).toEqual(['grpc::OrderService/*']);
     });
 
+    it('does not use erased TypeScript imports as gRPC runtime evidence', async () => {
+      writeFile(
+        'src/client.ts',
+        `import type * as api from './auth_grpc_pb';
+import { type credentials as channel } from '@grpc/grpc-js';
+import * as rest from './rest';
+new api.AuthServiceClient('localhost:1');
+new rest.OtherServiceClient('localhost:2', channel.createInsecure());`,
+      );
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts).toEqual([]);
+    });
+
     it.each(['js', 'ts'])(
       'recognises CommonJS credential bindings and aliases (.%s)',
       async (ext) => {
@@ -1228,6 +1241,20 @@ new services.AuthServiceClient(1);`,
       );
       const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
       expect(contracts.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
+    });
+
+    it('distinguishes writes through parentheses from reads of a gRPC module', async () => {
+      writeFile(
+        'src/client.js',
+        `let services = require('./auth_grpc_pb');
+const others = require('./order_grpc_pb');
+(services) = mock;
+consume((others));
+new services.AuthServiceClient();
+new others.OrderServiceClient();`,
+      );
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.map((c) => c.contractId)).toEqual(['grpc::OrderService/*']);
     });
 
     it('binds a nested namespace name in the enclosing namespace only', async () => {

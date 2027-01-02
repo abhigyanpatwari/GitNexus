@@ -666,6 +666,58 @@ describe('writeBridge + read', () => {
     },
   );
 
+  itLbugReopen('keeps a selected name-only GET when its duplicate supplies the UID', async () => {
+    const route = { contractId: 'http::GET::/items' };
+    const contracts = [
+      makeContract({ repo: 'client', role: 'consumer', contractId: 'http::HEAD::/items' }),
+      makeContract({ ...route, symbolUid: '', meta: { acceptsHead: true } }),
+      makeContract({ ...route, symbolUid: 'selected' }),
+      makeContract({ contractId: 'http::POST::/items', symbolUid: 'other' }),
+    ];
+    const { matched } = runExactMatch(contracts);
+    expect(matched.map((link) => link.to.symbolUid)).toEqual(['']);
+    await writeBridge(tmpDir, {
+      contracts,
+      crossLinks: matched,
+      missingRepos: [],
+      repoSnapshots: {},
+    });
+    const handle = await openBridgeDbReadOnly(tmpDir);
+    if (!handle) throw new Error('Expected the bridge to open');
+    try {
+      const rows = await queryBridge(
+        handle,
+        'MATCH (:Contract)-[:ContractLink]->(b:Contract) RETURN b.symbolUid AS handler, b.contractId AS target',
+      );
+      expect(rows).toEqual([{ handler: 'selected', target: route.contractId }]);
+    } finally {
+      await closeBridgeDb(handle);
+    }
+  });
+
+  itLbugReopen('drops a selected name-only link when two resolved GET handlers fit', async () => {
+    const client = makeContract({
+      repo: 'client',
+      role: 'consumer',
+      contractId: 'http::HEAD::/items',
+    });
+    const route = { contractId: 'http::GET::/items' };
+    const unresolved = makeContract({ ...route, symbolUid: '', meta: { acceptsHead: true } });
+    const { matched } = runExactMatch([client, unresolved]);
+    const report = await writeBridge(tmpDir, {
+      contracts: [
+        client,
+        makeContract({ ...route, symbolUid: 'a' }),
+        makeContract({ ...route, symbolUid: 'b' }),
+      ],
+      crossLinks: matched,
+      missingRepos: [],
+      repoSnapshots: {},
+    });
+    expect(report.linksInserted).toBe(0);
+    expect(report.linksDroppedMissingNode).toBe(1);
+  });
+
   itLbugReopen('stores HEAD on the handler selected for each consumer', async () => {
     const client = { repo: 'client', role: 'consumer', contractId: 'http::HEAD::/items' } as const;
     const contracts = [

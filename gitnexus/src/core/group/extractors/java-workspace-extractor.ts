@@ -377,6 +377,7 @@ type SourceIndex = {
 async function indexWorkspaceTypes(
   repoPath: string,
   collectImports: boolean,
+  releaseTrees: ReturnType<typeof createTreeReleaser>,
 ): Promise<SourceIndex> {
   const files = new Map<string, string[]>();
   const imports: SourceIndex['imports'] = [];
@@ -392,6 +393,7 @@ async function indexWorkspaceTypes(
     if (collectImports && content.includes('import')) {
       const testSource = isTestSource(file);
       for (const ref of await workspaceImports(absPath, content)) imports.push({ ref, testSource });
+      await releaseTrees();
     }
   }
   return { files, imports };
@@ -404,7 +406,7 @@ function workspaceMemberTypeLookup(consumers: Set<string>) {
   async function index(repoPath: string) {
     let result = sources.get(repoPath);
     if (!result) {
-      result = await indexWorkspaceTypes(repoPath, consumers.has(repoPath));
+      result = await indexWorkspaceTypes(repoPath, consumers.has(repoPath), releaseTrees);
       sources.set(repoPath, result);
     }
     return result;

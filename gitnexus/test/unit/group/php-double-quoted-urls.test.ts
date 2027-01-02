@@ -154,6 +154,38 @@ class C {
     ).toEqual([]);
   });
 
+  it.each([
+    [String.raw`use App\C;`, 'C::change($path);', []],
+    [String.raw`use App\C as Editor;`, 'EDITOR::change($path);', []],
+    [
+      String.raw`use App\{C as Editor, function helper};`,
+      '$c = new Editor(); $c->update($path);',
+      [],
+    ],
+    [String.raw`use App as Lib;`, String.raw`Lib\C::change($path);`, []],
+    [String.raw`use function App\C as Editor;`, 'Editor::change($path);', [['GET', '/api/users']]],
+    [String.raw`use App\C;`, 'C::$method($path);', [['GET', '/api/users']]],
+    [String.raw`use App\C;`, '$class::change($path);', [['GET', '/api/users']]],
+    [
+      String.raw`use App\C as Editor;`,
+      String.raw`\Editor::change($path);`,
+      [['GET', '/api/users']],
+    ],
+  ] as const)('resolves method reference writes through %s and %s', (imports, call, expected) => {
+    expect(
+      consumers(`namespace App;
+class C {
+  static function change(&$target) { $target='/api/orders'; }
+  function update(&$target) { $target='/api/orders'; }
+}
+namespace Client;
+${imports}
+$path='/api/users';
+${call}
+new Request('GET', $path);`),
+    ).toEqual(expected);
+  });
+
   it('checks imported reference parameters inside a method without touching file locals', () => {
     expect(
       consumers(String.raw`namespace App;
@@ -181,6 +213,47 @@ function refresh() { global $path; change($path); }
 refresh();`,
   ])('stops folding a path changed through a reference in %s', (change) => {
     expect(consumers(`$path='/api/users'; ${change} new Request('GET', $path);`)).toEqual([]);
+  });
+
+  it.each([
+    ['C::change();', []],
+    ['C::forward();', []],
+    ['(new C())->refresh();', []],
+    ['invoke();', []],
+    ['Other::change();', [['GET', '/api/users']]],
+    ['$later = C::change(...);', [['GET', '/api/users']]],
+    ['', [['GET', '/api/users']]],
+  ] as const)(
+    'checks direct and transitive global writes through methods in %s',
+    (call, expected) => {
+      expect(
+        consumers(`function replacePath() { global $path; $path='/api/orders'; }
+class C {
+  static function change() { global $path; $path='/api/orders'; }
+  static function forward() { replacePath(); }
+  function refresh() { self::change(); }
+}
+class Other { static function change() {} }
+function invoke() { C::change(); }
+$path='/api/users';
+${call}
+new Request('GET', $path);`),
+      ).toEqual(expected);
+    },
+  );
+
+  it('keeps a path across an uncalled method declaration until the imported method runs', () => {
+    expect(
+      consumers(String.raw`namespace App;
+$path='/api/users';
+class C { static function change() { global $path; $path='/api/orders'; } }
+new Request('GET', $path);
+namespace Client;
+use App\C as Editor;
+$path='/api/items';
+Editor::change();
+new Request('POST', $path);`),
+    ).toEqual([['GET', '/api/users']]);
   });
 
   it('only uses paths assigned after the current global binding', () => {
@@ -423,6 +496,16 @@ namespace Other {
   \App\changePath();
   new Request('POST', $path);
 }`),
+    ).toEqual([['GET', '/api/users']]);
+  });
+
+  it('keeps the path until a stored closure using it by reference runs', () => {
+    expect(
+      consumers(`$path='/api/users';
+$f=function () use (&$path) { $path='/other'; };
+new Request('GET', $path);
+($f)();
+new Request('POST', $path);`),
     ).toEqual([['GET', '/api/users']]);
   });
 

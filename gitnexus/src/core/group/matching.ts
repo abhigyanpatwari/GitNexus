@@ -305,16 +305,16 @@ function registerHeadOffset(first: Map<string, number>, provider: StoredContract
 function eligibleHeadRoutes(provider: StoredContract, first: Map<string, number>) {
   const keys = headRoutes(provider);
   if (!Array.isArray(provider.meta.headOrders)) return keys;
-  // Extraction merges repeat registrations of the same handler. A later HEAD
-  // cannot cancel an earlier one that already won on this router.
-  const eligible = new Map<string, boolean>();
+  // A conditional registration cannot suppress a fallback on another stack.
+  // Keep unordered router keys only where there is no dispatch order.
+  const eligible = new Set(keys);
   for (const order of provider.meta.headOrders) {
     const key = headRouteKey(provider, order.router);
-    if (eligible.get(key)) continue;
-    const offset = first.get(JSON.stringify([key, order.stack]));
-    eligible.set(key, offset === undefined || order.offset <= offset);
+    eligible.delete(key);
+    const stack = JSON.stringify([key, order.stack]);
+    if (order.offset <= (first.get(stack) ?? Infinity)) eligible.add(stack);
   }
-  return keys.filter((key) => eligible.get(key) !== false);
+  return [...eligible];
 }
 
 function explicitHeadRoutes(contracts: StoredContract[]) {

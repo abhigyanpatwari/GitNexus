@@ -249,40 +249,39 @@ function cmakeLinksFor(
 ): readonly string[] {
   if (links === undefined || links.size === 0) return [];
   const file = normalizeRepoPath(fromFile);
-  const exact = links.get(file);
-  if (exact !== undefined) return exact;
-  const dir = directoryOf(file);
-  const header: string[] = [];
-  for (const [source, paths] of links) {
-    if (directoryOf(source) !== dir) continue;
-    header.push(...paths);
-  }
-  return [...new Set(header)];
+  return links.get(file) ?? headersByDirectory(links, file) ?? [];
 }
 
-/**
- * The database lists source files, not the headers they include. A header
- * uses the `-I` / `-iquote` lists of a translation unit in the same directory.
- * A file in another directory does not inherit that list.
- */
-function pathsFromTranslationUnits(
-  units: ReadonlyMap<string, CTranslationUnitPaths>,
-  fromFile: string,
-): { readonly header: readonly string[]; readonly user: readonly string[] } | undefined {
-  const file = normalizeRepoPath(fromFile);
-  const dir = directoryOf(file);
-  const header: string[] = [];
-  const user: string[] = [];
-  let found = false;
-  for (const [unitFile, paths] of units) {
-    if (directoryOf(unitFile) !== dir) continue;
-    found = true;
-    header.push(...paths.headerSearchPaths);
-    user.push(...paths.userHeaderSearchPaths);
-  }
-  if (!found) return undefined;
-  return { header: [...new Set(header)], user: [...new Set(user)] };
+// Headers inherit search paths only from sibling sources. The configuration
+// maps are shared for a pass, so group them once in compilation order.
+function pathsByDirectory<T, R>(merge: (values: T[]) => R) {
+  const indexes = new WeakMap<ReadonlyMap<string, T>, Map<string, R>>();
+  return (entries: ReadonlyMap<string, T>, file: string) => {
+    let index = indexes.get(entries);
+    if (!index) {
+      const groups = new Map<string, T[]>();
+      for (const [source, paths] of entries) {
+        const dir = directoryOf(source);
+        const group = groups.get(dir);
+        if (group) group.push(paths);
+        else groups.set(dir, [paths]);
+      }
+      index = new Map();
+      for (const [dir, paths] of groups) index.set(dir, merge(paths));
+      indexes.set(entries, index);
+    }
+    return index.get(directoryOf(file));
+  };
 }
+
+const headersByDirectory = pathsByDirectory((paths: (readonly string[])[]) => [
+  ...new Set(paths.flat()),
+]);
+
+const pathsFromTranslationUnits = pathsByDirectory((units: CTranslationUnitPaths[]) => ({
+  header: [...new Set(units.flatMap((u) => u.headerSearchPaths))],
+  user: [...new Set(units.flatMap((u) => u.userHeaderSearchPaths))],
+}));
 
 function directoryOf(file: string): string {
   const normalized = normalizeRepoPath(file);

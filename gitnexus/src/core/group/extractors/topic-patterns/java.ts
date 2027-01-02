@@ -3,6 +3,31 @@ import Java from 'tree-sitter-java';
 import { compilePatterns, type LanguagePatterns } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
 
+// Java removes incidental indentation before processing escapes. A closing
+// delimiter on its own line also limits how much indentation can be removed.
+function textBlockBody(source: string): string | null {
+  const opening = /^"""[ \t\f]*(?:\r\n?|\n)/.exec(source);
+  if (!opening || !source.endsWith('"""')) return null;
+  const lines = source.slice(opening[0].length, -3).split(/\r\n?|\n/);
+  let indent = Infinity;
+  for (const [i, line] of lines.entries()) {
+    const width = line.length - line.trimStart().length;
+    if (width < line.length || i === lines.length - 1) indent = Math.min(indent, width);
+  }
+  return lines.map((line) => line.slice(indent).trimEnd()).join('\n');
+}
+
+function quoteTextBlock(body: string) {
+  // Preserve escape pairs so only an unpaired backslash continues a line.
+  const escaped = body.replaceAll(/\\[\s\S]|["\n]/g, (token) => {
+    if (token === '\\\n') return '';
+    if (token === '\n') return String.raw`\n`;
+    if (token === '"') return String.raw`\"`;
+    return token;
+  });
+  return '"' + escaped + '"';
+}
+
 // Java translates Unicode escapes before tokenising ordinary string escapes.
 // Consume escaped backslashes in pairs so a literal \\u stays literal.
 function decodeTopic(literal: SyntaxNode): string | null {
@@ -10,8 +35,11 @@ function decodeTopic(literal: SyntaxNode): string | null {
     if (!digits) return raw;
     return String.fromCodePoint(Number.parseInt(digits, 16));
   });
+  const block = translated.startsWith('"""');
+  const content = block ? textBlockBody(translated) : translated;
+  if (content === null) return null;
   // Three-digit octal escapes must start with a digit below four.
-  const source = translated.replace(
+  const source = content.replace(
     /\\(\\|'|s|[0-3][0-7]{2}|[0-7]{1,2})/g,
     (match, escape: string) => {
       if (escape === '\\') return match;
@@ -21,7 +49,8 @@ function decodeTopic(literal: SyntaxNode): string | null {
     },
   );
   try {
-    const name: unknown = JSON.parse(escapeLiteralControls(source));
+    const quoted = block ? quoteTextBlock(source) : source;
+    const name: unknown = JSON.parse(escapeLiteralControls(quoted));
     return typeof name === 'string' ? name : null;
   } catch {
     return null;

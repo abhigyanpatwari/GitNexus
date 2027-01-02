@@ -490,6 +490,25 @@ describe('PythonWorkspaceExtractor', () => {
     expect(await contractsFor(manifest, text)).toEqual(['datalib::Record']);
   });
 
+  it.each(['\n', '\r\n'])(
+    'joins continued setup.py package names and requirements with %j',
+    async (newline) => {
+      const continued = 'data\\' + newline + 'lib';
+      await writeFile('lib/setup.py', `setup(name='${continued}')`);
+      await writeFile('app/setup.py', `setup(name='myapp', install_requires=['${continued}>=1'])`);
+      await writeFile('app/main.py', 'from datalib.models import Record\n');
+      const { repos, repoPaths } = twoRepos('lib', 'datalib', 'app', 'myapp');
+      const result = await extractPythonWorkspaceLinks(repos, repoPaths);
+      expect(result.discoveredPackages.get('lib')?.name).toBe('datalib');
+      expect(result.links.map((link) => link.contract)).toEqual(['datalib::Record']);
+    },
+  );
+
+  it('preserves a literal backslash and newline in a raw setup.py requirement', async () => {
+    const source = "setup(name='myapp', install_requires=[r'data\\\nlib'])";
+    expect(await contractsFor('setup.py', source)).toEqual([]);
+  });
+
   it.each([
     [
       'pyproject.toml',
@@ -507,6 +526,8 @@ describe('PythonWorkspaceExtractor', () => {
     "if other:\n    opts = {'install_requires':['datalib']}\nsetup(name='myapp', **opts)",
     "deps = ['datalib']\ndeps = []\nsetup(name='myapp', install_requires=deps)",
     "deps = ['datalib']\ndeps *= 0\nsetup(name='myapp', install_requires=deps)",
+    "deps = []\nsetup(name='myapp', install_requires=deps.append('datalib'))",
+    "deps = ['datalib']\ndef main():\n    setup(name='myapp', install_requires=deps)\ndeps.clear()\nmain()",
     "deps = ['datalib']\ndef main():\n    setup(name='myapp', install_requires=deps)\ndeps *= 0\nmain()",
     "deps = ['datalib']\ndeps *= 0\nsetup(name='myapp', install_requires=deps + ['other'])",
     "setup(name='myapp', install_requires=[f'datalib{suffix}>=1', f'{prefix}datalib>=1'])",
@@ -529,6 +550,37 @@ describe('PythonWorkspaceExtractor', () => {
   ])('resolves named lists at the point of concatenation in %s', async (source) => {
     expect(await contractsFor('setup.py', source)).toEqual(['datalib::Record']);
   });
+  it.each([
+    ["deps = ['datalib']\ndeps.clear()", []],
+    ["deps = ['datalib']\ndeps.pop()", []],
+    ["deps = ['datalib']\ndeps.remove('datalib')", []],
+    ["deps = []\ndeps.append('datalib')", ['datalib::Record']],
+    ["deps = []\ndeps.extend(['datalib'])", ['datalib::Record']],
+    ["deps = []\ndeps.insert(0, 'datalib')", ['datalib::Record']],
+    ["deps = ['datalib']\ndeps.append('other')", ['datalib::Record']],
+    ["deps = ['datalib']\ndeps.clear()\ndeps.append('other')", []],
+    ["deps = ['datalib']\nother.clear()", ['datalib::Record']],
+    ["deps = []\ndeps.clear()\ndeps = ['datalib']", ['datalib::Record']],
+  ] as const)('uses the dependency list after %s', async (source, expected) => {
+    const setup = `${source}\nsetup(name='myapp', install_requires=deps)`;
+    expect(await contractsFor('setup.py', setup)).toEqual(expected);
+  });
+
+  it.each([
+    ["'datalib' + '>=1'", ['datalib::Record']],
+    ["'data' + ('lib' + '>=1')", ['datalib::Record']],
+    ["'data' 'lib' + '[extra]'", ['datalib::Record']],
+    ["'datalib' + '-tools'", []],
+    ["'datalib' + suffix", []],
+    ["'datalib' * 2", []],
+  ] as const)(
+    'folds only literal string additions in the requirement %s',
+    async (item, expected) => {
+      const setup = `setup(name='myapp', install_requires=[${item}])`;
+      expect(await contractsFor('setup.py', setup)).toEqual(expected);
+    },
+  );
+
   it.each(['main()', "if __name__ == '__main__':\n    main()"])(
     'follows a setup wrapper invoked by %s and skips dormant functions',
     async (entry) => {

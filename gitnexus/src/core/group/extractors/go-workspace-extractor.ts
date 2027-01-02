@@ -21,6 +21,7 @@ interface ImportedSymbol {
   modulePath: string;
   symbolName: string;
   providerFiles: string[];
+  providerLine?: number;
 }
 
 type PackageSource = { pkg: WorkspacePackage; file: string };
@@ -193,15 +194,14 @@ function* parentModules(importPath: string, modules: ReadonlyMap<string, string>
 
 // Give each mutually exclusive declaration a distinct lookup. With incomplete
 // evidence or overlapping builds the scoped graph query must decide ambiguity.
-function providerGroups(sources: PackageSource[], name: string): string[][] {
-  const files = sources.map(({ file }) => file);
-  if (sources.length < 2 || sources.some(({ pkg }) => !pkg.declarations)) return [files];
+function providerGroups(sources: PackageSource[], name: string): PackageSource[][] {
+  if (sources.length < 2 || sources.some(({ pkg }) => !pkg.declarations)) return [sources];
   const matches = sources.filter(({ pkg }) => pkg.declarations?.has(name));
-  if (!matches.length) return [files];
+  if (!matches.length) return [sources];
   for (const [i, { pkg }] of matches.entries()) {
-    if (matches.slice(0, i).some((other) => !pkg.isAlternativeTo?.(other.pkg))) return [files];
+    if (matches.slice(0, i).some((other) => !pkg.isAlternativeTo?.(other.pkg))) return [sources];
   }
-  return matches.map(({ file }) => [file]);
+  return matches.map((source) => [source]);
 }
 
 function* symbolProviders(
@@ -212,8 +212,11 @@ function* symbolProviders(
     const [pkg, symbolName] = name.split('.');
     const owner = owners.get(pkg);
     if (!owner) continue;
-    for (const providerFiles of providerGroups(owner.sources, symbolName)) {
-      yield { modulePath: owner.modulePath, providerFiles, symbolName };
+    for (const group of providerGroups(owner.sources, symbolName)) {
+      const providerFiles = group.map(({ file }) => file);
+      const providerLine =
+        group.length === 1 ? group[0].pkg.declarationLines?.get(symbolName) : undefined;
+      yield { modulePath: owner.modulePath, providerFiles, providerLine, symbolName };
     }
   }
 }
@@ -284,6 +287,11 @@ function findMatchingModule(importPath: string, knownModules: Map<string, string
 
 function findGoFiles(repoPath: string): Promise<string[]> {
   return findWorkspaceSources(repoPath, 'gomod');
+}
+
+function providerLocation({ providerFiles, providerLine }: ImportedSymbol) {
+  if (providerFiles.length > 1) return { providerFiles };
+  return { providerFile: providerFiles[0], ...(providerLine !== undefined && { providerLine }) };
 }
 
 export interface GoWorkspaceResult {
@@ -357,8 +365,7 @@ export async function extractGoWorkspaceLinks(
         type: 'custom',
         contract: qualifiedContract,
         role: 'provider' as ContractRole,
-        ...(imp.providerFiles.length === 1 && { providerFile: imp.providerFiles[0] }),
-        ...(imp.providerFiles.length > 1 && { providerFiles: imp.providerFiles }),
+        ...providerLocation(imp),
       };
       links.push(link);
     }

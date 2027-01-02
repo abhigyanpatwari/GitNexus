@@ -658,6 +658,43 @@ reader.subscribe(['restored'])
       expect(rows.map((row) => row.contractId).sort()).toEqual(['topic::kept', 'topic::restored']);
     });
 
+    it('skips the Python class namespace for method bodies but keeps it for defaults', async () => {
+      writeFile(
+        'app/reader.py',
+        `from kafka import KafkaConsumer
+reader = KafkaConsumer()
+other = Events()
+class Handler:
+    reader = Events()
+    other = KafkaConsumer()
+    def run(self, default=other.subscribe(['default'])):
+        reader.subscribe(['orders'])
+        other.subscribe(['class-only'])
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual(['topic::default', 'topic::orders']);
+    });
+
+    it('uses Python bindings when an assigned lambda is invoked', async () => {
+      writeFile(
+        'app/reader.py',
+        `from kafka import KafkaConsumer
+reader = KafkaConsumer()
+late = Events()
+run = lambda value=reader.subscribe(['default']): reader.subscribe(['stale'])
+listen = lambda: late.subscribe(['orders'])
+reader = Events()
+late = KafkaConsumer()
+run()
+listen()
+late = Events()
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual(['topic::default', 'topic::orders']);
+    });
+
     it('respects Python lambda parameters that shadow Kafka receivers and factories', async () => {
       writeFile(
         'app/reader.py',
@@ -969,6 +1006,27 @@ Listener().subscribe(['out-of-scope'])
       ]);
     });
 
+    it('requires an unshadowed kafka-go dot import for unqualified GroupTopics', async () => {
+      writeFile(
+        'orders.go',
+        `package app
+import . "github.com/segmentio/kafka-go"
+var cfg = ReaderConfig{GroupTopics: []string{"orders", "returns"}}
+func run() {
+  type ReaderConfig struct{ GroupTopics []string }
+  _ = ReaderConfig{GroupTopics: []string{"shadowed"}}
+}`,
+      );
+      writeFile(
+        'other.go',
+        `package app
+import . "example.org/kafka"
+var notes = ReaderConfig{GroupTopics: []string{"notes"}}`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId)).toEqual(['topic::orders', 'topic::returns']);
+    });
+
     it('resolves GroupTopics through the file’s kafka-go import alias', async () => {
       writeFile(
         'orders.go',
@@ -1105,6 +1163,45 @@ func run(q ConsumerGroup, w Worker) {
         'topic::field',
         'topic::from-client',
         'topic::parameter',
+      ]);
+    });
+
+    it('recognizes Go Kafka client aliases in the declaring file and its siblings', async () => {
+      writeFile(
+        'src/types.go',
+        `package app
+import queue "github.com/IBM/sarama"
+import stream "github.com/confluentinc/confluent-kafka-go/v2/kafka"
+type Group = queue.ConsumerGroup
+type Events = *stream.Consumer
+type Other = Local
+type Local struct{}
+func (Local) Consume(ctx any, names []string, h any) {}
+func same(g Group, events Events) {
+  g.Consume(ctx, []string{"orders"}, handler)
+  events.SubscribeTopics([]string{"notifications"}, nil)
+}`,
+      );
+      writeFile(
+        'src/run.go',
+        `package app
+func run(g Group, events Events, other Other) {
+  g.Consume(ctx, []string{"retry"}, handler)
+  events.SubscribeTopics([]string{"audit"}, nil)
+  other.Consume(ctx, []string{"other"}, handler)
+  {
+    type Group = Local
+    var local Group
+    local.Consume(ctx, []string{"shadowed"}, handler)
+  }
+}`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::audit',
+        'topic::notifications',
+        'topic::orders',
+        'topic::retry',
       ]);
     });
 

@@ -139,6 +139,26 @@ func f(x any) {
     },
   );
 
+  it('pinpoints a Go package function beside a same-named method', async () => {
+    const links = await linksFor({
+      'lib/api.go': 'package lib\ntype T struct{}\nfunc (T) Open() {}\nfunc Open() {}\n',
+      'app/main.go': 'package main\nimport "org/lib"\nfunc main() { lib.Open() }\n',
+    });
+    expect(links).toMatchObject([
+      { contract: 'org/lib::Open', providerFile: 'api.go', providerLine: 3 },
+    ]);
+  });
+
+  it('keeps Go function lookup ambiguous for overlapping declarations', async () => {
+    const [link] = await linksFor({
+      'lib/a.go': '//go:build linux\n\npackage lib\nfunc Open() {}\n',
+      'lib/b.go': '//go:build amd64\n\npackage lib\nfunc Open() {}\n',
+      'app/main.go': 'package main\nimport "org/lib"\nfunc main() { lib.Open() }\n',
+    });
+    expect(link.providerFiles?.slice().sort()).toEqual(['a.go', 'b.go']);
+    expect(link.providerLine).toBeUndefined();
+  });
+
   it('retains every platform declaring a later name in a constant spec', async () => {
     const links = await linksFor({
       'lib/config_linux.go': 'package lib\nconst A, Token = 1, 2\n',

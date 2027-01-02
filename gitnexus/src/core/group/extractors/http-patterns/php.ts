@@ -252,12 +252,11 @@ function containsAssignmentTo(
   fileScope: boolean,
   writers?: WriterSites,
 ): boolean {
-  if (node.type === 'function_definition') return false;
+  if (node.type === 'function_definition' || node.type === 'method_declaration') return false;
   if (WRITER_CALLS.includes(node.type) && (writers === 'any-call' || writers?.has(node.startIndex)))
     return true;
-  if (node.type === 'method_declaration' || node.type === 'anonymous_function') {
-    if (!capturesMutableVariable(node, target, fileScope)) return false;
-  }
+  if (node.type === 'anonymous_function' && !capturesMutableVariable(node, target, fileScope))
+    return false;
   if (node.type === 'arrow_function') return false;
   if (
     node.type === 'assignment_expression' ||
@@ -283,14 +282,15 @@ function* functionImports(root: SyntaxNode) {
     const kind = (group ? statement : clauses[0])?.childForFieldName('type')?.type;
     const prefix = statement.namedChildren.find((child) => child.type === 'namespace_name');
     for (const clause of clauses) {
-      if ((clause.childForFieldName('type')?.type ?? kind) !== 'function') continue;
+      const type = clause.childForFieldName('type')?.type ?? kind;
+      if (type === 'const') continue;
       const name = clause.namedChildren.find(
         (child) => child.type === 'name' || child.type === 'qualified_name',
       );
       if (!name) continue;
       const source = prefix ? `${prefix.text}\\${name.text}` : name.text;
       const local = clause.childForFieldName('alias')?.text ?? lastNameSegment(name);
-      yield { statement, source, local };
+      yield { statement, source, local, isFunction: type === 'function' };
     }
   }
 }
@@ -314,10 +314,9 @@ function directCallee(call: SyntaxNode) {
 function localInstance(receiver: SyntaxNode) {
   const statement = receiver.closest(['expression_statement', 'return_statement']);
   for (let prev = statement?.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
-    const expr = prev.type === 'expression_statement' && prev.firstNamedChild;
+    const expr = prev.type === 'expression_statement' ? prev.firstNamedChild : null;
     if (
-      expr &&
-      expr.type === 'assignment_expression' &&
+      expr?.type === 'assignment_expression' &&
       expr.childForFieldName('left')?.text === receiver.text
     )
       return expr.childForFieldName('right');
@@ -424,45 +423,56 @@ function globalFunctions(root: SyntaxNode) {
       start: node.startIndex,
       prefix: name ? fold(name) + '\\' : '',
       imports: new Map<string, { start: number; target: string }>(),
+      classImports: new Map<string, { start: number; target: string }>(),
     };
   });
   const namespaceAt = (node: SyntaxNode) =>
     namespaces.find((ns) => ns.start <= node.startIndex) ?? fileScope;
-  for (const { statement, source, local } of functionImports(root)) {
-    namespaceAt(statement).imports.set(fold(local), {
+  for (const { statement, source, local, isFunction } of functionImports(root)) {
+    const scope = namespaceAt(statement);
+    const imports = isFunction ? scope.imports : scope.classImports;
+    imports.set(fold(local), {
       start: statement.startIndex,
       target: fold(source.replace(/^\\/, '')),
     });
   }
   // Give each closure a private identity. Only a direct invocation supplies
   // an edge to its caller, so storing a closure cannot make its parent a writer.
-  const definition = (node: SyntaxNode) =>
-    node.type === 'function_definition'
-      ? namespaceAt(node).prefix + fold(node.childForFieldName('name')?.text ?? '')
-      : `closure:${node.startIndex}`;
+  const definition = (node: SyntaxNode) => {
+    const name = node.childForFieldName('name')?.text;
+    if (name && node.type === 'function_definition') return namespaceAt(node).prefix + fold(name);
+    if (name && node.type === 'method_declaration') {
+      const owner = node.closest(['class_declaration'])?.childForFieldName('name');
+      if (owner) return namespaceAt(node).prefix + fold(owner.text + '::' + name);
+    }
+    return `closure:${node.startIndex}`;
+  };
   const declared = new Map(
     root
       .descendantsOfType(['function_definition', 'anonymous_function', 'arrow_function'])
       .map((node) => [definition(node), referenceParameters(node)] as const),
   );
-  // Resolve reference parameters against the declaring class. Matching a
-  // method name alone would invalidate calls on unrelated objects.
+  // A method can change a global directly or invoke another writer, even
+  // when it has no reference parameters.
   const methods = new Set<string>();
   for (const method of root.descendantsOfType('method_declaration')) {
-    const params = referenceParameters(method);
-    const owner = method.closest(['class_declaration'])?.childForFieldName('name');
     const name = method.childForFieldName('name');
-    if (!params || !owner || !name) continue;
+    if (!name) continue;
     methods.add(fold(name.text));
-    declared.set(namespaceAt(method).prefix + fold(owner.text + '::' + name.text), params);
+    declared.set(definition(method), referenceParameters(method));
   }
   const methodTarget = (call: SyntaxNode, method: string) => {
     if (!methods.has(method)) return;
     const owner = methodClass(call);
     if (!owner) return;
     const name = fold(owner.text);
-    const prefix = name.startsWith('\\') ? '' : namespaceAt(call).prefix;
-    return prefix + name.replace(/^(?:namespace)?\\/, '') + '::' + method;
+    if (name.startsWith('\\')) return name.slice(1) + '::' + method;
+    const scope = namespaceAt(call);
+    const alias = name.split('\\', 1)[0];
+    const imported = scope.classImports.get(alias);
+    if (imported && imported.start < owner.startIndex)
+      return imported.target + name.slice(alias.length) + '::' + method;
+    return scope.prefix + name.replace(/^namespace\\/, '') + '::' + method;
   };
   const callbackTarget = (callee: SyntaxNode, globals?: GlobalWrites) => {
     if (callee.type === 'anonymous_function' || callee.type === 'arrow_function')
@@ -493,10 +503,10 @@ function globalFunctions(root: SyntaxNode) {
     const name = calledFunction(call, globals);
     if (name !== 'call_user_func' && name !== 'call_user_func_array') return { name, args: call };
     const callback = callbackArgument(call);
-    const args = name === 'call_user_func_array' && callbackArgument(call, 'args');
+    const args = name === 'call_user_func_array' ? callbackArgument(call, 'args') : undefined;
     return {
       name: callback && callbackTarget(callback, globals),
-      args: args && args.type === 'array_creation_expression' ? args : undefined,
+      args: args?.type === 'array_creation_expression' ? args : undefined,
     };
   };
   return { definition, invokedFunction, declared };
@@ -527,8 +537,7 @@ function globalWriterGraph(
       'anonymous_function',
       'arrow_function',
     ]);
-    const caller =
-      owner && owner.type !== 'method_declaration' ? functions.definition(owner) : undefined;
+    const caller = owner ? functions.definition(owner) : undefined;
     const sites = callers.get(name) ?? [];
     sites.push({ site: call.startIndex, caller });
     callers.set(name, sites);
@@ -583,7 +592,6 @@ function indexGlobalWriters(
   for (const { owner, variable } of globalDeclarations(declarations)) {
     const key = `${owner.startIndex}:${variable.text}`;
     if (!imports.has(key)) imports.set(key, variable.startIndex);
-    if (owner.type === 'method_declaration') continue;
     const name = functions.definition(owner);
     const body = owner.childForFieldName('body');
     if (!body || !name) continue;
@@ -647,6 +655,24 @@ function globalScope(
   return declaration !== undefined && declaration < variable.startIndex ? declaration : undefined;
 }
 
+// Storing a closure does not execute its body. If its local binding is read
+// before the request, it may have run or escaped to another caller.
+function unusedStoredClosure(expression: SyntaxNode | null, statement: SyntaxNode) {
+  if (
+    expression?.type !== 'assignment_expression' ||
+    expression.childForFieldName('right')?.type !== 'anonymous_function'
+  )
+    return false;
+  const binding = expression.childForFieldName('left');
+  if (binding?.type !== 'variable_name') return false;
+  for (let next = expression.parent?.nextNamedSibling; next; next = next.nextNamedSibling) {
+    if (next.descendantsOfType('variable_name').some((node) => node.text === binding.text))
+      return false;
+    if (next.id === statement.id) return true;
+  }
+  return false;
+}
+
 // undefined continues the search in the enclosing block. null stops it at
 // the nearest write, even if the new value cannot be resolved.
 function literalFromSiblings(
@@ -667,7 +693,11 @@ function literalFromSiblings(
       const rhs = expression.childForFieldName('right');
       return rhs && isPhpString(rhs) ? phpStringText(rhs) : null;
     }
-    if (containsAssignmentTo(sibling, target, globalStart !== undefined, writers)) return null;
+    if (
+      containsAssignmentTo(sibling, target, globalStart !== undefined, writers) &&
+      !unusedStoredClosure(expression, statement)
+    )
+      return null;
     sibling = sibling.previousNamedSibling;
   }
   return undefined;

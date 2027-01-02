@@ -1,6 +1,14 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createScanIgnorePredicate } from '../../../config/ignore-service.js';
+import { glob } from 'glob';
+import { createIgnoreFilter, createScanIgnorePredicate } from '../../../config/ignore-service.js';
+import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
+import {
+  dotDirectoryIgnoreFilter,
+  filterDotDirectorySymlinks,
+  getIncludeDotDirs,
+  indexableGlobPatterns,
+} from '../../ingestion/utils/include-dot-dirs.js';
 import type { WorkspaceFormat } from '../../ingestion/language-provider.js';
 import { outsideRepository } from './fs-utils.js';
 
@@ -35,6 +43,24 @@ async function regularTarget(
   }
 }
 
+async function findDotFiles(repoPath: string, accepts: (name: string) => boolean) {
+  const includeDotDirs = getIncludeDotDirs();
+  if (!includeDotDirs.length) return [];
+  // The normal walk covers the first (non-hidden) pattern.
+  const entries = await glob(indexableGlobPatterns(includeDotDirs).slice(1), {
+    cwd: await resolveGlobRoot(repoPath),
+    nodir: true,
+    dot: false,
+    withFileTypes: true,
+    ignore: dotDirectoryIgnoreFilter(await createIgnoreFilter(repoPath)),
+  });
+  const paths: string[] = [];
+  for (const entry of entries) {
+    if (entry.isFile() && accepts(entry.name)) paths.push(entry.relative().replaceAll('\\', '/'));
+  }
+  return filterDotDirectorySymlinks(repoPath, paths);
+}
+
 /** Walk only regular source files, respecting the same ignore rules for all workspaces. */
 export async function findWorkspaceFiles(
   repoPath: string,
@@ -51,6 +77,7 @@ export async function findWorkspaceFiles(
       return;
     }
     for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
       const directory = entry.isDirectory();
       if (!directory && !accepts(entry.name)) continue;
       const child = rel ? `${rel}/${entry.name}` : entry.name;
@@ -65,5 +92,6 @@ export async function findWorkspaceFiles(
   }
 
   await walk(repoPath, '');
+  for (const file of await findDotFiles(repoPath, accepts)) results.push(file);
   return results;
 }

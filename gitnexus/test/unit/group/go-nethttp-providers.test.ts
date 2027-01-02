@@ -807,6 +807,32 @@ func registerHead(m *http.ServeMux) { m.HandleFunc("HEAD /items", status) }`,
     ).toEqual(expected);
   });
 
+  it.each([
+    ['install(m)', ['status'], {}],
+    ['install(m)', ['status'], { 'go.mod': 'module example.com/app\n', 'pkg/x.go': 'package pkg' }],
+    ['install := func(*http.ServeMux) {}; install(m)', ['list', 'status'], {}],
+    ['install = func(*http.ServeMux) {}; install(m)', ['list', 'status'], {}],
+  ] as const)(
+    'resolves a single-file ServeMux helper alias in %s (#%#)',
+    async (calls, expected, extra) => {
+      expect(
+        await goHeadHandlers({
+          ...extra,
+          'main.go': `package main
+import "net/http"
+func main() {
+  m := http.NewServeMux()
+  m.HandleFunc("GET /items", list)
+  ${calls}
+  http.Head("/items")
+}
+var install = registerHead
+func registerHead(m *http.ServeMux) { m.HandleFunc("HEAD /items", status) }`,
+        }),
+      ).toEqual(expected);
+    },
+  );
+
   it('ignores a package helper alias reassigned by a sibling file', async () => {
     expect(
       await goHeadHandlers({
@@ -845,6 +871,29 @@ func init() { registerGet(http.NewServeMux()) }`,
       }),
     ).toEqual(['listOther', 'status']);
   });
+
+  it.each([
+    ['/items', '/items/{$}', '/items', ['list', 'status']],
+    ['/items/{$}', '/items', '/items/', ['list', 'status']],
+    ['/items/{$}', '/items/{$}', '/items/', ['status']],
+    ['/items/{itemId}', '/items/{id}', '/items/{itemId}', ['status']],
+  ] as const)(
+    'scopes ServeMux HEAD precedence for GET %s and HEAD %s',
+    async (get, head, path, expected) => {
+      expect(
+        await goHeadHandlers({
+          'main.go': `package main
+import "net/http"
+func main() {
+  m := http.NewServeMux()
+  m.HandleFunc("GET ${get}", list)
+  m.HandleFunc("HEAD ${head}", status)
+  http.Head("${path}")
+}`,
+        }),
+      ).toEqual(expected);
+    },
+  );
 
   it('keeps the generic GET fallback when HEAD only serves one host', async () => {
     fs.writeFileSync(

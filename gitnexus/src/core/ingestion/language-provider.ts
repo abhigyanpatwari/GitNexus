@@ -84,6 +84,8 @@ export interface WorkspacePackage {
   readonly availableTo: (source: string, filePath: string) => boolean;
   /** Optional evidence for declarations that cannot occur in the same build. */
   readonly declarations?: ReadonlySet<string>;
+  /** Zero-based positions of package declarations distinguishable from same-named members. */
+  readonly declarationLines?: ReadonlyMap<string, number>;
   readonly isAlternativeTo?: (other: WorkspacePackage) => boolean;
 }
 

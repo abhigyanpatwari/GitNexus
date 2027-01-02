@@ -184,6 +184,15 @@ async function* listIncludePaths(root: string) {
   }
 }
 
+async function statLink(file: string) {
+  try {
+    return await fs.stat(file);
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
+    throw error;
+  }
+}
+
 // When no relative target exists we don't know the compiler's -I flags.
 // Count paths, including ignored files, before considering a suffix unique.
 // This names-only walk runs at most once and only for a possible search hit.
@@ -204,7 +213,9 @@ async function indexThriftPaths(repoPath: string) {
       // A linked directory could hide a matching IDL. For a regular file
       // only the link's own name can shadow a candidate. Never read its contents here.
       if (entry.isSymbolicLink()) {
-        if (!(await fs.stat(path.join(root, file))).isFile()) return;
+        const target = await statLink(path.join(root, file));
+        if (!target) continue;
+        if (!target.isFile()) return;
       } else if (!entry.isFile()) continue;
       const key = entry.name.toLowerCase();
       if (!key.endsWith('.thrift')) continue;

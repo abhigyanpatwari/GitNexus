@@ -105,16 +105,46 @@ function setupNames(root: SyntaxNode): Set<string> {
 
 const REQUIREMENT_BOUNDARY = /[[><=!~;]/;
 
+function setupLiteralParts(value: SyntaxNode) {
+  const pending = [value];
+  const parts: SyntaxNode[] = [];
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    if (node.type === 'comment') continue;
+    if (
+      node.type === 'concatenated_string' ||
+      node.type === 'parenthesized_expression' ||
+      (node.type === 'binary_operator' && node.childForFieldName('operator')?.text === '+')
+    ) {
+      const children = node.namedChildren;
+      for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+    } else {
+      parts.push(node);
+    }
+  }
+  return parts;
+}
+
+function setupStringContent(fragment: SyntaxNode) {
+  const text = fragment.text;
+  let start = 0;
+  let value = '';
+  // Only remove continuations the Python grammar marked as escapes. A
+  // backslash and newline in a raw string are part of the value.
+  for (const child of fragment.namedChildren) {
+    if (child.type !== 'escape_sequence' || !/^\\\r?\n$/.test(child.text)) continue;
+    value += text.slice(start, child.startIndex - fragment.startIndex);
+    start = child.endIndex - fragment.startIndex;
+  }
+  return value + text.slice(start);
+}
+
 function setupLiteral(value: SyntaxNode | null | undefined, requirement = false) {
   if (!value) return;
-  const parts =
-    value.type === 'concatenated_string'
-      ? value.namedChildren.filter((node) => node.type !== 'comment')
-      : [value];
+  const parts = setupLiteralParts(value);
   if (parts.some((part) => part.type !== 'string' || !/^[ruf]*['"]/i.test(part.text))) return;
   let text = '';
   for (const fragment of parts.flatMap((part) => part.namedChildren)) {
-    if (fragment.type === 'string_content') text += fragment.text;
+    if (fragment.type === 'string_content') text += setupStringContent(fragment);
     // An interpolation after a version or extras delimiter cannot change the
     // package name. Never guess a name containing an interpolation.
     if (fragment.type === 'interpolation')
@@ -151,6 +181,16 @@ function wrapperLocals(scope: SyntaxNode) {
   return locals;
 }
 
+function listMutation(call: SyntaxNode) {
+  if (call.type !== 'call' || call.parent?.type !== 'expression_statement') return;
+  const fn = call.childForFieldName('function');
+  const receiver = fn?.childForFieldName('object');
+  const method = fn?.childForFieldName('attribute')?.text;
+  if (receiver?.type !== 'identifier' || !method) return;
+  if (['append', 'extend', 'insert', 'clear', 'pop', 'remove'].includes(method))
+    return { receiver, method };
+}
+
 function collectAssignments(
   statement: SyntaxNode,
   assignments: Map<string, SyntaxNode>,
@@ -158,10 +198,12 @@ function collectAssignments(
 ) {
   for (let s = statement.previousNamedSibling; s; s = s.previousNamedSibling) {
     const expr = s.firstNamedChild;
-    if (expr?.type !== 'assignment' && expr?.type !== 'augmented_assignment') continue;
-    // The right operand alone is never the value of an augmented assignment.
-    const value = expr.type === 'augmented_assignment' ? expr : expr.childForFieldName('right');
-    const name = expr.childForFieldName('left');
+    if (!expr) continue;
+    const mutation = listMutation(expr);
+    if (!mutation && expr.type !== 'assignment' && expr.type !== 'augmented_assignment') continue;
+    // Keep the operation so dependencyItems can inspect the prior list.
+    const value = expr.type === 'assignment' ? expr.childForFieldName('right') : expr;
+    const name = mutation?.receiver ?? expr.childForFieldName('left');
     if (name?.type !== 'identifier' || !value) continue;
     if (!assignments.has(name.text) && !locals?.has(name.text)) assignments.set(name.text, value);
   }
@@ -202,6 +244,21 @@ function setupArguments(setup: SyntaxNode, invocation?: SetupInvocation) {
   return values;
 }
 
+function* mutationItems(call: SyntaxNode, pending: SyntaxNode[]) {
+  const mutation = listMutation(call);
+  // clear empties the list. For pop and remove the surviving entries may
+  // depend on runtime values, so stop at that mutation.
+  if (!mutation || !['append', 'extend', 'insert'].includes(mutation.method)) return;
+  pending.push(mutation.receiver);
+  const args = call
+    .childForFieldName('arguments')
+    ?.namedChildren.filter((arg) => arg.type !== 'comment');
+  const added = args?.[mutation.method === 'insert' ? 1 : 0];
+  if (!added) return;
+  if (mutation.method === 'extend') pending.push(added);
+  else yield added;
+}
+
 function* dependencyItems(
   value: SyntaxNode | undefined,
   invocation?: SetupInvocation,
@@ -212,6 +269,7 @@ function* dependencyItems(
     if (visited.has(node.id)) continue;
     visited.add(node.id);
     if (node.type === 'list' || node.type === 'tuple') yield* node.namedChildren;
+    else if (node.type === 'call') yield* mutationItems(node, pending);
     else if (node.type === 'identifier') {
       const assigned = setupAssignments(node, invocation).get(node.text);
       if (assigned) pending.push(assigned);

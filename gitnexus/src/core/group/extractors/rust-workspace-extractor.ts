@@ -202,7 +202,42 @@ function codeOnly(source: string): string {
     if (match[0] === '/*') end = blockCommentEnd(source, end);
     COMMENT_OR_STRING.lastIndex = end;
   }
-  return code + source.slice(end);
+  return withoutMacroArguments(code + source.slice(end));
+}
+
+// Comments and literals have already been masked. Keep macro inputs out
+// of both the import scan and the local-module scope scan.
+function withoutMacroArguments(code: string): string {
+  if (!code.includes('!')) return code;
+  const macroStart =
+    /(?<!\p{ID_Continue})([_\p{ID_Start}]\p{ID_Continue}*)\s*!\s*(?:((?:r#)?[_\p{ID_Start}]\p{ID_Continue}*)\s*)?[[({]/gu;
+  let result = '';
+  let end = 0;
+  let macro;
+  while ((macro = macroStart.exec(code)) !== null) {
+    // Only a macro_rules! definition has a name before the token tree.
+    if (macro[2] && macro[1] !== 'macro_rules') continue;
+    // A keyword followed by unary negation can also precede a block.
+    if (/^(?:if|while|return|break|match|yield|in)$/.test(macro[1])) continue;
+    const next = tokenTreeEnd(code, macroStart.lastIndex);
+    if (next === -1) break;
+    result += code.slice(end, macro.index) + ' ';
+    end = next;
+    macroStart.lastIndex = next;
+  }
+  return result + code.slice(end);
+}
+
+function tokenTreeEnd(code: string, start: number): number {
+  const delimiters = /[()[\]{}]/g;
+  delimiters.lastIndex = start;
+  let depth = 1;
+  let token;
+  while ((token = delimiters.exec(code)) !== null) {
+    depth += '([{'.includes(token[0]) ? 1 : -1;
+    if (depth === 0) return delimiters.lastIndex;
+  }
+  return -1;
 }
 
 /** Block comments nest in Rust, so a pattern can't find the end of one. */

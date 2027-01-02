@@ -2,7 +2,7 @@
  * Unit tests for C import decomposition, interpretation, and target resolution.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { getCParser } from '../../../../src/core/ingestion/languages/c/query.js';
 import { splitCInclude } from '../../../../src/core/ingestion/languages/c/import-decomposer.js';
 import { interpretCImport } from '../../../../src/core/ingestion/languages/c/interpret.js';
@@ -78,6 +78,43 @@ describe('C import interpretation (interpretCImport)', () => {
 });
 
 describe('C import target resolution (resolveCImportTarget)', () => {
+  it('indexes sibling translation units once and preserves file-specific search paths', () => {
+    const units = new Map([
+      ['src/a.c', { headerSearchPaths: ['first'], userHeaderSearchPaths: [] }],
+      ['src/b.c', { headerSearchPaths: ['second'], userHeaderSearchPaths: [] }],
+      ['other/c.c', { headerSearchPaths: ['elsewhere'], userHeaderSearchPaths: [] }],
+    ]);
+    const scans = vi.spyOn(units, Symbol.iterator);
+    const paths = new Set(['first/api.h', 'second/api.h', 'elsewhere/api.h']);
+    const lookup = { translationUnits: units, isSystem: true };
+    for (const [file, expected] of [
+      ['src/a.h', 'first/api.h'],
+      ['src/b.h', 'first/api.h'],
+      ['src/b.c', 'second/api.h'],
+      ['other/file.h', 'elsewhere/api.h'],
+      ['missing/file.h', null],
+    ] as const) {
+      expect(resolveCImportTarget('api.h', file, paths, lookup)).toBe(expected);
+    }
+    expect(scans).toHaveBeenCalledTimes(1);
+  });
+
+  it('reuses CMake include paths only within the same configuration and directory', () => {
+    const links = new Map([
+      ['src/a.cpp', ['first']],
+      ['src/b.cpp', ['second']],
+    ]);
+    const scans = vi.spyOn(links, Symbol.iterator);
+    const paths = new Set(['first/api.h', 'second/api.h']);
+    const lookup = { cmakeLinkHeaders: links, isSystem: true };
+    expect(resolveCImportTarget('api.h', 'src/a.h', paths, lookup)).toBe('first/api.h');
+    expect(resolveCImportTarget('api.h', 'src/b.cpp', paths, lookup)).toBe('second/api.h');
+    expect(resolveCImportTarget('api.h', 'elsewhere/a.h', paths, lookup)).toBeNull();
+    expect(scans).toHaveBeenCalledTimes(1);
+    const next = { ...lookup, cmakeLinkHeaders: new Map([['src/a.cpp', ['second']]]) };
+    expect(resolveCImportTarget('api.h', 'src/a.h', paths, next)).toBe('second/api.h');
+  });
+
   it('resolves exact match', () => {
     const result = resolveCImportTarget('foo.h', 'main.c', new Set(['foo.h', 'bar.h']));
     expect(result).toBe('foo.h');

@@ -15,6 +15,7 @@ import {
   bindingScope,
   bindsName,
   isAssignment,
+  isTypeOnlyBinding,
   nearestBinding,
   staticString,
 } from '../ecmascript-bindings.js';
@@ -389,7 +390,7 @@ function moduleSources(bundle: NodeGrpcPatternBundle, tree: Parser.Tree) {
       credential?.parent?.childForFieldName('alias') ??
       credential ??
       captures.name;
-    if (!name || !source) continue;
+    if (!name || !source || isTypeOnlyBinding(name)) continue;
     const key = decodeIdentifierEscapes(name.text);
     const scopes: ModuleScopes = bindings.get(key) ?? new Map();
     const id = bindingScope(bindingOwner(name)).id;

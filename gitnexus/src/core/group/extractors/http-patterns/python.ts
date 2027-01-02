@@ -859,6 +859,30 @@ function staleClientReceiver(
   return latest !== undefined && latest.offset > entry.offset;
 }
 
+function capturedBinding(
+  local: ClientBinding[],
+  client: Parser.SyntaxNode,
+  closure: Parser.SyntaxNode | undefined,
+) {
+  const current = precedingBinding(local, client.startIndex);
+  if (!closure || client.type !== 'identifier' || current === local.at(-1)) return current;
+  // Only scan for invocations when the captured name changes after the
+  // definition. An escaping closure can see the final enclosing binding.
+  const name = closure.childForFieldName('name')?.text;
+  const owner = enclosingScope(closure.parent);
+  let invoked = false;
+  for (const call of owner?.descendantsOfType('call') ?? []) {
+    if (call.startIndex < closure.endIndex || call.childForFieldName('function')?.text !== name)
+      continue;
+    if (call.closest(['function_definition', 'class_definition', 'lambda'])?.id !== owner?.id)
+      continue;
+    invoked = true;
+    const entry = precedingBinding(local, call.startIndex);
+    if (entry?.factory) return entry;
+  }
+  return invoked ? undefined : local.at(-1);
+}
+
 function trackedHttpClientModule(
   bindings: ClientBindings,
   clientNode: Parser.SyntaxNode,
@@ -866,21 +890,24 @@ function trackedHttpClientModule(
   const object = clientNode.childForFieldName('object');
   const target = object ?? clientNode;
   if (shadowsInComprehension(target) || shadowsInLambda(target)) return;
-  const receiver = object?.text;
   let scope = enclosingScope(clientNode.parent);
+  let closure: Parser.SyntaxNode | undefined;
   let entry: ClientBinding | undefined;
   for (;;) {
     const local = bindings.get(bindingKey(scope, clientNode.text));
-    entry = local && precedingBinding(local, clientNode.startIndex);
+    entry = local && capturedBinding(local, clientNode, closure);
     if (entry && staleClientReceiver(bindings, scope, clientNode, entry)) return;
-    if (entry || !receiver || scope?.type !== 'function_definition') break;
+    if (entry || scope?.type !== 'function_definition') break;
     const outer = enclosingScope(scope.parent);
     if (outer?.type === 'class_definition') {
       entry = instanceBinding(bindings, outer, scope, clientNode, local);
       break;
     }
-    // Nested functions capture the method receiver unless they bind it locally.
-    if (outer?.type !== 'function_definition' || bindings.has(bindingKey(scope, receiver))) break;
+    // A nested function may capture either the client or its receiver.
+    // A local binding anywhere in the function prevents that capture.
+    if (outer?.type !== 'function_definition' || bindings.has(bindingKey(scope, target.text)))
+      break;
+    closure = scope;
     scope = outer;
   }
   return entry?.factory ? clientFactoryModule(bindings, entry.factory) : undefined;

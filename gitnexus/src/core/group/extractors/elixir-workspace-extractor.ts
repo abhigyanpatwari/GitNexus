@@ -137,6 +137,8 @@ function collectMixDefinitions(code: string) {
     current = undefined;
   }
   for (const token of code.matchAll(markers)) {
+    // An atom such as `:end` never closes a function body.
+    if (code[token.index - 1] === ':') continue;
     // A keyword argument (`do:`) has no matching `end`.
     if (token[0] === 'do' && code[token.index + 2] === ':') continue;
     const bodyStart = token.index + token[0].length;
@@ -179,7 +181,7 @@ function* depsBodies(code: string): Iterable<string> {
   // Set iteration follows newly discovered helpers without revisiting cycles.
   for (const body of pending) {
     yield body;
-    for (const ref of body.matchAll(/(?<![\w.:])(@\w+|\w+(?=\s*(?:\(|\+\+|$)))/g)) {
+    for (const ref of body.matchAll(/(?<![\w.:])(@\w+|\w+(?=\s*(?:[(),]|\+\+|$)))/g)) {
       for (const helper of definitions.get(ref[1]) ?? []) pending.add(helper);
     }
   }
@@ -306,7 +308,8 @@ function resolveModule(expr: string, aliases: Map<string, string>): string {
 
 // Advance to each reference in order so a nested alias cannot escape its block.
 function aliasScopes(code: string) {
-  const markers = /(?<![\w.:])(?:def\w*|do|fn|case|cond|receive|else|end)\b|[()[\]{};\n]/g;
+  const markers =
+    /(?<![\w.:])(?:def\w*|do|fn|if|unless|case|cond|receive|else|end)\b|[()[\]{};\n]/g;
   const clauseHead = /[^;\n]*?->/y;
   let marker = markers.exec(code);
   let aliases = new Map<string, string>();
@@ -314,6 +317,8 @@ function aliasScopes(code: string) {
   const clauseScopes = new Set<number>();
   let inline: { parent: Map<string, string>; depth: number; brackets: number } | undefined;
   let defining = false;
+  let conditional = false;
+  let branch: Map<string, string> | undefined;
   function handleClause(index: number) {
     const parent = parents.at(-1);
     if (!parent?.clauses) return;
@@ -327,10 +332,9 @@ function aliasScopes(code: string) {
     if (token === ';' || token === '\n') handleClause(index);
     if (inline?.depth !== parents.length) return;
     if ('([{'.includes(token)) inline.brackets++;
-    else if (')]}'.includes(token)) inline.brackets--;
+    else if (')]}'.includes(token)) inline.brackets = Math.max(0, inline.brackets - 1);
     else if (inline.brackets === 0) {
-      // End a one-line definition at its expression boundary. The next
-      // statement may be a module-level alias, before the next def.
+      // End a one-line definition or branch at its expression boundary.
       const previous = code.slice(Math.max(0, index - 80), index).trimEnd();
       if (token === ';' || !/[,:.|+*/=<>\\-]$/.test(previous)) {
         aliases = inline.parent;
@@ -338,15 +342,25 @@ function aliasScopes(code: string) {
       }
     }
   }
+  function handleKeyword(token: string) {
+    if (token === 'do' && (defining || conditional)) {
+      // An inline definition may introduce its own aliases before the conditional.
+      branch = conditional ? aliases : undefined;
+      inline = { parent: inline?.parent ?? aliases, depth: parents.length, brackets: 0 };
+      aliases = new Map(aliases);
+      defining = false;
+      conditional = false;
+    } else if (token === 'else' && branch && inline?.depth === parents.length && !inline.brackets) {
+      aliases = new Map(branch);
+    }
+  }
   function advanceMarker(token: string, index: number) {
     if (token.length === 1) {
       handleDelimiter(token, index);
     } else if (code[index + token.length] === ':') {
-      if (token === 'do' && defining) {
-        inline = { parent: aliases, depth: parents.length, brackets: 0 };
-        aliases = new Map(aliases);
-        defining = false;
-      }
+      handleKeyword(token);
+    } else if (token === 'if' || token === 'unless') {
+      conditional = true;
     } else if (token.startsWith('def')) {
       if (!/^def(?:macro)?p?$/.test(token)) return;
       aliases = inline?.parent ?? aliases;
@@ -364,6 +378,7 @@ function aliasScopes(code: string) {
       if (inline && parents.length < inline.depth) inline = undefined;
     } else {
       defining = false;
+      conditional = false;
       const clauses = token === 'fn' || clauseScopes.delete(parents.length);
       parents.push({ aliases, clauses });
       aliases = new Map(aliases);

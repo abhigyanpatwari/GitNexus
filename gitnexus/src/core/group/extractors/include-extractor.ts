@@ -364,6 +364,7 @@ function appendIncludeContracts(
   extractionSource: IncludeSource,
   local: LocalIncludes,
 ): void {
+  if (rawIncludes.length === 0) return;
   const normalizedRel = rel.replaceAll('\\', '/');
   const directories = [
     path.posix.dirname(normalizedRel).toLowerCase(),

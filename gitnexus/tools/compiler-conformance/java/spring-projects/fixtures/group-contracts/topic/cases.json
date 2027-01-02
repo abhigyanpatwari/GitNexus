@@ -42,6 +42,23 @@
           "topicName": "user.created",
           "extractionStrategy": "tree_sitter"
         }
+      },
+      {
+        "contractId": "topic::orders.created",
+        "type": "topic",
+        "role": "provider",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/EventPublisher.java",
+          "name": "kafkaTemplate.send"
+        },
+        "symbolName": "kafkaTemplate.send",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "kafka",
+          "topicName": "orders.created",
+          "extractionStrategy": "tree_sitter"
+        }
       }
     ]
   },
@@ -137,6 +154,23 @@
         "meta": {
           "broker": "kafka",
           "topicName": "literal\teast",
+          "extractionStrategy": "tree_sitter"
+        }
+      },
+      {
+        "contractId": "topic::orders",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "kafkaListener"
+        },
+        "symbolName": "kafkaListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "kafka",
+          "topicName": "orders",
           "extractionStrategy": "tree_sitter"
         }
       }

@@ -1,3 +1,4 @@
+import type { SyntaxNode } from 'tree-sitter';
 import type { WorkspacePackage } from '../../language-provider.js';
 import { stringLiteral } from '../../route-extractors/go-shared.js';
 import { parseSourceSafe, ParseTimeoutError } from '../../../tree-sitter/safe-parse.js';
@@ -14,6 +15,14 @@ import { GoRouteBindings } from './route-bindings.js';
 // A method or a local with the same name must not claim the whole file.
 function workspaceDeclarations(source: string, file: string) {
   const names = new Set<string>();
+  const lines = new Map<string, number>();
+  const recordDeclaration = (node: SyntaxNode) => {
+    for (const { text } of node.childrenForFieldName('name')) {
+      if (names.has(text)) lines.delete(text);
+      else if (node.type === 'function_declaration') lines.set(text, node.startPosition.row);
+      names.add(text);
+    }
+  };
   try {
     const root = parseSourceSafe(getGoParser(), source, undefined, undefined, file).rootNode;
     if (root.hasError) return;
@@ -31,10 +40,10 @@ function workspaceDeclarations(source: string, file: string) {
         case 'type_alias':
         case 'var_spec':
         case 'const_spec':
-          for (const name of node.childrenForFieldName('name')) names.add(name.text);
+          recordDeclaration(node);
       }
     }
-    return names;
+    return { names, lines };
   } catch (error) {
     if (!(error instanceof ParseTimeoutError)) throw error;
     return undefined;
@@ -46,6 +55,7 @@ class GoWorkspacePackage implements WorkspacePackage {
     readonly name: string,
     private readonly terms: GoBuildConstraint,
     readonly declarations: ReadonlySet<string> | undefined,
+    readonly declarationLines: ReadonlyMap<string, number> | undefined,
   ) {}
 
   availableTo(source: string, file: string) {
@@ -65,7 +75,8 @@ export function readWorkspacePackage(source: string, file: string): WorkspacePac
   if (terms?.every((term) => term.get('ignore'))) return null;
   const name = inferGoPackageName(source);
   if (!name || name === 'main' || name === 'documentation') return null;
-  return new GoWorkspacePackage(name, terms, workspaceDeclarations(source, file));
+  const declarations = workspaceDeclarations(source, file);
+  return new GoWorkspacePackage(name, terms, declarations?.names, declarations?.lines);
 }
 
 export function readWorkspaceImports(

@@ -277,6 +277,42 @@ class Api:
 `,
     ],
     [
+      'a client captured by a nested function without local shadowing',
+      `import httpx
+module_client = httpx.Client()
+def outer():
+    s = httpx.Client()
+    def middle():
+        def inner():
+            s.get('/items')
+            module_client.get('/module')
+        inner()
+    def shadow(s):
+        s.get('/shadowed')
+    def unbound():
+        s.get('/unbound')
+        s = cache
+    def annotation():
+        s: Cache
+        s.get('/annotated')
+    middle()
+`,
+    ],
+    [
+      'the captured client at a direct call before or after rebinding',
+      `import httpx
+def outer():
+    s = httpx.Client()
+    def before():
+        s.get('/items')
+    def after():
+        s.get('/rebound')
+    before()
+    s = cache
+    after()
+`,
+    ],
+    [
       'instance clients captured by closures, excluding shadow parameters',
       `import httpx
 class Api:

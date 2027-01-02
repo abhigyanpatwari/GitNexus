@@ -18,6 +18,10 @@ function kafkaStruct(
 ): PatternSpec<Omit<TopicMeta, 'decode'>> {
   const names = type === 'ProducerMessage' || group ? type : `(${type}|${type}Config)`;
   const qualifier = group ? '@readerPackage' : `@pkg (#eq? @pkg "${pkg}")`;
+  const qualified = `(qualified_type
+    package: (package_identifier) ${qualifier}
+    name: (type_identifier) @ty)`;
+  const target = group ? `[${qualified} (type_identifier) @ty @readerPackage]` : qualified;
   const field = group ? 'GroupTopics' : 'Topic';
   const value = group
     ? `(literal_element (composite_literal body: (literal_value ${TOPIC_ELEMENT})))`
@@ -31,9 +35,7 @@ function kafkaStruct(
     },
     query: `
       (composite_literal
-        type: (qualified_type
-          package: (package_identifier) ${qualifier}
-          name: (type_identifier) @ty (#match? @ty "^${names}$"))
+        type: ${target} (#match? @ty "^${names}$")
         body: (literal_value
           (keyed_element
             (literal_element (identifier) @field (#eq? @field "${field}"))

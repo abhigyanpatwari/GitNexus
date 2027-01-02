@@ -65,19 +65,33 @@ function inFunctionBody(scope: SyntaxNode, use: SyntaxNode) {
   return body !== null && body.startIndex <= use.startIndex;
 }
 
-// A closure observes its outer bindings at each invocation. When no direct
-// call is visible, use the enclosing block's final bindings.
-function* subscriptionScope(statement: SyntaxNode, use: SyntaxNode) {
+function subscriptionClosure(statement: SyntaxNode, use: SyntaxNode) {
   const definition =
     statement.type === 'decorated_definition'
       ? statement.childForFieldName('definition')
       : statement;
-  if (!definition || !inFunctionBody(definition, use)) {
+  if (definition && inFunctionBody(definition, use))
+    return definition.childForFieldName('name')?.text;
+  if (statement.type !== 'expression_statement') return;
+  const assignment = statement.firstNamedChild;
+  if (assignment?.type !== 'assignment') return;
+  const value = assignment.childForFieldName('right');
+  const target = assignment.childForFieldName('left');
+  if (target?.type === 'identifier' && value?.type === 'lambda' && inFunctionBody(value, use))
+    return target.text;
+}
+
+// A closure observes its outer bindings at each invocation. When no direct
+// call is visible, use the enclosing block's final bindings.
+function* subscriptionScope(statement: SyntaxNode, use: SyntaxNode) {
+  const name = subscriptionClosure(statement, use);
+  if (!name) {
     yield priorStatements(statement.previousNamedSibling);
     return;
   }
-  const name = definition.childForFieldName('name')?.text;
-  if (!name) return;
+  // Methods close over the enclosing function or module. Only their
+  // definition-time expressions can see earlier names in the class body.
+  if (statement.parent?.parent?.type === 'class_definition') return;
   let called = false;
   for (let next = statement.nextNamedSibling; next; next = next.nextNamedSibling) {
     for (const call of next.descendantsOfType('call')) {

@@ -138,6 +138,44 @@ describe('Express group provider provenance', () => {
     }
   });
 
+  it.each([
+    'if (enabled) router.head("/items", status); router.get("/items", list);',
+    'if (enabled) { router.head("/items", status); } else { router.get("/items", list); }',
+  ])('retains both possible handlers across conditional registrations in %s', async (routes) => {
+    write({
+      'server.ts': `import { Router } from 'express';
+        const router = Router();
+        function list() {}
+        function status() {}
+        ${routes}`,
+    });
+    const all = (await extractor.extract(null, root, repo())).map((c) => ({ ...c, repo: 'api' }));
+    all.push(makeContract({ contractId: 'http::HEAD::/items', role: 'consumer', repo: 'client' }));
+    const { matched } = runExactMatch(all);
+    expect(matched.map((link) => link.to.symbolRef.name).sort()).toEqual(['list', 'status']);
+    expect(findLinkedContracts(all, matched).size).toBe(3);
+  });
+
+  it.each([
+    ['@Get() list() {} @Head() status() {}', 'list'],
+    ['@Head() status() {} @Get() list() {}', 'status'],
+  ])('uses Nest controller method order for HEAD on Express with %s', async (methods, name) => {
+    write({
+      'items.controller.ts': `import { Controller, Get, Head } from '@nestjs/common';
+        @Controller('items')
+        class Items { ${methods} }`,
+    });
+    const routes = (await extractor.extract(null, root, repo())).map((c) => ({
+      ...c,
+      repo: 'api',
+    }));
+    const { matched } = runExactMatch([
+      ...routes,
+      makeContract({ contractId: 'http::HEAD::/items', role: 'consumer', repo: 'client' }),
+    ]);
+    expect(matched.map((link) => link.to.symbolRef.name)).toEqual([name]);
+  });
+
   it('retains project providers when the filesystem supplies Windows separators', async () => {
     write({
       'src/server.ts': `import express from 'express'; import router from './router'; const app = express(); app.use('/api', router);`,

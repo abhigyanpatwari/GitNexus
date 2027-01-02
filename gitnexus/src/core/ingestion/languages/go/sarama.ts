@@ -12,7 +12,11 @@ import { getGoParser } from './query.js';
 import { GoRouteBindings } from './route-bindings.js';
 
 type KafkaClient = 'sarama' | 'confluent';
-type KafkaFields = { named: Map<string, KafkaClient | null>; embedded: Set<KafkaClient> };
+type KafkaFields = {
+  named: Map<string, KafkaClient | null>;
+  embedded: Set<KafkaClient>;
+  alias?: KafkaClient;
+};
 type KafkaReceiver = { client: KafkaClient } | { struct: string };
 type TopicCaptures = Readonly<Record<string, SyntaxNode>>;
 
@@ -134,10 +138,15 @@ function collectKafkaFields(
 ) {
   const name = spec.childForFieldName('name');
   const type = spec.childForFieldName('type');
-  if (!name || type?.type !== 'struct_type' || type.hasError) return;
+  if (!name || !type || type.hasError) return;
   const fields: KafkaFields = { named: new Map(), embedded: new Set() };
-  for (const field of type.firstNamedChild?.namedChildren ?? []) {
-    collectKafkaField(field, fields, imports);
+  if (type.type === 'struct_type') {
+    for (const field of type.firstNamedChild?.namedChildren ?? []) {
+      collectKafkaField(field, fields, imports);
+    }
+  } else if (spec.type === 'type_alias') {
+    const alias = receiverEvidence(type, imports);
+    if (alias && 'client' in alias) fields.alias = alias.client;
   }
   addTopicFact(facts.fields, name.text, { build, value: fields });
 }
@@ -181,6 +190,7 @@ function collectTopicDeclarations(
         pending.push(...node.namedChildren);
         break;
       case 'type_spec':
+      case 'type_alias':
         collectKafkaFields(node, imports, facts, build);
         break;
       case 'method_declaration':
@@ -243,7 +253,11 @@ function isKafkaReceiver(
     const method = client === 'sarama' ? 'Consume' : 'SubscribeTopics';
     return (
       !context.hasMethod(evidence.struct + '.' + method) &&
-      allAgree(fields, (value) => value.embedded.has(client) && !value.named.has(method))
+      allAgree(
+        fields,
+        (value) =>
+          value.alias === client || (value.embedded.has(client) && !value.named.has(method)),
+      )
     );
   };
   const binding = bindings.lookup(owner);
@@ -253,6 +267,11 @@ function isKafkaReceiver(
     binding.values.length > 0 &&
     binding.values.every((value) => matches(receiverEvidence(value, imports, bindings)))
   );
+}
+
+function isKafkaReader(receiver: SyntaxNode, context: ReturnType<typeof goTopicContext>) {
+  const qualifier = receiver.type === 'type_identifier' ? '.' : receiver.text;
+  return context.imports.readers.has(qualifier) && !context.bindings.lookup(receiver);
 }
 
 function bindGoTopics(shared?: TopicDeclarations, build: GoBuildConstraint = null) {
@@ -267,8 +286,7 @@ function bindGoTopics(shared?: TopicDeclarations, build: GoBuildConstraint = nul
         contexts.set(tree, context);
       }
       if (captures.readerPackage) {
-        const imported = context.imports.readers.has(receiver.text);
-        if (!imported || context.bindings.lookup(receiver)) return null;
+        if (!isKafkaReader(receiver, context)) return null;
       } else {
         const client = captures.group ? 'sarama' : 'confluent';
         if (!isKafkaReceiver(receiver, client, context)) return null;

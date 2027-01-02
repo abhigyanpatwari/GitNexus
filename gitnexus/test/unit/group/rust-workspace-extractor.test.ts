@@ -385,6 +385,46 @@ describe('RustWorkspaceExtractor', () => {
       [],
     ],
     [
+      'after a macro argument containing a module item',
+      'macro_rules! ignore_item { ($item:item) => {} }\nignore_item!(mod shared;);\nuse shared::Foo;',
+      ['Foo'],
+    ],
+    [
+      'after an uninvoked parenthesized macro definition',
+      'macro_rules! make ( () => (mod shared;) );\nuse shared::Foo;',
+      ['Foo'],
+    ],
+    [
+      'after an exported macro definition with a bracketed body',
+      '#[macro_export]\nmacro_rules! make [ () => (use shared::Hidden;) ];\n#[cfg(all())]\nuse shared::Foo;',
+      ['Foo'],
+    ],
+    [
+      'with an attributed local module after a macro definition',
+      'macro_rules! make ( () => () );\n#[macro_use] mod shared;\nuse shared::Local;',
+      [],
+    ],
+    [
+      'after nested macro arguments with comments and delimiters in strings',
+      'tools::ignore! [nested!("]"), /* ] */ mod shared;];\nuse shared::Foo;',
+      ['Foo'],
+    ],
+    [
+      'outside a macro argument containing an import',
+      'ignore! { use shared::Hidden; }\nuse shared::Foo;',
+      ['Foo'],
+    ],
+    [
+      'inside a negated block expression',
+      'fn check() -> bool { return !{ use shared::Foo; Foo::ready() }; }',
+      ['Foo'],
+    ],
+    [
+      'with a real local module immediately after a macro',
+      'ignore!(nested! { mod ignored; }); mod shared;\nuse shared::Local;',
+      [],
+    ],
+    [
       'outside the scope of a local module',
       'mod example { mod shared { pub struct Local; }\n use shared::Local;\n}\nuse shared::Foo;',
       ['Foo'],

@@ -464,6 +464,21 @@ describe('NodeWorkspaceExtractor', () => {
     expect(links.map((link) => link.providerFile)).toEqual([provider]);
   });
 
+  it('keeps require resolution through TypeScript re-exports', async () => {
+    const links = await linksFor(
+      "const { Service } = require('@myorg/shared');",
+      {
+        'index.ts': "export * from './barrel';",
+        'barrel.ts': "export { Service } from './service';",
+        'service/package.json': JSON.stringify({ main: 'actual.js' }),
+        'service/actual.js': 'exports.Service = class Service {};',
+        'service/index.js': 'exports.Service = class Other {};',
+      },
+      { main: './index.ts' },
+    );
+    expect(links.map((link) => link.providerFile)).toEqual(['service/actual.js']);
+  });
+
   it.each(['mjs', 'cjs'])(
     'continues past an implicit .%s to a supported source',
     async (extension) => {
@@ -714,6 +729,15 @@ describe('NodeWorkspaceExtractor', () => {
     ).toEqual(['@myorg/shared::api_v1']);
   });
 
+  it('uses the resolved declaration of a default export regardless of private spelling', async () => {
+    const links = await linksFor("import Client, { helper } from '@myorg/shared';", {
+      'index.ts': 'export default function createClient() {} export function helper() {}',
+    });
+    expect(links.map((link) => [link.contract, link.providerFile])).toEqual([
+      ['@myorg/shared::createClient', 'index.ts'],
+    ]);
+  });
+
   it.each([
     "const { Foo } = require('./foo'); export { Foo };",
     "const { Foo: Local } = require('./foo'); export { Local as Foo };",
@@ -844,8 +868,17 @@ describe('NodeWorkspaceExtractor', () => {
     ["const load = function* require() { const X = require('@myorg/shared'); };", false],
     ["import require = require('./mock'); const X = require('@myorg/shared');", false],
     ["import require from './mock'; const X = require('@myorg/shared');", false],
+    ["import type { require } from './types'; const X = require('@myorg/shared');", true],
+    ["import { type require } from './types'; const X = require('@myorg/shared');", true],
+    ["import type * as require from './types'; const X = require('@myorg/shared');", true],
+    ["import type require from './types'; const X = require('@myorg/shared');", true],
+    ["import type require = require('./types'); const X = require('@myorg/shared');", true],
+    ["import { type as require } from './mock'; const X = require('@myorg/shared');", false],
     ["const require = stub; const { Service } = require('@myorg/shared');", false],
     ["{ require = stub; } const { Service } = require('@myorg/shared');", false],
+    ["((require)) = stub; const Service = require('@myorg/shared');", false],
+    ["const loader = (require); const Service = require('@myorg/shared');", true],
+    ["stub = (require); const Service = require('@myorg/shared');", true],
     ["{ ({ require } = mocks); } const Service = require('@myorg/shared');", false],
     ["for (require of mocks) {} const Service = require('@myorg/shared');", false],
     ["{ let require; require = stub; } const Service = require('@myorg/shared');", true],

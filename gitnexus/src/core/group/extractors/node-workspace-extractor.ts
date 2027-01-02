@@ -18,6 +18,7 @@ import {
   bindingOwner,
   bindingScope,
   bindsName,
+  hasTypeModifier,
   isAssignment,
   nearestBinding,
   staticString,
@@ -458,7 +459,7 @@ function exportLookupKey(moduleKey: string, binding: ExportBinding) {
   return moduleKey + '\0' + (binding.wholeModule ? '' : binding.name);
 }
 
-// Visit each (file, export) once, including cycles and converging star exports.
+// Visit each (mode, file, export) once, including cycles and converging star exports.
 // Distinct declarations for the same star-exported name are ambiguous.
 async function defaultExport(
   scan: ModuleScan,
@@ -475,18 +476,17 @@ async function defaultExport(
   const pending = [
     { file: entry, name: binding.name, wholeModule: binding.wholeModule, mode: binding.mode },
   ];
-  const followExport = async (file: string, source: string, exported: ExportBinding) => {
+  const followExport = async (
+    file: string,
+    source: string,
+    exported: ExportBinding,
+    activeMode: ImportMode,
+  ) => {
     // A forwarding source rules out a repository-wide name guess even if
     // that source is outside this package.
     fallback = null;
-    const mode = exported.mode ?? binding.mode;
-    const next = await relativeExportFile(
-      file,
-      source,
-      files,
-      resolver,
-      exported.mode === 'require',
-    );
+    const mode = exported.mode ?? activeMode;
+    const next = await relativeExportFile(file, source, files, resolver, mode === 'require');
     if (next)
       pending.push({ file: next, name: exported.name, wholeModule: exported.wholeModule, mode });
   };
@@ -494,7 +494,7 @@ async function defaultExport(
   for (let item = pending.pop(); item; item = pending.pop()) {
     const { name, wholeModule, mode } = item;
     const file = findImplementationSibling(item.file, files.sources) ?? item.file;
-    const key = exportLookupKey(file, item);
+    const key = exportLookupKey(mode + ':' + file, item);
     if (visited.has(key)) continue;
     visited.add(key);
     for (const exported of await readExports(scan, pkg.repoPath, file, name, mode, wholeModule)) {
@@ -506,7 +506,7 @@ async function defaultExport(
         });
         continue;
       }
-      await followExport(file, exported.source, exported);
+      await followExport(file, exported.source, exported, mode);
     }
   }
   if (declarations.size > 1) return null;
@@ -522,7 +522,7 @@ interface ImportBinding {
 }
 
 function importMode(node: SyntaxNode, fallback: ImportMode = 'import'): ImportMode {
-  return node.children.some((child) => child.type === 'type') ? 'types' : fallback;
+  return hasTypeModifier(node) ? 'types' : fallback;
 }
 
 // Both ordinary and type-only imports have the same import clause. Take
@@ -670,8 +670,7 @@ async function scanImports(
       const packageName = resolvePackageName(binding.modulePath);
       if (!packageName || !knownPackages.has(packageName)) continue;
       const symbol = await resolveImport(packageName, binding, resolver);
-      if (symbol && isExportedName(binding.name === 'default' ? symbol.symbolName : binding.name))
-        results.push({ packageName, ...symbol });
+      if (symbol && isExportedName(binding.name)) results.push({ packageName, ...symbol });
     }
   }
 
@@ -691,7 +690,7 @@ function resolvePackageName(modulePath: string): string | null {
 }
 
 function isExportedName(name: string): boolean {
-  return /^[A-Z][A-Za-z0-9]*$/.test(name);
+  return name === 'default' || /^[A-Z][A-Za-z0-9]*$/.test(name);
 }
 
 function findSourceFiles(repoPath: string, includeManifests = false): Promise<string[]> {

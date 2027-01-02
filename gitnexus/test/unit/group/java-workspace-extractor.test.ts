@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import * as treeRelease from '../../../src/core/tree-sitter/native-tree-release.js';
 import { extractJavaWorkspaceLinks } from '../../../src/core/group/extractors/java-workspace-extractor.js';
 
 describe('JavaWorkspaceExtractor', () => {
@@ -55,6 +56,23 @@ describe('JavaWorkspaceExtractor', () => {
       new Map(names.map((name) => [name, path.join(tmpDir, name)])),
     );
   }
+
+  it('counts import parses before any declaration lookup', async function releasesImportTrees() {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'auth'));
+    await writeFile('app/pom.xml', pomTemplate('org.example', 'app', ['com.acme:auth']));
+    await writeFile('app/src/Foo.kt', 'import java.util.List\nclass Foo');
+    await writeFile('app/src/Bar.kt', 'import java.util.Map\nclass Bar');
+    await writeFile('app/src/Plain.kt', 'class Plain');
+
+    const release = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const factory = vi.spyOn(treeRelease, 'createTreeReleaser').mockReturnValue(release);
+    try {
+      await extractNamed(['lib', 'app']);
+      expect(release).toHaveBeenCalledTimes(2);
+    } finally {
+      factory.mockRestore();
+    }
+  });
 
   it('skips POMs that cannot yield a child artifact identity', async () => {
     await writeFile('broken/pom.xml', '<project><unclosed');

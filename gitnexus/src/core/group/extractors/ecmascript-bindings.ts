@@ -1,4 +1,5 @@
 import type Parser from 'tree-sitter';
+import { outerParenthesizedExpression } from '../../ingestion/utils/ast-helpers.js';
 import { decodeStringLiteral } from '../../ingestion/utils/ecmascript-literals.js';
 
 export function staticString(node: Parser.SyntaxNode | undefined): string | null {
@@ -35,7 +36,7 @@ const BLOCK_SCOPE =
   /^(?:statement_block|for_in_statement|for_statement|catch_clause|switch_body|class)$/;
 
 export function bindingOwner(node: Parser.SyntaxNode): Parser.SyntaxNode {
-  let scope = node.parent ?? node;
+  let scope = outerParenthesizedExpression(node).parent ?? node;
   while (scope.type.endsWith('_pattern') && scope.parent) scope = scope.parent;
   return scope;
 }
@@ -75,19 +76,32 @@ export function bindingScope(owner: Parser.SyntaxNode): Parser.SyntaxNode {
   return scope;
 }
 
+export function hasTypeModifier(node: Parser.SyntaxNode | null): boolean {
+  return node?.children.some((child) => child.type === 'type') ?? false;
+}
+
+export function isTypeOnlyBinding(node: Parser.SyntaxNode): boolean {
+  return (
+    (node.parent?.type === 'import_specifier' && hasTypeModifier(node.parent)) ||
+    hasTypeModifier(node.closest(['import_statement']))
+  );
+}
+
 export function bindsName(node: Parser.SyntaxNode): boolean {
+  node = outerParenthesizedExpression(node);
   const parent = node.parent;
   if (
     parent &&
     ['import_clause', 'import_require_clause', 'namespace_import'].includes(parent.type)
   )
-    return true;
+    return !isTypeOnlyBinding(node);
   if (parent?.type === 'generator_function' || parent?.type === 'generator_function_declaration')
     return parent.childForFieldName('name')?.id === node.id;
   if (!parent || parent.type === 'type_parameter' || !DECLARATION_RE.test(parent.type))
     return false;
   if (parent.type === 'import_specifier') {
-    return (parent.childForFieldName('alias') ?? parent.childForFieldName('name'))?.id === node.id;
+    const local = parent.childForFieldName('alias') ?? parent.childForFieldName('name');
+    return local?.id === node.id && !isTypeOnlyBinding(node);
   }
   if (parent.type === 'pair_pattern') return parent.childForFieldName('value')?.id === node.id;
   return !['value', 'right', 'body'].some(

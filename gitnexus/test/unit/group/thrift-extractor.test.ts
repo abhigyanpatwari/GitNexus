@@ -483,6 +483,19 @@ service LoopB extends LoopA { void b() }`,
     },
   );
   it.skipIf(process.platform === 'win32')(
+    'preserves a unique include beside a dangling documentation link',
+    async function danglingLink() {
+      await fsp.symlink('missing.md', path.join(tmpDir, 'README.md'), 'file');
+      writeFile('idl/common/base.thrift', 'service Base { void ping() }');
+      writeFile(
+        'services/user.thrift',
+        'include "common/base.thrift"\nservice UserService extends base.Base { void own() }',
+      );
+      const { servicesByName } = await buildThriftContext(tmpDir);
+      expect(servicesByName.get('UserService')?.[0].methods).toEqual(['own', 'ping']);
+    },
+  );
+  it.skipIf(process.platform === 'win32')(
     'keeps a unique include beside a link to external documentation',
     async () => {
       writeFile('notes.md', 'docs');
