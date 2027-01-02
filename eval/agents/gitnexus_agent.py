@@ -130,9 +130,16 @@ def _search_words(arguments: str):
 
 
 def _after_shell_command(arguments: str) -> str:
-    """Skip an opaque script and its positional arguments up to an unquoted separator."""
+    """Skip an opaque script, redirections, and positional arguments to a separator."""
     pos = 0
     while pos < len(arguments):
+        if arguments.startswith("&>", pos) or arguments[pos] in "<>":
+            pos += 2 if arguments.startswith("&>", pos) else 1
+            if pos < len(arguments) and arguments[pos] in "><&":
+                pos += 1
+            while pos < len(arguments) and arguments[pos] in " \t\r":
+                pos += 1
+            continue
         if arguments[pos] in ";&|\n":
             return arguments[pos + 1:]
         if arguments[pos] in " \t\r":
@@ -200,40 +207,80 @@ def _in_shell_quote(command: str, end: int) -> bool:
     """Return whether *end* falls inside an unclosed shell quote."""
     single = double = escaped = comment = False
     word_start = True
-    for char in command[:end]:
+    substitution_depth = 0
+    substitution_single = substitution_double = substitution_escaped = False
+    index = 0
+    while index < end:
+        char = command[index]
+        if substitution_depth:
+            if substitution_escaped:
+                substitution_escaped = False
+                index += 1
+                continue
+            if char == "\\" and not substitution_single:
+                substitution_escaped = True
+                index += 1
+                continue
+            if char == "'" and not substitution_double:
+                substitution_single = not substitution_single
+            elif char == '"' and not substitution_single:
+                substitution_double = not substitution_double
+            elif not substitution_single and not substitution_double:
+                if command.startswith("$(", index):
+                    substitution_depth += 1
+                    index += 1
+                elif char == ")":
+                    substitution_depth -= 1
+                    if substitution_depth == 0:
+                        substitution_single = substitution_double = False
+            index += 1
+            continue
         if comment:
             if char in "\r\n":
                 comment = False
                 word_start = True
+            index += 1
             continue
         if escaped:
             escaped = False
             word_start = False
+            index += 1
             continue
         if char == "\\" and not single:
             escaped = True
             word_start = False
+            index += 1
             continue
         if char == "'" and not double:
             single = not single
             word_start = False
+            index += 1
             continue
         if char == '"' and not single:
             double = not double
             word_start = False
+            index += 1
+            continue
+        if char == "$" and not single and command.startswith("$(", index):
+            substitution_depth = 1
+            substitution_single = substitution_double = substitution_escaped = False
+            index += 2
             continue
         if not single and not double and char in " \t\r\n;&|()<>":
             word_start = True
+            index += 1
             continue
         if not single and not double and char == "#" and word_start:
             comment = True
+            index += 1
             continue
         word_start = False
-    return single or double
+        index += 1
+    return (single or double) and substitution_depth == 0
 
 
 def _unwrap_shell(command: str) -> str:
-    """Unwrap shell -c scripts, including wrappers after earlier commands."""
+    """Unwrap shell -c scripts, including nested and later wrappers."""
     shell = next(
         (
             match
@@ -259,6 +306,7 @@ def _unwrap_shell(command: str) -> str:
         suffix = _after_shell_command(arguments).lstrip(";&| \t")
     except ValueError:
         suffix = ""
+    script = _unwrap_shell(script)
     if re.search(r"(?:grep|rg|ag)[ \t]", script):
         combined = f"{script}\n{suffix}" if suffix else script
         return f"{prefix}{combined}"
@@ -452,6 +500,7 @@ class GitNexusMetrics:
             "augmentation_time_seconds": round(self.augmentation_time, 2),
             "index_time_seconds": round(self.index_time, 2),
         }
+  
   
   
   
