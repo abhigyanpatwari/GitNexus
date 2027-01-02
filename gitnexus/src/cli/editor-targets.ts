@@ -311,6 +311,15 @@ export function pluginFileTarget(id: EditorId, home?: string): PluginFileTarget 
 }
 
 /**
+ * Split off a leading UTF-8 byte order mark. Windows PowerShell 5.1 writes one,
+ * and the JSONC parser reports it as a syntax error. Write `bom + text` back to
+ * keep the file's encoding as it was.
+ */
+export function splitBom(raw: string): { bom: string; text: string } {
+  return raw.startsWith('\ufeff') ? { bom: '\ufeff', text: raw.slice(1) } : { bom: '', text: raw };
+}
+
+/**
  * Detect indentation style from file content so JSONC edits preserve the file's
  * existing formatting. Shared by setup (writes) and uninstall (removes).
  */

@@ -1,8 +1,11 @@
-import { StrictMode, type PropsWithChildren } from 'react';
 import { act, cleanup, fireEvent, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useBackend } from '../../src/hooks/useBackend';
-import { probeBackendStatus, type BackendProbeStatus } from '../../src/services/backend-client';
+import {
+  probeBackendStatus,
+  setBackendUrl,
+  type BackendProbeStatus,
+} from '../../src/services/backend-client';
 
 vi.mock('../../src/services/backend-client', () => ({
   probeBackendStatus: vi.fn(),
@@ -50,6 +53,7 @@ describe('useBackend polling', () => {
     vi.useFakeTimers();
     hidden = false;
     vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
+    vi.mocked(setBackendUrl).mockClear();
     probe.mockReset().mockResolvedValue('unreachable');
   });
 
@@ -115,17 +119,26 @@ describe('useBackend polling', () => {
     expect(probe).toHaveBeenCalledTimes(2);
   });
 
+  it('repeats the health probe without reselecting the backend on StrictMode replay', async () => {
+    probe.mockResolvedValue('ok');
+    const { result } = renderHook(() => useBackend(), { reactStrictMode: true });
+    await act(async () => {});
+
+    expect(setBackendUrl).toHaveBeenCalledExactlyOnceWith(result.current.backendUrl);
+    expect(result.current.isConnected).toBe(true);
+  });
+
   it('starts clean after a StrictMode unmount and remount', async () => {
-    const wrapper = ({ children }: PropsWithChildren) => <StrictMode>{children}</StrictMode>;
-    const previous = renderHook(() => useBackend(), { wrapper });
+    const previous = renderHook(() => useBackend(), { reactStrictMode: true });
     await act(async () => {});
     act(previous.result.current.startPolling);
 
     const finish = delayNextProbe();
     await advancePoll();
     previous.unmount();
-    const current = renderHook(() => useBackend(), { wrapper });
+    const current = renderHook(() => useBackend(), { reactStrictMode: true });
     await act(async () => {});
+    expect(setBackendUrl).toHaveBeenCalledTimes(2);
     expect(current.result.current.isPolling).toBe(false);
     expect(current.result.current.isConnected).toBe(false);
     const probesAtRemount = probe.mock.calls.length;

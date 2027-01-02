@@ -232,6 +232,196 @@ describe('incremental wiki update of a module with sub-modules', () => {
     expect(await page('commerce')).toContain('Commerce page, revision 1.');
   });
 
+  it('tracks only paths relative to the indexed subdirectory', async () => {
+    const root = repoPath;
+    const api = path.join(root, 'api');
+    const wiki = path.join(api, '.gitnexus', 'wiki');
+    await fs.mkdir(wiki, { recursive: true });
+    await commitChange('api/notes.ts');
+    await fs.writeFile(
+      path.join(wiki, 'module_tree.json'),
+      JSON.stringify([{ name: 'Notes', slug: 'notes', files: ['notes.ts'] }]),
+    );
+    try {
+      repoPath = api;
+      vi.mocked(getAllFiles).mockResolvedValue(['notes.ts']);
+      await run();
+      requests = [];
+
+      await commitChange('../notes.ts');
+      expect((await run()).pagesGenerated).toBe(0);
+      expect(requests).toEqual([]);
+
+      git('mv', 'notes.ts', 'memos.ts');
+      git('-c', 'user.name=Wiki Test', '-c', 'user.email=wiki@example.test', 'commit', '-qm', 'mv');
+      vi.mocked(getAllFiles).mockResolvedValue(['memos.ts']);
+      await run();
+      expect(requests.map((r) => r.page)).toEqual(['Other', 'overview']);
+      expect(requests[0].prompt).toContain('--- memos.ts ---');
+      expect(await fs.readdir(wiki)).not.toContain('notes.md');
+    } finally {
+      repoPath = root;
+    }
+  });
+
+  describe('files that are gone', () => {
+    async function commitAll(...indexed: string[]): Promise<void> {
+      git('-c', 'user.name=Wiki Test', '-c', 'user.email=wiki@example.test', 'commit', '-qm', 'x');
+      vi.mocked(getAllFiles).mockResolvedValue(indexed);
+    }
+    const json = async (file: string) =>
+      JSON.parse(await fs.readFile(path.join(wikiPath, file), 'utf8'));
+    const moduleFiles = async () => (await json('meta.json')).moduleFiles;
+    const pages = async () => (await fs.readdir(wikiPath)).filter((f) => f.endsWith('.md')).sort();
+    const pagesAsked = () => requests.map((request) => request.page);
+
+    afterEach(async () => {
+      // The viewer and the next run read the same tree.
+      expect(await json('module_tree.json')).toEqual((await json('meta.json')).moduleTree);
+      expect(requests.filter(({ prompt }) => prompt.includes('not readable'))).toEqual([]);
+      requests = [];
+      expect((await run()).mode).toBe('up-to-date');
+    });
+
+    it('removes the page of a module whose only file was deleted', async () => {
+      git('rm', '-q', 'notes.ts');
+      await commitAll('billing.ts', 'shipping.ts');
+
+      expect(await run()).toEqual({ pagesGenerated: 1, mode: 'incremental', failedModules: [] });
+
+      expect(pagesAsked()).toEqual(['overview']);
+      expect(await pages()).toEqual(['billing.md', 'commerce.md', 'overview.md', 'shipping.md']);
+      expect(Object.keys(await moduleFiles())).toEqual(['Commerce', 'Billing', 'Shipping']);
+    });
+
+    it('moves a renamed file out of the page that listed its old path', async () => {
+      git('mv', 'notes.ts', 'memos.ts');
+      await commitAll('billing.ts', 'shipping.ts', 'memos.ts');
+
+      await run();
+
+      expect(pagesAsked()).toEqual(['Other', 'overview']);
+      expect(await pages()).not.toContain('notes.md');
+      expect(await moduleFiles()).toMatchObject({ Other: ['memos.ts'] });
+      expect(await moduleFiles()).not.toHaveProperty('Notes');
+    });
+
+    it('does not advance the saved commit if Git cannot classify a rename', async () => {
+      const previous = await json('meta.json');
+      git('mv', 'notes.ts', 'memos.ts');
+      await commitAll('billing.ts', 'shipping.ts', 'memos.ts');
+
+      // An unreadable order file fails git diff but leaves revision lookup intact.
+      git('config', 'diff.orderFile', 'missing-order-file');
+      try {
+        await expect(run()).rejects.toThrow();
+      } finally {
+        git('config', '--unset', 'diff.orderFile');
+      }
+      expect(await json('meta.json')).toEqual(previous);
+      expect(requests).toEqual([]);
+
+      await run();
+      expect(await moduleFiles()).toMatchObject({ Other: ['memos.ts'] });
+      expect(await pages()).not.toContain('notes.md');
+    });
+
+    it('takes back a new catch-all page when the old page cannot be removed', async () => {
+      git('mv', 'notes.ts', 'memos.ts');
+      await commitAll('billing.ts', 'shipping.ts', 'memos.ts');
+      const rm = fs.rm.bind(fs);
+      const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+        if (target === path.join(wikiPath, 'notes.md')) throw new Error('cannot remove notes');
+        return rm(target, options);
+      });
+      try {
+        await expect(run()).rejects.toThrow('cannot remove notes');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await pages()).not.toContain('other.md');
+
+      await run();
+      expect(await pages()).toEqual([
+        'billing.md',
+        'commerce.md',
+        'other.md',
+        'overview.md',
+        'shipping.md',
+      ]);
+      expect(await moduleFiles()).toMatchObject({ Other: ['memos.ts'] });
+    });
+
+    it('drops a moved path when many additions reuse a reviewed tree', async () => {
+      const [commerce, notes] = await json('module_tree.json');
+      commerce.name = 'Shop';
+      await fs.writeFile(
+        path.join(wikiPath, 'module_tree.json'),
+        JSON.stringify([commerce, notes]),
+      );
+      git('mv', 'notes.ts', 'memos.ts');
+      const added = Array.from({ length: 5 }, (_, i) => `extra${i}.ts`);
+      await commitChange(...added);
+      vi.mocked(getAllFiles).mockResolvedValue(['billing.ts', 'shipping.ts', 'memos.ts', ...added]);
+
+      await run();
+
+      expect(pagesAsked()).toEqual(['Shop', 'overview']);
+      expect(await json('module_tree.json')).toEqual([commerce]);
+      expect(await moduleFiles()).not.toHaveProperty('Notes');
+      expect(await pages()).not.toContain('notes.md');
+    });
+
+    it('rewrites a parent page without its deleted sub-module, then removes the parent', async () => {
+      git('rm', '-q', 'billing.ts');
+      await commitAll('shipping.ts', 'notes.ts');
+      await run();
+
+      expect(pagesAsked()).toEqual(['Commerce', 'overview']);
+      expect(requests[0].prompt).not.toContain('Billing');
+      expect(await pages()).toEqual(['commerce.md', 'notes.md', 'overview.md', 'shipping.md']);
+
+      git('rm', '-q', 'shipping.ts');
+      await commitAll('notes.ts');
+      await run();
+
+      expect(await pages()).toEqual(['notes.md', 'overview.md']);
+      expect(await moduleFiles()).toEqual({ Notes: ['notes.ts'] });
+    });
+
+    it('keeps the catch-all page when its only file is replaced', async () => {
+      git('mv', 'notes.ts', 'memos.ts');
+      await commitAll('billing.ts', 'shipping.ts', 'memos.ts');
+      await run();
+      requests = [];
+      git('mv', 'memos.ts', 'letters.ts');
+      await commitAll('billing.ts', 'shipping.ts', 'letters.ts');
+
+      await run();
+
+      expect(pagesAsked()).toEqual(['Other', 'overview']);
+      expect(requests[0].prompt).not.toContain('memos.ts');
+      expect(await pages()).toContain('other.md');
+      expect(await moduleFiles()).toMatchObject({ Other: ['letters.ts'] });
+    });
+  });
+
+  it('takes a deleted file out of a tree that waits to be applied', async () => {
+    const treePath = path.join(wikiPath, 'module_tree.json');
+    const tree: ModuleTreeNode[] = JSON.parse(await fs.readFile(treePath, 'utf8'));
+    tree[0].name = 'Shop';
+    tree[1].files.push('billing.ts');
+    await fs.writeFile(treePath, JSON.stringify(tree));
+    git('rm', '-q', 'notes.ts');
+    git('-c', 'user.name=Wiki Test', '-c', 'user.email=wiki@example.test', 'commit', '-qm', 'x');
+    vi.mocked(getAllFiles).mockResolvedValue(['billing.ts', 'shipping.ts']);
+
+    await run();
+
+    tree[1].files = ['billing.ts'];
+    expect(JSON.parse(await fs.readFile(treePath, 'utf8'))).toEqual(tree);
+  });
+
   /** Runs an update whose Billing answer is cut off, so Commerce is held back. */
   async function failBilling(): Promise<void> {
     await commitChange('billing.ts');

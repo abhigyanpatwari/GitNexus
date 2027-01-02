@@ -8,6 +8,7 @@ import {
   startWatchFileLoop,
   type WatchFileLoop,
 } from '../../src/cli/analyze-watch.js';
+import { WATCH_FULL_REFRESH_PATH } from '../../src/cli/watch-queue.js';
 import { cleanupTempDir } from '../helpers/test-db.js';
 import { linkTestFile } from '../helpers/file-symlink.js';
 
@@ -425,7 +426,7 @@ describe('watch filesystem integration', () => {
         recordRefreshError,
         undefined,
         undefined,
-        noGitignore,
+        { noGitignore },
       );
       loops.push(loop);
 
@@ -612,5 +613,61 @@ describe('watch filesystem integration', () => {
     await fs.writeFile(path.join(outside, 'unrelated.json'), '{"x": 1}\n', 'utf8');
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(batches.flat().filter((entry) => entry !== EXTERNAL_CONFIG_WATCH_PATH)).toEqual([]);
+  });
+
+  it('refreshes when HEAD moves to another commit or branch', async () => {
+    const repo = await makeRepo();
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], {
+        cwd: repo,
+        stdio: 'pipe',
+      });
+    const commit = (message: string) =>
+      git('-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', message);
+    const { events, loop } = await observeModuleEvents(repo);
+    const expectRefresh = async (change: () => void) => {
+      events.length = 0;
+      change();
+      await waitFor(() => events.includes(WATCH_FULL_REFRESH_PATH));
+      await settleWatch(loop);
+      expect(events).toEqual([WATCH_FULL_REFRESH_PATH]);
+    };
+
+    await expectRefresh(() => commit('first commit of the repository'));
+    await expectRefresh(() => commit('second'));
+    await expectRefresh(() => git('checkout', '-q', '-b', 'same-commit'));
+    await expectRefresh(() => git('checkout', '-q', '--detach'));
+    await expectRefresh(() => git('checkout', '-q', 'same-commit'));
+
+    events.length = 0;
+    git('pack-refs', '--all');
+    git('branch', 'not-checked-out');
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    expect(events).toEqual([]);
+    await expectRefresh(() => git('update-ref', '-d', 'HEAD'));
+  }, 60_000);
+
+  it('refreshes once Git answers when the first look at HEAD failed', async () => {
+    const repo = await makeRepo();
+    const config = [
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.com',
+      '-c',
+      'commit.gpgsign=false',
+    ];
+    execFileSync('git', [...config, 'commit', '-q', '--allow-empty', '-m', 'first'], {
+      cwd: repo,
+    });
+    vi.stubEnv('PATH', '');
+    try {
+      const { events } = await observeModuleEvents(repo);
+      expect(events).toEqual([]);
+      vi.unstubAllEnvs();
+      await waitFor(() => events.includes(WATCH_FULL_REFRESH_PATH));
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

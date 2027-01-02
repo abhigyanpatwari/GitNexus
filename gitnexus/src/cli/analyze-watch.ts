@@ -13,7 +13,7 @@ import {
   type AnalyzeResult,
 } from '../core/run-analyze.js';
 import { isIndexLockGuardTimeout } from '../storage/index-lock.js';
-import { getGitRoot, hasGitDir } from '../storage/git.js';
+import { getGitRoot, hasGitDir, readHeadIdentity } from '../storage/git.js';
 import type { AnalyzerRunnerIdentity } from '../storage/repo-manager.js';
 import { ANALYZE_STORAGE_REQUIREMENTS, requireStoragePath } from '../storage/storage-resolver.js';
 import { GITNEXUS_DIR } from '../storage/storage-constants.js';
@@ -45,6 +45,7 @@ import {
 } from './watch-queue.js';
 
 const DEFAULT_DEBOUNCE_MS = 300;
+const HEAD_POLL_MS = 2_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const MAX_FILE_SIZE_KB = 32 * 1024;
 const TRANSIENT_WATCH_ERROR_CODES = new Set(['EACCES', 'ENOENT', 'ENOTDIR', 'EPERM']);
@@ -260,7 +261,9 @@ export async function resolveWatchOptions(
     skipAgentsMd: true,
     skipSkills: true,
     noStats: true,
-    atomicIncremental: process.platform !== 'win32',
+    // Windows normally updates in place. Let core protect a named generation
+    // when an independent serve process is attached to this exact slot.
+    atomicIncremental: process.platform === 'win32' ? undefined : true,
   };
 }
 
@@ -336,8 +339,15 @@ export async function startWatchFileLoop(
   onWatcherError: (error: unknown) => void = (error) => onError(error, []),
   /** Absolute `GITNEXUS_RC` path; its edits, replacements and removal reload config. */
   externalConfigPath?: string,
-  /** Use the same Git ignore policy for filtering paths and reloading controls. */
-  noGitignore = Boolean(process.env.GITNEXUS_NO_GITIGNORE),
+  {
+    noGitignore = Boolean(process.env.GITNEXUS_NO_GITIGNORE),
+    startSignal,
+  }: {
+    /** Use the same Git ignore policy for filtering paths and reloading controls. */
+    noGitignore?: boolean;
+    /** Cancels the start: the first refresh does not run. The caller still closes the loop. */
+    startSignal?: AbortSignal;
+  } = {},
 ): Promise<WatchFileLoop> {
   const watch = await loadWatch();
   const isIgnoreControl = (filePath: string) => isIgnoreControlPath(filePath, noGitignore);
@@ -462,6 +472,38 @@ export async function startWatchFileLoop(
     queue.enqueue(EXTERNAL_CONFIG_WATCH_PATH);
   };
 
+  // A commit or a new branch changes no source file, but the index records the
+  // commit and branch it was built from and is out of date until both are updated.
+  // Ask Git instead of watching its files: which of them change depends on the ref
+  // format, linked worktrees, packed refs and whether the log is on.
+  let head: string | null | undefined;
+  let headTimer: NodeJS.Timeout | undefined;
+  const headAbort = new AbortController();
+  const headSignal = startSignal
+    ? AbortSignal.any([startSignal, headAbort.signal])
+    : headAbort.signal;
+  const pollHead = async (): Promise<void> => {
+    const current = await readHeadIdentity(repoPath, headSignal);
+    if (closed) return;
+    // The first poll only sets the value to compare with. If it fails, the next
+    // one that works starts a refresh, because a commit may have been missed.
+    if (head === undefined) head = current;
+    else if (current !== null && current !== head) {
+      head = current;
+      queue.enqueue(WATCH_FULL_REFRESH_PATH);
+    }
+    headTimer = setTimeout(() => void pollHead(), HEAD_POLL_MS);
+  };
+  const closeAll = async () => {
+    closed = true;
+    if (configPath) unwatchFile(configPath, configChanged);
+    // Cancel Git too, or a slow command would keep the process alive.
+    clearTimeout(headTimer);
+    headAbort.abort();
+    // Stop the queue first: waiting for anything else would leave time for a retry.
+    await Promise.all([queue.close(), watcher.close()]);
+  };
+
   // Chokidar emits `ready` once per instance and `add()` returns before the
   // rescan it starts has finished, with no signal for that completion. A file
   // an ignore-rule reload has just unignored is therefore still unregistered
@@ -497,24 +539,19 @@ export async function startWatchFileLoop(
 
   try {
     if (configPath) watchFile(configPath, { interval: 100 }, configChanged);
+    const firstPoll = pollHead();
     await waitUntilReady(watcher);
-    await queue.runInitial();
+    // Before the first refresh, or a commit during it would go unnoticed.
+    await firstPoll;
+    if (!startSignal?.aborted) await queue.runInitial();
   } catch (error) {
-    closed = true;
-    await watcher.close();
-    if (configPath) unwatchFile(configPath, configChanged);
-    await queue.close();
+    await closeAll();
     throw error;
   }
 
   return {
     waitForIdle: () => queue.waitForIdle(),
-    close: async () => {
-      closed = true;
-      await watcher.close();
-      if (configPath) unwatchFile(configPath, configChanged);
-      await queue.close();
-    },
+    close: closeAll,
   };
 }
 
@@ -543,10 +580,10 @@ export async function watchCommandWithRunnerIdentity(
 ): Promise<void> {
   const priorMainHeap = process.env.GITNEXUS_ANALYSIS_MAIN_HEAP_MB;
   const priorSupervisor = process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES;
-  let cancelled = false;
+  const cancellation = new AbortController();
   let stopWatching: (() => void) | undefined;
   const cancel = () => {
-    cancelled = true;
+    cancellation.abort();
     stopWatching?.();
   };
   const onControlMessage = (message: unknown) => {
@@ -592,7 +629,7 @@ export async function watchCommandWithRunnerIdentity(
             ? analysisSupervisorReservation()
             : Number(process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES),
       });
-      if (cancelled) return;
+      if (cancellation.signal.aborted) return;
       process.env.GITNEXUS_ANALYSIS_MAIN_HEAP_MB = String(admission.mainHeapMb);
       process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES = String(admission.supervisorBytes);
       if (
@@ -646,7 +683,7 @@ export async function watchCommandWithRunnerIdentity(
         return;
       }
 
-      if (cancelled) return;
+      if (cancellation.signal.aborted) return;
       const stopped = new Promise<void>((resolve) => {
         stopWatching = resolve;
       });
@@ -745,6 +782,7 @@ export async function watchCommandWithRunnerIdentity(
               stopWatching();
             },
             process.env[GITNEXUS_RC_ENV]?.trim() || undefined,
+            { startSignal: cancellation.signal },
           );
         } catch (error) {
           cliError(

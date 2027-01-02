@@ -1,3 +1,5 @@
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   applyContentRetention,
@@ -6,7 +8,10 @@ import {
   contentRetentionMismatch,
   ftsProfileForContentRetention,
 } from '../../src/core/content-retention.js';
+import { springConfigPhase } from '../../src/core/ingestion/pipeline-phases/spring-config.js';
+import { streamAllCSVsToDisk } from '../../src/core/lbug/csv-generator.js';
 import { getFtsIndexes } from '../../src/core/search/fts-schema.js';
+import { createTempDirPool } from '../helpers/temp-dir-pool.js';
 import { buildTestGraph } from '../helpers/test-graph.js';
 
 const savedRetention = process.env.GITNEXUS_CONTENT_RETENTION;
@@ -49,6 +54,46 @@ const contentGraph = () =>
   ]);
 
 describe('content retention profiles', () => {
+  const repos = createTempDirPool('gn-retention-');
+
+  it.each(['full', 'symbol'] as const)(
+    'keeps Spring properties key-only when writing %s CSVs',
+    async (retention) => {
+      const repoPath = repos.dir();
+      const filePath = 'application-dev.properties';
+      const config = 'theme=blue';
+      await writeFile(join(repoPath, filePath), config);
+      await writeFile(join(repoPath, 'settings.ts'), 'theme = 1;');
+      const graph = buildTestGraph([
+        { id: 'File:' + filePath, label: 'File', name: filePath, filePath },
+        {
+          id: 'Property:settings.ts:theme',
+          label: 'Property',
+          name: 'theme',
+          filePath: 'settings.ts',
+          startLine: 0,
+          endLine: 0,
+        },
+      ]);
+      const scannedFiles = [{ path: filePath, size: config.length }];
+      const structure = { phaseName: 'structure', durationMs: 0, output: { scannedFiles } };
+      await springConfigPhase.execute(
+        { repoPath, graph, onProgress: () => {}, pipelineStart: 0 },
+        new Map([['structure', structure]]),
+      );
+      applyContentRetention(graph, retention);
+      const csvDir = join(repoPath, 'csv');
+      await streamAllCSVsToDisk(graph, repoPath, csvDir, undefined, retention);
+
+      const properties = await readFile(join(csvDir, 'property.csv'), 'utf8');
+      expect(properties).toContain('"theme","application-dev.properties",0,0,,');
+      expect(properties).not.toContain('blue');
+      expect(properties).toContain('theme = 1;');
+      const files = await readFile(join(csvDir, 'file.csv'), 'utf8');
+      expect(files.includes(config)).toBe(retention === 'full');
+    },
+  );
+
   it('uses full when the environment is absent or blank and rejects explicit invalid values', () => {
     delete process.env.GITNEXUS_CONTENT_RETENTION;
     expect(contentRetentionFromEnvironment()).toBe('full');

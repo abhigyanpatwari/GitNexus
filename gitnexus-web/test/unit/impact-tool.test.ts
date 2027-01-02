@@ -59,6 +59,159 @@ describe('Graph-RAG impact risk contract', () => {
     },
   );
 
+  it.each(['upstream', 'downstream'] as const)(
+    'follows the symbols of a target file beyond its direct neighbours on a %s walk',
+    async (direction) => {
+      const file = { id: 'File:src/target.ts', nodeType: 'File', filePath: 'src/target.ts' };
+      const executeQuery = vi.fn(async (query: string) =>
+        query.includes("CONTAINS 'src/target.ts'") ? [file] : [],
+      );
+      await impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target: 'src/target.ts',
+        direction,
+        maxDepth: 3,
+      });
+      for (const [depth, others] of [
+        [2, ['a', 'affected']],
+        [3, ['a', 'b', 'affected']],
+      ] as const) {
+        const query = executeQuery.mock.calls
+          .map(([sql]) => sql)
+          .find((sql) => sql.includes(depth + ' AS depth'));
+        expect(query).not.toContain(file.id);
+        expect(query).toContain("target.filePath = 'src/target.ts'");
+        expect(query).toContain('coalesce(affected.name, affected.label) AS name');
+        for (const node of others)
+          expect(query).toContain(
+            `(${node}.filePath IS NULL OR ${node}.filePath <> 'src/target.ts')`,
+          );
+      }
+      const direct = executeQuery.mock.calls
+        .map(([sql]) => sql)
+        .find((sql) => sql.includes('1 AS depth'));
+      expect(direct).toContain('coalesce(affected.name, affected.label) AS name');
+      expect(direct).toContain(
+        "(affected.filePath IS NULL OR affected.filePath <> 'src/target.ts')",
+      );
+    },
+  );
+
+  it('scores processes reached directly from a file even when their labels coincide', async () => {
+    const target = 'src/target.ts';
+    const executeQuery = async (query: string) => {
+      if (query.includes('filePath CONTAINS'))
+        return [{ id: 'file', nodeType: 'File', filePath: target }];
+      if (query.includes('1 AS depth') && query.includes("r.type IN ['STEP_IN_PROCESS']"))
+        return ['p1', 'p2', 'p3'].map((id) => ({
+          id,
+          name: 'Build',
+          nodeType: 'Process',
+          edgeType: 'STEP_IN_PROCESS',
+        }));
+      return [];
+    };
+    const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+      target,
+      direction: 'downstream',
+      relationTypes: ['STEP_IN_PROCESS'],
+      maxDepth: 1,
+    });
+    expect(output).toContain('AFFECTED PROCESSES:\n- Build');
+    expect(output).toContain('- Processes affected: 3');
+    expect(output).toContain('RISK: HIGH');
+    expect(output).toContain('Shared-axes: LOW');
+  });
+
+  it('merges reached processes and communities with symbol memberships by ID', async () => {
+    const target = 'src/target.ts';
+    const executeQuery = vi.fn(async (query: string) => {
+      if (query.includes('filePath CONTAINS'))
+        return [{ id: 'file', nodeType: 'File', filePath: target }];
+      if (query.includes('1 AS depth'))
+        return [
+          { id: 'p1', name: 'Build', nodeType: 'Process', edgeType: 'STEP_IN_PROCESS' },
+          { id: 'c1', name: 'Core', nodeType: 'Community', edgeType: 'MEMBER_OF' },
+          { id: 'c2', name: 'UI', nodeType: 'Community', edgeType: 'MEMBER_OF' },
+          { id: 'fn', name: 'run', nodeType: 'Function', edgeType: 'CALLS' },
+        ];
+      if (query.includes('2 AS depth'))
+        return [{ id: 'fn2', name: 'start', nodeType: 'Function', edgeType: 'CALLS' }];
+      if (query.includes('STEP_IN_PROCESS'))
+        return [{ id: 'p1', label: 'Build', hits: 1, minStep: 2, stepCount: 4 }];
+      if (query.includes('RETURN DISTINCT')) return [];
+      if (query.includes('MEMBER_OF'))
+        return [
+          { id: 'c1', label: 'Core', hits: 1 },
+          { id: 'c3', label: 'Core', hits: 1 },
+        ];
+      return [];
+    });
+    const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+      target,
+      direction: 'downstream',
+      relationTypes: ['STEP_IN_PROCESS', 'MEMBER_OF', 'CALLS'],
+      maxDepth: 2,
+    });
+    expect(executeQuery).toHaveBeenCalledWith(expect.stringContaining('p.id AS id'));
+    expect(executeQuery).toHaveBeenCalledWith(expect.stringContaining('c.id AS id'));
+    expect(output).toContain('- Processes affected: 1');
+    expect(output).toContain('- Build - BROKEN at step 2 (1 symbols, 4 steps)');
+    expect(output).toContain('- Clusters affected: 3');
+    expect(output).toContain('- UI (direct)');
+    expect(output).toContain('- Core (direct, 1 symbols)');
+    expect(output).toContain('- Core (indirect, 1 symbols)');
+    expect(output).toContain('RISK: HIGH');
+  });
+
+  it.each([
+    { aggregate: 'failed', classification: 'direct', count: 'at least 2' },
+    { aggregate: 'limited', classification: 'direct', count: 'at least 22' },
+    { aggregate: 'limited', classification: 'classification-unavailable', count: 'at least 22' },
+  ])(
+    'labels a reached community $classification when the aggregate query is $aggregate',
+    async ({ aggregate, classification, count }) => {
+      const target = 'src/target.ts';
+      const executeQuery = async (query: string) => {
+        if (query.includes('filePath CONTAINS'))
+          return [{ id: 'file', nodeType: 'File', filePath: target }];
+        if (query.includes('1 AS depth'))
+          return [
+            { id: 'ui', name: 'UI', nodeType: 'Community', edgeType: 'MEMBER_OF' },
+            { id: 'fn', name: 'run', nodeType: 'Function', edgeType: 'CALLS' },
+          ];
+        if (query.includes('2 AS depth'))
+          return [{ id: 'core', name: 'Core', nodeType: 'Community', edgeType: 'MEMBER_OF' }];
+        if (query.includes('RETURN DISTINCT c.id')) {
+          if (classification === 'classification-unavailable') throw new Error('lookup failed');
+          return [{ id: 'core' }];
+        }
+        if (query.includes('MEMBER_OF')) {
+          if (aggregate === 'failed') throw new Error('aggregate failed');
+          return Array.from({ length: 20 }, (_, i) => ({ id: `c${i}`, label: `C${i}`, hits: 2 }));
+        }
+        if (query.includes('STEP_IN_PROCESS'))
+          return Array.from({ length: 20 }, (_, i) => ({
+            id: `p${i}`,
+            label: `P${i}`,
+            hits: 1,
+            minStep: 1,
+            stepCount: 3,
+          }));
+        return [];
+      };
+      const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target,
+        direction: 'downstream',
+        relationTypes: ['CALLS', 'MEMBER_OF'],
+        maxDepth: 2,
+      });
+      expect(output).toContain('- UI (direct)');
+      expect(output).toContain(`- Core (${classification})`);
+      expect(output).toContain(`- Clusters affected: ${count}`);
+      expect(output).toContain('- Processes affected: at least 20');
+    },
+  );
+
   it('withholds a low verdict when direct callers are unavailable but depth two succeeds', async () => {
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes("WHERE n.name = 'target'"))
@@ -138,6 +291,38 @@ describe('Graph-RAG impact risk contract', () => {
     expect(executeQuery).toHaveBeenCalledWith(expect.stringContaining('LIMIT 301'));
   });
 
+  it('shows 1-based lines and the matching source line for 0-based graph rows', async () => {
+    const caller = { nodeType: 'Function', edgeType: 'CALLS', confidence: 1 };
+    const executeQuery = vi.fn(async (query: string) => {
+      if (query.includes("WHERE n.name = 'target'"))
+        return [{ id: 'target-id', nodeType: 'Function', filePath: 'src/target.ts' }];
+      if (query.includes('1 AS depth'))
+        return [
+          { ...caller, id: 'first', name: 'first', filePath: 'src/a.ts', startLine: 0 },
+          { ...caller, id: 'later', name: 'later', filePath: 'src/a.ts', startLine: 2 },
+          { ...caller, id: 'file', name: 'b.ts', filePath: 'src/b.ts', startLine: null },
+          { id: 'module', name: 'A', nodeType: 'Module', filePath: 'Sources/A', startLine: -1 },
+          { ...caller, id: 'bad', name: 'bad', filePath: 'src/bad.ts', startLine: 0.5 },
+        ];
+      return [];
+    });
+    const readFile = vi.fn(async () => 'function first() {\n}\nfunction later() {\n}\n');
+
+    const output = await impactTool({ ...noOpBackend, executeQuery, readFile }).invoke({
+      target: 'target',
+      direction: 'upstream',
+      maxDepth: 1,
+    });
+
+    expect(output).toContain('|first|a.ts:1|CALLS|100%\n    ↳ "function first() {"');
+    expect(output).toContain('|later|a.ts:3|CALLS|100%\n    ↳ "function later() {"');
+    expect(output).toContain('|b.ts|b.ts|CALLS|100%\n');
+    expect(output).toContain('Module|A|A|');
+    expect(output).toContain('|bad|bad.ts|CALLS|100%\n');
+    expect(readFile).not.toHaveBeenCalledWith('Sources/A');
+    expect(readFile).not.toHaveBeenCalledWith('src/bad.ts');
+  });
+
   it('renders failed enrichment as unavailable and fails the risk gate closed', async () => {
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes("WHERE n.name = 'target'")) {
@@ -192,6 +377,7 @@ describe('Graph-RAG impact risk contract', () => {
       }
       if (query.includes('STEP_IN_PROCESS')) {
         return Array.from({ length: 5 }, (_, index) => ({
+          id: `p${index}`,
           label: `process-${index}`,
           hits: 1,
           minStep: index + 1,
@@ -216,8 +402,88 @@ describe('Graph-RAG impact risk contract', () => {
     expect(output).toContain('Direct callers: at least 300');
     expect(output).toContain('Row limit exceeded at d=1');
     expect(output).toContain('AFFECTED CLUSTERS:\n- Unavailable (enrichment query failed)');
-    expect(output).toContain('- Processes affected: 5');
+    expect(output).toContain('- Processes affected: at least 5');
     expect(output).toContain('- Clusters affected: unavailable');
+  });
+
+  it.each([
+    { maxDepth: 3, levels: 3, incomplete: false },
+    { maxDepth: 4, levels: 3, incomplete: true },
+    { maxDepth: 10, levels: 2, incomplete: false },
+  ])(
+    'reports levels it does not walk for maxDepth $maxDepth and $levels levels',
+    async ({ maxDepth, levels, incomplete }) => {
+      const executeQuery = vi.fn(async (query: string) => {
+        if (query.includes("WHERE n.name = 'target'"))
+          return [{ id: 'target-id', nodeType: 'Function', filePath: 'target.ts' }];
+        const level = Number(/(\d) AS depth/.exec(query)?.[1]);
+        return level <= levels
+          ? [{ id: 'level' + level, name: 'level' + level, filePath: level + '.ts' }]
+          : [];
+      });
+      const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target: 'target',
+        direction: 'upstream',
+        maxDepth,
+      });
+      expect(output.includes('Only 3 levels are checked')).toBe(incomplete);
+      expect(output.includes('GRAPH ANALYSIS COMPLETE')).toBe(!incomplete);
+    },
+  );
+
+  it.each(['upstream', 'downstream'] as const)(
+    'distinguishes a cut %s file walk from one that runs out of calls',
+    async (direction) => {
+      const file = { id: 'File:src/base.ts', nodeType: 'File', filePath: 'src/base.ts' };
+      const walk = (hops: number) => {
+        const executeQuery = async (query: string) => {
+          if (query.includes("CONTAINS 'src/base.ts'")) return [file];
+          // The CALLS chain starts at a symbol in the file. The File node has no calls.
+          if (query.includes(file.id) || !query.includes(".filePath = 'src/base.ts'")) return [];
+          const level = Number(/(\d+) AS depth/.exec(query)?.[1]);
+          return level <= hops
+            ? [{ id: 'level' + level, name: 'level' + level, filePath: level + '.ts' }]
+            : [];
+        };
+        return impactTool({ ...noOpBackend, executeQuery }).invoke({
+          target: file.filePath,
+          direction,
+          relationTypes: ['CALLS'],
+          maxDepth: 6,
+        });
+      };
+
+      const cut = await walk(6);
+      expect(cut).toContain('at least 3 affected');
+      expect(cut).toContain('Only 3 levels are checked, not the requested 6');
+      expect(cut).toContain('RISK: UNKNOWN');
+      expect(cut).not.toContain('GRAPH ANALYSIS COMPLETE');
+
+      const exhausted = await walk(2);
+      expect(exhausted).toContain('2 affected');
+      expect(exhausted).toContain('GRAPH ANALYSIS COMPLETE');
+    },
+  );
+
+  it.each([
+    { hidden: 'a test file', row: { id: 'helper', name: 'helper', filePath: 'helper.test.ts' } },
+    { hidden: 'a repeated node', row: { id: 'direct', name: 'direct', filePath: 'direct.ts' } },
+  ])('reports an unchecked level when the last one only holds $hidden', async ({ row }) => {
+    const executeQuery = vi.fn(async (query: string) => {
+      if (query.includes("WHERE n.name = 'target'"))
+        return [{ id: 'target-id', nodeType: 'Function', filePath: 'target.ts' }];
+      if (query.includes('1 AS depth'))
+        return [{ id: 'direct', name: 'direct', filePath: 'direct.ts' }];
+      return query.includes('3 AS depth') ? [row] : [];
+    });
+    const invoke = (maxDepth: number) =>
+      impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target: 'target',
+        direction: 'upstream',
+        maxDepth,
+      });
+    expect(await invoke(4)).toContain('Only 3 levels are checked');
+    expect(await invoke(3)).toContain('GRAPH ANALYSIS COMPLETE');
   });
 
   it('does not invent direct/indirect cluster classification after its query fails', async () => {
@@ -241,7 +507,7 @@ describe('Graph-RAG impact risk contract', () => {
       if (query.includes('MEMBER_OF') && query.includes('RETURN DISTINCT')) {
         throw new Error('classification query failed');
       }
-      if (query.includes('MEMBER_OF')) return [{ label: 'Core', hits: 1 }];
+      if (query.includes('MEMBER_OF')) return [{ id: 'c1', label: 'Core', hits: 1 }];
       return [];
     });
 
@@ -275,12 +541,12 @@ describe('Graph-RAG impact risk contract', () => {
         ];
       }
       if (query.includes('STEP_IN_PROCESS')) {
-        return [{ label: 'Build', hits: 1, minStep: 1, stepCount: 1 }];
+        return [{ id: 'p1', label: 'Build', hits: 1, minStep: 1, stepCount: 1 }];
       }
       if (query.includes('MEMBER_OF') && query.includes('RETURN DISTINCT')) {
-        return [{ label: 'Core' }];
+        return [{ id: 'c1' }];
       }
-      if (query.includes('MEMBER_OF')) return [{ label: 'Core', hits: 1 }];
+      if (query.includes('MEMBER_OF')) return [{ id: 'c1', label: 'Core', hits: 1 }];
       return [];
     });
 

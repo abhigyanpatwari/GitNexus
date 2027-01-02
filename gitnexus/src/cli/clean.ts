@@ -397,7 +397,11 @@ export const cleanCommand = async (options?: {
         // A shared slot is unregistered before it is deleted: its lock file
         // lives inside it, so it must go last. A failed delete throws with the
         // `clean --gc --force` recovery (shared-store-clean.test.ts).
-        await removeCheckoutStorage(storagePath, () => unregisterRepo(entry.path), entry.path);
+        await removeCheckoutStorage(
+          storagePath,
+          () => unregisterRepo(entry.path, storagePath),
+          entry.path,
+        );
         console.log(t('clean.deletedRepo', { name: entry.name, storagePath }));
         reportReclaim(await reclaimAfterSlotRemoval(storagePath));
       } catch (err) {
@@ -406,6 +410,7 @@ export const cleanCommand = async (options?: {
           continue;
         }
         logger.error({ err }, `Failed to delete ${entry.name}:`);
+        process.exitCode = 1;
       }
     }
     return;
@@ -443,10 +448,15 @@ export const cleanCommand = async (options?: {
   }
 
   try {
-    await removeCheckoutStorage(storagePath, () => unregisterRepo(repo.repoPath), repo.repoPath);
+    await removeCheckoutStorage(
+      storagePath,
+      () => unregisterRepo(repo.repoPath, storagePath),
+      repo.repoPath,
+    );
     console.log(t('common.deleted', { target: storagePath }));
     reportReclaim(await reclaimAfterSlotRemoval(storagePath));
   } catch (err) {
     logger.error({ err }, 'Failed to delete:');
+    process.exitCode = 1;
   }
 };

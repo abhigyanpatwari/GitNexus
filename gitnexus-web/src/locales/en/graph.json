@@ -65,6 +65,8 @@
     "unavailable": "Query unavailable",
     "dbNotReady": "The query service is unavailable. Check the backend connection and try again.",
     "checkAgain": "Check again",
+    "notSent": "Your query was not sent. Select Run again when ready.",
+    "throttled": "Query rate limit reached. Select Run again when ready.",
     "executionFailed": "Query execution failed",
     "exampleLabels": {
       "functions": "All Functions",

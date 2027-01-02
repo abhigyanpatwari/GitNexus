@@ -96,3 +96,24 @@ export async function createTempDir(prefix: string = 'gitnexus-test-'): Promise<
     },
   };
 }
+
+/** Probe the fixture mount itself. Disk-full and unexpected I/O failures
+ * still fail the test. Copy cases run even if the mount cannot link. */
+export async function supportsHardLinks(directory: string): Promise<boolean> {
+  const probe = await fsp.mkdtemp(path.join(directory, '.link-probe-'));
+  try {
+    const source = path.join(probe, 'source');
+    await fsp.writeFile(source, '');
+    try {
+      await fsp.link(source, path.join(probe, 'alias'));
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code && ['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM', 'EXDEV'].includes(code))
+        return false;
+      throw error;
+    }
+  } finally {
+    await fsp.rm(probe, { recursive: true, force: true });
+  }
+}
