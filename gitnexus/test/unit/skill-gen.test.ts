@@ -9,6 +9,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
+import { load } from 'js-yaml';
 import { generateSkillFiles } from '../../src/cli/skill-gen.js';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import type { GraphNode, GraphRelationship } from 'gitnexus-shared';
@@ -1297,6 +1298,50 @@ describe('generateSkillFiles — file output', () => {
     expect(content).toContain('| `firstFn` | Function | `src/a.ts` | 1 |');
     expect(content).toContain('| `laterFn` | Function | `src/a.ts` | 12 |');
     expect(content).toContain('| `unknownFn` | Function | `src/b.ts` |  |');
+  });
+
+  it('keeps the file valid when names contain quotes, pipes or backticks', async () => {
+    const graph = createKnowledgeGraph();
+    const names = ['operator|', '`adds an item`', 'operator""_km'];
+    names.forEach((name, i) =>
+      graph.addNode(makeNode(`fn:${i}`, name, 'Function', 'src/a|b.cpp', i, true)),
+    );
+
+    await generateSkillFiles(
+      tmpDir,
+      'my "best" \\ app',
+      buildPipelineResult({
+        graph,
+        repoPath: tmpDir,
+        communities: [makeCommunity('c1', '"Flags"', 3)],
+        memberships: names.map((_, i) => makeMembership(`fn:${i}`, 'c1')),
+        processes: [makeProcess('p1', '`adds an item` → Operator|', ['c1'], 2)],
+      }),
+    );
+
+    const content = await fs.readFile(
+      path.join(tmpDir, '.claude', 'skills', 'gitnexus-area-flags', 'SKILL.md'),
+      'utf-8',
+    );
+    expect(load(content.split('---\n')[1])).toEqual({
+      name: 'gitnexus-area-flags',
+      description: 'Skill for the "Flags" area of my "best" \\ app. 3 symbols across 1 files.',
+    });
+    expect(content).toContain('- **`` `adds an item` ``** (Function) — `src/a|b.cpp:2`');
+    expect(content).toContain('| `src/a\\|b.cpp` | ');
+    expect(content).toContain('| `operator\\|` | Function | `src/a\\|b.cpp` | 1 |');
+    expect(content).toContain('| `` `adds an item` → Operator\\| `` | intra_community | 2 |');
+    expect(content).toContain('1. `context({name: "operator|"})` — ');
+    expect(content).toContain('2. `query({search_query: "\\"flags\\""})` — ');
+
+    // Every table row has the columns of its header.
+    for (const table of content.match(/(?:^\|.*\n)+/gm) ?? []) {
+      const columns = table
+        .trimEnd()
+        .split('\n')
+        .map((row) => row.match(/(?<!\\)\|/g)?.length);
+      expect(new Set(columns).size, table).toBe(1);
+    }
   });
 
   /**
