@@ -108,6 +108,26 @@ withTestLbugDB(
         expect(lines).not.toContain('login (src/auth.ts)');
       });
 
+      it.each([
+        ['validate\\(', ['validate']],
+        ['validate()', ['validate']],
+        [String.raw`\.validate\(`, ['validate']],
+        [String.raw`^\s*validate$`, ['validate']],
+        [String.raw`\bvalidate\b|\bhash\b`, ['hash', 'validate']],
+        [String.raw`\b(?:validate|hash)\b`, ['hash', 'validate']],
+        [String.raw`validate\|hash`, ['hash', 'validate']],
+        // Parts of a name, and phrases
+        ['validate.*', []],
+        ['validate[A-Z]', []],
+        ['(pre|validate)Input', []],
+        ['pre(Input|validate)', []],
+        ['hash failed|validate', []],
+      ])('reads the names in the regex %s', async (pattern, names) => {
+        const lines = (await augment(pattern, handle.dbPath)).split('\n');
+        const found = lines.filter((line) => line.endsWith(')') && !line.startsWith(' '));
+        expect(found.map((line) => line.split(' ')[0]).sort()).toEqual(names);
+      });
+
       it('returns empty string for a non-matching pattern', async () => {
         const result = await augment('nonexistent_xyz', handle.dbPath);
         expect(result).toBe('');

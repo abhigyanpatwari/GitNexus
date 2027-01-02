@@ -91,10 +91,24 @@ async function findRepoForCwd(cwd: string): Promise<{
   }
 }
 
-/** Most search patterns one augment call reads, as from `rg -e A -e B -e C`. */
+/** Most search patterns one augment call reads, as from `rg -e A -e B -e C` or `rg 'A|B|C'`. */
 const MAX_AUGMENT_PATTERNS = 3;
 /** Symbols several patterns share, so the hook stays within its time limit. */
 const MAX_AUGMENT_SYMBOLS = 6;
+
+/** One name with only anchors, a group, a `\.` or a call around it: `^foo`, `\bfoo\b`, `\.foo\(`. */
+const NAME_PATTERN =
+  /^(?:\^|\\[b<.s][*+]?|\((?:\?:)?)*(\$?[\p{L}\p{N}_]+)(?:[$()]|\\[b>s()][*+]?)*$/u;
+
+/**
+ * The names a regex searches for: `foo\(` gives `foo`, and `Foo|Bar` gives both.
+ * Graph lookups compare text, so the regex itself would match no symbol.
+ * Any other pattern (a phrase, a path, `handle.*Request`) stays as it is.
+ */
+function namesInPattern(pattern: string): string[] {
+  const names = pattern.split(/\\?\|/).map((part) => NAME_PATTERN.exec(part)?.[1]);
+  return names.every((name) => name !== undefined) ? names : [pattern];
+}
 
 /**
  * Augment one or more search patterns with knowledge graph context.
@@ -105,15 +119,16 @@ const MAX_AUGMENT_SYMBOLS = 6;
  * 4. Format as structured text block
  *
  * Several patterns come from one search with alternatives
- * (`rg -e FooService -e BarService`); each gets its own lookup, and they share
- * the symbol budget so the hook stays within its time limit.
+ * (`rg -e FooService -e BarService` or `rg 'FooService|BarService'`); each gets
+ * its own lookup, and they share the symbol budget so the hook stays within its
+ * time limit.
  *
  * Returns empty string on any error (graceful failure).
  */
 export async function augment(patterns: string | readonly string[], cwd?: string): Promise<string> {
   const lookups = (typeof patterns === 'string' ? [patterns] : (patterns ?? []))
     .filter((pattern) => typeof pattern === 'string')
-    .map((pattern) => pattern.trim())
+    .flatMap((pattern) => namesInPattern(pattern.trim()))
     .filter((pattern) => pattern.length >= 3)
     .slice(0, MAX_AUGMENT_PATTERNS);
   if (lookups.length === 0) return '';
