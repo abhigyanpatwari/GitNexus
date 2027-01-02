@@ -38,19 +38,23 @@ const DECLARATION_COMPANION_SUFFIXES = [
   { declaration: '.d.cts', implementations: ['.cts'] },
 ] as const;
 
-const hasImplementationSibling = (
+/** The implementation indexed in place of a generated declaration, when present. */
+export const findImplementationSibling = (
   declarationPath: string,
   scannedPaths: ReadonlySet<string>,
-): boolean => {
+): string | undefined => {
   const companion = DECLARATION_COMPANION_SUFFIXES.find(({ declaration }) =>
     declarationPath.endsWith(declaration),
   );
-  if (!companion) return false;
+  if (!companion) return;
 
   // Keep standalone declarations. Only suppress declaration output that sits
   // beside an implementation with the corresponding module suffix.
   const stem = declarationPath.slice(0, -companion.declaration.length);
-  return companion.implementations.some((suffix) => scannedPaths.has(`${stem}${suffix}`));
+  for (const suffix of companion.implementations) {
+    const file = stem + suffix;
+    if (scannedPaths.has(file)) return file;
+  }
 };
 
 const warnLargeFileSkip = (message: string): void => {
@@ -233,7 +237,7 @@ export const walkRepositoryPaths = async (
 
   const scannedPaths = new Set(entries.map((entry) => entry.path));
   const deduplicatedEntries = entries.filter(
-    (entry) => !hasImplementationSibling(entry.path, scannedPaths),
+    (entry) => !findImplementationSibling(entry.path, scannedPaths),
   );
 
   // Filesystem/glob traversal order is not stable across filesystems or repeated

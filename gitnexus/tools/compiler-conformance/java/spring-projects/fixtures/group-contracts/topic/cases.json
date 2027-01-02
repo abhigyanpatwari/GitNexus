@@ -42,6 +42,23 @@
           "topicName": "user.created",
           "extractionStrategy": "tree_sitter"
         }
+      },
+      {
+        "contractId": "topic::orders.created",
+        "type": "topic",
+        "role": "provider",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/EventPublisher.java",
+          "name": "kafkaTemplate.send"
+        },
+        "symbolName": "kafkaTemplate.send",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "kafka",
+          "topicName": "orders.created",
+          "extractionStrategy": "tree_sitter"
+        }
       }
     ]
   },
@@ -69,6 +86,206 @@
     ]
   },
   {
+    "name": "test_extract_kafka_listener_topic_list_returns_one_consumer_per_topic",
+    "project": "kafka-listener-topic-list",
+    "expected": [
+      {
+        "contractId": "topic::order.placed",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "kafkaListener"
+        },
+        "symbolName": "kafkaListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "kafka",
+          "topicName": "order.placed",
+          "extractionStrategy": "tree_sitter"
+        }
+      },
+      {
+        "contractId": "topic::order.paid",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "kafkaListener"
+        },
+        "symbolName": "kafkaListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "kafka",
+          "topicName": "order.paid",
+          "extractionStrategy": "tree_sitter"
+        }
+      },
+      {
+        "contractId": "topic::orders\teast",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "kafkaListener"
+        },
+        "symbolName": "kafkaListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "kafka",
+          "topicName": "orders\teast",
+          "extractionStrategy": "tree_sitter"
+        }
+      },
+      {
+        "contractId": "topic::literal\teast",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "kafkaListener"
+        },
+        "symbolName": "kafkaListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "kafka",
+          "topicName": "literal\teast",
+          "extractionStrategy": "tree_sitter"
+        }
+      },
+      {
+        "contractId": "topic::orders",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "kafkaListener"
+        },
+        "symbolName": "kafkaListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "kafka",
+          "topicName": "orders",
+          "extractionStrategy": "tree_sitter"
+        }
+      }
+    ]
+  },
+  {
+    "name": "test_extract_rabbit_listener_queue_list_returns_one_consumer_per_queue",
+    "project": "rabbit-listener-queue-list",
+    "expected": [
+      {
+        "contractId": "topic::order.placed",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "rabbitListener"
+        },
+        "symbolName": "rabbitListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "rabbitmq",
+          "topicName": "order.placed",
+          "extractionStrategy": "tree_sitter"
+        }
+      },
+      {
+        "contractId": "topic::order.paid",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "rabbitListener"
+        },
+        "symbolName": "rabbitListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "rabbitmq",
+          "topicName": "order.paid",
+          "extractionStrategy": "tree_sitter"
+        }
+      }
+    ]
+  },
+  {
+    "name": "test_extract_kafka_listener_topic_list_skips_spring_expressions",
+    "project": "kafka-listener-placeholder-in-topic-list",
+    "expected": [
+      {
+        "contractId": "topic::order.placed",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "kafkaListener"
+        },
+        "symbolName": "kafkaListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "kafka",
+          "topicName": "order.placed",
+          "extractionStrategy": "tree_sitter"
+        }
+      }
+    ]
+  },
+  {
+    "name": "test_extract_rabbit_listener_queue_list_skips_spring_expressions",
+    "project": "rabbit-listener-placeholder-in-queue-list",
+    "expected": [
+      {
+        "contractId": "topic::order.placed",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "rabbitListener"
+        },
+        "symbolName": "rabbitListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "rabbitmq",
+          "topicName": "order.placed",
+          "extractionStrategy": "tree_sitter"
+        }
+      }
+    ]
+  },
+  {
+    "name": "test_extract_kafka_listener_does_not_read_other_string_lists_as_topics",
+    "project": "kafka-listener-properties-are-not-topics",
+    "expected": [
+      {
+        "contractId": "topic::order.paid",
+        "type": "topic",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/OrderListener.java",
+          "name": "kafkaListener"
+        },
+        "symbolName": "kafkaListener",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "kafka",
+          "topicName": "order.paid",
+          "extractionStrategy": "tree_sitter"
+        }
+      }
+    ]
+  },
+  {
     "name": "test_extract_rabbit_template_send_returns_producer",
     "project": "rabbit-template-send-returns-producer",
     "expected": [
@@ -86,6 +303,23 @@
         "meta": {
           "broker": "rabbitmq",
           "topicName": "order-exchange",
+          "extractionStrategy": "tree_sitter"
+        }
+      },
+      {
+        "contractId": "topic::orders' ${region}-#{zone}",
+        "type": "topic",
+        "role": "provider",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/Publisher.java",
+          "name": "rabbitTemplate.convertAndSend"
+        },
+        "symbolName": "rabbitTemplate.convertAndSend",
+        "confidence": 0.8,
+        "meta": {
+          "broker": "rabbitmq",
+          "topicName": "orders' ${region}-#{zone}",
           "extractionStrategy": "tree_sitter"
         }
       }

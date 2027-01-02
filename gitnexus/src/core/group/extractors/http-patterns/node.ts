@@ -516,6 +516,16 @@ async function buildNodeRepoContext(args: {
   return { ...ctx, httpClientAliases: args.httpClientAliases };
 }
 
+function frameworkHandlerImport(id: string, facts: FrameworkRouteFacts) {
+  if (facts.invalidBindings.includes(id)) return;
+  const bindings = facts.bindings.filter((binding) => binding.id === id);
+  if (bindings.length !== 1) return;
+  const { value } = bindings[0];
+  if (value.kind === 'import' && !['default', '*', 'require'].includes(value.name)) {
+    return { name: value.name, module: value.source };
+  }
+}
+
 /** Adapt exact lexical handler evidence without guessing from a missing name. */
 function frameworkDetection(route: FrameworkRoute, facts: FrameworkRouteFacts): HttpDetection {
   const call = route.frameworkCall;
@@ -524,17 +534,20 @@ function frameworkDetection(route: FrameworkRoute, facts: FrameworkRouteFacts): 
   // name; the contract attributes it to the enclosing registrar instead.
   let name = handler?.kind === 'handler' ? null : (route.handlerName ?? null);
   let handlerImport: HttpDetection['handlerImport'];
-  if (!name && handler?.kind === 'binding' && !facts.invalidBindings.includes(handler.id)) {
-    const bindings = facts.bindings.filter((binding) => binding.id === handler.id);
-    const value = bindings.length === 1 ? bindings[0].value : undefined;
-    if (value?.kind === 'import' && !['default', '*', 'require'].includes(value.name)) {
-      name = value.name;
-      handlerImport = { name: value.name, module: value.source };
-    }
+  if (!name && handler?.kind === 'binding') {
+    handlerImport = frameworkHandlerImport(handler.id, facts);
+    if (handlerImport) name = handlerImport.name;
   }
   return {
     role: 'provider',
+    ...(route.httpMethod === 'GET' && !route.decoratorName?.startsWith('hono.')
+      ? { acceptsHead: true }
+      : {}),
     framework: route.decoratorName?.startsWith('hono.') ? 'hono' : 'express',
+    ...(route.headOrder && { headOrder: route.headOrder }),
+    ...(route.frameworkReceiverId && (route.httpMethod === 'GET' || route.httpMethod === 'HEAD')
+      ? { routerId: route.frameworkReceiverId }
+      : {}),
     method: route.httpMethod ?? '*',
     path: route.routePath,
     name,
@@ -545,12 +558,33 @@ function frameworkDetection(route: FrameworkRoute, facts: FrameworkRouteFacts): 
   };
 }
 
+type NestRoute = ReturnType<typeof extractNestRoutes>[number];
+
+function nestHeadOrder(route: NestRoute, tree?: Parser.Tree) {
+  const range = route.handlerRange;
+  if (!tree || !route.filePath || !range || route.handlerFilePath !== undefined) return;
+  if (route.httpMethod !== 'GET' && route.httpMethod !== 'HEAD') return;
+  // The default Express adapter registers methods in controller order.
+  // There is no shared source order across separate controllers.
+  const handler = tree.rootNode.descendantForPosition({
+    row: range.startLine - 1,
+    column: range.startCol,
+  });
+  const body = handler.closest(['class_body']);
+  if (!body) return;
+  const routerId = `${route.filePath}:${body.startIndex}`;
+  return { routerId, headOrder: { stack: routerId, offset: handler.startIndex } };
+}
+
 /** A NestJS route as a provider detection, with the prefix joined the way ingestion joins it. */
-function nestDetection(route: ReturnType<typeof extractNestRoutes>[number]): HttpDetection {
+function nestDetection(route: NestRoute, tree?: Parser.Tree): HttpDetection {
   return {
     role: 'provider',
     framework: 'nest',
     method: route.httpMethod,
+    ...nestHeadOrder(route, tree),
+    ...(route.httpMethod === 'GET' ? { acceptsHead: true } : {}),
+    strictHandlerResolution: true,
     // The prefix travels separately at the ingestion layer, so the join is
     // ours to do — with ingestion's own joiner, so the two layers cannot
     // disagree about the URL either.
@@ -559,6 +593,9 @@ function nestDetection(route: ReturnType<typeof extractNestRoutes>[number]): Htt
     // declared in another one, so the name is left out rather than offered to
     // a lookup that could match an unrelated symbol of the controller's file.
     name: route.handlerFilePath === undefined ? (route.handlerName ?? null) : null,
+    ...(route.handlerFilePath === undefined && route.handlerName
+      ? { handlerLine: route.lineNumber }
+      : {}),
     line: route.lineNumber,
     confidence: 0.8,
   };
@@ -772,12 +809,10 @@ function scanBundle(
   // makes that divergence structurally impossible, exactly as the
   // `scanDataRouteTables` call below already does for static route tables.
   //
-  // `filePath` rides only on the returned struct and never reaches the
-  // `HttpDetection`, so a bare `scan(tree)` with no `fileRel` passes '' rather
-  // than losing the routes. `lineOffset` is 0: the group scanner parses whole
-  // files, so `lineNumber` is already the absolute 1-based line this
-  // `HttpDetection.line` wants.
-  for (const route of extractNestRoutes(tree, fileRel ?? '', 0)) out.push(nestDetection(route));
+  // A bare scan has no stable file identity for ordering controller methods.
+  // Whole-file scans already have the 1-based line a detection needs.
+  for (const route of extractNestRoutes(tree, fileKey ?? '', 0))
+    out.push(nestDetection(route, tree));
 
   // Bare single-tree callers retain local framework routes. Repository scans
   // receive only the composed project providers, never a raw-path fallback.

@@ -5,6 +5,7 @@ import {
   runCompiledPatterns,
   type LanguagePatterns,
 } from '../tree-sitter-scanner.js';
+import { declaredVariables, innermostSpan, type SourceSpan } from '../thrift-patterns/jvm.js';
 import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
 
 /**
@@ -14,8 +15,8 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  *     only affects confidence labelling in the original regex version
  *     — here we emit a single detection per class and pick the source
  *     label based on whether the annotation is present).
- *   - Consumer: `XxxServiceGrpc.newBlockingStub(ch)` /
- *     `XxxServiceGrpc.newStub(ch)` calls.
+ *   - Consumer: calls of the stub factories of `XxxServiceGrpc`: `newStub(ch)`,
+ *     `newBlockingStub(ch)`, `newBlockingV2Stub(ch)` and `newFutureStub(ch)`.
  */
 
 const IMPL_BASE_RE = /^(\w+)ImplBase$/;
@@ -62,7 +63,6 @@ const PLAIN_IMPL_BASE_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
-// gRPC stub factories: `XxxGrpc.newStub(ch)` / `XxxGrpc.newBlockingStub(ch)`.
 const STUB_PATTERNS = compilePatterns({
   name: 'java-grpc-stub',
   language: Java,
@@ -72,7 +72,8 @@ const STUB_PATTERNS = compilePatterns({
       query: `
         (method_invocation
           object: (identifier) @grpc_cls
-          name: (identifier) @method (#match? @method "^new(Blocking)?Stub$"))
+          name: (identifier) @method (#match? @method "^new(Blocking|BlockingV2|Future)?Stub$")
+          arguments: (argument_list) @arguments)
       `,
     },
   ],
@@ -138,6 +139,71 @@ function extractServiceFromImplBase(text: string): string | null {
   return m[1].replace(/Grpc$/, '');
 }
 
+function* receiverBindings(root: Parser.SyntaxNode) {
+  yield* declaredVariables(root);
+  // Interface and enum constants are separate from ordinary field declarations.
+  for (const field of root.descendantsOfType(['constant_declaration', 'enum_constant'])) {
+    const body = field.parent;
+    if (!body) continue;
+    const declarations =
+      field.type === 'enum_constant' ? [field] : field.childrenForFieldName('declarator');
+    for (const declaration of declarations) {
+      const name = declaration.childForFieldName('name')?.text;
+      if (name) yield { name, spans: [{ start: body.startIndex, end: body.endIndex }] };
+    }
+  }
+}
+
+function stubReceiverScopes(root: Parser.SyntaxNode) {
+  const bindings = new Map<string, SourceSpan[]>();
+  for (const { name, spans } of receiverBindings(root)) {
+    if (!GRPC_SUFFIX_RE.test(name)) continue;
+    const named = bindings.get(name) ?? [];
+    named.push(...spans);
+    bindings.set(name, named);
+  }
+  return new Map([...bindings].map(([name, spans]) => [name, innermostSpan(spans)]));
+}
+
+function grpcImports(tree: Parser.Tree) {
+  const imports = new Map<string, string>();
+  for (const match of runCompiledPatterns(GRPC_CLASS_IMPORT_PATTERNS, tree)) {
+    const pkgNode = match.captures.import_pkg;
+    const nameNode = match.captures.import_name;
+    if (pkgNode && nameNode) imports.set(nameNode.text, pkgNode.text);
+  }
+  return imports;
+}
+
+function* stubConsumers(
+  tree: Parser.Tree,
+  protoPackageFor: (serviceName: string) => string | undefined,
+): Iterable<GrpcDetection> {
+  let receivers: ReturnType<typeof stubReceiverScopes> | undefined;
+  for (const match of runCompiledPatterns(STUB_PATTERNS, tree)) {
+    const grpcClsNode = match.captures.grpc_cls;
+    if (!grpcClsNode) continue;
+    const grpcMatch = GRPC_SUFFIX_RE.exec(grpcClsNode.text);
+    if (!grpcMatch) continue;
+    // All generated factories take a single Channel. Ignore comments around it.
+    const args = match.captures.arguments.namedChildren.filter((node) => !node.isExtra);
+    if (args.length !== 1) continue;
+    receivers ??= stubReceiverScopes(tree.rootNode);
+    if (receivers.get(grpcClsNode.text)?.(grpcClsNode.startIndex)) continue;
+    const serviceName = grpcMatch[1];
+    const protoPackage = protoPackageFor(serviceName);
+    yield {
+      role: 'consumer',
+      serviceName,
+      symbolName: `${serviceName}Stub`,
+      source: 'java_stub',
+      confidenceWithProto: 0.75,
+      confidenceWithoutProto: 0.55,
+      ...(protoPackage ? { protoPackage } : {}),
+    };
+  }
+}
+
 export const JAVA_GRPC_PLUGIN: GrpcLanguagePlugin = {
   name: 'java-grpc',
   language: Java,
@@ -158,13 +224,7 @@ export const JAVA_GRPC_PLUGIN: GrpcLanguagePlugin = {
     // the same file (rare for grpc — the second import would be a
     // compile error in Java), the last one wins. Java's compiler
     // forbids that case so we don't bother modelling it.
-    const grpcClassImports = new Map<string, string>();
-    for (const match of runCompiledPatterns(GRPC_CLASS_IMPORT_PATTERNS, tree)) {
-      const pkgNode = match.captures.import_pkg;
-      const nameNode = match.captures.import_name;
-      if (!pkgNode || !nameNode) continue;
-      grpcClassImports.set(nameNode.text, pkgNode.text);
-    }
+    const grpcClassImports = grpcImports(tree);
 
     /**
      * Resolve the fully-qualified proto package for a short service
@@ -221,24 +281,7 @@ export const JAVA_GRPC_PLUGIN: GrpcLanguagePlugin = {
       });
     }
 
-    // ─── Consumers: `XxxGrpc.newBlockingStub(...)` / `newStub(...)` ─
-    for (const match of runCompiledPatterns(STUB_PATTERNS, tree)) {
-      const grpcClsNode = match.captures.grpc_cls;
-      if (!grpcClsNode) continue;
-      const grpcMatch = GRPC_SUFFIX_RE.exec(grpcClsNode.text);
-      if (!grpcMatch) continue;
-      const serviceName = grpcMatch[1];
-      const protoPackage = protoPackageFor(serviceName);
-      out.push({
-        role: 'consumer',
-        serviceName,
-        symbolName: `${serviceName}Stub`,
-        source: 'java_stub',
-        confidenceWithProto: 0.75,
-        confidenceWithoutProto: 0.55,
-        ...(protoPackage ? { protoPackage } : {}),
-      });
-    }
+    for (const consumer of stubConsumers(tree, protoPackageFor)) out.push(consumer);
 
     return out;
   },

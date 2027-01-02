@@ -69,6 +69,26 @@ import type {
 import type { ElementAccessRoute } from './scope-resolution/contract/scope-resolver.js';
 import type { SemanticModel } from './model/semantic-model.js';
 
+export type WorkspaceFormat = 'gomod' | 'jvm' | 'cargo';
+
+export interface WorkspaceImport {
+  readonly name: string;
+  readonly isStatic: boolean;
+  /** A member can be imported without a static modifier. */
+  readonly mayImportMembers?: boolean;
+}
+
+/** A package declaration may only apply to a subset of the importing files. */
+export interface WorkspacePackage {
+  readonly name: string;
+  readonly availableTo: (source: string, filePath: string) => boolean;
+  /** Optional evidence for declarations that cannot occur in the same build. */
+  readonly declarations?: ReadonlySet<string>;
+  /** Zero-based positions of package declarations distinguishable from same-named members. */
+  readonly declarationLines?: ReadonlyMap<string, number>;
+  readonly isAlternativeTo?: (other: WorkspacePackage) => boolean;
+}
+
 /**
  * A declared router-framework equivalence: values of type `type` reached
  * through `importPath` are the `framework`'s router root. Framework names are
@@ -577,11 +597,34 @@ interface LanguageProviderConfig {
    *  Default: undefined (no preprocessing). */
   readonly importPathPreprocessor?: (cleaned: string, importNode: SyntaxNode) => string;
 
-  /** Source imports used to link projects in a workspace manifest. */
+  /** Project format that can own a source file in workspace discovery. */
+  readonly workspaceFormat?: (fileName: string) => WorkspaceFormat | null;
+
+  /** Importable package declared by a workspace source, if any. */
+  readonly readWorkspacePackage?: (source: string, filePath: string) => WorkspacePackage | null;
+
+  /** Resolve package entry points and re-exports against known workspace files. */
+  readonly workspaceModuleResolver?: {
+    resolveFile(stem: string, files: ReadonlySet<string>): string | null;
+    resolveRequire?(
+      stem: string,
+      files: ReadonlySet<string>,
+      directoryMain?: string,
+    ): string | null;
+    matchSubpathMap(
+      paths: ReadonlyMap<string, readonly string[]>,
+      specifier: string,
+    ): readonly string[] | null;
+  };
+
+  /** Source imports used to link projects in a workspace manifest. Providers that
+   * return qualified member uses may report declarations first. A false return for
+   * every declaration lets them skip the member-use scan. */
   readonly readWorkspaceImports?: (
     source: string,
     filePath: string,
-  ) => readonly { readonly name: string; readonly isStatic: boolean }[];
+    onImport?: (importPath: string, alias?: string) => boolean,
+  ) => readonly WorkspaceImport[];
 
   // ── Enclosing owner resolution ─────────────────────────────────
   /** Resolve a container node during enclosing-owner tree walks.

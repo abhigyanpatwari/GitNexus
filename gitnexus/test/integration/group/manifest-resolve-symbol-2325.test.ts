@@ -24,12 +24,18 @@ import {
   CUSTOM_CONTRACT_RESOLVE_QUERY,
 } from '../../../src/core/group/extractors/manifest-extractor.js';
 import type { GroupManifestLink } from '../../../src/core/group/types.js';
+import { runExactMatch, withoutDeclaredProvider } from '../../../src/core/group/matching.js';
 import type { CypherExecutor } from '../../../src/core/group/contract-extractor.js';
 import { initLbug, executeParameterized, closeLbug } from '../../../src/core/lbug/pool-adapter.js';
 import { withTestLbugDB } from '../../helpers/test-indexed-db.js';
 
 // Targets + sort-first wrong-label decoys for each link-type branch.
 const SEED = [
+  `CREATE (:Class {id:'token-a', name:'Token', filePath:'src/main/kotlin/a/Token.kt', startLine:1, endLine:2, content:'', description:''})`,
+  `CREATE (:Class {id:'token-z', name:'Token', filePath:'src/main/kotlin/z/Token.kt', startLine:1, endLine:2, content:'', description:''})`,
+  `CREATE (:Method {id:'method-token', name:'Token', filePath:'aaa/Another.kt', startLine:1, endLine:2, content:'', description:''})`,
+  `CREATE (:Class {id:'a-nested', name:'Nested', filePath:'Models.kt', startLine:1, endLine:1, content:'', description:''})`,
+  `CREATE (:Class {id:'z-nested', name:'Nested', filePath:'Models.kt', startLine:3, endLine:3, content:'', description:''})`,
   // custom → Class; decoy File (not in allowlist) sorts first.
   `CREATE (:Class {id:'cls:MyServiceFacade', name:'MyServiceFacade', filePath:'src/main/java/com/example/MyServiceFacade.java', startLine:1, endLine:42, content:'', description:''})`,
   `CREATE (:File {id:'file:MyServiceFacade', name:'MyServiceFacade', filePath:'aaa/MyServiceFacade.java'})`,
@@ -124,6 +130,117 @@ withTestLbugDB(
       expect(r.name).toBe('MyServiceFacade');
       // real resolution, not the synthetic fallback the bug produced
       expect(r.symbolUid.startsWith('manifest::')).toBe(false);
+    });
+
+    it('resolves duplicate workspace type names to the proven file and caches by declaration', async () => {
+      await initLbug(handle.repoId, handle.dbPath);
+      const executor: CypherExecutor = (query, params) =>
+        executeParameterized(handle.repoId, query, params ?? {});
+      const links = ['z', 'a'].map((name) => ({
+        from: 'lib',
+        to: `app-${name}`,
+        role: 'provider' as const,
+        type: 'custom' as const,
+        contract: 'auth-client::Token',
+        providerFile: `src/main/kotlin/${name}/Token.kt`,
+      }));
+      const result = await new ManifestExtractor().extractFromManifest(
+        links,
+        new Map([
+          ['lib', executor],
+          ['app-z', executor],
+        ]),
+      );
+      expect(result.crossLinks.map((link) => link.to.symbolUid)).toEqual(['token-z', 'token-a']);
+      expect(result.crossLinks[0].from.symbolUid).toMatch(/^manifest::app-z::/);
+      const { matched, unmatched } = runExactMatch(result.contracts);
+      expect(matched.map(({ from, to }) => [from.repo, to.symbolUid])).toEqual([
+        ['app-z', 'token-z'],
+        ['app-a', 'token-a'],
+      ]);
+      expect(unmatched).toEqual([]);
+      for (const contract of result.contracts)
+        expect(withoutDeclaredProvider(contract).meta).toEqual({ source: 'manifest' });
+    });
+
+    it('keeps unscoped consumers on the chosen UID and declines ambiguous scoped names', async () => {
+      await initLbug(handle.repoId, handle.dbPath);
+      const executor: CypherExecutor = (query, params) =>
+        executeParameterized(handle.repoId, query, params ?? {});
+      const link = {
+        from: 'lib',
+        to: 'bare',
+        role: 'provider',
+        type: 'custom',
+        contract: 'auth::Nested',
+      } as const;
+      const result = await new ManifestExtractor().extractFromManifest(
+        [
+          link,
+          { ...link, to: 'pinned', providerFile: 'Models.kt', providerLine: 3 },
+          { ...link, to: 'ambiguous', providerFile: 'Models.kt' },
+        ],
+        new Map([['lib', executor]]),
+      );
+      expect(result.crossLinks[2].to.symbolUid).toMatch(/^manifest::lib::/);
+      expect(
+        runExactMatch(result.contracts).matched.map(({ from, to }) => [from.repo, to.symbolUid]),
+      ).toEqual([
+        ['bare', 'a-nested'],
+        ['pinned', 'z-nested'],
+        ['ambiguous', result.crossLinks[2].to.symbolUid],
+      ]);
+    });
+
+    it('keeps scoped provider queries separate from other roles and declaration lines', async () => {
+      await initLbug(handle.repoId, handle.dbPath);
+      const executor: CypherExecutor = (query, params) =>
+        executeParameterized(handle.repoId, query, params ?? {});
+      const link = {
+        from: 'lib',
+        to: 'app',
+        role: 'provider',
+        type: 'custom',
+        contract: 'auth::Nested',
+        providerFile: 'Models.kt',
+      } as const;
+      const result = await new ManifestExtractor().extractFromManifest(
+        [
+          { ...link, providerLine: 3 },
+          { ...link, from: 'app', to: 'other', providerLine: 3 },
+          { ...link, to: 'another', providerLine: 1 },
+        ],
+        new Map([
+          ['lib', executor],
+          ['app', executor],
+        ]),
+      );
+      expect(result.crossLinks.map((l) => l.to.symbolUid)).toEqual([
+        'z-nested',
+        'z-nested',
+        'a-nested',
+      ]);
+      expect(runExactMatch(result.contracts).matched).toHaveLength(3);
+    });
+
+    it('limits package lookup to the compatible files of the imported subdirectory', async () => {
+      await initLbug(handle.repoId, handle.dbPath);
+      const executor: CypherExecutor = (query, params) =>
+        executeParameterized(handle.repoId, query, params ?? {});
+      const result = await new ManifestExtractor().extractFromManifest(
+        [
+          {
+            from: 'lib',
+            to: 'app',
+            role: 'provider',
+            type: 'custom',
+            contract: 'lib::Token',
+            providerFiles: ['src/main/kotlin/z/Other.kt', 'src/main/kotlin/z/Token.kt'],
+          },
+        ],
+        new Map([['lib', executor]]),
+      );
+      expect(result.crossLinks[0].to.symbolUid).toBe('token-z');
     });
 
     it('grpc method contract resolves a Method, excluding a same-named Class', async () => {

@@ -23,7 +23,6 @@ try {
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
 import type { ExtractedContract, RepoHandle } from '../types.js';
 import { readSafe } from './fs-utils.js';
-import { buildSuffixIndex, type SuffixIndex } from '../../ingestion/utils/suffix-index.js';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import { getMaxFileSizeBytes } from '../../ingestion/utils/max-file-size.js';
 import {
@@ -43,9 +42,8 @@ import { logger } from '../../logger.js';
  * as a provider contract with `include::<relative-path>`.
  *
  * **Consumer side:** parses all C/C++ source/header files for `#include "…"`
- * directives, attempts suffix-based resolution against the repo's own file
- * list (reusing the same algorithm as the single-repo ingestion pipeline),
- * and emits unresolved include paths as consumer contracts.
+ * directives and checks the source directory, repository root and include
+ * directories before emitting unresolved paths as consumer contracts.
  *
  * Matching: a consumer's `include::map/base/dice_map_view.h` in repo A
  * matches a provider's `include::map/base/dice_map_view.h` in repo B via
@@ -299,29 +297,25 @@ function getLanguageForFile(filePath: string): Parser.Language | null {
   }
 }
 
-/**
- * Check whether an include path resolves to a file inside the local repo.
- *
- * Uses *exact full-path* matching on the suffix index — we never accept a
- * truncated suffix match. For `#include "foo/bar.h"` this checks:
- *   (a) a file whose path ends with the full `foo/bar.h`
- *   (b) if the include omitted the extension, a file whose path ends with
- *       the include + one of the C/C++ header extensions
- *
- * Returns `true` when a local file matches — caller should suppress the
- * cross-repo consumer contract.
- *
- * See PR #1156 review finding #4 (suffixResolve ambiguity).
- */
-function isLocalInclude(cleaned: string, suffixIndex: SuffixIndex): boolean {
+interface LocalIncludes {
+  files: ReadonlySet<string>;
+  search: (fromFile: string) => readonly string[];
+}
+
+function isLocalInclude(
+  cleaned: string,
+  directories: readonly string[],
+  files: ReadonlySet<string>,
+): boolean {
   const candidates = [cleaned];
   if (!/\.[a-zA-Z0-9]+$/.test(cleaned)) {
     for (const ext of HEADER_EXTENSIONS) candidates.push(cleaned + ext);
   }
-  for (const c of candidates) {
-    if (suffixIndex.get(c) || suffixIndex.getInsensitive(c)) return true;
-  }
-  return false;
+  return candidates.some(
+    (name) =>
+      files.has(name) ||
+      directories.some((directory) => files.has(path.posix.join(directory, name))),
+  );
 }
 
 type IncludeSource = 'tree_sitter' | 'regex_fallback';
@@ -368,16 +362,20 @@ function appendIncludeContracts(
   rel: string,
   rawIncludes: string[],
   extractionSource: IncludeSource,
-  suffixIndex: SuffixIndex,
+  local: LocalIncludes,
 ): void {
+  if (rawIncludes.length === 0) return;
+  const normalizedRel = rel.replaceAll('\\', '/');
+  const directories = [
+    path.posix.dirname(normalizedRel).toLowerCase(),
+    ...local.search(normalizedRel).map(normalizeIncludePath),
+  ];
   for (const cleaned of rawIncludes) {
     // Filter: skip known system headers and system path prefixes
     if (isSystemHeader(cleaned)) continue;
 
     // Skip relative-up includes: `#include "../include/foo.h"` is
-    // almost always an intra-repo reference. The suffix index is built
-    // from repo-relative paths, so isLocalInclude can never match
-    // `../foo.h`, and emitting it as a consumer contract just pollutes
+    // almost always an intra-repo reference. Emitting it as a consumer contract pollutes
     // the registry with an entry no provider can ever satisfy.
     // (PR #1156 follow-up review: `../` relative includes produce
     // spurious consumer contracts.)
@@ -396,21 +394,13 @@ function appendIncludeContracts(
     // macro includes emit orphaned consumer contracts.)
     if (!/[./\\]/.test(cleaned)) continue;
 
-    // Local resolution (PR #1156 review finding #4): only accept an
-    // exact-suffix match on the *full* include path. The generic
-    // suffixResolve() iterates all truncated suffixes, which would
-    // silently suppress a cross-repo `#include "map/base/view.h"`
-    // when the local repo has any `internal/view.h` — a realistic
-    // false-negative in large C++ codebases. Here we only resolve
-    // locally if a file path ends with the complete include string
-    // (optionally re-appending one of the C/C++ header extensions
-    // when the include already omits it).
-    if (isLocalInclude(cleaned, suffixIndex)) continue;
+    // A matching suffix under an unrelated directory does not establish reachability.
+    const normalized = normalizeIncludePath(cleaned);
+    if (isLocalInclude(normalized, directories, local.files)) continue;
 
     // Unresolved: emit as consumer contract
-    const normalizedRel = rel.replaceAll('\\', '/');
     contracts.push({
-      contractId: `include::${normalizeIncludePath(cleaned)}`,
+      contractId: `include::${normalized}`,
       type: 'include' as const,
       role: 'consumer' as const,
       symbolUid: `File:${normalizedRel}`,
@@ -451,8 +441,6 @@ export class IncludeExtractor implements ContractExtractor {
     //    that group impact cannot fan out to.
     //    (PR #1156 Codex follow-up: discovery aligned with ingestion.)
     const allFiles = await this.discoverIndexableFiles(repoPath);
-    const normalizedFiles = allFiles.map((f) => f.replace(/\\/g, '/'));
-    const suffixIndex = buildSuffixIndex(normalizedFiles, allFiles);
 
     // 2. Provider: register all header files
     const providers = await this.extractProviders(dbExecutor, repoPath, allFiles);
@@ -462,7 +450,13 @@ export class IncludeExtractor implements ContractExtractor {
     const sourceFiles = allFiles.filter((f) =>
       SOURCE_EXTENSIONS.has(path.extname(f).toLowerCase()),
     );
-    const consumers = await this.extractConsumers(repoPath, sourceFiles, suffixIndex);
+    if (!sourceFiles.length) return this.dedupe(providers);
+    const { createQuotedIncludePaths } = await import('../../ingestion/languages/index.js');
+    const local = {
+      files: new Set(allFiles.map(normalizeIncludePath)),
+      search: createQuotedIncludePaths(repoPath),
+    };
+    const consumers = await this.extractConsumers(repoPath, sourceFiles, local);
 
     return this.dedupe([...providers, ...consumers]);
   }
@@ -636,7 +630,7 @@ export class IncludeExtractor implements ContractExtractor {
   private async extractConsumers(
     repoPath: string,
     sourceFiles: string[],
-    suffixIndex: SuffixIndex,
+    local: LocalIncludes,
   ): Promise<ExtractedContract[]> {
     const parser = new Parser();
     const out: ExtractedContract[] = [];
@@ -663,7 +657,7 @@ export class IncludeExtractor implements ContractExtractor {
 
       await releaseTrees();
       const { rawIncludes, source } = scanIncludePaths(parser, lang, query, content);
-      appendIncludeContracts(out, rel, rawIncludes, source, suffixIndex);
+      appendIncludeContracts(out, rel, rawIncludes, source, local);
     });
 
     return out;

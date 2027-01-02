@@ -51,6 +51,42 @@ describe('JavaWorkspaceExtractor', () => {
     </project>`;
   };
 
+  it('accepts a declared static member type whose name contains an underscore', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'auth'));
+    await writeFile(
+      'lib/src/main/java/Types.java',
+      'package com.acme.auth; public class Types { public static class Api_V1 {} }',
+    );
+    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:auth']));
+    await writeFile(
+      'app/src/main/java/App.java',
+      'import static com.acme.auth.Types.Api_V1; class App {}',
+    );
+    const result = await extractNamed(['lib', 'app']);
+    assert.deepEqual(
+      result.links.map((l) => l.contract),
+      ['auth::Api_V1'],
+    );
+  });
+
+  it('links a non-static wildcard import of member types to its declaring class', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'lib'));
+    await writeFile(
+      'lib/src/main/java/Outer.java',
+      'package sample.lib; public class Outer { public static class Nested {} }',
+    );
+    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:lib']));
+    await writeFile(
+      'app/src/main/java/App.java',
+      'import sample.lib.Outer.*; import com.acme.lib.*; class App { Nested field; }',
+    );
+    const result = await extractNamed(['lib', 'app']);
+    assert.deepEqual(
+      result.links.map((link) => [link.contract, link.providerFile]),
+      [['lib::Outer', 'src/main/java/Outer.java']],
+    );
+  });
+
   it('discovers cross-project imports via Maven pom.xml', async () => {
     await writeFile('models/pom.xml', pomTemplate('com.acme', 'models'));
     await writeFile(
@@ -78,6 +114,8 @@ describe('JavaWorkspaceExtractor', () => {
       to: 'api',
       type: 'custom',
       contract: 'models::User',
+      providerFile: 'src/main/java/com/acme/models/User.java',
+      providerLine: 1,
       role: 'provider',
     });
   });
@@ -131,6 +169,8 @@ describe('JavaWorkspaceExtractor', () => {
         to: 'service-a',
         type: 'custom',
         contract: 'shared-lib::SharedType',
+        providerFile: 'src/main/java/com/example/shared/lib/SharedType.java',
+        providerLine: 1,
         role: 'provider',
       },
       {
@@ -138,6 +178,8 @@ describe('JavaWorkspaceExtractor', () => {
         to: 'service-b',
         type: 'custom',
         contract: 'shared-lib::SharedType',
+        providerFile: 'src/main/java/com/example/shared/lib/SharedType.java',
+        providerLine: 1,
         role: 'provider',
       },
     ]);
@@ -286,6 +328,8 @@ describe('JavaWorkspaceExtractor', () => {
         to: 'lib',
         type: 'custom',
         contract: 'models::User',
+        providerFile: 'src/main/java/com/acme/models/User.java',
+        providerLine: 1,
         role: 'provider',
       },
     ]);
@@ -376,6 +420,8 @@ describe('JavaWorkspaceExtractor', () => {
         to: 'svc',
         type: 'custom',
         contract: 'core::Config',
+        providerFile: 'src/main/java/com/acme/core/Config.java',
+        providerLine: 1,
         role: 'provider',
       },
     ]);
@@ -408,6 +454,8 @@ describe('JavaWorkspaceExtractor', () => {
         to: 'svc',
         type: 'custom',
         contract: 'core::Config',
+        providerFile: 'src/main/java/com/acme/core/Config.java',
+        providerLine: 1,
         role: 'provider',
       },
     ]);
@@ -444,6 +492,8 @@ describe('JavaWorkspaceExtractor', () => {
         to: 'app',
         type: 'custom',
         contract: 'shared-core::Flag',
+        providerFile: 'src/main/java/com/acme/shared/core/Flag.java',
+        providerLine: 1,
         role: 'provider',
       },
     ]);
@@ -611,9 +661,25 @@ dependencies {
         to: 'gradle-app',
         type: 'custom',
         contract: 'shared-lib::SharedType',
+        providerFile: 'src/main/java/com/example/shared/lib/SharedType.java',
+        providerLine: 1,
         role: 'provider',
       },
     ]);
+  });
+
+  it('matches the full generated class name for a static member import', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'Foo'));
+    await writeFile('app/pom.xml', pomTemplate('com.app', 'app', ['com.acme:Foo']));
+    await writeFile(
+      'app/src/main/java/App.java',
+      'import static com.acme.Foo.VALUE;\nclass App {}',
+    );
+    const result = await extractNamed(['lib', 'app']);
+    assert.deepEqual(
+      result.links.map((link) => [link.from, link.to, link.contract]),
+      [['lib', 'app', 'Foo::Foo']],
+    );
   });
 
   it('links static member types and the owners of static fields and wildcard imports', async () => {
@@ -634,6 +700,178 @@ dependencies {
         ['lib', 'named', 'lib::Token'],
         ['lib', 'wildcard', 'lib::Constants'],
       ],
+    );
+  });
+
+  for (const [artifactId, packageName] of [
+    ['auth-uppercase', 'com.Acme.auth'],
+    ['auth-client', 'com.acme.auth'],
+    ['user-service', 'com.acme.users'],
+    ['acme-common', 'com.acme.common'],
+    ['commons', 'com.acme'],
+  ]) {
+    it(`links ${artifactId} with the package ${packageName}`, async () => {
+      await writeFile('lib/pom.xml', pomTemplate('com.acme', artifactId));
+      await writeFile(
+        'lib/src/main/java/Token.java',
+        `package ${packageName};\npublic class Token { public static class Claims {} }\n`,
+      );
+      // A direct import of Token must not mask a lost static import.
+      await writeFile(
+        'lib/src/main/java/Limits.java',
+        `package ${packageName};\npublic class Limits { public static int MAX; }\n`,
+      );
+      await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', [`com.acme:${artifactId}`]));
+      await writeFile(
+        'app/src/main/java/A.java',
+        `package com.acme.app;\nimport ${packageName}.Token;\nimport ${packageName}.Token.Claims;\nimport static ${packageName}.Limits.MAX;\nimport ${packageName}.Missing;\nclass A {}\n`,
+      );
+
+      const result = await extractNamed(['lib', 'app']);
+
+      assert.deepEqual(result.links.map((link) => link.contract).sort(compareCodeUnits), [
+        `${artifactId}::Claims`,
+        `${artifactId}::Limits`,
+        `${artifactId}::Token`,
+      ]);
+    });
+  }
+
+  it('finds a second Java type in the same package even when its file has another name', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'sdk'));
+    await writeFile(
+      'lib/src/main/java/Models.java',
+      'package org.shared;\nclass Models {}\nclass Extra {}\n',
+    );
+    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:sdk']));
+    await writeFile(
+      'app/src/main/java/Main.java',
+      'package org.shared;\nimport org.shared.Extra;\nclass Main { Extra e; }\n',
+    );
+    const result = await extractNamed(['lib', 'app']);
+    assert.deepEqual(
+      result.links.map((link) => link.contract),
+      ['sdk::Extra'],
+    );
+  });
+
+  it('links annotations, records, enums and interfaces of another package', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'commons'));
+    const types = ['@interface Audited', 'record Money', 'enum Color', 'interface Shape'];
+    for (const type of types) {
+      const [kind, name] = type.split(' ');
+      await writeFile(
+        `lib/src/main/java/${name}.java`,
+        `package com.acme.kit;\npublic ${type}${kind === 'record' ? '(int cents)' : ''} {}\n`,
+      );
+    }
+    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:commons']));
+    const imports = types.map((type) => `import com.acme.kit.${type.split(' ')[1]};\n`).join('');
+    await writeFile('app/src/main/java/A.java', `package com.acme.app;\n${imports}class A {}\n`);
+
+    const result = await extractNamed(['lib', 'app']);
+
+    assert.deepEqual(
+      result.links.map((link) => link.contract),
+      ['commons::Audited', 'commons::Money', 'commons::Color', 'commons::Shape'],
+    );
+  });
+
+  it('links a package that two projects share to the project that declares the type', async () => {
+    for (const [name, type] of [
+      ['auth', 'Login'],
+      ['auth-client', 'Token'],
+    ]) {
+      await writeFile(`${name}/pom.xml`, pomTemplate('com.acme', name));
+      await writeFile(
+        `${name}/src/main/java/${type}.java`,
+        `package com.acme.auth;\npublic class ${type} {}\n`,
+      );
+    }
+    await writeFile(
+      'app/pom.xml',
+      pomTemplate('com.acme', 'app', ['com.acme:auth', 'com.acme:auth-client']),
+    );
+    await writeFile(
+      'app/src/main/java/A.java',
+      'package com.acme.app;\nimport com.acme.auth.Login;\nimport com.acme.auth.Token;\nclass A {}\n',
+    );
+
+    const result = await extractNamed(['auth', 'auth-client', 'app']);
+
+    assert.deepEqual(result.links.map((link) => link.contract).sort(compareCodeUnits), [
+      'auth-client::Token',
+      'auth::Login',
+    ]);
+  });
+
+  it('does not link a type that the importing project declares itself', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'commons'));
+    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:commons']));
+    for (const name of ['lib', 'app']) {
+      await writeFile(
+        `${name}/src/main/java/User.java`,
+        'package com.acme.model;\npublic class User {}\n',
+      );
+    }
+    await writeFile(
+      'app/src/main/java/A.java',
+      'package com.acme.app;\nimport com.acme.model.User;\nclass A {}\n',
+    );
+
+    assert.deepEqual((await extractNamed(['lib', 'app'])).links, []);
+  });
+
+  for (const [a, b] of [
+    ['mock', 'auth'],
+    ['auth', 'mock'],
+  ]) {
+    it(`ignores test doubles for production imports with ${a} before ${b}`, async () => {
+      for (const name of [a, b]) await writeFile(`${name}/pom.xml`, pomTemplate('com.acme', name));
+      await writeFile(
+        'app/pom.xml',
+        pomTemplate('com.acme', 'app', [`com.acme:${a}`, `com.acme:${b}`]),
+      );
+      const declaration = 'package com.acme.auth; public class Token {}';
+      await writeFile('auth/src/main/java/Token.java', declaration);
+      await writeFile('mock/src/test/java/Token.java', declaration);
+      await writeFile('app/src/test/java/Token.java', declaration);
+      await writeFile(
+        'mock/src/main/kotlin/Demo.kt',
+        'package com.acme.auth\nfun demo() { class Token }',
+      );
+      await writeFile(
+        'app/src/main/java/Local.java',
+        'package com.acme.auth; public class Local {}',
+      );
+      await writeFile(
+        'app/src/main/java/Main.java',
+        'import com.acme.auth.Token;\nimport com.acme.auth.Local;\nimport com.acme.auth.Generated;\nclass Main {}',
+      );
+      const { links } = await extractNamed([a, b, 'app']);
+      assert.deepEqual(
+        links.map((l) => [l.from, l.to, l.contract]),
+        [
+          ['auth', 'app', 'auth::Token'],
+          ['auth', 'app', 'auth::Generated'],
+        ],
+      );
+    });
+  }
+
+  it('preserves dependencies with the same inferred package', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'auth-client'));
+    await writeFile('other/pom.xml', pomTemplate('com.acme.auth', 'client'));
+    await writeFile(
+      'app/pom.xml',
+      pomTemplate('com.acme', 'app', ['com.acme:auth-client', 'com.acme.auth:client']),
+    );
+    await writeFile('lib/src/main/java/Token.java', 'package com.acme.auth; public class Token {}');
+    await writeFile('app/src/main/java/Main.java', 'import com.acme.auth.Token;\nclass Main {}');
+    const { links } = await extractNamed(['lib', 'other', 'app']);
+    assert.deepEqual(
+      links.map((link) => link.from),
+      ['lib'],
     );
   });
 

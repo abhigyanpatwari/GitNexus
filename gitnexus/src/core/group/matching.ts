@@ -126,63 +126,64 @@ export function normalizeContractId(id: string): string {
   }
 }
 
-function findMatchingKeys(contractId: string, index: Map<string, StoredContract[]>): string[] {
-  const normalized = normalizeContractId(contractId);
-
-  if (normalized.startsWith('http::')) {
-    const rest = normalized.substring('http::'.length);
-    const sepIdx = rest.indexOf('::');
-    const method = sepIdx >= 0 ? rest.substring(0, sepIdx) : '';
-    const pathPart = sepIdx >= 0 ? rest.substring(sepIdx + 2) : rest;
-    const matches: string[] = [];
-    if (method === '*') {
-      // Wildcard consumer: match a provider of any method on this path.
-      for (const key of index.keys()) {
-        if (key.startsWith('http::') && key.endsWith(`::${pathPart}`)) {
-          matches.push(key);
-        }
-      }
-      return matches;
-    }
-    // Specific consumer: match an exact-method provider OR a method-agnostic
-    // (`*`) provider on the same path — symmetric to the wildcard-consumer case,
-    // so a `POST /x` consumer still matches a method-agnostic (e.g. Django)
-    // provider for `/x`.
-    if (index.has(normalized)) matches.push(normalized);
-    const wildcardKey = `http::*::${pathPart}`;
-    if (index.has(wildcardKey)) matches.push(wildcardKey);
-    return matches;
+/** Cross-repo provider aliases use conventional, publicly exposed roots. */
+function includeSearchPaths(file: string): string[] {
+  const paths = [file];
+  const folders = file.split('/');
+  for (const [i, folder] of folders.entries()) {
+    if (folder === 'include' || folder === 'inc') paths.push(folders.slice(i + 1).join('/'));
   }
+  return paths;
+}
 
+function providerKeys(contractId: string): string[] {
+  const id = normalizeContractId(contractId);
+  if (!id.startsWith('include::')) return [id];
+  return includeSearchPaths(id.slice('include::'.length)).map((file) => 'include::' + file);
+}
+
+function httpMatchingKeys(id: string, index: Map<string, StoredContract[]>): string[] {
+  const [, method, ...segments] = id.split('::');
+  const path = segments.join('::');
+  if (method === '*') {
+    return [...index.keys()].filter((key) => key.startsWith('http::') && key.endsWith(`::${path}`));
+  }
+  const keys = [id, `http::*::${path}`].filter((key) => index.has(key));
+  // ServeMux GET accepts HEAD. Other routers may deliberately treat them separately.
+  const get = `http::GET::${path}`;
+  if (method === 'HEAD' && index.get(get)?.some((provider) => provider.meta.acceptsHead === true))
+    keys.push(get);
+  return keys;
+}
+
+function sameThriftMethod(key: string, service: string, method: string) {
+  if (!key.startsWith('thrift::') || key.endsWith('/*')) return false;
+  const rest = key.substring('thrift::'.length);
+  const slash = rest.indexOf('/');
+  if (slash < 0 || rest.substring(slash + 1) !== method) return false;
+  const provider = rest.substring(0, slash);
+  return provider === service || provider.endsWith('.' + service);
+}
+
+function findMatchingKeys(normalized: string, index: Map<string, StoredContract[]>): string[] {
+  if (normalized.startsWith('http::')) return httpMatchingKeys(normalized, index);
   if (index.has(normalized)) return [normalized];
+  if (!normalized.startsWith('thrift::')) return [];
 
-  if (normalized.startsWith('thrift::')) {
-    const rest = normalized.substring('thrift::'.length);
-    const slashIdx = rest.indexOf('/');
-    if (slashIdx > 0) {
-      const service = rest.substring(0, slashIdx);
-      const method = rest.substring(slashIdx + 1);
-      if (!service.includes('.') && method && method !== '*') {
-        const matches: string[] = [];
-        for (const key of index.keys()) {
-          if (!key.startsWith('thrift::') || key.endsWith('/*')) continue;
-          const providerRest = key.substring('thrift::'.length);
-          const providerSlashIdx = providerRest.indexOf('/');
-          if (providerSlashIdx < 0) continue;
-          const providerService = providerRest.substring(0, providerSlashIdx);
-          const providerMethod = providerRest.substring(providerSlashIdx + 1);
-          if (providerMethod !== method) continue;
-          if (providerService === service || providerService.endsWith('.' + service)) {
-            matches.push(key);
-          }
-        }
-        matches.sort();
-        return matches.length === 1 ? matches : [];
-      }
-    }
+  const rest = normalized.substring('thrift::'.length);
+  const slash = rest.indexOf('/');
+  if (slash <= 0) return [];
+  const service = rest.substring(0, slash);
+  const method = rest.substring(slash + 1);
+  if (service.includes('.') || !method || method === '*') return [];
+
+  let match: string | undefined;
+  for (const key of index.keys()) {
+    if (!sameThriftMethod(key, service, method)) continue;
+    if (match !== undefined) return [];
+    match = key;
   }
-
-  return [];
+  return match ? [match] : [];
 }
 
 /**
@@ -199,12 +200,21 @@ function declaredProviderRepo(consumer: StoredContract): string | undefined {
 }
 
 function isAllowedProvider(consumer: StoredContract, provider: StoredContract): boolean {
+  if (
+    consumer.type === 'topic' &&
+    consumer.meta.broker &&
+    provider.meta.broker &&
+    consumer.meta.broker !== provider.meta.broker
+  )
+    return false;
   const declared = declaredProviderRepo(consumer);
-  return declared === undefined || provider.repo === declared;
+  if (declared === undefined) return true;
+  const uid = consumer.meta.providerUid;
+  return provider.repo === declared && (uid === undefined || provider.symbolUid === uid);
 }
 
 /**
- * Drop the matching-only provider name (#1188). Keep the fact that the
+ * Drop the matching-only provider name and UID (#1188). Keep the fact that the
  * provider was unreadable on that declaration. Another consumer can have
  * the same id and symbol but name a healthy provider.
  */
@@ -214,6 +224,7 @@ export function withoutDeclaredProvider(
 ): StoredContract {
   if (contract.meta.source !== 'manifest' || !('providerRepo' in contract.meta)) return contract;
   const { providerRepo, ...meta } = contract.meta;
+  delete meta.providerUid;
   if (typeof providerRepo === 'string' && unreadable?.has(providerRepo)) {
     meta.providerUnreadable = true;
   }
@@ -228,12 +239,143 @@ export function buildProviderIndex(
   const providers = contracts.filter((c) => c.role === 'provider' && !isNoisy(c.contractId));
   const index = new Map<string, StoredContract[]>();
   for (const p of providers) {
-    const key = normalizeContractId(p.contractId);
-    const list = index.get(key) || [];
-    list.push(p);
-    index.set(key, list);
+    for (const key of providerKeys(p.contractId)) {
+      const list = index.get(key) || [];
+      list.push(p);
+      index.set(key, list);
+    }
   }
   return index;
+}
+
+function crossesBoundary(consumer: StoredContract, provider: StoredContract): boolean {
+  return (
+    provider.repo !== consumer.repo ||
+    Boolean(provider.service && consumer.service && provider.service !== consumer.service)
+  );
+}
+
+function matchedLink(
+  consumer: StoredContract,
+  provider: StoredContract,
+  matchType: 'exact' | 'wildcard',
+): CrossLink {
+  const endpoint = ({
+    repo,
+    service,
+    symbolUid,
+    symbolRef,
+  }: StoredContract): CrossLinkEndpoint => ({ repo, service, symbolUid, symbolRef });
+  return {
+    from: endpoint(consumer),
+    to: endpoint(provider),
+    type: consumer.type,
+    contractId: consumer.contractId,
+    ...(consumer.type === 'http' &&
+    normalizeContractId(consumer.contractId).startsWith('http::HEAD::')
+      ? { providerContractId: provider.contractId }
+      : {}),
+    matchType,
+    confidence: matchType === 'exact' ? 1 : Math.min(provider.confidence, consumer.confidence),
+  };
+}
+
+function headRouteKey(provider: StoredContract, router?: string): string {
+  const path = normalizeContractId(provider.contractId).replace(/^http::(?:HEAD|GET)::/, '');
+  return JSON.stringify([provider.repo, provider.service, path, router]);
+}
+
+function headRoutes(provider: StoredContract): string[] {
+  const routers = provider.meta.headRouters;
+  return Array.isArray(routers) && routers.length
+    ? routers.map((router) => headRouteKey(provider, router))
+    : [headRouteKey(provider)];
+}
+
+// Express dispatches to the first matching HEAD or GET on each stack.
+// Equal offsets belong to the same route builder, where explicit HEAD wins.
+function registerHeadOffset(first: Map<string, number>, provider: StoredContract) {
+  if (!Array.isArray(provider.meta.headOrders)) return;
+  for (const order of provider.meta.headOrders) {
+    const key = JSON.stringify([headRouteKey(provider, order.router), order.stack]);
+    first.set(key, Math.min(first.get(key) ?? Infinity, order.offset));
+  }
+}
+
+function eligibleHeadRoutes(provider: StoredContract, first: Map<string, number>) {
+  const keys = headRoutes(provider);
+  if (!Array.isArray(provider.meta.headOrders)) return keys;
+  // A conditional registration cannot suppress a fallback on another stack.
+  // Keep unordered router keys only where there is no dispatch order.
+  const eligible = new Set(keys);
+  for (const order of provider.meta.headOrders) {
+    const key = headRouteKey(provider, order.router);
+    eligible.delete(key);
+    const stack = JSON.stringify([key, order.stack]);
+    if (order.offset <= (first.get(stack) ?? Infinity)) eligible.add(stack);
+  }
+  return [...eligible];
+}
+
+function explicitHeadRoutes(contracts: StoredContract[]) {
+  const first = new Map<string, number>();
+  const heads: StoredContract[] = [];
+  for (const p of contracts) {
+    if (p.role !== 'provider' || p.type !== 'http') continue;
+    if (normalizeContractId(p.contractId).startsWith('http::HEAD::')) heads.push(p);
+    else if (!p.meta.acceptsHead) continue;
+    registerHeadOffset(first, p);
+  }
+  const routes = new Set<string>();
+  const providers = new Set<StoredContract>();
+  for (const p of heads) {
+    for (const route of eligibleHeadRoutes(p, first)) {
+      routes.add(route);
+      providers.add(p);
+    }
+  }
+  return { routes, providers, first };
+}
+
+function servesHead(
+  provider: StoredContract,
+  explicit: ReturnType<typeof explicitHeadRoutes>,
+): boolean {
+  const id = normalizeContractId(provider.contractId);
+  if (id.startsWith('http::HEAD::')) return explicit.providers.has(provider);
+  return (
+    !id.startsWith('http::GET::') ||
+    (provider.meta.acceptsHead === true &&
+      eligibleHeadRoutes(provider, explicit.first).some((key) => !explicit.routes.has(key)))
+  );
+}
+
+function preferExplicitHead(providers: StoredContract[]): StoredContract[] {
+  const explicit = explicitHeadRoutes(providers);
+  return providers.filter((p) => servesHead(p, explicit));
+}
+
+// An explicit declaration names a path verbatim. For inferred includes,
+// try the literal path before a unique include-directory alias.
+function exactProviders(
+  consumer: StoredContract,
+  index: Map<string, StoredContract[]>,
+): StoredContract[] {
+  const normalized = normalizeContractId(consumer.contractId);
+  const providers = findMatchingKeys(normalized, index)
+    .flatMap((key) => index.get(key) ?? [])
+    .filter(
+      (provider) => isAllowedProvider(consumer, provider) && crossesBoundary(consumer, provider),
+    );
+  if (consumer.type === 'http' && normalized.startsWith('http::HEAD::'))
+    return preferExplicitHead(providers);
+  if (consumer.type !== 'include') return providers;
+  const exact = providers.filter(
+    (provider) => normalizeContractId(provider.contractId) === normalized,
+  );
+  if (exact.length || consumer.meta.source === 'manifest') return exact;
+  const inferred = providers.filter((provider) => provider.meta.source !== 'manifest');
+  return inferred.length === 1 ? inferred : [];
 }
 
 export function runExactMatch(
@@ -254,42 +396,13 @@ export function runExactMatch(
   // can share that key and still end differently, because a link consumer only
   // matches the repo its link names.
   const matchedConsumers = new Set<StoredContract>();
-  const matchedProviderIds = new Set<string>();
+  const matchedProviders = new Set<StoredContract>();
 
   for (const consumer of consumers) {
-    const matchingKeys = findMatchingKeys(consumer.contractId, index);
-    if (matchingKeys.length === 0) continue;
-
-    const allMatchingProviders = matchingKeys.flatMap((k) => index.get(k) || []);
-    for (const provider of allMatchingProviders) {
-      if (!isAllowedProvider(consumer, provider)) continue;
-      if (provider.repo === consumer.repo) {
-        if (!provider.service || !consumer.service || provider.service === consumer.service) {
-          continue;
-        }
-      }
-
-      matched.push({
-        from: {
-          repo: consumer.repo,
-          service: consumer.service,
-          symbolUid: consumer.symbolUid,
-          symbolRef: consumer.symbolRef,
-        },
-        to: {
-          repo: provider.repo,
-          service: provider.service,
-          symbolUid: provider.symbolUid,
-          symbolRef: provider.symbolRef,
-        },
-        type: consumer.type,
-        contractId: consumer.contractId,
-        matchType: 'exact',
-        confidence: 1.0,
-      });
-
+    for (const provider of exactProviders(consumer, index)) {
+      matched.push(matchedLink(consumer, provider, 'exact'));
       matchedConsumers.add(consumer);
-      matchedProviderIds.add(`${provider.repo}::${provider.contractId}`);
+      matchedProviders.add(provider);
     }
   }
 
@@ -298,7 +411,7 @@ export function runExactMatch(
     if (isServiceWildcard(c.contractId)) return false; // excluded from exact, handled separately
     if (isNoisy(c.contractId)) return false; // excluded from matching — don't surface as unmatched
     if (c.role !== 'provider') return !matchedConsumers.has(c);
-    return !matchedProviderIds.has(`${c.repo}::${c.contractId}`);
+    return !matchedProviders.has(c);
   });
 
   // Re-add service wildcard contracts — they were never in exact matching
@@ -313,10 +426,79 @@ export interface RegistryLink extends CrossLink {
   alsoMatchedExactly?: true;
 }
 
+// Sync can coalesce several broker matches into a single link. Recover the
+// candidates at each endpoint from the registry, then apply the same broker
+// check used by the exact pass. Only the consumer id is stored verbatim.
+function topicEndpointLookup(contracts: StoredContract[]) {
+  const index = new Map<string, StoredContract[]>();
+  const key = (role: ContractRole, end: CrossLinkEndpoint, id: string) =>
+    JSON.stringify([symbolKey(role, end), role === 'provider' ? normalizeContractId(id) : id]);
+  for (const contract of contracts) {
+    if (contract.type !== 'topic') continue;
+    const id = key(contract.role, contract, contract.contractId);
+    const rows = index.get(id) ?? [];
+    rows.push(contract);
+    index.set(id, rows);
+  }
+  return (role: ContractRole, end: CrossLinkEndpoint, id: string) => {
+    const rows = index.get(key(role, end, id)) ?? [];
+    if (!end.symbolUid) return rows;
+    // A name-only twin can have gained a UID during link deduplication.
+    const twins = index.get(key(role, { ...end, symbolUid: '' }, id));
+    return twins ? rows.concat(twins) : rows;
+  };
+}
+
+function recordTopicLink(
+  lookup: ReturnType<typeof topicEndpointLookup>,
+  { from, to, contractId }: CrossLink,
+  linked: Set<StoredContract>,
+): void {
+  const consumers = lookup('consumer', from, contractId);
+  const providers = lookup('provider', to, contractId);
+  // A partial registry can be missing the opposite endpoint altogether.
+  for (const consumer of consumers) {
+    if (!providers.length || providers.some((p) => isAllowedProvider(consumer, p)))
+      linked.add(consumer);
+  }
+  for (const provider of providers) {
+    if (!consumers.length || consumers.some((c) => isAllowedProvider(c, provider)))
+      linked.add(provider);
+  }
+}
+
+function recordLinkEnds(
+  { from, to, contractId, matchType, alsoMatchedExactly, providerContractId }: RegistryLink,
+  manifestEnds: Set<string>,
+  idsBySymbol: Map<string, Set<string>>,
+  selectedProviders: Set<string>,
+): void {
+  for (const [role, end] of [
+    ['consumer', from],
+    ['provider', to],
+  ] as const) {
+    if (matchType === 'manifest') {
+      manifestEnds.add(JSON.stringify([role, end.repo, contractId]));
+      if (role === 'consumer' || alsoMatchedExactly !== true) continue;
+    }
+    // Deduping links can give an end the uid of a twin that had only a name,
+    // so the name has to find it as well.
+    for (const uid of new Set([end.symbolUid, ''])) {
+      const key = symbolKey(role, { ...end, symbolUid: uid });
+      if (role === 'provider' && providerContractId) {
+        selectedProviders.add(JSON.stringify([key, providerContractId]));
+        continue;
+      }
+      const ids = idsBySymbol.get(key) ?? new Set();
+      idsBySymbol.set(key, ids.add(contractId));
+    }
+  }
+}
+
 /**
  * The contracts at both ends of `links`.
  *
- * A matched link records the symbol at each end but only the id of its consumer,
+ * A matched link records the symbol at each end and usually only the id of its consumer,
  * and the provider's id can differ (`http::GET::/users` links to
  * `http::*::/users`). So a contract is linked when its symbol is at that end and
  * its id fits; the id matters because one symbol can carry several contracts. A
@@ -332,50 +514,63 @@ export function findLinkedContracts(
   links: RegistryLink[],
 ): Set<StoredContract> {
   const manifestEnds = new Set<string>();
-  // Sets, because every consumer of a shared topic has a link to every provider.
+  const selectedProviders = new Set<string>();
+  const linkedTopics = new Set<StoredContract>();
+  let topicLookup: ReturnType<typeof topicEndpointLookup> | undefined;
   const idsBySymbol = new Map<string, Set<string>>();
-  for (const { from, to, contractId, matchType, alsoMatchedExactly } of links) {
-    for (const [role, end] of [
-      ['consumer', from],
-      ['provider', to],
-    ] as const) {
-      if (matchType === 'manifest') {
-        manifestEnds.add(JSON.stringify([role, end.repo, contractId]));
-        if (role === 'consumer' || alsoMatchedExactly !== true) continue;
-      }
-      // Deduping links can give an end the uid of a twin that had only a name,
-      // so the name has to find it as well.
-      for (const uid of new Set([end.symbolUid, ''])) {
-        const key = symbolKey(role, { ...end, symbolUid: uid });
-        const ids = idsBySymbol.get(key) ?? new Set();
-        idsBySymbol.set(key, ids.add(contractId));
-      }
+  for (const link of links) {
+    if (link.type === 'topic' && link.matchType === 'exact') {
+      topicLookup ??= topicEndpointLookup(contracts);
+      recordTopicLink(topicLookup, link, linkedTopics);
+    } else {
+      recordLinkEnds(link, manifestEnds, idsBySymbol, selectedProviders);
     }
   }
 
+  let explicit: ReturnType<typeof explicitHeadRoutes> | undefined;
   let thriftIndex: Map<string, StoredContract[]> | undefined;
+  const providerLinkMatch = (contract: StoredContract, ids: ReadonlySet<string>) => {
+    const keys = providerKeys(contract.contractId);
+    // Thrift's bare-name fallback depends on exact keys and ambiguity
+    // across all providers. Other protocols can test just this contract,
+    // avoiding a full index scan for every HTTP wildcard.
+    let index: Map<string, StoredContract[]>;
+    if (keys[0].startsWith('thrift::')) {
+      thriftIndex ??= buildProviderIndex(contracts);
+      index = thriftIndex;
+    } else {
+      index = new Map(keys.map((key) => [key, [contract]]));
+    }
+    for (const linkId of ids) {
+      const normalized = normalizeContractId(linkId);
+      if (normalized.startsWith('http::HEAD::')) {
+        explicit ??= explicitHeadRoutes(contracts);
+        if (!servesHead(contract, explicit)) continue;
+      }
+      if (findMatchingKeys(normalized, index).some((key) => keys.includes(key))) return true;
+    }
+    return false;
+  };
+
   return new Set(
     contracts.filter((contract) => {
       const { role, repo, contractId } = contract;
       if (contract.meta.source === 'manifest' && contract.meta.providerUnreadable === true) {
         return false;
       }
+      if (linkedTopics.has(contract)) return true;
       if (manifestEnds.has(JSON.stringify([role, repo, contractId]))) return true;
-      const ids = idsBySymbol.get(symbolKey(role, contract));
+      const key = symbolKey(role, contract);
+      if (
+        role === 'provider' &&
+        selectedProviders.size &&
+        selectedProviders.has(JSON.stringify([key, contractId]))
+      )
+        return true;
+      const ids = idsBySymbol.get(key);
       if (!ids) return false;
       if (role === 'consumer') return ids.has(contractId);
-      const id = normalizeContractId(contractId);
-      // Thrift's bare-name fallback depends on exact keys and ambiguity
-      // across all providers. Other protocols can test just this contract,
-      // avoiding a full index scan for every HTTP wildcard.
-      let index: Map<string, StoredContract[]>;
-      if (id.startsWith('thrift::')) {
-        thriftIndex ??= buildProviderIndex(contracts);
-        index = thriftIndex;
-      } else {
-        index = new Map([[id, [contract]]]);
-      }
-      return [...ids].some((linkId) => findMatchingKeys(linkId, index).includes(id));
+      return providerLinkMatch(contract, ids);
     }),
   );
 }
@@ -438,31 +633,8 @@ export function runWildcardMatch(
     }
 
     for (const provider of candidateProviders) {
-      // Skip same-repo same-service (same logic as runExactMatch)
-      if (provider.repo === consumer.repo) {
-        if (!provider.service || !consumer.service || provider.service === consumer.service) {
-          continue;
-        }
-      }
-
-      matched.push({
-        from: {
-          repo: consumer.repo,
-          service: consumer.service,
-          symbolUid: consumer.symbolUid,
-          symbolRef: consumer.symbolRef,
-        },
-        to: {
-          repo: provider.repo,
-          service: provider.service,
-          symbolUid: provider.symbolUid,
-          symbolRef: provider.symbolRef,
-        },
-        type: consumer.type,
-        contractId: consumer.contractId, // consumer's wildcard ID
-        matchType: 'wildcard',
-        confidence: Math.min(provider.confidence, consumer.confidence),
-      });
+      if (!crossesBoundary(consumer, provider)) continue;
+      matched.push(matchedLink(consumer, provider, 'wildcard'));
       matchedConsumers.add(consumer);
     }
   }

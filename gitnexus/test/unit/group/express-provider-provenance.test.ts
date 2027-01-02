@@ -5,6 +5,8 @@ import * as fsUtils from '../../../src/core/group/extractors/fs-utils.js';
 import os from 'node:os';
 import path from 'node:path';
 import { HttpRouteExtractor } from '../../../src/core/group/extractors/http-route-extractor.js';
+import { findLinkedContracts, runExactMatch } from '../../../src/core/group/matching.js';
+import { makeContract } from './fixtures.js';
 import type { RepoHandle } from '../../../src/core/group/types.js';
 import {
   getRelationships,
@@ -46,6 +48,132 @@ describe('Express group provider provenance', () => {
     expect(providers(await extractor.extract(null, root, repo()))).toEqual([
       'http::GET::/api/users',
     ]);
+  });
+
+  it.each([
+    ['router.get("/items", list); router.get("/items", later);', 'list'],
+    [
+      'router.get("/items", list); router.get("/items", later); router.head("/items", status);',
+      'list',
+    ],
+    ['router.get("/items", list); router.head("/items", status);', 'list'],
+    ['router.head("/items", status); router.get("/items", list);', 'status'],
+    ['router.head("/items", status); router.head("/items", later);', 'status'],
+    [
+      'router.head("/items", status); router.head("/items", later); router.get("/items", list);',
+      'status',
+    ],
+    [
+      `router.head("/items", status);
+       router.get("/items", list);
+       router.head("/items", later);`,
+      'status',
+    ],
+    [
+      `router.head("/items", status);
+       router.get("/items", list);
+       hono.get("/items", list);`,
+      'status',
+    ],
+    [
+      `hono.get("/items", list);
+       router.head("/items", status);
+       router.get("/items", list);`,
+      'status',
+    ],
+    [
+      `router.head("/items", status);
+       router.get("/items", list);
+       router.head("/items", status);`,
+      'status',
+    ],
+    ['router.route("/items").get(list).head(status);', 'status'],
+  ])('uses the winning Express HEAD registration for %s', async (routes, expected) => {
+    write({
+      'server.ts': `import { Router } from 'express';
+        const router = Router();
+        function list() {}
+        function status() {}
+        function later() {}
+        import { Hono } from 'hono';
+        const hono = new Hono();
+        ${routes}`,
+    });
+    const graph = async (query: string) => {
+      if (query.includes("type: 'HANDLES_ROUTE'"))
+        return (routes.includes('.head(') ? ['GET', 'HEAD'] : ['GET']).map((method) => ({
+          fileId: 'server-file',
+          filePath: 'server.ts',
+          routePath: '/items',
+          routeMethod: method,
+          handlerSymbolId: '',
+          routeSource: 'framework-route',
+        }));
+      if (query.includes('UNION ALL'))
+        return ['list', 'status', 'later'].map((name, i) => ({
+          uid: name + '-uid',
+          name,
+          filePath: 'server.ts',
+          startLine: i + 2,
+          endLine: i + 2,
+          labels: ['Function'],
+        }));
+      return [];
+    };
+    for (const executor of [null, graph]) {
+      const routes = (await extractor.extract(executor, root, repo())).map((c) => ({
+        ...c,
+        repo: 'api',
+      }));
+      const all = [
+        ...routes,
+        makeContract({ contractId: 'http::HEAD::/items', role: 'consumer', repo: 'client' }),
+      ];
+      const { matched } = runExactMatch(all);
+      expect(matched.map((link) => link.to.symbolRef.name)).toEqual([expected]);
+      const linked = findLinkedContracts(all, matched);
+      expect(routes.filter((route) => linked.has(route)).map((route) => route.symbolName)).toEqual([
+        expected,
+      ]);
+    }
+  });
+
+  it.each([
+    'if (enabled) router.head("/items", status); router.get("/items", list);',
+    'if (enabled) { router.head("/items", status); } else { router.get("/items", list); }',
+  ])('retains both possible handlers across conditional registrations in %s', async (routes) => {
+    write({
+      'server.ts': `import { Router } from 'express';
+        const router = Router();
+        function list() {}
+        function status() {}
+        ${routes}`,
+    });
+    const all = (await extractor.extract(null, root, repo())).map((c) => ({ ...c, repo: 'api' }));
+    all.push(makeContract({ contractId: 'http::HEAD::/items', role: 'consumer', repo: 'client' }));
+    const { matched } = runExactMatch(all);
+    expect(matched.map((link) => link.to.symbolRef.name).sort()).toEqual(['list', 'status']);
+    expect(findLinkedContracts(all, matched).size).toBe(3);
+  });
+
+  it.each([
+    ['@Get() list() {} @Head() status() {}', 'list'],
+    ['@Head() status() {} @Get() list() {}', 'status'],
+  ])('uses Nest controller method order for HEAD on Express with %s', async (methods, name) => {
+    write({
+      'items.controller.ts': `import { Controller, Get, Head } from '@nestjs/common';
+        @Controller('items')
+        class Items { ${methods} }`,
+    });
+    const routes = (await extractor.extract(null, root, repo())).map((c) => ({
+      ...c,
+      repo: 'api',
+    }));
+    const { matched } = runExactMatch([
+      ...routes,
+      makeContract({ contractId: 'http::HEAD::/items', role: 'consumer', repo: 'client' }),
+    ]);
+    expect(matched.map((link) => link.to.symbolRef.name)).toEqual([name]);
   });
 
   it('retains project providers when the filesystem supplies Windows separators', async () => {

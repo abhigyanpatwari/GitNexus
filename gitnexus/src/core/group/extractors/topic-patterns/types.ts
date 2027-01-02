@@ -8,6 +8,9 @@
  * query text directly — that's the whole point of the split.
  */
 
+import type { SyntaxNode } from 'tree-sitter';
+import type { CaptureMap } from '../tree-sitter-scanner.js';
+
 export type Broker = 'kafka' | 'rabbitmq' | 'nats';
 
 /**
@@ -24,4 +27,11 @@ export interface TopicMeta {
   confidence: number;
   /** Short human-readable label of the API being detected. */
   symbolName: string;
+  /** A leading caret denotes a subscription pattern in the Confluent clients. */
+  allowsRegex?: boolean;
+  /** Decode the static topic names supplied by a literal or options object. */
+  decode: (
+    value: SyntaxNode,
+    captures: CaptureMap,
+  ) => string | readonly string[] | null | undefined;
 }

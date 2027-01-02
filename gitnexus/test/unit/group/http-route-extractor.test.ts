@@ -1778,13 +1778,14 @@ export default router;
       ).toEqual(['http::DELETE::/api/v1/users/{param}', 'http::GET::/api/v1/users']);
     });
 
-    it('dedupes source-only providers by contract id', async () => {
+    it('dedupes repeated registrations per handler and keeps separate provider files', async () => {
       const dir = path.join(tmpDir, 'source-only-same-contract-id');
       fs.mkdirSync(path.join(dir, 'src/routes'), { recursive: true });
       fs.writeFileSync(
         path.join(dir, 'src/routes/health-a.ts'),
         `
 import { Router } from 'express'; const router = Router();
+router.get('/api/health', healthA);
 router.get('/api/health', healthA);
 `,
       );
@@ -1799,9 +1800,15 @@ router.get('/api/health', healthB);
       const contracts = await extractor.extract(null, dir, makeRepo(dir));
       const providers = contracts.filter((c) => c.contractId === 'http::GET::/api/health');
 
-      expect(providers).toHaveLength(1);
-      expect(providers[0].role).toBe('provider');
-      expect(providers[0].meta.extractionStrategy).toBe('source_scan');
+      expect(providers.map((p) => p.symbolRef.filePath).sort()).toEqual([
+        'src/routes/health-a.ts',
+        'src/routes/health-b.ts',
+      ]);
+      expect(
+        providers.every(
+          (p) => p.role === 'provider' && p.meta.extractionStrategy === 'source_scan',
+        ),
+      ).toBe(true);
     });
 
     it('extracts Go Gin and Echo route registrations', async () => {
@@ -4843,6 +4850,40 @@ Route::delete('/users/{id}', [UserController::class, 'destroy']);
   });
 
   describe('consumer extraction — PHP', () => {
+    it('preserves a PHP function calling the same URL as a file-level request', async () => {
+      const dir = path.join(tmpDir, 'php-caller');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'client.php'),
+        `<?php
+function fetchUsers($client) {
+  return $client->get('/api/users');
+}
+Http::get("/api/users");
+`,
+      );
+      const execute = async (query: string) =>
+        query.includes('UNION ALL')
+          ? [
+              {
+                uid: 'function-users',
+                name: 'fetchUsers',
+                filePath: 'client.php',
+                startLine: 1,
+                endLine: 3,
+                labels: ['Function'],
+              },
+            ]
+          : [];
+      const contracts = await extractor.extract(execute, dir, makeRepo(dir));
+      expect(
+        contracts
+          .filter((c) => c.contractId === 'http::GET::/api/users')
+          .map((c) => c.symbolUid)
+          .sort(),
+      ).toEqual(['', 'function-users']);
+    });
+
     it('extracts Laravel Http facade calls', async () => {
       const dir = path.join(tmpDir, 'php-http-facade');
       fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
@@ -5287,14 +5328,21 @@ async def standalone():
   });
 
   describe('consumer extraction — graph-first (Strategy A)', () => {
-    it.each([false, true])(
-      'loads a constructor-owned request with per-file fallback %s',
-      async (fallback) => {
+    it.each([
+      [false, false],
+      [true, false],
+      [false, true],
+      [true, true],
+    ])(
+      'loads a constructor-owned request with per-file fallback %s and literal URL %s',
+      async (fallback, literal) => {
         const filePath = 'client.js';
         const uid = 'Constructor:client.js:Client.constructor';
         fs.writeFileSync(
           path.join(tmpDir, filePath),
-          "const API = '/api';\nexport class Client { constructor() { this.ready = fetch(`${API}/users`); } }",
+          literal
+            ? "export class Client { constructor() { this.ready = fetch('/api/users'); } }"
+            : "const API = '/api';\nexport class Client { constructor() { this.ready = fetch(`${API}/users`); } }",
         );
         const rows = async (query: string) => {
           if (query.includes("'FETCHES'"))
@@ -5305,7 +5353,9 @@ async def standalone():
                 routeId: 'Route:GET /api/users',
                 routePath: '/api/users',
                 // The ingestion writes a site only for a request linked under its base.
-                fetchReason: `fetch-url-match|via:${uid}|site:2:51:GET:${uid}|base:API=/api`,
+                fetchReason: literal
+                  ? `fetch-url-match|via:${uid}`
+                  : `fetch-url-match|via:${uid}|site:2:51:GET:${uid}|base:API=/api`,
               },
             ];
           if (fallback && query.includes('UNWIND $filePaths'))
@@ -5316,21 +5366,229 @@ async def standalone():
                   uid,
                   filePath,
                   name: 'constructor',
-                  startLine: 0,
-                  endLine: 0,
+                  startLine: literal ? 0 : 1,
+                  endLine: literal ? 0 : 1,
                   labels: ['Constructor'],
                 },
               ]
             : [];
         };
         const contracts = await extractor.extract(rows, tmpDir, makeRepo(tmpDir));
-        expect(contracts.find((c) => c.role === 'consumer')).toMatchObject({
+        const consumers = contracts.filter((c) => c.role === 'consumer');
+        expect(consumers.filter((c) => c.contractId === 'http::GET::/users')).toHaveLength(
+          literal ? 0 : 1,
+        );
+        expect(consumers.filter((c) => c.contractId === 'http::GET::/api/users')).toHaveLength(1);
+        expect(consumers.every((c) => c.symbolUid === uid)).toBe(true);
+        expect(consumers[0]).toMatchObject({
           contractId: 'http::GET::/api/users',
           symbolName: 'constructor',
           symbolUid: uid,
         });
       },
     );
+
+    it.each([
+      {
+        scenario: 'module request before an unrelated function',
+        source: "fetch('/orders', { method: 'HEAD' });\nfunction unrelated() {}",
+        reason: 'fetch-url-match|site:1:0:HEAD:-',
+        symbols: [['unrelated', 1]],
+        expected: [['', 'HEAD']],
+      },
+      {
+        scenario: 'legacy module request before a function calling the same URL',
+        source: "fetch('/orders');\nfunction b(){ fetch('/orders') }",
+        reason: 'fetch-url-match',
+        symbols: [['b', 1]],
+        expected: [
+          ['', 'GET'],
+          ['b', 'GET'],
+        ],
+      },
+      {
+        scenario: 'legacy edge with two different verbs',
+        source:
+          "function a(){ fetch('/orders',{method:'POST'}) }\nfunction b(){ fetch('/orders',{method:'PUT'}) }",
+        reason: 'fetch-url-match|via:a|via:b',
+        symbols: [
+          ['a', 0],
+          ['b', 1],
+        ],
+        expected: [
+          ['a', 'POST'],
+          ['b', 'PUT'],
+        ],
+      },
+      {
+        scenario: 'two resolved callers of a legacy edge',
+        source: "function a(){ fetch('/orders') }\nfunction b(){ fetch('/orders') }",
+        reason: 'fetch-url-match',
+        symbols: [
+          ['a', 0],
+          ['b', 1],
+        ],
+        expected: [
+          ['a', 'GET'],
+          ['b', 'GET'],
+        ],
+      },
+    ] as const)(
+      'avoids duplicate callers for a $scenario',
+      async ({ source, reason, symbols, expected }) => {
+        fs.writeFileSync(path.join(tmpDir, 'client.ts'), source);
+        const filePath = 'client.ts';
+        const contracts = await extractor.extract(
+          async (query) => {
+            if (query.includes('FETCHES'))
+              return [{ filePath, routePath: '/orders', fetchReason: reason }];
+            if (query.includes('UNION ALL'))
+              return symbols.map(([name, startLine]) => ({
+                uid: name,
+                name,
+                filePath,
+                startLine,
+                endLine: startLine,
+                labels: ['Function'],
+              }));
+            return [];
+          },
+          tmpDir,
+          makeRepo(tmpDir),
+        );
+        expect(
+          contracts
+            .filter((c) => c.role === 'consumer')
+            .sort((a, b) => a.symbolUid.localeCompare(b.symbolUid))
+            .map((c) => [c.symbolUid, c.meta.method]),
+        ).toEqual(expected);
+      },
+    );
+
+    it.each([true, false])(
+      'keeps identically named controller methods distinct with graph routes = %s',
+      async (graphRoutes) => {
+        const filePath = 'pair.controller.ts';
+        fs.writeFileSync(
+          path.join(tmpDir, filePath),
+          [
+            "import { Controller, Get } from '@nestjs/common';",
+            "@Controller('one') export class OneController {",
+            "  @Get('x') x() { return 1; }",
+            '}',
+            "@Controller('two') export class TwoController {",
+            "  @Get('x') x() { return 2; }",
+            '}',
+          ].join('\n'),
+        );
+        const ids = ['one', 'two'];
+        const contracts = await extractor.extract(
+          async (query) => {
+            if (graphRoutes && query.includes('HANDLES_ROUTE'))
+              return ids.map((id) => ({
+                filePath,
+                routePath: '/' + id + '/x',
+                routeMethod: 'GET',
+                handlerSymbolId: id,
+              }));
+            if (query.includes('UNION ALL'))
+              return ids.map((uid, i) => ({
+                uid,
+                name: 'x',
+                filePath,
+                labels: ['Method'],
+                startLine: 2 + i * 3,
+                endLine: 2 + i * 3,
+              }));
+            return [];
+          },
+          tmpDir,
+          makeRepo(tmpDir),
+        );
+        expect(
+          contracts.map((c) => [c.contractId, c.symbolUid, c.meta.acceptsHead]).sort(),
+        ).toEqual([
+          ['http::GET::/one/x', 'one', true],
+          ['http::GET::/two/x', 'two', true],
+        ]);
+      },
+    );
+
+    it('recognizes implicit HEAD for Laravel GET registrations in source and graph routes', async () => {
+      fs.writeFileSync(
+        path.join(tmpDir, 'web.php'),
+        "<?php\nRoute::get('/items', fn() => 'ok');\nRoute::post('/edit', fn() => 'ok');",
+      );
+      const contracts = await extractor.extract(
+        async (query) =>
+          query.includes('HANDLES_ROUTE')
+            ? [
+                {
+                  filePath: 'api.php',
+                  routePath: '/orders',
+                  routeMethod: 'GET',
+                  routeSource: 'framework-route',
+                  handlerSymbolId: 'orders-id',
+                },
+                {
+                  filePath: 'index.php',
+                  routePath: '/index',
+                  routeMethod: 'GET',
+                  routeSource: 'php-file-route',
+                  handlerSymbolId: 'index-id',
+                },
+              ]
+            : [],
+        tmpDir,
+        makeRepo(tmpDir),
+      );
+      expect(
+        contracts
+          .filter((c) => c.meta.acceptsHead)
+          .map((c) => c.meta.path)
+          .sort(),
+      ).toEqual(['/items', '/orders']);
+    });
+
+    it('recognizes implicit HEAD for Express and Flask providers, including graph routes', async () => {
+      fs.writeFileSync(
+        path.join(tmpDir, 'app.ts'),
+        "import express from 'express'; const app=express(); app.get('/orders', show);",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'app.py'),
+        "from flask import Flask\napp=Flask(__name__)\napp.add_url_rule('/items', view_func=items)\n",
+      );
+      const contracts = await extractor.extract(
+        async (query) =>
+          query.includes('HANDLES_ROUTE')
+            ? [
+                {
+                  filePath: 'graph.ts',
+                  routePath: '/health',
+                  routeMethod: 'GET',
+                  routeSource: 'decorator-router.get',
+                  handlerSymbolId: 'health-id',
+                },
+                {
+                  filePath: 'graph.java',
+                  routePath: '/ping',
+                  routeMethod: 'GET',
+                  routeSource: 'decorator-GetMapping',
+                  handlerSymbolId: 'ping-id',
+                },
+              ]
+            : [],
+        tmpDir,
+        makeRepo(tmpDir),
+      );
+      expect(
+        contracts
+          .filter((c) => c.meta.acceptsHead)
+          .map((c) => c.meta.path)
+          .sort(),
+      ).toEqual(['/health', '/items', '/orders', '/ping']);
+    });
 
     it('extracts consumers from FETCHES graph edges, resolved to the containing fn', async () => {
       const dir = path.join(tmpDir, 'graph-consumers');
@@ -5536,6 +5794,24 @@ async def standalone():
             [['uid-load', 'load', 0, 2]],
           ),
         ).toEqual([['http::POST::/api/orders', 'load']]);
+      });
+
+      it('retains a legacy base-qualified GET when a literal GET resolves to a caller', async () => {
+        const source = [
+          'function based(API: string) { return fetch(`${API}/orders`); }',
+          "function direct() { return fetch('/api/orders'); }",
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-and-direct',
+            source,
+            [['/api/orders', 'fetch-url-match|base:API=/api']],
+            [
+              ['based', 'based', 0, 0],
+              ['direct', 'direct', 1, 1],
+            ],
+          ),
+        ).toEqual([['http::GET::/api/orders', 'fetch']]);
       });
 
       it('guesses no method when the edge has two requests', async () => {

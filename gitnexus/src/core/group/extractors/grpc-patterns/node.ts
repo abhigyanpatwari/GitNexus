@@ -4,19 +4,31 @@ import TypeScript from 'tree-sitter-typescript';
 import {
   compilePatterns,
   runCompiledPatterns,
-  unquoteLiteral,
   type CompiledPatterns,
   type LanguagePatterns,
   type PatternSpec,
 } from '../tree-sitter-scanner.js';
+import { decodeIdentifierEscapes } from '../../../ingestion/utils/ecmascript-literals.js';
 import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
+import {
+  bindingOwner,
+  bindingScope,
+  bindsName,
+  isAssignment,
+  isTypeOnlyBinding,
+  nearestBinding,
+  staticString,
+} from '../ecmascript-bindings.js';
 
 /**
  * Node.js / TypeScript gRPC plugin family. Detects:
- *   - Provider: NestJS `@GrpcMethod('Service', 'Method')` decorators
+ *   - Provider: NestJS `@GrpcMethod('Service', 'Method')`, `@GrpcStreamMethod`
+ *     and `@GrpcStreamCall` decorators; both arguments are optional
  *   - Consumer: NestJS `@GrpcClient(...) readonly x!: XxxServiceClient`
  *   - Consumer: `client.getService<X>('AuthService')`
  *   - Consumer: `new XxxServiceClient(...)` (generated client constructor)
+ *   - Consumer: `new services.XxxServiceClient(...)` when `services` is an
+ *     imported module, and its path or the credentials show that it is gRPC
  *   - Consumer: `new foo.bar.Xxx(...)` when the file uses
  *     `loadPackageDefinition` (gRPC dynamic proto loader)
  *
@@ -25,19 +37,18 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  * `Parser.Query` is not portable across grammar objects.
  */
 
+const GRPC_CREDENTIALS_RE = /^create(?:Insecure|Ssl)$/;
 const SERVICE_CLIENT_RE = /^(\w+Service)Client$/;
 const CAPITALIZED_SERVICE_RE = /^[A-Z]\w+$/;
 
-// @GrpcMethod('Service', 'Method')
+// @GrpcMethod('Service', 'Method'), @GrpcMethod('Service'), @GrpcMethod()
 const GRPC_METHOD_SPEC: PatternSpec<Record<string, never>> = {
   meta: {},
   query: `
     (decorator
       (call_expression
-        function: (identifier) @dec (#eq? @dec "GrpcMethod")
-        arguments: (arguments
-          . [(string) (template_string)] @service
-          . [(string) (template_string)] @method)))
+        function: (identifier) @dec (#match? @dec "^Grpc(Method|StreamMethod|StreamCall)$")
+        arguments: (arguments) @args)) @decorator
   `,
 };
 
@@ -72,16 +83,88 @@ const NEW_SIMPLE_CTOR_SPEC: PatternSpec<Record<string, never>> = {
   `,
 };
 
-// `new foo.bar.XxxService(...)` — qualified constructor.
+// `new foo.bar.XxxService(...)` or `new services.XxxServiceClient(...)` — qualified constructor.
 const NEW_QUALIFIED_CTOR_SPEC: PatternSpec<Record<string, never>> = {
   meta: {},
   query: `
     (new_expression
       constructor: (member_expression
-        property: (property_identifier) @ctor))
+        object: (_) @object
+        property: (property_identifier) @ctor)
+      arguments: (arguments)? @args)
   `,
 };
 
+// Whole modules and named channel credentials bound by imports or require().
+const MODULE_SPECS: PatternSpec<Record<string, never>>[] = [
+  {
+    meta: {},
+    query: `
+      (variable_declarator
+        name: (object_pattern [
+          (shorthand_property_identifier_pattern) @credential
+          (pair_pattern
+            key: (property_identifier) @credential
+            value: (identifier) @credentialAlias)
+        ] (#eq? @credential "credentials"))
+        value: (call_expression
+          function: (identifier) @fn (#eq? @fn "require")
+          arguments: (arguments . (string) @source)))
+    `,
+  },
+  {
+    meta: {},
+    query: `
+      (import_statement
+        (import_clause (named_imports
+          (import_specifier name: (identifier) @credential (#eq? @credential "credentials"))))
+        source: (string) @source)
+    `,
+  },
+  {
+    meta: {},
+    query: `
+      (import_statement
+        (import_clause (namespace_import (identifier) @name))
+        source: (string) @source)
+    `,
+  },
+  {
+    meta: {},
+    query: `
+      (import_statement
+        (import_clause (identifier) @name)
+        source: (string) @source)
+    `,
+  },
+  {
+    meta: {},
+    query: `
+      (variable_declarator
+        name: (identifier) @name
+        value: (call_expression
+          function: (identifier) @fn (#eq? @fn "require")
+          arguments: (arguments . (string) @source)))
+    `,
+  },
+];
+
+const IMPORT_EQUALS_SPEC: PatternSpec<Record<string, never>> = {
+  meta: {},
+  query: `(import_require_clause (identifier) @name source: (string) @source)`,
+};
+
+// Every plain name in the file, and the nodes in which such a name gets a new meaning:
+// a variable, a parameter, a part of a destructuring pattern, a function, a class, a loop,
+// an import or an assignment.
+const NAME_SPECS: PatternSpec<Record<string, never>>[] = [
+  { meta: {}, query: `(identifier) @name` },
+  { meta: {}, query: `(shorthand_property_identifier_pattern) @name` },
+];
+const TYPE_NAME_SPEC: PatternSpec<Record<string, never>> = {
+  meta: {},
+  query: `(type_identifier) @name`, // the name of a class in TypeScript
+};
 // Detect whether the file uses `loadPackageDefinition` (gRPC dynamic
 // proto loader). Matches either a bare call or an `obj.loadPackageDefinition(...)`
 // call. Plugin gates the qualified-constructor consumer on this —
@@ -120,6 +203,8 @@ interface NodeGrpcPatternBundle {
   getService: CompiledPatterns<Record<string, never>>;
   newSimpleCtor: CompiledPatterns<Record<string, never>>;
   newQualifiedCtor: CompiledPatterns<Record<string, never>>;
+  modules: CompiledPatterns<Record<string, never>>;
+  names: CompiledPatterns<Record<string, never>>;
   loadPackageDefinition: CompiledPatterns<Record<string, never>>;
 }
 
@@ -139,6 +224,11 @@ function compileBundle(language: Parser.Language, name: string): NodeGrpcPattern
     getService: mk(GET_SERVICE_SPEC, 'get-service'),
     newSimpleCtor: mk(NEW_SIMPLE_CTOR_SPEC, 'new-simple-ctor'),
     newQualifiedCtor: mk(NEW_QUALIFIED_CTOR_SPEC, 'new-qualified-ctor'),
+    modules: mk(
+      language === JavaScript ? MODULE_SPECS : [...MODULE_SPECS, IMPORT_EQUALS_SPEC],
+      'modules',
+    ),
+    names: mk(language === JavaScript ? NAME_SPECS : [...NAME_SPECS, TYPE_NAME_SPEC], 'names'),
     loadPackageDefinition: mk(LOAD_PACKAGE_DEFINITION_SPECS, 'load-package-definition'),
   };
 }
@@ -146,6 +236,54 @@ function compileBundle(language: Parser.Language, name: string): NodeGrpcPattern
 const JAVASCRIPT_BUNDLE = compileBundle(JavaScript, 'javascript-grpc');
 const TYPESCRIPT_BUNDLE = compileBundle(TypeScript.typescript, 'typescript-grpc');
 const TSX_BUNDLE = compileBundle(TypeScript.tsx, 'tsx-grpc');
+
+function inferredRpcName(name: string | null, identifier: boolean): string | null {
+  if (!name) return null;
+  const key = identifier ? decodeIdentifierEscapes(name) : name;
+  return key.charAt(0).toUpperCase() + key.slice(1);
+}
+
+/**
+ * The service and method of a `@GrpcMethod(...)` decorator. As in NestJS, the
+ * class name stands in for a missing service, and the handler name with a
+ * capital first letter for a missing method. Null when a name is not static.
+ */
+function resolveGrpcMethodNames(
+  decoratorNode: Parser.SyntaxNode,
+  argsNode: Parser.SyntaxNode,
+): { service: string; method: string; symbol: string } | null {
+  const [serviceArg, methodArg] = argsNode.namedChildren.filter((arg) => arg.type !== 'comment');
+
+  // JavaScript puts the decorator inside the method, TypeScript in front of it.
+  let handler: Parser.SyntaxNode | null = decoratorNode.parent;
+  if (handler?.type !== 'method_definition') {
+    handler = decoratorNode.nextNamedSibling;
+    while (handler?.type === 'decorator' || handler?.type === 'comment') {
+      handler = handler.nextNamedSibling;
+    }
+  }
+  let nameNode = handler?.type === 'method_definition' ? handler.childForFieldName('name') : null;
+  if (nameNode?.type === 'computed_property_name') nameNode = nameNode.firstNamedChild;
+  const handlerName =
+    nameNode?.type === 'property_identifier' ? nameNode.text : nameNode && staticString(nameNode);
+
+  const className = handler?.parent?.parent?.childForFieldName('name')?.text;
+  // Match the runtime names Nest sees, retaining written spellings for graph symbols.
+  const service =
+    serviceArg && serviceArg.type !== 'undefined'
+      ? staticString(serviceArg)
+      : className && decodeIdentifierEscapes(className);
+  const method =
+    methodArg && methodArg.type !== 'undefined'
+      ? staticString(methodArg)
+      : inferredRpcName(handlerName, nameNode?.type === 'property_identifier');
+  if (!service || !method) return null;
+  const symbol =
+    className && handlerName
+      ? `${className}.${handlerName}`
+      : (handlerName ?? `${service}.${method}`);
+  return { service, method, symbol };
+}
 
 /**
  * Given a `@GrpcClient(...)` decorator node, find the type annotation
@@ -213,21 +351,96 @@ function findFirstTypeAnnotationText(node: Parser.SyntaxNode): string | null {
   return null;
 }
 
+type ModuleBinding = { path: string; credentials: boolean };
+type ModuleScopes = Map<number, ModuleBinding | null>;
+
+function recordShadows(
+  bundle: NodeGrpcPatternBundle,
+  tree: Parser.Tree,
+  bindings: ReadonlyMap<string, ModuleScopes>,
+  moduleNodes: ReadonlySet<number>,
+) {
+  const writes: { node: Parser.SyntaxNode; scopes: ModuleScopes }[] = [];
+  for (const { captures } of runCompiledPatterns(bundle.names, tree)) {
+    const node = captures.name;
+    if (!node || moduleNodes.has(node.id) || !bindsName(node)) continue;
+    const scopes = bindings.get(decodeIdentifierEscapes(node.text));
+    if (!scopes) continue;
+    const owner = bindingOwner(node);
+    if (isAssignment(owner)) writes.push({ node, scopes });
+    else scopes.set(bindingScope(owner).id, null);
+  }
+  // A write changes the nearest existing binding. Collect all declarations first,
+  // including hoisted locals that appear later in source order.
+  for (const { node, scopes } of writes) {
+    const id = nearestBinding(node, scopes);
+    if (id !== undefined) scopes.set(id, null);
+  }
+}
+
+// Resolve each receiver at its use site. Only a declaration in an enclosing
+// lexical scope can hide an imported module. Conflicting bindings are unknown.
+function moduleSources(bundle: NodeGrpcPatternBundle, tree: Parser.Tree) {
+  const bindings = new Map<string, ModuleScopes>();
+  const moduleNodes = new Set<number>();
+  for (const { captures } of runCompiledPatterns(bundle.modules, tree)) {
+    const { credential, source } = captures;
+    const name =
+      captures.credentialAlias ??
+      credential?.parent?.childForFieldName('alias') ??
+      credential ??
+      captures.name;
+    if (!name || !source || isTypeOnlyBinding(name)) continue;
+    const key = decodeIdentifierEscapes(name.text);
+    const scopes: ModuleScopes = bindings.get(key) ?? new Map();
+    const id = bindingScope(bindingOwner(name)).id;
+    const path = staticString(source);
+    const prior = scopes.get(id);
+    const credentials = !!credential;
+    const conflict = scopes.has(id) && (prior?.path !== path || prior?.credentials !== credentials);
+    scopes.set(id, path && !conflict ? { path, credentials } : null);
+    bindings.set(key, scopes);
+    moduleNodes.add(name.id);
+  }
+  if (bindings.size) recordShadows(bundle, tree, bindings, moduleNodes);
+  return (receiver: Parser.SyntaxNode): ModuleBinding | null => {
+    const scopes = bindings.get(decodeIdentifierEscapes(receiver.text));
+    if (!scopes) return null;
+    const id = nearestBinding(receiver, scopes);
+    return id === undefined ? null : (scopes.get(id) ?? null);
+  };
+}
+
+function hasChannelCredentials(
+  args: Parser.SyntaxNode | undefined,
+  resolve: ReturnType<typeof moduleSources>,
+): boolean {
+  const channel = args?.namedChildren.filter((arg) => arg.type !== 'comment')[1];
+  if (channel?.type !== 'call_expression') return false;
+  const fn = channel.childForFieldName('function');
+  if (!GRPC_CREDENTIALS_RE.test(fn?.childForFieldName('property')?.text ?? '')) return false;
+  const receiver = fn?.childForFieldName('object');
+  if (!receiver) return false;
+  const named = receiver.type === 'identifier';
+  if (!named && receiver.childForFieldName('property')?.text !== 'credentials') return false;
+  const owner = named ? receiver : receiver.childForFieldName('object');
+  const binding = owner && resolve(owner);
+  return binding?.credentials === named && ['@grpc/grpc-js', 'grpc'].includes(binding.path);
+}
+
 function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetection[] {
   const out: GrpcDetection[] = [];
 
-  // ─── Provider: @GrpcMethod('Service', 'Method') ──────────────────
   for (const match of runCompiledPatterns(bundle.grpcMethod, tree)) {
-    const svcNode = match.captures.service;
-    const methodNode = match.captures.method;
-    if (!svcNode || !methodNode) continue;
-    const svc = unquoteLiteral(svcNode.text);
-    const mth = unquoteLiteral(methodNode.text);
-    if (!svc || !mth) continue;
+    const { decorator, args } = match.captures;
+    if (!decorator || !args) continue;
+    const names = resolveGrpcMethodNames(decorator, args);
+    if (!names) continue;
+    const { service: svc, method: mth } = names;
     out.push({
       role: 'provider',
       serviceName: svc,
-      symbolName: `${svc}.${mth}`,
+      symbolName: names.symbol,
       source: 'ts_grpc_method',
       methodName: mth,
       // @GrpcMethod hard-coded confidence 0.8 in the original code
@@ -260,7 +473,7 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
   for (const match of runCompiledPatterns(bundle.getService, tree)) {
     const svcNode = match.captures.service;
     if (!svcNode) continue;
-    const svc = unquoteLiteral(svcNode.text);
+    const svc = staticString(svcNode);
     if (!svc) continue;
     out.push({
       role: 'consumer',
@@ -272,8 +485,24 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
     });
   }
 
-  // ─── Consumer: new XxxServiceClient(...) ─────────────────────────
-  for (const match of runCompiledPatterns(bundle.newSimpleCtor, tree)) {
+  const qualifiedCtors = runCompiledPatterns(bundle.newQualifiedCtor, tree);
+  const resolveModule = qualifiedCtors.some(({ captures }) =>
+    SERVICE_CLIENT_RE.test(captures.ctor?.text),
+  )
+    ? moduleSources(bundle, tree)
+    : undefined;
+  const isGeneratedClient = ({ captures }: (typeof qualifiedCtors)[number]) => {
+    if (!captures.object || !SERVICE_CLIENT_RE.test(captures.ctor?.text)) return false;
+    if (!resolveModule) return false;
+    const source = resolveModule(captures.object);
+    return (
+      !!source &&
+      !source.credentials &&
+      (/grpc/i.test(source.path) || hasChannelCredentials(captures.args, resolveModule))
+    );
+  };
+  const generated = new Set(qualifiedCtors.filter(isGeneratedClient));
+  for (const match of [...runCompiledPatterns(bundle.newSimpleCtor, tree), ...generated]) {
     const ctorNode = match.captures.ctor;
     if (!ctorNode) continue;
     const svcMatch = SERVICE_CLIENT_RE.exec(ctorNode.text);
@@ -297,10 +526,11 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
   // file (expensive on large files).
   const usesLoadPackage = runCompiledPatterns(bundle.loadPackageDefinition, tree).length > 0;
   if (usesLoadPackage) {
-    for (const match of runCompiledPatterns(bundle.newQualifiedCtor, tree)) {
+    for (const match of qualifiedCtors) {
       const ctorNode = match.captures.ctor;
       if (!ctorNode) continue;
       if (!CAPITALIZED_SERVICE_RE.test(ctorNode.text)) continue;
+      if (generated.has(match)) continue;
       out.push({
         role: 'consumer',
         serviceName: ctorNode.text,

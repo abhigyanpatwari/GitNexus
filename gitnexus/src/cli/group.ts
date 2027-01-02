@@ -86,13 +86,32 @@ export function registerGroupCommands(program: Command): void {
     .command('group')
     .description('Manage repository groups for cross-index impact analysis');
 
+  group.hook('preAction', async (_group, subcommand) => {
+    const name = subcommand.args[0];
+    if (name === undefined || (name === '' && subcommand.name() === 'list')) return;
+    const { validateGroupName } = await import('../core/group/storage.js');
+    try {
+      validateGroupName(name);
+    } catch (error) {
+      const message = (error as Error).message.replaceAll(/[\r\n\u2028\u2029]/g, ' ');
+      subcommand.error(`error: ${message}`);
+    }
+  });
+
   group
     .command('create <name>')
     .description('Create a new group with template group.yaml')
     .option('--force', 'Overwrite existing group')
-    .action(async (name: string, opts: { force?: boolean }) => {
-      const { createGroupDir, getDefaultGitnexusDir } = await import('../core/group/storage.js');
-      const dir = await createGroupDir(getDefaultGitnexusDir(), name, opts.force);
+    .action(async (name: string, opts: { force?: boolean }, command: Command) => {
+      const { createGroupDir, getDefaultGitnexusDir, GroupExistsError } =
+        await import('../core/group/storage.js');
+      let dir: string;
+      try {
+        dir = await createGroupDir(getDefaultGitnexusDir(), name, opts.force);
+      } catch (error) {
+        if (!(error instanceof GroupExistsError)) throw error;
+        command.error(`error: ${error.message}`);
+      }
       console.log(`Created group "${name}" at ${dir}`);
       console.log('Edit group.yaml to add repos, then run: gitnexus group sync ' + name);
     });

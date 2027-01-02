@@ -2,12 +2,17 @@ import { inSeries } from '../../../lib/utils.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
+import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
+import type { ClassExtractor } from '../../ingestion/class-types.js';
+import type { WorkspaceImport } from '../../ingestion/language-provider.js';
 import type { SyntaxNode } from 'tree-sitter';
 import { ParseTimeoutError, parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import type { CypherExecutor } from '../contract-extractor.js';
 import type { GroupManifestLink, ContractRole } from '../types.js';
-import { shouldIgnorePath, loadIgnoreRules } from '../../../config/ignore-service.js';
+import { findWorkspaceSources } from './workspace-files.js';
 
+import { readSafeBounded } from './fs-utils.js';
+import { getMaxFileSizeBytes } from '../../ingestion/utils/max-file-size.js';
 import { logger } from '../../logger.js';
 interface JavaProjectMeta {
   groupId: string;
@@ -21,7 +26,8 @@ interface JavaProjectMeta {
 interface ImportedSymbol {
   artifactKey: string;
   symbolName: string;
-  filePath: string;
+  providerFile?: string;
+  providerLine?: number;
 }
 
 type XmlNode = Record<string, unknown>;
@@ -357,41 +363,95 @@ function deriveBasePackage(groupId: string, artifactId: string): string {
   return `${groupId}.${sanitized}`;
 }
 
-/** Java imports can name a field and a member type with the same capitalization.
- * Parse only provider files whose top-level name occurs in the import. */
-function workspaceMemberTypeLookup() {
-  const sources = new Map<string, Map<string, string[]>>();
-  const typesByFile = new Map<string, Set<string>>();
-  return async (repoPath: string, imported: string): Promise<boolean> => {
-    let files = sources.get(repoPath);
-    if (!files) {
-      files = new Map();
-      for (const file of await findJavaFiles(repoPath)) {
-        const type = path.parse(file).name;
-        const paths = files.get(type) ?? [];
-        paths.push(path.join(repoPath, file));
-        files.set(type, paths);
-      }
-      sources.set(repoPath, files);
-    }
-    for (const owner of imported.split('.').slice(0, -1)) {
-      for (const file of files.get(owner) ?? []) {
-        let types = typesByFile.get(file);
-        if (!types) {
-          types = await readJavaMemberTypes(file);
-          typesByFile.set(file, types);
-        }
-        if (types.has(imported)) return true;
-      }
-    }
-    return false;
-  };
+function isTestSource(file: string): boolean {
+  return /(?:^|[/\\])src[/\\](?:test|testFixtures|[\w-]+Test)[/\\]/.test(file);
 }
 
-async function readJavaMemberTypes(file: string): Promise<Set<string>> {
-  const names = new Set<string>();
-  const content = await fs.readFile(file, 'utf8').catch(() => undefined);
-  if (content === undefined) return names;
+type SourceIndex = {
+  files: Map<string, string[]>;
+  imports: { ref: WorkspaceImport; testSource: boolean }[];
+};
+
+// Collect import references and declaration candidates in a single pass.
+// Only candidates for a requested type will need a full declaration parse.
+async function indexWorkspaceTypes(
+  repoPath: string,
+  collectImports: boolean,
+  releaseTrees: ReturnType<typeof createTreeReleaser>,
+): Promise<SourceIndex> {
+  const files = new Map<string, string[]>();
+  const imports: SourceIndex['imports'] = [];
+  for (const file of await findJavaFiles(repoPath)) {
+    const absPath = path.join(repoPath, file);
+    const content = await readSafeBounded(repoPath, file, getMaxFileSizeBytes());
+    if (!content) continue;
+    for (const type of typeNamesOf(absPath, content)) {
+      const paths = files.get(type) ?? [];
+      paths.push(absPath);
+      files.set(type, paths);
+    }
+    if (collectImports && content.includes('import')) {
+      const testSource = isTestSource(file);
+      for (const ref of await workspaceImports(absPath, content)) imports.push({ ref, testSource });
+      await releaseTrees();
+    }
+  }
+  return { files, imports };
+}
+
+function workspaceMemberTypeLookup(consumers: Set<string>) {
+  const sources = new Map<string, SourceIndex>();
+  const typesByFile = new Map<string, Map<string, number>>();
+  const releaseTrees = createTreeReleaser();
+  async function index(repoPath: string) {
+    let result = sources.get(repoPath);
+    if (!result) {
+      result = await indexWorkspaceTypes(repoPath, consumers.has(repoPath), releaseTrees);
+      sources.set(repoPath, result);
+    }
+    return result;
+  }
+  async function memberTypes(repoPath: string, file: string) {
+    let types = typesByFile.get(file);
+    if (!types) {
+      await releaseTrees();
+      types = await readJavaMemberTypes(repoPath, file);
+      typesByFile.set(file, types);
+    }
+    return types;
+  }
+  async function declaresType(repoPath: string, imported: string, allowTests = false) {
+    const { files } = await index(repoPath);
+    // Include the enclosing type for member declarations.
+    const candidates = new Set(imported.split('.').flatMap((name) => files.get(name) ?? []));
+    for (const file of candidates) {
+      if (!allowTests && isTestSource(path.relative(repoPath, file))) continue;
+      const types = await memberTypes(repoPath, file);
+      if (!types.has(imported)) continue;
+      // Other graph labels, including methods, can share this type's name.
+      const providerFile = path.relative(repoPath, file).split(path.sep).join('/');
+      return { providerFile, providerLine: types.get(imported) };
+    }
+    return undefined;
+  }
+  return { declaresType, index };
+}
+
+function typeNamesOf(file: string, content: string): Set<string> {
+  const names = new Set([path.parse(file).name]);
+  for (const match of content.matchAll(/\b(?:class|interface|object|enum|record)\s+(\w+)/g))
+    names.add(match[1]);
+  return names;
+}
+
+async function readJavaMemberTypes(repoPath: string, file: string) {
+  const names = new Map<string, number>();
+  const content = await readSafeBounded(
+    repoPath,
+    path.relative(repoPath, file),
+    getMaxFileSizeBytes(),
+  );
+  if (!content) return names;
   const { getProviderForFile } = await import('../../ingestion/languages/index.js');
   const provider = getProviderForFile(file);
   const extractor = provider?.classExtractor;
@@ -404,17 +464,37 @@ async function readJavaMemberTypes(file: string): Promise<Set<string>> {
   try {
     root = parseSourceSafe(parser, content, undefined, undefined, file).rootNode;
   } catch (error) {
-    if (error instanceof ParseTimeoutError) return names;
+    if (error instanceof ParseTimeoutError) {
+      logger.warn(
+        { file, budgetMs: error.budgetMs },
+        'Skipping workspace declarations after parse timeout',
+      );
+      return names;
+    }
     throw error;
   }
+  return declaredTypes(root, extractor);
+}
+
+function typeDeclarationName(node: SyntaxNode, extractor: ClassExtractor) {
+  if (node.type === 'annotation_type_declaration') {
+    const name = node.childForFieldName('name');
+    if (name) return extractor.qualifyScopeName?.(node, name.text);
+  }
+  return extractor.extract(node)?.qualifiedName;
+}
+
+function declaredTypes(root: SyntaxNode, extractor: ClassExtractor) {
+  const names = new Map<string, number>();
   const pending = [root];
   while (pending.length) {
-    const node = pending.pop()!;
-    const name = node.childForFieldName('name');
-    if (name) {
-      const qualifiedName = extractor.extractQualifiedName(node, name.text);
-      if (qualifiedName) names.add(qualifiedName);
-    }
+    const node = pending.pop();
+    if (!node) break;
+    // A local class in a function or initializer cannot be imported.
+    if (node.type === 'block' || node.type === 'function_body' || node.type === 'lambda_literal')
+      continue;
+    const qualifiedName = typeDeclarationName(node, extractor);
+    if (qualifiedName) names.set(qualifiedName, node.startPosition.row);
     for (const child of node.namedChildren) pending.push(child);
   }
   return names;
@@ -424,7 +504,11 @@ async function workspaceImports(file: string, content: string) {
   const { getProviderForFile } = await import('../../ingestion/languages/index.js');
   const provider = getProviderForFile(file);
   try {
-    return provider?.readWorkspaceImports?.(content, file) ?? [];
+    return (
+      provider
+        ?.readWorkspaceImports?.(content, file)
+        .filter(({ name }) => !provider.isExternalModuleSpecifier?.(name)) ?? []
+    );
   } catch (error) {
     logger.warn({ err: error, filePath: file }, 'Could not read workspace imports from this file');
     return [];
@@ -433,41 +517,92 @@ async function workspaceImports(file: string, content: string) {
 
 async function scanJavaImports(
   repoPath: string,
-  knownPackages: Map<string, JavaProjectMeta>,
-  isMemberType: ReturnType<typeof workspaceMemberTypeLookup>,
+  dependencies: JavaProjectMeta[],
+  { declaresType, index }: ReturnType<typeof workspaceMemberTypeLookup>,
 ): Promise<ImportedSymbol[]> {
   const results: ImportedSymbol[] = [];
-  const sourceFiles = await findJavaFiles(repoPath);
+  const { imports } = await index(repoPath);
 
-  for (const relFile of sourceFiles) {
-    const absPath = path.join(repoPath, relFile);
-    let content: string;
-    try {
-      content = await fs.readFile(absPath, 'utf-8');
-    } catch {
-      continue;
-    }
+  // A package often differs from the coordinates: `com.acme:auth-client` can contain `com.acme.auth`.
+  // So look for the declared type first. Generated types have no source, for them the name decides.
+  // Null means a local or ambiguous declaration. Only a missing declaration
+  // (undefined) may fall back to a generated type's package coordinates.
+  type Owner = JavaProjectMeta | null | undefined;
+  const owners = new Map<string, Owner>();
+  async function findProvider(importedName: string, testSource: boolean): Promise<Owner> {
+    if (!importedName.includes('.')) return undefined;
+    const key = `${testSource}:${importedName}`;
+    if (!owners.has(key)) owners.set(key, await resolveOwner(importedName, testSource));
+    return owners.get(key);
+  }
 
-    for (const { name: importedName, isStatic } of await workspaceImports(absPath, content)) {
-      for (const [basePkg, provider] of knownPackages) {
-        if (!importedName.startsWith(basePkg + '.')) continue;
-        const dot = importedName.lastIndexOf('.');
-        const member = importedName.slice(dot + 1);
-        const staticType =
-          isStatic && member !== '*' && (await isMemberType(provider.repoPath, importedName));
-        const owner = isStatic && !staticType ? importedName.slice(0, dot) : importedName;
-        const typeMatch = /^[a-zA-Z][\w.]*\.([A-Z]\w*)/.exec(owner);
-        const symbolName = staticType ? member : typeMatch?.[1];
-        if (symbolName && (staticType || isPascalCase(symbolName))) {
-          results.push({
-            artifactKey: provider.groupId + ':' + provider.artifactId,
-            symbolName,
-            filePath: relFile,
-          });
-        }
-        break;
-      }
+  async function resolveOwner(type: string, testSource: boolean): Promise<Owner> {
+    if (await declaresType(repoPath, type, testSource)) return null;
+    let owner: JavaProjectMeta | undefined;
+    for (const dep of dependencies) {
+      if (!(await declaresType(dep.repoPath, type))) continue;
+      if (owner) return null; // ambiguous declaration
+      owner = dep;
     }
+    return owner;
+  }
+
+  function coordinateOwner(type: string) {
+    const candidates = dependencies.filter(
+      (dep) => type === dep.basePackage || type.startsWith(dep.basePackage + '.'),
+    );
+    return candidates.length === 1 ? candidates[0] : undefined;
+  }
+
+  for (const { ref, testSource } of imports) {
+    const symbol = await importedSymbol(ref, testSource);
+    if (symbol) results.push(symbol);
+  }
+
+  async function importOwner(ref: WorkspaceImport, testSource: boolean) {
+    const { name, isStatic } = ref;
+    const dot = name.lastIndexOf('.');
+    const parent = name.slice(0, dot);
+    // Both static and ordinary on-demand imports can name a type's members.
+    if (isStatic || name.endsWith('.*'))
+      return { owner: parent, provider: await findProvider(parent, testSource) };
+    const provider = await findProvider(name, testSource);
+    if (provider === undefined && ref.mayImportMembers && dot > 0) {
+      const enclosing = await findProvider(parent, testSource);
+      // Generated code can be absent from the checkout. A member such as
+      // Generated.parse then belongs to the enclosing type, if identifiable.
+      if (
+        enclosing !== undefined ||
+        (isPascalCase(parent.slice(parent.lastIndexOf('.') + 1)) &&
+          !isPascalCase(name.slice(dot + 1)))
+      )
+        return { owner: parent, provider: enclosing };
+    }
+    return { owner: name, provider };
+  }
+
+  async function importedSymbol(
+    ref: WorkspaceImport,
+    testSource: boolean,
+  ): Promise<ImportedSymbol | undefined> {
+    const resolved = await importOwner(ref, testSource);
+    // null records a local or ambiguous declaration. Never guess its owner.
+    if (resolved.provider === null) return;
+    const provider = resolved.provider ?? coordinateOwner(resolved.owner);
+    if (!provider) return;
+    const member =
+      ref.isStatic && !ref.name.endsWith('.*')
+        ? await declaresType(provider.repoPath, ref.name)
+        : undefined;
+    const owner = member ? ref.name : resolved.owner;
+    const symbolName = owner.slice(owner.lastIndexOf('.') + 1);
+    const declaration = member ?? (await declaresType(provider.repoPath, owner));
+    if (!declaration && !isPascalCase(symbolName)) return;
+    return {
+      artifactKey: provider.groupId + ':' + provider.artifactId,
+      symbolName,
+      ...declaration,
+    };
   }
 
   return results;
@@ -477,33 +612,8 @@ function isPascalCase(name: string): boolean {
   return /^[A-Z][A-Za-z0-9]*$/.test(name);
 }
 
-async function findJavaFiles(repoPath: string): Promise<string[]> {
-  const results: string[] = [];
-  const ig = await loadIgnoreRules(repoPath);
-
-  async function walk(dir: string, rel: string): Promise<void> {
-    let entries;
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        if (shouldIgnorePath(childRel)) continue;
-        if (ig && ig.ignores(childRel + '/')) continue;
-        await walk(path.join(dir, entry.name), childRel);
-      } else if (entry.name.endsWith('.java') || entry.name.endsWith('.kt')) {
-        if (shouldIgnorePath(childRel)) continue;
-        if (ig && ig.ignores(childRel)) continue;
-        results.push(childRel);
-      }
-    }
-  }
-
-  await walk(repoPath, '');
-  return results;
+function findJavaFiles(repoPath: string): Promise<string[]> {
+  return findWorkspaceSources(repoPath, 'jvm');
 }
 
 export interface JavaWorkspaceResult {
@@ -557,7 +667,7 @@ export async function extractJavaWorkspaceLinks(
       if (!providerProj) continue;
 
       const qualifiedContract = `${providerProj.artifactId}::${imp.symbolName}`;
-      const dedupKey = `${proj.groupPath}→${providerProj.groupPath}::${qualifiedContract}`;
+      const dedupKey = `${proj.groupPath}→${providerProj.groupPath}::${qualifiedContract}\0${imp.providerFile ?? ''}\0${imp.providerLine ?? ''}`;
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
 
@@ -567,6 +677,8 @@ export async function extractJavaWorkspaceLinks(
         type: 'custom',
         contract: qualifiedContract,
         role: 'provider' as ContractRole,
+        ...(imp.providerFile ? { providerFile: imp.providerFile } : {}),
+        ...(imp.providerLine === undefined ? {} : { providerLine: imp.providerLine }),
       };
       links.push(link);
     }
@@ -580,17 +692,16 @@ function* projectImportScans(
   projects: Iterable<JavaProjectMeta>,
   projectsByKey: ReadonlyMap<string, JavaProjectMeta>,
 ) {
-  const isMemberType = workspaceMemberTypeLookup();
-  for (const proj of projects) {
-    const groupDeps = proj.deps.filter((d) => projectsByKey.has(d));
-    if (groupDeps.length === 0) continue;
-
-    const knownPackages = new Map<string, JavaProjectMeta>();
-    for (const dep of groupDeps) {
-      const depMeta = projectsByKey.get(dep);
-      if (depMeta) knownPackages.set(depMeta.basePackage, depMeta);
-    }
-
-    yield { proj, scan: scanJavaImports(proj.repoPath, knownPackages, isMemberType) };
+  const all = [...projects];
+  const consumers = new Set(
+    all.filter((p) => p.deps.some((dep) => projectsByKey.has(dep))).map((p) => p.repoPath),
+  );
+  const lookup = workspaceMemberTypeLookup(consumers);
+  for (const proj of all) {
+    const dependencies = proj.deps
+      .map((dep) => projectsByKey.get(dep))
+      .filter((dep) => dep !== undefined);
+    if (dependencies.length === 0) continue;
+    yield { proj, scan: scanJavaImports(proj.repoPath, dependencies, lookup) };
   }
 }

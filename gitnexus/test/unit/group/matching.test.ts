@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  findLinkedContracts,
   runExactMatch,
   normalizeContractId,
   buildProviderIndex,
@@ -72,6 +73,50 @@ describe('runExactMatch', () => {
     repo,
   });
 
+  it('does not match different brokers sharing a topic name', () => {
+    const id = 'topic::orders';
+    const provider: StoredContract = {
+      ...makeContract(id, 'provider', 'orders'),
+      type: 'topic',
+      meta: { broker: 'rabbitmq' },
+    };
+    const consumer: StoredContract = {
+      ...makeContract(id, 'consumer', 'billing'),
+      type: 'topic',
+      meta: { broker: 'kafka' },
+    };
+    const kafka = { ...provider, meta: { broker: 'kafka' } };
+    const contracts = [provider, kafka, consumer];
+    const result = runExactMatch(contracts);
+    expect(result.matched).toHaveLength(1);
+    expect(result.unmatched).toEqual([provider]);
+    expect(findLinkedContracts(contracts, result.matched)).toEqual(new Set([kafka, consumer]));
+
+    const legacy = [provider, kafka, { ...consumer, meta: {} }];
+    const { matched } = runExactMatch(legacy);
+    expect(matched).toHaveLength(2);
+    // Sync coalesces links with the same endpoints and contract id.
+    expect(findLinkedContracts(legacy, matched.slice(0, 1))).toEqual(new Set(legacy));
+  });
+
+  it('checks the provider broker for consumers with the same name-only endpoint', () => {
+    const provider: StoredContract = {
+      ...makeContract('topic::Orders', 'provider', 'orders'),
+      type: 'topic',
+      meta: { broker: 'kafka' },
+    };
+    const consumer: StoredContract = {
+      ...makeContract('topic::orders', 'consumer', 'billing'),
+      symbolUid: '',
+      type: 'topic',
+      meta: { broker: 'kafka' },
+    };
+    const other = { ...consumer, meta: { broker: 'nats' } };
+    const contracts = [provider, consumer, other];
+    const { matched } = runExactMatch(contracts);
+    expect(findLinkedContracts(contracts, matched)).toEqual(new Set([provider, consumer]));
+  });
+
   it('matches provider and consumer with same contract ID', () => {
     const contracts: StoredContract[] = [
       makeContract('http::GET::/api/users', 'provider', 'backend'),
@@ -87,6 +132,7 @@ describe('runExactMatch', () => {
     expect(matched[0].from.repo).toBe('frontend');
     expect(matched[0].to.repo).toBe('backend');
     expect(unmatched).toHaveLength(0);
+    expect(findLinkedContracts(contracts, matched)).toEqual(new Set(contracts));
   });
 
   it('handles multiple consumers for one provider', () => {
@@ -282,6 +328,71 @@ function makeThriftContract(
     ...overrides,
   };
 }
+
+describe('headers in an include folder', () => {
+  const header = (role: 'provider' | 'consumer', headerPath: string): StoredContract => ({
+    contractId: `include::${headerPath.toLowerCase()}`,
+    type: 'include',
+    role,
+    symbolUid: `File:${role === 'provider' ? headerPath : 'src/main.cpp'}`,
+    symbolRef: { filePath: role === 'provider' ? headerPath : 'src/main.cpp', name: headerPath },
+    symbolName: headerPath,
+    confidence: 1,
+    meta: {},
+    repo: role === 'provider' ? 'lib' : 'app',
+  });
+
+  it.each([
+    ['include/acme/auth.h', 'acme/auth.h'],
+    ['inc/auth.h', 'auth.h'],
+    ['libs/auth/include/acme/auth.h', 'acme/auth.h'],
+    ['include/acme/auth.h', 'include/acme/auth.h'],
+    ['Include/Acme/Auth.h', 'Acme/Auth.h'],
+  ])('links %s to #include "%s"', (file, include) => {
+    const contracts = [header('provider', file), header('consumer', include)];
+
+    const { matched, unmatched } = runExactMatch(contracts);
+
+    expect(matched.map((link) => link.to.symbolRef.filePath)).toEqual([file]);
+    expect(unmatched).toEqual([]);
+    expect(findLinkedContracts(contracts, matched)).toEqual(new Set(contracts));
+  });
+
+  it('prefers an exact path and avoids inferring aliases from a manifest', () => {
+    const exact = header('provider', 'acme/auth.h');
+    const alias = header('provider', 'include/acme/auth.h');
+    const consumer = header('consumer', 'acme/auth.h');
+    const contracts = [alias, exact, consumer];
+    const { matched, unmatched } = runExactMatch(contracts);
+    expect(matched.map((link) => link.to.symbolUid)).toEqual([exact.symbolUid]);
+    expect(unmatched).toEqual([alias]);
+    expect(findLinkedContracts(contracts, matched)).toEqual(new Set([exact, consumer]));
+    const declared = { ...consumer, meta: { source: 'manifest', providerRepo: 'lib' } };
+    expect(runExactMatch([declared, alias]).matched).toEqual([]);
+    expect(runExactMatch([consumer, { ...alias, meta: { source: 'manifest' } }]).matched).toEqual(
+      [],
+    );
+  });
+
+  it('leaves ambiguous search roots unresolved', () => {
+    const consumer = header('consumer', 'acme/auth.h');
+    const paths = ['include/acme/auth.h', 'libs/inc/acme/auth.h'];
+    expect(runExactMatch([consumer, ...paths.map((p) => header('provider', p))]).matched).toEqual(
+      [],
+    );
+  });
+
+  it.each([
+    ['src/acme/auth.h', 'acme/auth.h'],
+    ['include/acme/auth.h', 'auth.h'],
+    ['my-include/auth.h', 'auth.h'],
+  ])('does not link %s to #include "%s"', (file, include) => {
+    const contracts = [header('provider', file), header('consumer', include)];
+
+    expect(runExactMatch(contracts).matched).toEqual([]);
+    expect(runExactMatch(contracts).unmatched).toEqual(contracts);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // buildProviderIndex

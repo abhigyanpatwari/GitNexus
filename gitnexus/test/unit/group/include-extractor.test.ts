@@ -255,14 +255,61 @@ int main() { return 0; }`,
       expect(consumers[0].contractId).toBe('include::ext/api.h');
     });
 
-    it('still suppresses a local include when the FULL path matches', async () => {
-      writeFile('ext/api.h', '#pragma once');
-      writeFile('src/main.cpp', '#include "ext/api.h"\nint main(){return 0;}');
+    it.each(['ext/api.h', './ext/api.h', './ext//api.h'])(
+      'suppresses a local include spelled %s',
+      async (file) => {
+        writeFile('ext/api.h', '#pragma once');
+        writeFile('src/main.cpp', `#include "${file}"\nint main(){return 0;}`);
 
+        const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+        const consumers = contracts.filter((c) => c.role === 'consumer');
+
+        expect(consumers).toHaveLength(0);
+      },
+    );
+
+    it.each([
+      ['demo/ext/api.h', true],
+      ['src/ext/api.h', false],
+      ['lib/include/ext/api.h', false],
+      ['inc/ext/api.h', false],
+    ] as const)(
+      'checks the search location of %s for a normalized include',
+      async (header, external) => {
+        writeFile(header, '#pragma once');
+        writeFile('src/main.cpp', '#include "./ext/api.h"');
+        const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+        expect(
+          contracts.some((c) => c.role === 'provider' && c.symbolRef.filePath === header),
+        ).toBe(true);
+        const consumers = contracts.filter((c) => c.role === 'consumer').map((c) => c.contractId);
+        expect(consumers).toEqual(external ? ['include::ext/api.h'] : []);
+      },
+    );
+
+    it.each(['-Idemo', '-iquotedemo'])('resolves a local include with %s', async (flag) => {
+      writeFile('compile_flags.txt', flag + '\n');
+      writeFile('demo/ext/api.h', '#pragma once');
+      writeFile('src/main.cpp', '#include "ext/api.h"');
       const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
+      expect(contracts.map((c) => c.contractId)).toEqual(['include::demo/ext/api.h']);
+    });
 
-      expect(consumers).toHaveLength(0);
+    it('does not share configured include roots across translation units', async () => {
+      writeFile('demo/ext/api.h', '#pragma once');
+      writeFile('src/main.cpp', '#include "ext/api.h"');
+      writeFile('src/other.cpp', '#include "ext/api.h"');
+      writeFile(
+        'compile_commands.json',
+        JSON.stringify([
+          { directory: tmpDir, file: 'src/main.cpp', command: 'c++ -Idemo -c src/main.cpp' },
+          { directory: tmpDir, file: 'src/other.cpp', command: 'c++ -Iunused -c src/other.cpp' },
+        ]),
+      );
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(
+        contracts.filter((c) => c.role === 'consumer').map((c) => c.symbolRef.filePath),
+      ).toEqual(['src/other.cpp']);
     });
 
     it('scans .cu files for includes and resolves local .cuh headers', async () => {

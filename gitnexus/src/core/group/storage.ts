@@ -25,6 +25,14 @@ export function validateGroupName(name: string): void {
   }
 }
 
+/** `group create` without --force on a name that already has a group.yaml. */
+export class GroupExistsError extends Error {
+  constructor(public readonly groupName: string) {
+    super(`Group "${groupName}" already exists. Use --force to overwrite.`);
+    this.name = 'GroupExistsError';
+  }
+}
+
 export function getGroupDir(gitnexusDir: string, groupName: string): string {
   validateGroupName(groupName);
   return path.join(gitnexusDir, 'groups', groupName);
@@ -80,7 +88,7 @@ export async function createGroupDir(
 ): Promise<string> {
   const groupDir = getGroupDir(gitnexusDir, groupName);
   if (fs.existsSync(path.join(groupDir, 'group.yaml')) && !force) {
-    throw new Error(`Group "${groupName}" already exists. Use --force to overwrite.`);
+    throw new GroupExistsError(groupName);
   }
   await fsp.mkdir(groupDir, { recursive: true });
 
@@ -132,7 +140,10 @@ matching:
   // a misconfiguration, not a feature. Keeping the file user-only also
   // satisfies CodeQL's `isSecureMode` predicate (low 6 bits == 0) and
   // closes the js/insecure-temporary-file alert at this site.
-  const handle = await fsp.open(yamlPath, 'wx', 0o600);
+  const handle = await fsp.open(yamlPath, 'wx', 0o600).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'EEXIST' && !force) throw new GroupExistsError(groupName);
+    throw error;
+  });
   try {
     await handle.writeFile(template, 'utf-8');
   } finally {

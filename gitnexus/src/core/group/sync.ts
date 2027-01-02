@@ -226,6 +226,7 @@ function dedupeCrossLinks(links: CrossLink[]): RegistryLink[] {
       endpoint(link.to),
       link.type,
       link.contractId,
+      link.providerContractId ?? link.contractId,
     ]);
     const prior = seen.get(key);
     if (!prior) {

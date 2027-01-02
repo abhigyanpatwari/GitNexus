@@ -264,10 +264,20 @@ describe('GroupService', () => {
           makeContract('http::*::/users', 'provider', 'app/backend'),
           makeContract('thrift::OrderService/Place', 'consumer', 'app/frontend'),
           makeContract('thrift::shop.OrderService/Place', 'provider', 'app/backend'),
-          makeContract('topic::Orders', 'consumer', 'app/frontend'),
-          makeContract('topic::orders', 'provider', 'app/backend'),
+          {
+            ...makeContract('topic::Orders', 'consumer', 'app/frontend'),
+            meta: { broker: 'kafka' },
+          },
+          {
+            ...makeContract('topic::orders', 'provider', 'app/backend'),
+            meta: { broker: 'kafka' },
+          },
         ];
         const unlinked = [
+          {
+            ...makeContract('topic::orders', 'provider', 'app/backend'),
+            meta: { broker: 'rabbitmq' },
+          },
           makeContract('http::*::/health', 'provider', 'app/backend'),
           makeContract('http::POST::/users', 'provider', 'app/backend'),
           // The consumer's repo offers the same route itself, and nobody calls that one.

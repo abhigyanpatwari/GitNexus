@@ -264,8 +264,7 @@ export function resolveNodeWorkspaceImport(
 /**
  * Look a specifier up in a subpath map — `exports` or `imports`, which share
  * Node's matching rule exactly: an exact key wins, otherwise the pattern with
- * the longest literal prefix does, and its `*` takes whatever the specifier put
- * there.
+ * the longest literal prefix wins, then the longest suffix breaks ties.
  *
  * Shared because they diverged once: the `imports` side did an exact lookup
  * only, so a declared `"#internal/*"` could never match `#internal/foo`.
@@ -289,7 +288,7 @@ export function matchSubpathMap(
         specifier.endsWith(suffix) &&
         specifier.length >= prefix.length + suffix.length,
     )
-    .sort((a, b) => b.prefix.length - a.prefix.length);
+    .sort((a, b) => b.prefix.length - a.prefix.length || b.suffix.length - a.suffix.length);
 
   for (const { prefix, suffix, stems } of patterns) {
     const stem = specifier.slice(prefix.length, specifier.length - suffix.length);

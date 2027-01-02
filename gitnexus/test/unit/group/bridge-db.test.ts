@@ -24,6 +24,11 @@ import {
 } from '../../../src/core/group/bridge-db.js';
 import { getGroupSyncLockDir, withGroupSyncLock } from '../../../src/core/group/group-lock.js';
 import { BRIDGE_SCHEMA_VERSION } from '../../../src/core/group/bridge-schema.js';
+import {
+  findLinkedContracts,
+  runExactMatch,
+  withoutDeclaredProvider,
+} from '../../../src/core/group/matching.js';
 import { retryRename } from '../../../src/storage/fs-atomic.js';
 import type { BridgeHandle, CrossLink } from '../../../src/core/group/types.js';
 import { makeContract } from './fixtures.js';
@@ -45,6 +50,13 @@ import { makeContract } from './fixtures.js';
  * Windows.
  */
 const itLbugReopen = process.platform === 'win32' ? it.skip : it;
+
+function registration(offsets: readonly number[], router = 'api') {
+  return {
+    headRouters: [router],
+    headOrders: offsets.map((offset) => ({ router, stack: 'routes', offset })),
+  };
+}
 
 describe('bridge-db core', () => {
   let tmpDir: string;
@@ -528,6 +540,226 @@ describe('writeBridge + read', () => {
       }
     },
   );
+
+  itLbugReopen.each([
+    ['/items', '/items'],
+    ['/items/', '/items'],
+    ['/items', '/items/'],
+  ])(
+    'stores an implicit HEAD %s link on the matching GET %s route of a shared handler',
+    async (clientPath, providerPath) => {
+      const contracts = [
+        makeContract({ repo: 'client', role: 'consumer', contractId: 'http::HEAD::' + clientPath }),
+        makeContract({ contractId: 'http::GET::' + providerPath, meta: { acceptsHead: true } }),
+        makeContract({ contractId: 'http::POST::/save' }),
+      ];
+      const { matched } = runExactMatch(contracts);
+      const report = await writeBridge(tmpDir, {
+        contracts,
+        crossLinks: matched,
+        missingRepos: [],
+        repoSnapshots: {},
+      });
+      expect(report.linksInserted).toBe(1);
+      const handle = await openBridgeDbReadOnly(tmpDir);
+      if (!handle) throw new Error('Expected the bridge to open');
+      try {
+        expect(
+          await queryBridge(
+            handle,
+            'MATCH (a:Contract)-[:ContractLink]->(b:Contract) RETURN a.contractId AS source, b.contractId AS target',
+          ),
+        ).toEqual([{ source: 'http::HEAD::' + clientPath, target: 'http::GET::' + providerPath }]);
+      } finally {
+        await closeBridgeDb(handle);
+      }
+    },
+  );
+
+  itLbugReopen.each([
+    [1, [2], 'GET'],
+    [2, [1], 'HEAD'],
+    [2, [1, 3], 'HEAD'],
+    [2, [3, 1], 'HEAD'],
+  ] as const)(
+    'keeps the winning row when GET at %s and HEAD at %s use one handler',
+    async (get, head, winner) => {
+      const contracts = [
+        makeContract({ repo: 'client', role: 'consumer', contractId: 'http::HEAD::/items' }),
+        makeContract({
+          contractId: 'http::GET::/items',
+          meta: { acceptsHead: true, ...registration([get]) },
+        }),
+        makeContract({ contractId: 'http::HEAD::/items', meta: registration(head) }),
+        makeContract({ contractId: 'http::POST::/other' }),
+      ];
+      const { matched, unmatched } = runExactMatch(contracts);
+      expect(matched).toHaveLength(1);
+      expect(unmatched).not.toContain(contracts[winner === 'GET' ? 1 : 2]);
+      expect(unmatched).toContain(contracts[winner === 'GET' ? 2 : 1]);
+      await writeBridge(tmpDir, {
+        contracts,
+        crossLinks: matched,
+        missingRepos: [],
+        repoSnapshots: {},
+      });
+      const handle = await openBridgeDbReadOnly(tmpDir);
+      if (!handle) throw new Error('Expected the bridge to open');
+      try {
+        const rows = await queryBridge(
+          handle,
+          'MATCH (:Contract)-[:ContractLink]->(b:Contract) RETURN b.contractId AS target',
+        );
+        expect(rows).toEqual([{ target: `http::${winner}::/items` }]);
+      } finally {
+        await closeBridgeDb(handle);
+      }
+    },
+  );
+
+  itLbugReopen(
+    'keeps the winning GET on a second router when the same handler loses HEAD',
+    async () => {
+      const contracts = [
+        makeContract({ repo: 'client', role: 'consumer', contractId: 'http::HEAD::/items' }),
+        makeContract({
+          contractId: 'http::GET::/items',
+          symbolUid: 'first',
+          meta: { acceptsHead: true, ...registration([1], 'a') },
+        }),
+        makeContract({
+          contractId: 'http::HEAD::/items',
+          symbolUid: 'shared',
+          meta: registration([2], 'a'),
+        }),
+        makeContract({
+          contractId: 'http::GET::/items',
+          symbolUid: 'shared',
+          meta: { acceptsHead: true, ...registration([1], 'b') },
+        }),
+      ];
+      const { matched, unmatched } = runExactMatch(contracts);
+      expect(unmatched).toEqual([contracts[2]]);
+      expect(findLinkedContracts(contracts, matched)).toEqual(
+        new Set([contracts[0], contracts[1], contracts[3]]),
+      );
+      await writeBridge(tmpDir, {
+        contracts,
+        crossLinks: matched,
+        missingRepos: [],
+        repoSnapshots: {},
+      });
+      const handle = await openBridgeDbReadOnly(tmpDir);
+      if (!handle) throw new Error('Expected the bridge to open');
+      try {
+        const rows = await queryBridge(
+          handle,
+          'MATCH (:Contract)-[:ContractLink]->(b:Contract) RETURN b.symbolUid AS handler, b.contractId AS target ORDER BY handler',
+        );
+        expect(rows).toEqual([
+          { handler: 'first', target: 'http::GET::/items' },
+          { handler: 'shared', target: 'http::GET::/items' },
+        ]);
+      } finally {
+        await closeBridgeDb(handle);
+      }
+    },
+  );
+
+  itLbugReopen('keeps a selected name-only GET when its duplicate supplies the UID', async () => {
+    const route = { contractId: 'http::GET::/items' };
+    const contracts = [
+      makeContract({ repo: 'client', role: 'consumer', contractId: 'http::HEAD::/items' }),
+      makeContract({ ...route, symbolUid: '', meta: { acceptsHead: true } }),
+      makeContract({ ...route, symbolUid: 'selected' }),
+      makeContract({ contractId: 'http::POST::/items', symbolUid: 'other' }),
+    ];
+    const { matched } = runExactMatch(contracts);
+    expect(matched.map((link) => link.to.symbolUid)).toEqual(['']);
+    await writeBridge(tmpDir, {
+      contracts,
+      crossLinks: matched,
+      missingRepos: [],
+      repoSnapshots: {},
+    });
+    const handle = await openBridgeDbReadOnly(tmpDir);
+    if (!handle) throw new Error('Expected the bridge to open');
+    try {
+      const rows = await queryBridge(
+        handle,
+        'MATCH (:Contract)-[:ContractLink]->(b:Contract) RETURN b.symbolUid AS handler, b.contractId AS target',
+      );
+      expect(rows).toEqual([{ handler: 'selected', target: route.contractId }]);
+    } finally {
+      await closeBridgeDb(handle);
+    }
+  });
+
+  itLbugReopen('drops a selected name-only link when two resolved GET handlers fit', async () => {
+    const client = makeContract({
+      repo: 'client',
+      role: 'consumer',
+      contractId: 'http::HEAD::/items',
+    });
+    const route = { contractId: 'http::GET::/items' };
+    const unresolved = makeContract({ ...route, symbolUid: '', meta: { acceptsHead: true } });
+    const { matched } = runExactMatch([client, unresolved]);
+    const report = await writeBridge(tmpDir, {
+      contracts: [
+        client,
+        makeContract({ ...route, symbolUid: 'a' }),
+        makeContract({ ...route, symbolUid: 'b' }),
+      ],
+      crossLinks: matched,
+      missingRepos: [],
+      repoSnapshots: {},
+    });
+    expect(report.linksInserted).toBe(0);
+    expect(report.linksDroppedMissingNode).toBe(1);
+  });
+
+  itLbugReopen('stores HEAD on the handler selected for each consumer', async () => {
+    const client = { repo: 'client', role: 'consumer', contractId: 'http::HEAD::/items' } as const;
+    const contracts = [
+      makeContract({
+        ...client,
+        symbolUid: 'pinned',
+        meta: { source: 'manifest', providerRepo: 'backend', providerUid: 'list' },
+      }),
+      makeContract({ ...client, symbolUid: 'regular' }),
+      makeContract({
+        contractId: 'http::GET::/items',
+        symbolUid: 'list',
+        meta: { acceptsHead: true },
+      }),
+      makeContract({ contractId: 'http::HEAD::/items', symbolUid: 'status' }),
+      makeContract({ contractId: 'http::POST::/save', symbolUid: 'list' }),
+    ];
+    const { matched } = runExactMatch(contracts);
+    expect(matched.map((link) => link.to.symbolUid)).toEqual(['list', 'status']);
+    const stored = contracts.map((c) => withoutDeclaredProvider(c));
+    expect(findLinkedContracts(stored, matched)).toEqual(new Set(stored.slice(0, 4)));
+    await writeBridge(tmpDir, {
+      contracts: stored,
+      crossLinks: matched,
+      missingRepos: [],
+      repoSnapshots: {},
+    });
+    const handle = await openBridgeDbReadOnly(tmpDir);
+    if (!handle) throw new Error('Expected the bridge to open');
+    try {
+      const rows = await queryBridge(
+        handle,
+        'MATCH (a:Contract)-[:ContractLink]->(b:Contract) RETURN a.symbolUid AS caller, b.contractId AS route ORDER BY caller',
+      );
+      expect(rows).toEqual([
+        { caller: 'pinned', route: 'http::GET::/items' },
+        { caller: 'regular', route: 'http::HEAD::/items' },
+      ]);
+    } finally {
+      await closeBridgeDb(handle);
+    }
+  });
 
   itLbugReopen('links each endpoint to the row of its own contract', async () => {
     const endpoint = (role: 'consumer' | 'provider', contractId: string, symbolUid: string) =>

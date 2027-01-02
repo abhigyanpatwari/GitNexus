@@ -9,6 +9,7 @@ import {
   readContractRegistry,
   listGroups,
   createGroupDir,
+  GroupExistsError,
   validateGroupName,
 } from '../../../src/core/group/storage.js';
 import type { ContractRegistry } from '../../../src/core/group/types.js';
@@ -128,6 +129,17 @@ describe('Group storage', () => {
       const dir = getGroupDir(tmpDir, 'company');
       expect(dir).toBe(path.join(tmpDir, 'groups', 'company'));
     });
+  });
+
+  it('reports a concurrent create with the same error as an existing group', async () => {
+    const results = await Promise.allSettled([
+      createGroupDir(tmpDir, 'race'),
+      createGroupDir(tmpDir, 'race'),
+    ]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results.find((result) => result.status === 'rejected')?.reason).toBeInstanceOf(
+      GroupExistsError,
+    );
   });
 
   describe('createGroupDir rejects invalid names', () => {

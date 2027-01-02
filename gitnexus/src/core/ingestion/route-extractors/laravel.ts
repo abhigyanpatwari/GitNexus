@@ -227,17 +227,25 @@ export function foldPhpStringLiteral(
 ): string | null {
   if (!node) return null;
   const work = [node];
-  const parts: string[] = [];
+  const parts: Buffer[] = [];
   while (work.length > 0) {
     const item = work.pop();
     const known = leaf?.(item);
     if (known === null) return null;
-    if (known === undefined && pushLiteralOperands(item, work)) continue;
-    const value = known ?? literalString(item);
+    if (known !== undefined) {
+      parts.push(Buffer.from(known));
+      continue;
+    }
+    if (pushLiteralOperands(item, work)) continue;
+    if (item.type === 'encapsed_string' && encapsedStringIsFullyLiteral(item)) {
+      phpStringParts(item).forEach((part) => parts.push(part));
+      continue;
+    }
+    const value = literalString(item);
     if (value === null) return null;
-    parts.push(value);
+    parts.push(Buffer.from(value));
   }
-  return parts.join('');
+  return decodePhpBytes(parts);
 }
 
 /** First route URI argument: literal string or pure literal concatenation, else null. */
@@ -350,18 +358,40 @@ function decodePhpEscapeSequence(esc: string, doubleQuoted: boolean): string {
   return esc;
 }
 
+// Hex and octal escapes denote bytes. Decode the whole path together so
+// adjacent escapes can form a single UTF-8 character.
+function phpStringParts(node: SyntaxNode): Buffer[] {
+  return node.namedChildren.map((part) => {
+    if (part.type === 'string_content') return Buffer.from(part.text);
+    if (part.type !== 'escape_sequence') return Buffer.from('{param}');
+    const byte = /^\\(?:x[\da-fA-F]{1,2}|[0-7]{1,3})$/.test(part.text);
+    return Buffer.from(decodePhpEscapeSequence(part.text, true), byte ? 'latin1' : 'utf8');
+  });
+}
+
+function decodePhpBytes(parts: Buffer[]): string | null {
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.concat(parts));
+  } catch {
+    return null;
+  }
+}
+
+export function readInterpolatedPath(node: SyntaxNode): string | null {
+  return decodePhpBytes(phpStringParts(node));
+}
+
 /** Literal value of a PHP string node; `null` when it interpolates. */
 export function readPhpString(node: SyntaxNode | null | undefined): string | null {
   if (!node) return null;
-  if (node.type === 'encapsed_string' && !encapsedStringIsFullyLiteral(node)) return null;
-  if (node.type === 'string' || node.type === 'encapsed_string') {
-    const doubleQuoted = node.type === 'encapsed_string';
+  if (node.type === 'encapsed_string') {
+    return encapsedStringIsFullyLiteral(node) ? readInterpolatedPath(node) : null;
+  }
+  if (node.type === 'string') {
     let out = '';
     for (const child of node.children ?? []) {
       if (child.type === 'string_content') out += child.text;
-      else if (child.type === 'escape_sequence') {
-        out += decodePhpEscapeSequence(child.text, doubleQuoted);
-      }
+      else if (child.type === 'escape_sequence') out += decodePhpEscapeSequence(child.text, false);
     }
     return out;
   }

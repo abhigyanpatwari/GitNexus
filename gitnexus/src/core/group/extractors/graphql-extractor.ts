@@ -36,6 +36,7 @@ interface ResolvedSymbol {
   uid: string;
   name: string;
   filePath: string;
+  startLine?: number;
 }
 
 interface DecoratorBindings {
@@ -63,9 +64,9 @@ LIMIT 2`;
 // The real-db integration test executes this exact query and guards that dialect contract.
 export const RESOLVE_GENERATED_SYMBOL_QUERY = `
 MATCH (n)
-WHERE labels(n) IN ['Const','Variable','Function','Method','CodeElement']
+WHERE labels(n) IN ['Const','Variable','CodeElement']
   AND n.name = $name AND n.filePath <> '' AND n.id <> ''
-RETURN n.id AS uid, n.name AS name, n.filePath AS filePath
+RETURN n.id AS uid, n.name AS name, n.filePath AS filePath, n.startLine AS startLine
 ORDER BY n.id ASC
 LIMIT 2`;
 
@@ -76,10 +77,12 @@ function rowValue(row: Record<string, unknown>, key: string, position: number): 
 function uniqueRealSymbol(rows: Record<string, unknown>[]): ResolvedSymbol | null {
   if (rows.length !== 1) return null;
   const row = rows[0];
+  const line = rowValue(row, 'startLine', 3);
   const symbol = {
     uid: rowValue(row, 'uid', 0),
     name: rowValue(row, 'name', 1),
     filePath: rowValue(row, 'filePath', 2).replace(/\\/g, '/'),
+    startLine: line === '' ? undefined : Number(line),
   };
   return symbol.uid && symbol.name && symbol.filePath ? symbol : null;
 }
@@ -157,6 +160,20 @@ function pascalCaseGraphqlName(name: string): string {
     .filter((part) => part.length > 0)
     .map((part) => `${part[0]!.toUpperCase()}${part.slice(1)}`)
     .join('');
+}
+
+/**
+ * The default naming of GraphQL Code Generator: underscores stay, and every word starts with its only
+ * capital letter. `GetUserByID` becomes `GetUserById`, and `get_users` becomes `Get_Users`.
+ */
+function codegenGraphqlName(name: string): string {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
+    .split(/([ _])/)
+    .map((word) => word.slice(0, 1).toUpperCase() + word.slice(1).toLowerCase())
+    .join('')
+    .replaceAll(' ', '');
 }
 
 type InterpolationCache = Map<string, string | null>;
@@ -579,9 +596,8 @@ function rootFields(
 function generatedCandidates(operation: OperationDefinitionNode): string[] {
   const name = operation.name?.value;
   if (!name) return [];
-  const exact = `${name}Document`;
-  const pascal = `${pascalCaseGraphqlName(name)}Document`;
-  return exact === pascal ? [exact] : [exact, pascal];
+  const names = new Set([name, pascalCaseGraphqlName(name), codegenGraphqlName(name)]);
+  return [...names].map((candidate) => `${candidate}Document`);
 }
 
 async function generatedDocumentMatches(
@@ -600,14 +616,22 @@ async function generatedDocumentMatches(
   }
   const index = await pendingIndex;
   const values = index?.get(symbol.name) ?? [];
-  return values.some((value) =>
-    hasGeneratedDocumentProof(
-      value,
-      operationKind,
-      operationName,
-      requiredFields,
-      index ?? undefined,
-    ),
+  // The graph may omit a shadowing local. When a row is known, require a
+  // single declaration at the indexed row before inspecting its initializer.
+  const candidates =
+    symbol.startLine !== undefined
+      ? values.filter((value) => {
+          const declaration = value.type === 'variable_declarator' ? value : value.parent;
+          return declaration?.parent?.startPosition.row === symbol.startLine;
+        })
+      : values;
+  if (candidates.length !== 1 || candidates[0].type === 'variable_declarator') return false;
+  return hasGeneratedDocumentProof(
+    candidates[0],
+    operationKind,
+    operationName,
+    requiredFields,
+    index ?? undefined,
   );
 }
 
@@ -641,9 +665,10 @@ export function indexGeneratedDeclarators(root: Parser.SyntaxNode): GeneratedSym
     if (node.type === 'variable_declarator') {
       const name = node.childForFieldName('name')?.text;
       const value = node.childForFieldName('value');
-      if (name && value) {
+      if (name) {
         const values = index.get(name) ?? [];
-        values.push(value);
+        // Keep uninitialized siblings as ambiguity evidence, never as document proof.
+        values.push(value ?? node);
         index.set(name, values);
       }
     }

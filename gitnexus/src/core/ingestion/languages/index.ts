@@ -13,13 +13,14 @@ import {
   getLanguageFromFilename,
   isBladeTemplateFilename,
 } from 'gitnexus-shared';
-import type { LanguageProvider } from '../language-provider.js';
+import type { LanguageProvider, WorkspaceFormat } from '../language-provider.js';
 
 import { typescriptProvider, javascriptProvider } from './typescript.js';
 import { pythonProvider } from './python.js';
 import { javaProvider } from './java.js';
 import { kotlinProvider } from './kotlin.js';
 import { goProvider } from './go.js';
+import { parseGoModulePath } from './go/workspace-config.js';
 import { rustProvider } from './rust.js';
 import { csharpProvider } from './csharp.js';
 import { cProvider, cppProvider } from './c-cpp.js';
@@ -36,6 +37,7 @@ import { zigProvider } from './zig.js';
 // Register framework-specific DI without exposing provider paths to the pipeline.
 export { symfonyDiResolver } from './php/symfony.js';
 export { symfonyConfigPhase, type SymfonyConfigOutput } from './php/symfony-config.js';
+export { createQuotedIncludePaths } from './c/import-target.js';
 
 export const providers = {
   [SupportedLanguages.JavaScript]: javascriptProvider,
@@ -81,6 +83,18 @@ export function getProviderForFile(filePath: string): LanguageProvider | null {
   const ext = lastDot >= 0 ? filePath.slice(lastDot).toLowerCase() : '';
   const basename = filePath.slice(filePath.lastIndexOf('/') + 1);
   return extensionMap.get(ext) ?? extensionMap.get(basename) ?? null;
+}
+
+/** Module identity comes from the workspace manifest, even before discovering source files. */
+export const workspaceModulePathReaders = {
+  gomod: parseGoModulePath,
+} satisfies Partial<Record<WorkspaceFormat, (manifest: string) => string | null>>;
+
+export type WorkspaceModuleResolver = NonNullable<LanguageProvider['workspaceModuleResolver']>;
+
+/** Resolve package entry points and re-exports using the importing file's provider. */
+export function getWorkspaceModuleResolver(filePath: string): WorkspaceModuleResolver | null {
+  return getProviderForFile(filePath)?.workspaceModuleResolver ?? null;
 }
 
 /** Return the provider whose content classifier confidently claims this file. */

@@ -149,6 +149,7 @@ export function scanSpringInheritanceProject(
     const detections = detectionsByFile.get(route.filePath) ?? [];
     detections.push({
       role: 'provider',
+      ...(route.method === 'GET' ? { acceptsHead: true } : {}),
       framework: 'spring',
       method: route.method,
       path: route.path,

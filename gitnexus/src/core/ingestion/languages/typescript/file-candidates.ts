@@ -39,6 +39,47 @@ export const JS_TO_TS: ReadonlyMap<string, readonly string[]> = new Map([
   ['.cjs', ['.cts']],
 ]);
 
+const COMMON_JS_SOURCES = TS_EXTENSIONS.filter(
+  (ext) => ext.endsWith('ts') || ext === '.tsx' || ext === '.jsx',
+);
+
+/** Try the file, the directory's main and its index before unbuilt sources. */
+export function resolveCommonJsFile(
+  stem: string,
+  files: ReadonlySet<string>,
+  directoryMain?: string,
+): string | null {
+  if (!stem) return null;
+  const directoryOnly = stem.endsWith('/');
+  const index = stem + (directoryOnly ? 'index' : '/index');
+  const bases = directoryOnly ? [] : [stem];
+  if (directoryMain) bases.push(directoryMain);
+  const indexes = directoryMain ? [directoryMain + '/index', index] : [index];
+  for (const base of bases) {
+    if (files.has(base)) return base;
+    if (files.has(base + '.js')) return base + '.js';
+  }
+  const runtime = indexes.find((base) => files.has(base + '.js'));
+  if (runtime) return runtime + '.js';
+  for (const base of bases.concat(indexes)) {
+    const source = resolveSourceFile(base, files, COMMON_JS_SOURCES);
+    if (source) return source;
+  }
+  return null;
+}
+
+/** Prefer the runtime entry before looking for an unbuilt workspace source. */
+export function resolveJavaScriptFile(stem: string, allFiles: ReadonlySet<string>): string | null {
+  if (!stem) return null;
+  if (allFiles.has(stem)) return stem;
+  for (const base of [stem, stem + '/index']) {
+    for (const extension of JS_TO_TS.keys()) {
+      if (allFiles.has(base + extension)) return base + extension;
+    }
+  }
+  return resolveFile(stem, allFiles);
+}
+
 /**
  * A repo-relative stem resolved to a real indexed file, or `null`.
  *
@@ -47,7 +88,18 @@ export const JS_TO_TS: ReadonlyMap<string, readonly string[]> = new Map([
  * from the stem the caller already resolved from a declared source.
  */
 export function resolveFile(stem: string, allFiles: ReadonlySet<string>): string | null {
-  if (stem === '') return null;
+  if (!stem) return null;
+  return (
+    resolveSourceFile(stem, allFiles, TS_EXTENSIONS) ??
+    withExtension(stem + '/index', allFiles, TS_EXTENSIONS)
+  );
+}
+
+function resolveSourceFile(
+  stem: string,
+  allFiles: ReadonlySet<string>,
+  extensions: readonly string[],
+): string | null {
   if (allFiles.has(stem)) return stem;
 
   const dot = stem.lastIndexOf('.');
@@ -60,11 +112,12 @@ export function resolveFile(stem: string, allFiles: ReadonlySet<string>): string
     }
   }
 
-  for (const candidate of TS_EXTENSIONS) {
+  return withExtension(stem, allFiles, extensions);
+}
+
+function withExtension(stem: string, allFiles: ReadonlySet<string>, extensions: readonly string[]) {
+  for (const candidate of extensions) {
     if (allFiles.has(stem + candidate)) return stem + candidate;
-  }
-  for (const candidate of TS_EXTENSIONS) {
-    if (allFiles.has(`${stem}/index${candidate}`)) return `${stem}/index${candidate}`;
   }
   return null;
 }

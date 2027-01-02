@@ -24,12 +24,24 @@ export interface ManifestExtractResult {
 // is a deliberate SUBSET — it omits `Namespace`/`Variable`/`Module`. Unifying the
 // two would widen which nodes resolve as contract symbols and must update the
 // #2325 test, so they are intentionally kept separate for now.
-export const CUSTOM_CONTRACT_RESOLVE_QUERY = `MATCH (n)
+function customContractQuery(scope: 'repo' | 'file' | 'line' | 'package') {
+  const filters = {
+    repo: '',
+    file: ' AND n.filePath = $providerFile',
+    line: ' AND n.filePath = $providerFile AND n.startLine = $providerLine',
+    package: ' AND n.filePath IN $providerFiles',
+  };
+  return `MATCH (n)
    WHERE labels(n) IN ['Function','Method','Class','Protocol','Category','Interface','Struct','Enum','Trait','Constructor','TypeAlias','Impl','Macro','Union','Typedef','Property','Record','Delegate','Annotation','Template','Const','Static','CodeElement']
-     AND n.name = $symbolName
+     AND n.name = $symbolName${filters[scope]}
    RETURN n.id AS uid, n.name AS name, n.filePath AS filePath
    ORDER BY n.filePath ASC, n.id ASC
-   LIMIT 1`;
+   LIMIT ${scope === 'repo' ? 1 : 2}`;
+}
+export const CUSTOM_CONTRACT_RESOLVE_QUERY = customContractQuery('repo');
+const WORKSPACE_FILE_QUERY = customContractQuery('file');
+const WORKSPACE_LINE_QUERY = customContractQuery('line');
+const WORKSPACE_PACKAGE_QUERY = customContractQuery('package');
 
 /**
  * Canonicalize an HTTP path for matching against Route.name in the graph.
@@ -110,12 +122,18 @@ export class ManifestExtractor {
     //
     // Memoization: a manifest can list the same contract multiple times
     // (e.g. a consumer and provider declaration, or cross-referenced groups).
-    // Key on (repo, type, contract) — the canonical input to the Cypher
-    // query — so duplicate links resolve to one DB hit.
+    // Include the declaration scope so duplicate queries share one DB hit.
     type ResolvedSymbol = { filePath: string; name: string; uid: string } | null;
     const resolveCache = new Map<string, Promise<ResolvedSymbol>>();
     const resolveOnce = (repo: string, link: GroupManifestLink): Promise<ResolvedSymbol> => {
-      const key = `${repo}\u0000${link.type}\u0000${link.contract}`;
+      const key = JSON.stringify([
+        repo,
+        link.type,
+        link.contract,
+        link.providerFile,
+        link.providerLine,
+        link.providerFiles,
+      ]);
       let pending = resolveCache.get(key);
       if (!pending) {
         pending = this.resolveSymbol(repo, link, dbExecutors);
@@ -131,7 +149,9 @@ export class ManifestExtractor {
         const consumerRepo = link.role === 'provider' ? link.to : link.from;
         const [providerSymbol, consumerSymbol] = await Promise.all([
           resolveOnce(providerRepo, link),
-          resolveOnce(consumerRepo, link),
+          // An imported declaration proves nothing about a same-named symbol
+          // in the consuming repository. Use its synthetic endpoint instead.
+          link.providerFile || link.providerFiles ? null : resolveOnce(consumerRepo, link),
         ]);
         return { link, contractId, providerRepo, consumerRepo, providerSymbol, consumerSymbol };
       }),
@@ -178,7 +198,11 @@ export class ManifestExtractor {
         // Read by runExactMatch / runWildcardMatch so this consumer only
         // matches providers in the repo the link names (#1188); sync drops it
         // before writing the registry.
-        meta: { source: 'manifest', providerRepo },
+        meta: {
+          source: 'manifest',
+          providerRepo,
+          ...(link.type === 'custom' && { providerUid }),
+        },
         repo: consumerRepo,
       });
 
@@ -331,7 +355,18 @@ export class ManifestExtractor {
         const symbolName = link.contract.includes('::')
           ? link.contract.split('::').pop()!
           : link.contract;
-        rows = await executor(CUSTOM_CONTRACT_RESOLVE_QUERY, { symbolName });
+        const { providerFile, providerLine, providerFiles } = link;
+        if (providerFiles)
+          rows = await executor(WORKSPACE_PACKAGE_QUERY, { symbolName, providerFiles });
+        else if (!providerFile)
+          rows = await executor(CUSTOM_CONTRACT_RESOLVE_QUERY, { symbolName });
+        else if (providerLine === undefined)
+          rows = await executor(WORKSPACE_FILE_QUERY, { symbolName, providerFile });
+        else
+          rows = await executor(WORKSPACE_LINE_QUERY, { symbolName, providerFile, providerLine });
+        // The graph may contain two same-named declarations even on the
+        // same line. Keeping a synthetic endpoint avoids choosing by id.
+        if (rows.length > 1) return null;
       } else {
         return null;
       }

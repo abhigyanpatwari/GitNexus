@@ -28,6 +28,12 @@ export interface HttpDetection {
   framework: string;
   /** HTTP method in upper case (`'GET'`, `'POST'`, ...). */
   method: string;
+  /** A GET registration that also handles HEAD unless a HEAD handler takes precedence. */
+  acceptsHead?: boolean;
+  /** Stable within a repository, shared by the GET and HEAD registrations on one router. */
+  routerId?: string;
+  /** Registrations can be ordered only within one proven dispatch stack. */
+  headOrder?: { stack: string; offset: number };
   /** Raw path literal as seen in source (template placeholders intact). */
   path: string;
   /**
@@ -60,6 +66,8 @@ export interface HttpDetection {
   handlerImport?: { name: string; module: string };
   /** Resolve only from the registration file or exact import target; never guess repo-wide. */
   strictHandlerResolution?: boolean;
+  /** One-based declaration line, only when the registration identifies the local handler itself. */
+  handlerLine?: number;
   /**
    * The handler was designated through a qualifier the plugin cannot tie to a
    * declaration (`recv.name`, `pkg.name`): `name` alone does not prove the
@@ -128,6 +136,8 @@ export interface HttpLanguagePlugin {
    * languages whose route ingestion is provably complete.
    */
   routeCoverage?: 'complete' | 'partial';
+  /** GET registrations recorded as `framework-route` also handle HEAD. */
+  frameworkGetAcceptsHead?: boolean;
   /**
    * Cheap, parse-free pre-check used by the parse-skip optimization (#2138
    * Part 2). Given a file's raw source text, return `false` ONLY when the file

@@ -523,7 +523,9 @@ export const TwoDocument = ${generatedDocument('query', 'Two', ['two'])};
 
     const contracts = await new GraphqlExtractor().extract(
       executor({
-        OneDocument: [{ uid: 'const:one', name: 'OneDocument', filePath: 'src/generated.ts' }],
+        OneDocument: [
+          { uid: 'const:one', name: 'OneDocument', filePath: 'src/generated.ts', startLine: 2 },
+        ],
         TwoDocument: [{ uid: 'const:two', name: 'TwoDocument', filePath: 'src/generated.ts' }],
       }),
       root,
@@ -640,6 +642,78 @@ class HealthResolver {
         role: 'consumer',
         symbolUid: 'const:widget',
       }),
+    ]);
+  });
+
+  const localDocument =
+    "function load() { const Get_UserDocument = 'query get_user { getWidget }'; return Get_UserDocument; }";
+  const unrelatedExport = 'export const Get_UserDocument = 42;';
+  it.each([
+    ['sole local', localDocument, 0, ['const:target']],
+    ['indexed local', unrelatedExport + '\n' + localDocument, 1, ['const:target']],
+    ['indexed export', unrelatedExport + '\n' + localDocument, 0, []],
+    ['uninitialized export', 'export let Get_UserDocument: unknown; ' + localDocument, 0, []],
+    ['same line', unrelatedExport + ' ' + localDocument, 0, []],
+  ] as const)(
+    'uses the indexed document declaration (%s)',
+    async (_scenario, source, startLine, expected) => {
+      const { root, repo } = await makeRepo({
+        'src/query.graphql': 'query get_user { getWidget }',
+        'src/generated.ts': source,
+      });
+      const run = executor({
+        Get_UserDocument: [
+          {
+            uid: 'const:target',
+            name: 'Get_UserDocument',
+            filePath: 'src/generated.ts',
+            startLine,
+          },
+        ],
+      });
+      const contracts = await new GraphqlExtractor().extract(run, root, repo);
+      expect(contracts.map((contract) => contract.symbolUid)).toEqual(expected);
+    },
+  );
+
+  it('requires an exact operation name even when the generated names coincide', async () => {
+    const name = 'GetUserByIdDocument';
+    const { root, repo } = await makeRepo({
+      'src/query.graphql': 'query GetUserByID { getWidget }',
+      'src/generated.ts': "export const GetUserByIdDocument = 'query GetUserById { getWidget }';",
+    });
+    const run = executor({
+      [name]: [{ uid: 'const:other', name, filePath: 'src/generated.ts' }],
+    });
+
+    expect(await new GraphqlExtractor().extract(run, root, repo)).toEqual([]);
+  });
+
+  // The output of @graphql-codegen/typed-document-node with its default naming
+  it.each([
+    ['GetUserByID', 'GetUserByIdDocument'],
+    ['get_user', 'Get_UserDocument'],
+    ['HTMLUsers', 'HtmlUsersDocument'],
+    ['GET_USERS', 'Get_UsersDocument'],
+    ['user_by_ID', 'User_By_IdDocument'],
+    ['OAuth2Users', 'OAuth2UsersDocument'],
+    ['Users2FA', 'Users2FaDocument'],
+    ['_private', '_PrivateDocument'],
+    ['V1_0Users', 'V1_0UsersDocument'],
+  ])('finds the generated document of the operation %s', async (operation, name) => {
+    const { root, repo } = await makeRepo({
+      'src/query.graphql': `query ${operation} { getWidget }`,
+      'src/generated.ts': `export const ${name} = ${generatedDocument('query', operation, [
+        'getWidget',
+      ])};`,
+    });
+    const run: CypherExecutor = async (_query, params = {}) =>
+      params.name === name ? [{ uid: 'const:widget', name, filePath: 'src/generated.ts' }] : [];
+
+    const contracts = await new GraphqlExtractor().extract(run, root, repo);
+
+    expect(contracts.map((contract) => [contract.contractId, contract.symbolName])).toEqual([
+      ['graphql::query::getWidget', name],
     ]);
   });
 

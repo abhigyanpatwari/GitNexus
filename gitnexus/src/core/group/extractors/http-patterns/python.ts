@@ -33,7 +33,8 @@ import type { HttpDetection, HttpLanguagePlugin, RepoContext } from './types.js'
  *   - Django `path("route/", view)` provider calls
  *   - `requests.get/post/...("url")` consumer calls
  *   - Generic `requests.request("METHOD", "url")` consumer calls
- *   - `httpx.AsyncClient` instances calling `.get/.post/...("url")`, including
+ *   - `requests.Session`, `aiohttp.ClientSession`, `httpx.Client` and
+ *     `httpx.AsyncClient` instances calling `.get/.post/...("url")`, including
  *     aliased imports such as `import httpx as hx`,
  *     `from httpx import AsyncClient`, and
  *     `from httpx import AsyncClient as HttpxAsyncClient`.
@@ -350,7 +351,7 @@ const REQUESTS_GENERIC_PATTERNS = compilePatterns({
           function: (attribute
             object: (identifier) @obj (#eq? @obj "requests")
             attribute: (identifier) @method (#eq? @method "request"))
-          arguments: (argument_list . (string) @http_method (string) @path))
+          arguments: (argument_list) @args)
       `,
     },
   ],
@@ -527,6 +528,16 @@ function pythonUrlLiteral(node: Parser.SyntaxNode): string | null {
   return url;
 }
 
+function readRequestArguments(args: Parser.SyntaxNode | undefined) {
+  const [methodNode, pathNode] =
+    args?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
+  if (methodNode?.type !== 'string' || pathNode?.type !== 'string') return;
+  const methodRaw = unquoteLiteral(methodNode.text);
+  const path = pythonUrlLiteral(pathNode);
+  if (methodRaw === null || path === null) return;
+  return { methodRaw, path, pathNode };
+}
+
 // Pre-scan: collect local string assignments (uri = "api/v1/endpoint/")
 function buildLocalStringMap(tree: Parser.Tree): Map<string, string> {
   const map = new Map<string, string>();
@@ -541,336 +552,369 @@ function buildLocalStringMap(tree: Parser.Tree): Map<string, string> {
   return map;
 }
 
-// ─── Consumer: httpx.AsyncClient assignments ────────────────────────
+const HTTP_CLIENT_FACTORIES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['httpx', new Set(['AsyncClient', 'Client'])],
+  ['requests', new Set(['Session', 'session'])],
+  ['aiohttp', new Set(['ClientSession'])],
+]);
+
 // Module-scope clients are only matched
 // at module scope; calls inside functions require a function/class-local tracked
 // client to avoid false positives from same-name local variables.
-const HTTPX_MODULE_IMPORT_PATTERNS = compilePatterns({
-  name: 'python-httpx-module-imports',
-  language: Python,
-  patterns: [
-    {
-      meta: {},
-      query: `
-        (import_statement
-          name: (aliased_import
-            name: (dotted_name (identifier) @module)
-            alias: (identifier) @alias))
-      `,
-    },
-  ],
-} satisfies LanguagePatterns<Record<string, never>>);
 
-const HTTPX_ASYNC_CLIENT_IMPORT_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-imports',
-  language: Python,
-  patterns: [
-    {
-      meta: {},
-      query: `
-        (import_from_statement
-          module_name: (dotted_name (identifier) @module)
-          name: (dotted_name (identifier) @client_class))
-      `,
-    },
-    {
-      meta: {},
-      query: `
-        (import_from_statement
-          module_name: (dotted_name (identifier) @module)
-          name: (aliased_import
-            name: (dotted_name (identifier) @client_class)
-            alias: (identifier) @alias))
-      `,
-    },
-  ],
-} satisfies LanguagePatterns<Record<string, never>>);
+function enclosingScope(node: Parser.SyntaxNode | null) {
+  for (let scope = node; scope; scope = scope.parent) {
+    if (scope.type === 'function_definition' || scope.type === 'class_definition') return scope;
+  }
+  return null;
+}
 
-const HTTPX_ASYNC_CLIENT_ASSIGN_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-assign',
-  language: Python,
-  patterns: [
-    {
-      meta: {},
-      query: `
-        (assignment
-          left: (_) @client
-          right: (call
-            function: (attribute
-              object: (identifier) @module
-              attribute: (identifier) @client_class)))
-      `,
-    },
-  ],
-} satisfies LanguagePatterns<Record<string, never>>);
+function bindingKey(scope: Parser.SyntaxNode | null, name: string) {
+  return `${scope?.startIndex ?? 'module'}:${name}`;
+}
 
-const HTTPX_ASYNC_CLIENT_DIRECT_ASSIGN_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-direct-assign',
-  language: Python,
-  patterns: [
-    {
-      meta: {},
-      query: `
-        (assignment
-          left: (_) @client
-          right: (call
-            function: (identifier) @client_class))
-      `,
-    },
-  ],
-} satisfies LanguagePatterns<Record<string, never>>);
+// Instance attributes outlive the method's choice of receiver name. Keep
+// their keys distinct from class-body names and method-local assignments.
+function instanceBindingKey(owner: Parser.SyntaxNode, target: Parser.SyntaxNode) {
+  return bindingKey(owner, '.' + (target.childForFieldName('attribute')?.text ?? target.text));
+}
 
-// ─── Consumer: async with httpx.AsyncClient() as client ──────────────
-const HTTPX_ASYNC_CLIENT_WITH_ALIAS_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-with-alias',
-  language: Python,
-  patterns: [
-    {
-      meta: {},
-      query: `
-        (as_pattern
-          (call
-            function: (attribute
-              object: (identifier) @module
-              attribute: (identifier) @client_class))
-          (as_pattern_target (identifier) @client))
-      `,
-    },
-  ],
-} satisfies LanguagePatterns<Record<string, never>>);
+type ClientBinding = {
+  offset: number;
+  kind: 'module' | 'factory' | 'client' | 'placeholder' | 'other';
+  module?: string;
+  factory?: Parser.SyntaxNode;
+};
+type ClientBindings = Map<string, ClientBinding[]>;
 
-const HTTPX_ASYNC_CLIENT_DIRECT_WITH_ALIAS_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-direct-with-alias',
-  language: Python,
-  patterns: [
-    {
-      meta: {},
-      query: `
-        (as_pattern
-          (call
-            function: (identifier) @client_class)
-          (as_pattern_target (identifier) @client))
-      `,
-    },
-  ],
-} satisfies LanguagePatterns<Record<string, never>>);
+function recordBinding(
+  bindings: ClientBindings,
+  target: Parser.SyntaxNode,
+  kind: ClientBinding['kind'],
+  {
+    module: moduleName,
+    factory,
+    offset = target.startIndex,
+  }: Partial<Omit<ClientBinding, 'kind'>> = {},
+) {
+  const parent = target.parent;
+  const definition = parent?.type === 'function_definition' || parent?.type === 'class_definition';
+  const scope = enclosingScope(definition ? parent.parent : parent);
+  const key = bindingKey(scope, target.text);
+  const list = bindings.get(key) ?? [];
+  const binding = { offset, kind, module: moduleName, factory };
+  list.push(binding);
+  bindings.set(key, list);
+  if (target.type !== 'attribute' || scope?.type !== 'function_definition') return;
+  const owner = enclosingScope(scope.parent);
+  if (owner?.type !== 'class_definition') return;
+  const receiver = target.childForFieldName('object')?.text;
+  if (!receiver || receiverRebound(bindings, scope, receiver, target.startIndex)) return;
+  const method = scope.childForFieldName('name')?.text;
+  // Clearing the client at context exit affects later uses in that method,
+  // but does not compete with its initialisation on entry.
+  if (kind === 'placeholder' && (method === '__aexit__' || method === '__exit__')) return;
+  const attribute = instanceBindingKey(owner, target);
+  if (method === '__init__') {
+    bindings.set(attribute, [binding]);
+  } else {
+    // A unique setup method can also initialise the instance. Keep it separate
+    // so a method-local reassignment cannot override a known constructor.
+    const candidates = bindings.get(attribute + ':setup') ?? [];
+    candidates.push(binding);
+    bindings.set(attribute + ':setup', candidates);
+  }
+}
 
-function getScopeKey(node: Parser.SyntaxNode | null, preferClass = false): string {
-  if (preferClass) {
-    let current: Parser.SyntaxNode | null = node;
-    while (current) {
-      if (current.type === 'class_definition') {
-        return `class:${current.startIndex}:${current.endIndex}`;
-      }
-      current = current.parent;
+function precedingBinding(list: ClientBinding[], offset: number, deferred = false) {
+  // A deferred lookup can see the complete outer scope.
+  if (deferred) return list.at(-1);
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].offset < offset) return list[i];
+  }
+  return undefined;
+}
+
+function recordImport(bindings: ClientBindings, node: Parser.SyntaxNode) {
+  const from = node.childForFieldName('module_name');
+  for (const item of node.namedChildren) {
+    if (item.id === from?.id || item.type === 'comment') continue;
+    const name = item.childForFieldName('name')?.text ?? item.text;
+    const alias = item.childForFieldName('alias') ?? item;
+    if (!from) recordBinding(bindings, alias, 'module', { module: name });
+    else if (HTTP_CLIENT_FACTORIES.get(from.text)?.has(name))
+      recordBinding(bindings, alias, 'factory', { module: from.text });
+    else recordBinding(bindings, alias, 'other');
+  }
+}
+
+function lookupFactory(
+  bindings: ClientBindings,
+  name: Parser.SyntaxNode,
+): ClientBinding | undefined {
+  // Methods look up module names when called, even if the import is below
+  // the definition. Class bodies execute immediately and have their own scope.
+  let deferred = false;
+  for (let scope = enclosingScope(name.parent); ; scope = enclosingScope(scope.parent)) {
+    if (deferred && scope?.type === 'class_definition') continue;
+    const list = bindings.get(bindingKey(scope, name.text));
+    if (list) {
+      const binding = precedingBinding(list, name.startIndex, deferred);
+      if (binding || scope?.type !== 'class_definition') return binding;
     }
+    if (!scope) break;
+    if (scope.type === 'function_definition') deferred = true;
   }
-
-  let current: Parser.SyntaxNode | null = node;
-  while (current) {
-    if (current.type === 'function_definition') {
-      return `function:${current.startIndex}:${current.endIndex}`;
-    }
-    current = current.parent;
-  }
-
-  return 'module';
+  // Preserve detection in partial files without an explicit import.
+  return HTTP_CLIENT_FACTORIES.has(name.text)
+    ? { offset: 0, kind: 'module', module: name.text }
+    : undefined;
 }
 
-function trackedClientScopeKey(clientNode: Parser.SyntaxNode): string {
-  return getScopeKey(clientNode.parent, clientNode.text.includes('.'));
-}
-
-function callScopeKeys(clientNode: Parser.SyntaxNode): string[] {
-  return [getScopeKey(clientNode.parent, clientNode.text.includes('.'))];
-}
-
-// Returns the scope key that a rebind of an imported alias would shadow under
-// Python LEGB rules, or `null` when the rebind does not shadow anything that
-// could produce a false-positive consumer detection.
-//   - Rebind inside a function/method → that function's scope.
-//   - Rebind at module top level → 'module' (shadows the whole file).
-//   - Rebind in a class body without an enclosing function → null. Python
-//     class attributes do not shadow bare-name lookups inside methods (methods
-//     see the module binding, not the class attribute), so we must not poison
-//     them.
-function shadowScopeKey(node: Parser.SyntaxNode | null): string | null {
-  let current = node;
-  let passedThroughClass = false;
-  while (current) {
-    if (current.type === 'function_definition') {
-      // Reuse getScopeKey's key format so the two helpers cannot drift apart.
-      return getScopeKey(current);
-    }
-    if (current.type === 'class_definition') {
-      passedThroughClass = true;
-    }
-    current = current.parent;
+function clientFactoryModule(
+  bindings: ClientBindings,
+  value: Parser.SyntaxNode | null,
+): string | undefined {
+  if (value?.type !== 'call') return;
+  const fn = value.childForFieldName('function');
+  if (fn?.type === 'identifier') {
+    const imported = lookupFactory(bindings, fn);
+    return imported?.kind === 'factory' ? imported.module : undefined;
   }
-  return passedThroughClass ? null : 'module';
+  const object = fn?.childForFieldName('object');
+  const member = fn?.childForFieldName('attribute');
+  if (object?.type !== 'identifier' || !member) return;
+  const imported = lookupFactory(bindings, object);
+  if (imported?.kind !== 'module' || !imported.module) return;
+  return HTTP_CLIENT_FACTORIES.get(imported.module)?.has(member.text) ? imported.module : undefined;
 }
 
-function collectHttpxImportAliases(tree: Parser.Tree): {
-  moduleAliases: Set<string>;
-  asyncClientAliases: Set<string>;
-} {
-  const moduleAliases = new Set<string>(['httpx']);
-  const asyncClientAliases = new Set<string>();
-
-  // The @module capture is a single identifier inside a `dotted_name`, so for
-  // `import package.httpx as hx` the pattern would match the inner `httpx`
-  // segment. Check the full `dotted_name` text via `parent` to anchor the match.
-  for (const match of runCompiledPatterns(HTTPX_MODULE_IMPORT_PATTERNS, tree)) {
-    const moduleNode = match.captures.module;
-    const aliasNode = match.captures.alias;
-    if (moduleNode?.parent?.text === 'httpx' && aliasNode) moduleAliases.add(aliasNode.text);
+function shadowDestructuredNames(
+  bindings: ClientBindings,
+  target: Parser.SyntaxNode,
+  offset: number,
+) {
+  if (target.type === 'identifier') {
+    recordBinding(bindings, target, 'other', { offset });
+  } else if (['tuple_pattern', 'list_pattern', 'pattern_list'].includes(target.type)) {
+    for (const part of target.namedChildren) shadowDestructuredNames(bindings, part, offset);
   }
-
-  for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_IMPORT_PATTERNS, tree)) {
-    const moduleNode = match.captures.module;
-    const classNode = match.captures.client_class;
-    if (moduleNode?.parent?.text !== 'httpx' || classNode?.text !== 'AsyncClient') continue;
-    asyncClientAliases.add(match.captures.alias?.text ?? classNode.text);
-  }
-
-  return { moduleAliases, asyncClientAliases };
 }
 
-// Tracks local rebindings (`AsyncClient = ...`, `hx = ...`) that shadow an
-// imported alias. We treat the whole enclosing scope (module, class, or
-// function) as shadowed for that alias name, so subsequent constructions in
-// that scope are not falsely detected as httpx consumers. Covers bare-identifier
-// targets and the common tuple / list destructuring shapes.
-const ALIAS_SHADOW_PATTERNS = compilePatterns({
-  name: 'python-httpx-alias-shadow',
-  language: Python,
-  patterns: [
-    {
-      meta: {},
-      query: `(assignment left: (identifier) @name)`,
-    },
-    {
-      meta: {},
-      query: `(assignment left: (pattern_list (identifier) @name))`,
-    },
-    {
-      meta: {},
-      query: `(assignment left: (tuple_pattern (identifier) @name))`,
-    },
-    {
-      meta: {},
-      query: `(assignment left: (list_pattern (identifier) @name))`,
-    },
-  ],
-} satisfies LanguagePatterns<Record<string, never>>);
-
-function collectAliasShadowScopes(
-  tree: Parser.Tree,
-  aliases: Set<string>,
-): Map<string, Set<string>> {
-  const shadowed = new Map<string, Set<string>>();
-  if (aliases.size === 0) return shadowed;
-
-  for (const match of runCompiledPatterns(ALIAS_SHADOW_PATTERNS, tree)) {
-    const nameNode = match.captures.name;
-    if (!nameNode || !aliases.has(nameNode.text)) continue;
-    const scopeKey = shadowScopeKey(nameNode.parent);
-    if (scopeKey === null) continue;
-    const set = shadowed.get(nameNode.text) ?? new Set<string>();
-    set.add(scopeKey);
-    shadowed.set(nameNode.text, set);
-  }
-
-  return shadowed;
+function recordAnnotation(bindings: ClientBindings, target: Parser.SyntaxNode) {
+  // An annotation reserves a function-local name without assigning it a value.
+  if (target.type !== 'identifier') return;
+  const scope = enclosingScope(target.parent);
+  if (scope?.type !== 'function_definition') return;
+  const key = bindingKey(scope, target.text);
+  if (!bindings.has(key)) bindings.set(key, []);
 }
 
-function isAliasShadowed(
-  shadowed: Map<string, Set<string>>,
-  aliasName: string,
-  node: Parser.SyntaxNode,
-): boolean {
-  const scopes = shadowed.get(aliasName);
-  if (!scopes || scopes.size === 0) return false;
-  let current: Parser.SyntaxNode | null = node.parent;
-  while (current) {
-    if (current.type === 'function_definition') {
-      // Reuse getScopeKey's key format so the two helpers cannot drift apart.
-      if (scopes.has(getScopeKey(current))) return true;
-    }
-    current = current.parent;
+function recordAssignment(bindings: ClientBindings, node: Parser.SyntaxNode) {
+  const withAlias = node.type === 'as_pattern';
+  if (withAlias && node.parent?.type !== 'with_item') return;
+  const target = withAlias
+    ? node.childForFieldName('alias')?.firstNamedChild
+    : node.childForFieldName('left');
+  if (!target) return;
+  // Python evaluates the right side (or iterable) before rebinding the target.
+  const value = withAlias ? node.firstNamedChild : node.childForFieldName('right');
+  if (node.type === 'assignment' && !value && node.childForFieldName('type')) {
+    recordAnnotation(bindings, target);
+    return;
   }
-  // A module-level rebind shadows the alias for the entire file.
-  return scopes.has('module');
+  const offset = value?.endIndex ?? target.endIndex;
+  if (target.type !== 'identifier' && target.type !== 'attribute') {
+    shadowDestructuredNames(bindings, target, offset);
+    return;
+  }
+  if (node.type === 'assignment' && (!value || value.type === 'none')) {
+    recordBinding(bindings, target, 'placeholder', { offset });
+    return;
+  }
+  const factory = node.type !== 'for_statement' && value?.type === 'call' ? value : undefined;
+  recordBinding(bindings, target, factory ? 'client' : 'other', { factory, offset });
 }
 
-function collectHttpxAsyncClients(tree: Parser.Tree): Map<string, Set<string>> {
-  const clients = new Map<string, Set<string>>();
-  const { moduleAliases, asyncClientAliases } = collectHttpxImportAliases(tree);
-  // Module aliases (`hx`) and AsyncClient aliases (`AsyncClient`,
-  // `HttpxAsyncClient`) share disjoint name spaces, so one shadow map keyed by
-  // alias name serves both lookups and we only walk the tree for rebinds once.
-  const shadowed = collectAliasShadowScopes(
-    tree,
-    new Set([...moduleAliases, ...asyncClientAliases]),
+function parameterName(param: Parser.SyntaxNode) {
+  return (
+    param.childForFieldName('name') ?? (param.type === 'identifier' ? param : param.firstNamedChild)
   );
-
-  const addClient = (clientNode: Parser.SyntaxNode | undefined) => {
-    if (!clientNode) return;
-    const scopeKey = trackedClientScopeKey(clientNode);
-    const clientText = clientNode.text;
-    const scopes = clients.get(clientText) ?? new Set<string>();
-    scopes.add(scopeKey);
-    clients.set(clientText, scopes);
-  };
-
-  for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_ASSIGN_PATTERNS, tree)) {
-    const moduleNode = match.captures.module;
-    const classNode = match.captures.client_class;
-    if (!moduleNode || !classNode) continue;
-    if (!moduleAliases.has(moduleNode.text) || classNode.text !== 'AsyncClient') continue;
-    if (isAliasShadowed(shadowed, moduleNode.text, moduleNode)) continue;
-    addClient(match.captures.client);
-  }
-
-  for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_DIRECT_ASSIGN_PATTERNS, tree)) {
-    const classNode = match.captures.client_class;
-    if (!classNode || !asyncClientAliases.has(classNode.text)) continue;
-    if (isAliasShadowed(shadowed, classNode.text, classNode)) continue;
-    addClient(match.captures.client);
-  }
-
-  for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_WITH_ALIAS_PATTERNS, tree)) {
-    const moduleNode = match.captures.module;
-    const classNode = match.captures.client_class;
-    if (!moduleNode || !classNode) continue;
-    if (!moduleAliases.has(moduleNode.text) || classNode.text !== 'AsyncClient') continue;
-    if (isAliasShadowed(shadowed, moduleNode.text, moduleNode)) continue;
-    addClient(match.captures.client);
-  }
-
-  for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_DIRECT_WITH_ALIAS_PATTERNS, tree)) {
-    const classNode = match.captures.client_class;
-    if (!classNode || !asyncClientAliases.has(classNode.text)) continue;
-    if (isAliasShadowed(shadowed, classNode.text, classNode)) continue;
-    addClient(match.captures.client);
-  }
-
-  return clients;
 }
 
-function hasTrackedHttpxAsyncClient(
-  clients: Map<string, Set<string>>,
+function shadowParameters(bindings: ClientBindings, node: Parser.SyntaxNode) {
+  for (const param of node.namedChildren) {
+    const name = parameterName(param);
+    if (name?.type === 'identifier') recordBinding(bindings, name, 'other');
+  }
+}
+
+function collectHttpClients(tree: Parser.Tree): ClientBindings {
+  const bindings: ClientBindings = new Map();
+  for (const node of tree.rootNode.descendantsOfType([
+    'import_statement',
+    'import_from_statement',
+    'function_definition',
+    'class_definition',
+    'assignment',
+    'for_statement',
+    'as_pattern',
+    'parameters',
+  ])) {
+    if (node.type.endsWith('_definition')) {
+      const name = node.childForFieldName('name');
+      if (name) recordBinding(bindings, name, 'other');
+    } else if (node.type === 'parameters') shadowParameters(bindings, node);
+    else if (node.type.startsWith('import')) recordImport(bindings, node);
+    else recordAssignment(bindings, node);
+  }
+  return bindings;
+}
+
+function shadowsInComprehension(client: Parser.SyntaxNode) {
+  const types = [
+    'list_comprehension',
+    'dictionary_comprehension',
+    'set_comprehension',
+    'generator_expression',
+  ];
+  for (let scope = client.closest(types); scope; scope = scope.parent?.closest(types) ?? null) {
+    const body = scope.childForFieldName('body');
+    for (const clause of scope.namedChildren) {
+      if (clause.type !== 'for_in_clause') continue;
+      // The body is evaluated after every clause despite appearing first.
+      if (client.endIndex > (body?.endIndex ?? 0) && client.startIndex < clause.endIndex) break;
+      const target = clause.childForFieldName('left');
+      if (target?.text === client.text || target?.namedChildren.some((n) => n.text === client.text))
+        return true;
+    }
+  }
+  return false;
+}
+
+function shadowsInLambda(client: Parser.SyntaxNode) {
+  for (let scope = client.parent; scope; scope = scope.parent) {
+    if (scope.type !== 'lambda') continue;
+    const body = scope.childForFieldName('body');
+    if (!body || client.startIndex < body.startIndex) continue;
+    const params = scope.childForFieldName('parameters');
+    if (params?.namedChildren.some((param) => parameterName(param)?.text === client.text))
+      return true;
+  }
+  return false;
+}
+
+function instanceBinding(
+  bindings: ClientBindings,
+  owner: Parser.SyntaxNode,
+  method: Parser.SyntaxNode,
+  client: Parser.SyntaxNode,
+  local: ClientBinding[] | undefined,
+): ClientBinding | undefined {
+  if (method.childForFieldName('name')?.text === '__init__') return;
+  const receiver = client.childForFieldName('object')?.text;
+  if (!receiver || receiverRebound(bindings, method, receiver, client.startIndex)) return;
+  const key = instanceBindingKey(owner, client);
+  const entry = bindings.get(key)?.at(-1);
+  if (entry && entry.kind !== 'placeholder') return entry;
+  const candidates = bindings.get(key + ':setup');
+  if (candidates?.length !== 1 || local?.includes(candidates[0])) return;
+  return candidates[0];
+}
+
+function receiverRebound(
+  bindings: ClientBindings,
+  method: Parser.SyntaxNode,
+  receiver: string,
+  use: number,
+) {
+  const decorators = method.parent;
+  if (
+    decorators?.type === 'decorated_definition' &&
+    decorators.namedChildren.some(
+      (node) =>
+        node.type === 'decorator' &&
+        ['classmethod', 'staticmethod'].includes(node.firstNamedChild?.text ?? ''),
+    )
+  )
+    return true;
+  const first = method.childForFieldName('parameters')?.firstNamedChild;
+  const parameter = first?.type === 'typed_parameter' ? first.firstNamedChild : first;
+  const local = bindings.get(bindingKey(method, receiver)) ?? [];
+  return (
+    parameter?.text !== receiver || precedingBinding(local, use)?.offset !== parameter.startIndex
+  );
+}
+
+function staleClientReceiver(
+  bindings: ClientBindings,
+  scope: Parser.SyntaxNode | null,
+  client: Parser.SyntaxNode,
+  entry: ClientBinding,
+) {
+  const receiver = client.childForFieldName('object');
+  if (!receiver) return false;
+  const local = bindings.get(bindingKey(scope, receiver.text)) ?? [];
+  const latest = precedingBinding(local, client.startIndex);
+  return latest !== undefined && latest.offset > entry.offset;
+}
+
+function capturedBinding(
+  local: ClientBinding[],
+  client: Parser.SyntaxNode,
+  closure: Parser.SyntaxNode | undefined,
+) {
+  const current = precedingBinding(local, client.startIndex);
+  if (!closure || client.type !== 'identifier' || current === local.at(-1)) return current;
+  // Only scan for invocations when the captured name changes after the
+  // definition. An escaping closure can see the final enclosing binding.
+  const name = closure.childForFieldName('name')?.text;
+  const owner = enclosingScope(closure.parent);
+  let invoked = false;
+  for (const call of owner?.descendantsOfType('call') ?? []) {
+    if (call.startIndex < closure.endIndex || call.childForFieldName('function')?.text !== name)
+      continue;
+    if (call.closest(['function_definition', 'class_definition', 'lambda'])?.id !== owner?.id)
+      continue;
+    invoked = true;
+    const entry = precedingBinding(local, call.startIndex);
+    if (entry?.factory) return entry;
+  }
+  return invoked ? undefined : local.at(-1);
+}
+
+function trackedHttpClientModule(
+  bindings: ClientBindings,
   clientNode: Parser.SyntaxNode,
-): boolean {
-  const scopes = clients.get(clientNode.text);
-  if (!scopes) return false;
-
-  return callScopeKeys(clientNode).some((scopeKey) => scopes.has(scopeKey));
+): string | undefined {
+  const object = clientNode.childForFieldName('object');
+  const target = object ?? clientNode;
+  if (shadowsInComprehension(target) || shadowsInLambda(target)) return;
+  let scope = enclosingScope(clientNode.parent);
+  let closure: Parser.SyntaxNode | undefined;
+  let entry: ClientBinding | undefined;
+  for (;;) {
+    const local = bindings.get(bindingKey(scope, clientNode.text));
+    entry = local && capturedBinding(local, clientNode, closure);
+    if (entry && staleClientReceiver(bindings, scope, clientNode, entry)) return;
+    if (entry || scope?.type !== 'function_definition') break;
+    const outer = enclosingScope(scope.parent);
+    if (outer?.type === 'class_definition') {
+      entry = instanceBinding(bindings, outer, scope, clientNode, local);
+      break;
+    }
+    // A nested function may capture either the client or its receiver.
+    // A local binding anywhere in the function prevents that capture.
+    if (outer?.type !== 'function_definition' || bindings.has(bindingKey(scope, target.text)))
+      break;
+    closure = scope;
+    scope = outer;
+  }
+  return entry?.factory ? clientFactoryModule(bindings, entry.factory) : undefined;
 }
 
-// ─── Consumer: httpx AsyncClient .get/.post/...("url") ──────────────
-const HTTPX_ASYNC_CLIENT_VERB_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-verb',
+const HTTP_CLIENT_VERB_PATTERNS = compilePatterns({
+  name: 'python-http-client-verb',
   language: Python,
   patterns: [
     {
@@ -879,16 +923,15 @@ const HTTPX_ASYNC_CLIENT_VERB_PATTERNS = compilePatterns({
         (call
           function: (attribute
             object: (_) @client
-            attribute: (identifier) @method (#match? @method "^(get|post|put|delete|patch)$"))
+            attribute: (identifier) @method (#match? @method "^(get|post|put|delete|patch|head|options)$"))
           arguments: (argument_list . (string) @path))
       `,
     },
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
-// ─── Consumer: httpx AsyncClient .request("METHOD", "url") ─────────
-const HTTPX_ASYNC_CLIENT_GENERIC_PATTERNS = compilePatterns({
-  name: 'python-httpx-async-client-generic',
+const HTTP_CLIENT_GENERIC_PATTERNS = compilePatterns({
+  name: 'python-http-client-generic',
   language: Python,
   patterns: [
     {
@@ -898,7 +941,7 @@ const HTTPX_ASYNC_CLIENT_GENERIC_PATTERNS = compilePatterns({
           function: (attribute
             object: (_) @client
             attribute: (identifier) @method (#eq? @method "request"))
-          arguments: (argument_list . (string) @http_method (string) @path))
+          arguments: (argument_list) @args)
       `,
     },
   ],
@@ -1237,16 +1280,13 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
   // `httpx` (sync/async client), the `uri=`/`url=` keyword/variable wrapper
   // calls, plus aiohttp/urllib. Conservative — over-matching only costs a parse.
   hasConsumerSignals(content) {
-    return /\brequests\s*\.|\bhttpx\b|\baiohttp\b|\burllib\b|\burlopen\b|\buri\s*=|\burl\s*=/.test(
-      content,
-    );
+    return /\b(?:requests|httpx|aiohttp|urllib|urlopen)\b|\b(?:uri|url)\s*=/.test(content);
   },
   prepareRepo({ files, parser, readFile, parseSource, releaseTrees }): Promise<RepoContext> {
     return buildPythonRepoContext(files, parser, readFile, parseSource, releaseTrees);
   },
   scan(tree, repoContext, fileRel) {
     const out: HttpDetection[] = [];
-    const httpxAsyncClients = collectHttpxAsyncClients(tree);
     const ctx = repoContext as PythonRepoContext | undefined;
     // Local-binding → { declared name, module } for the file's `from … import …`
     // statements, so an imperatively-registered handler (Flask `view_func`) that
@@ -1417,6 +1457,7 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
           role: 'provider',
           framework: 'flask',
           method,
+          ...(method === 'GET' ? { acceptsHead: true } : {}),
           path,
           name: imported ? imported.name : handlerNode.text,
           handlerImport: imported,
@@ -1464,12 +1505,9 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
 
     // Consumers: requests.request("METHOD", "url")
     for (const match of runCompiledPatterns(REQUESTS_GENERIC_PATTERNS, tree)) {
-      const methodNode = match.captures.http_method;
-      const pathNode = match.captures.path;
-      if (!methodNode || !pathNode) continue;
-      const methodRaw = unquoteLiteral(methodNode.text);
-      const path = pythonUrlLiteral(pathNode);
-      if (methodRaw === null || path === null) continue;
+      const request = readRequestArguments(match.captures.args);
+      if (!request) continue;
+      const { methodRaw, path, pathNode } = request;
       out.push({
         role: 'consumer',
         framework: 'python-requests',
@@ -1481,18 +1519,24 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
       });
     }
 
-    // Consumers: httpx.AsyncClient.<verb>("url")
-    for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_VERB_PATTERNS, tree)) {
+    let httpClients: ClientBindings | undefined;
+    const clientModuleFor = (client: Parser.SyntaxNode) => {
+      httpClients ??= collectHttpClients(tree);
+      return trackedHttpClientModule(httpClients, client);
+    };
+
+    for (const match of runCompiledPatterns(HTTP_CLIENT_VERB_PATTERNS, tree)) {
       const clientNode = match.captures.client;
       const methodNode = match.captures.method;
       const pathNode = match.captures.path;
       if (!clientNode || !methodNode || !pathNode) continue;
-      if (!hasTrackedHttpxAsyncClient(httpxAsyncClients, clientNode)) continue;
+      const clientModule = clientModuleFor(clientNode);
+      if (!clientModule) continue;
       const path = pythonUrlLiteral(pathNode);
       if (path === null) continue;
       out.push({
         role: 'consumer',
-        framework: 'python-httpx',
+        framework: `python-${clientModule}`,
         method: methodNode.text.toUpperCase(),
         path,
         name: null,
@@ -1501,19 +1545,16 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
       });
     }
 
-    // Consumers: httpx.AsyncClient.request("METHOD", "url")
-    for (const match of runCompiledPatterns(HTTPX_ASYNC_CLIENT_GENERIC_PATTERNS, tree)) {
+    for (const match of runCompiledPatterns(HTTP_CLIENT_GENERIC_PATTERNS, tree)) {
       const clientNode = match.captures.client;
-      const methodNode = match.captures.http_method;
-      const pathNode = match.captures.path;
-      if (!clientNode || !methodNode || !pathNode) continue;
-      if (!hasTrackedHttpxAsyncClient(httpxAsyncClients, clientNode)) continue;
-      const methodRaw = unquoteLiteral(methodNode.text);
-      const path = pythonUrlLiteral(pathNode);
-      if (methodRaw === null || path === null) continue;
+      const request = readRequestArguments(match.captures.args);
+      if (!request || !clientNode) continue;
+      const clientModule = clientModuleFor(clientNode);
+      if (!clientModule) continue;
+      const { methodRaw, path, pathNode } = request;
       out.push({
         role: 'consumer',
-        framework: 'python-httpx',
+        framework: `python-${clientModule}`,
         method: methodRaw.toUpperCase(),
         path,
         name: null,

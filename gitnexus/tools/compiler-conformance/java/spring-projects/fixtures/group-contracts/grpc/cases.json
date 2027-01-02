@@ -46,6 +46,80 @@
     ]
   },
   {
+    "name": "test_extract_java_future_stub_returns_consumer",
+    "project": "java-future-stub-returns-consumer",
+    "expected": [
+      {
+        "contractId": "grpc::AuthService/*",
+        "type": "grpc",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/main/java/AuthClient.java",
+          "name": "AuthServiceStub"
+        },
+        "symbolName": "AuthServiceStub",
+        "confidence": 0.55,
+        "meta": {
+          "service": "AuthService",
+          "source": "java_stub",
+          "extractionStrategy": "source_scan"
+        }
+      }
+    ]
+  },
+  {
+    "name": "test_extract_java_blocking_v2_stub_returns_consumer",
+    "project": "java-blocking-v2-stub-returns-consumer",
+    "expected": [
+      {
+        "contractId": "grpc::AuthService/*",
+        "type": "grpc",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/main/java/AuthClient.java",
+          "name": "AuthServiceStub"
+        },
+        "symbolName": "AuthServiceStub",
+        "confidence": 0.55,
+        "meta": {
+          "service": "AuthService",
+          "source": "java_stub",
+          "extractionStrategy": "source_scan"
+        }
+      }
+    ]
+  },
+  {
+    "name": "test_ignore_java_stub_lookalikes",
+    "project": "ignore-stub-lookalikes",
+    "expected": []
+  },
+  {
+    "name": "test_extract_java_async_stub_returns_consumer",
+    "project": "java-async-stub-returns-consumer",
+    "expected": [
+      {
+        "contractId": "grpc::AuthService/*",
+        "type": "grpc",
+        "role": "consumer",
+        "symbolUid": "",
+        "symbolRef": {
+          "filePath": "src/main/java/AuthClient.java",
+          "name": "AuthServiceStub"
+        },
+        "symbolName": "AuthServiceStub",
+        "confidence": 0.55,
+        "meta": {
+          "service": "AuthService",
+          "source": "java_stub",
+          "extractionStrategy": "source_scan"
+        }
+      }
+    ]
+  },
+  {
     "name": "test_consumer_with_import_emits_fqn_contract_id_without_local_proto",
     "project": "consumer-with-import-emits-fqn-contract-id",
     "expected": [

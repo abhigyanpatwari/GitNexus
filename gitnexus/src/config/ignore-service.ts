@@ -523,6 +523,13 @@ export const createWatchIgnorePredicate = async (repoPath: string, options?: Ign
   });
 };
 
+/** Scanner policy for walkers that supply repository-relative paths instead of glob entries. */
+export async function createScanIgnorePredicate(repoPath: string, options?: IgnoreOptions) {
+  const policy = await createPathPolicy(repoPath, options);
+  return (relative: string, directory = false) =>
+    policy.ignored(relative.replaceAll('\\', '/'), directory);
+}
+
 async function createPathPolicy(givenPath: string, options?: IgnoreOptions) {
   // Declared-source checks reject linked directories, but the root may be one.
   const repoPath = await resolveGlobRoot(givenPath);

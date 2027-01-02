@@ -1,3 +1,6 @@
+import type { SyntaxNode } from 'tree-sitter';
+import { prototypePropertyKey } from '../../../ingestion/utils/ecmascript-literals.js';
+import { staticString } from '../ecmascript-bindings.js';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
 import {
@@ -7,12 +10,68 @@ import {
 } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
 
+function staticTopic(value: SyntaxNode): string | null {
+  return value.hasError ? null : staticString(value);
+}
+
+function optionKey(node: SyntaxNode): string | null {
+  if (node.type !== 'computed_property_name') return prototypePropertyKey(node.text);
+  const value = node.namedChildren.find((child) => !child.isExtra);
+  if (value?.type !== 'string' && value?.type !== 'template_string') return null;
+  return staticTopic(value);
+}
+
+function spreadSource(option: SyntaxNode) {
+  let source = option.namedChildren.find((child) => !child.isExtra);
+  while (source?.type === 'parenthesized_expression')
+    source = source.namedChildren.find((child) => !child.isExtra);
+  return source?.type === 'object' ? source : null;
+}
+
+// Walk in reverse evaluation order. An unknown spread or computed key can
+// replace any earlier value, including one in an enclosing options object.
+function* topicProperties(options: SyntaxNode) {
+  const pending = options.namedChildren.slice();
+  for (let option = pending.pop(); option; option = pending.pop()) {
+    if (option.type === 'spread_element') {
+      const source = spreadSource(option);
+      if (!source) return;
+      for (const child of source.namedChildren) pending.push(child);
+      continue;
+    }
+    yield option;
+  }
+}
+
+function effectiveTopicValue(options: SyntaxNode, key: string): SyntaxNode | null {
+  for (const option of topicProperties(options)) {
+    const property =
+      option.type === 'shorthand_property_identifier'
+        ? option
+        : (option.childForFieldName('key') ?? option.childForFieldName('name'));
+    if (!property) continue;
+    const name = optionKey(property);
+    if (name === null) return null;
+    if (name === key) return option.childForFieldName('value');
+  }
+  return null;
+}
+
+function kafkaOptions(options: SyntaxNode, key: 'topic' | 'topics') {
+  const value = effectiveTopicValue(options, key);
+  if (!value) return null;
+  if (key === 'topic') return staticTopic(value);
+  if (value.type !== 'array') return null;
+  return value.namedChildren.map(staticTopic).filter((name) => name !== null);
+}
+
 /**
  * Node.js / TypeScript topic extraction patterns.
  *
  * Detects kafkajs, amqplib (RabbitMQ), and nats.js producer/consumer APIs:
  *   - `producer.send({ topic: 'xxx', ... })` (kafkajs)
  *   - `consumer.subscribe({ topic: 'xxx', ... })` (kafkajs)
+ *   - `consumer.subscribe({ topics: ['xxx', 'yyy'], ... })` (kafkajs 2)
  *   - `channel.consume("queue", ...)` / `channel.publish(...)` / `channel.sendToQueue(...)`
  *   - `nc.subscribe("topic")` / `js.subscribe("topic")`
  *   - `nc.publish("topic", ...)` / `js.publish("topic", ...)`
@@ -24,49 +83,35 @@ import type { TopicMeta } from './types.js';
  * instances — `.js` files use the JavaScript grammar, `.ts` uses
  * TypeScript.typescript, and `.tsx` uses TypeScript.tsx.
  *
- * Every query MUST bind `@value` to the topic literal node.
+ * Bind `@value` to the topic literal or Kafka options object.
  */
+function kafkaTopic(role: TopicMeta['role'], key: 'topic' | 'topics'): PatternSpec<TopicMeta> {
+  const [object, property] = role === 'provider' ? ['producer', 'send'] : ['consumer', 'subscribe'];
+  return {
+    meta: {
+      role,
+      broker: 'kafka',
+      confidence: 0.8,
+      symbolName: `${object}.${property}`,
+      decode: (node) => kafkaOptions(node, key),
+    },
+    query: `
+      (call_expression
+        function: (member_expression
+          object: (identifier) @obj (#eq? @obj "${object}")
+          property: (property_identifier) @prop (#eq? @prop "${property}"))
+        arguments: (arguments . (comment)* . (object) @value))
+    `,
+  };
+}
+
 const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
+  kafkaTopic('provider', 'topic'),
+  kafkaTopic('consumer', 'topic'),
+  kafkaTopic('consumer', 'topics'),
   {
     meta: {
-      role: 'provider',
-      broker: 'kafka',
-      confidence: 0.8,
-      symbolName: 'producer.send',
-    },
-    query: `
-      (call_expression
-        function: (member_expression
-          object: (identifier) @obj (#eq? @obj "producer")
-          property: (property_identifier) @prop (#eq? @prop "send"))
-        arguments: (arguments
-          (object
-            (pair
-              key: (property_identifier) @key (#eq? @key "topic")
-              value: [(string) (template_string)] @value))))
-    `,
-  },
-  {
-    meta: {
-      role: 'consumer',
-      broker: 'kafka',
-      confidence: 0.8,
-      symbolName: 'consumer.subscribe',
-    },
-    query: `
-      (call_expression
-        function: (member_expression
-          object: (identifier) @obj (#eq? @obj "consumer")
-          property: (property_identifier) @prop (#eq? @prop "subscribe"))
-        arguments: (arguments
-          (object
-            (pair
-              key: (property_identifier) @key (#eq? @key "topic")
-              value: [(string) (template_string)] @value))))
-    `,
-  },
-  {
-    meta: {
+      decode: staticTopic,
       role: 'consumer',
       broker: 'rabbitmq',
       confidence: 0.8,
@@ -82,6 +127,7 @@ const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
   },
   {
     meta: {
+      decode: staticTopic,
       role: 'provider',
       broker: 'rabbitmq',
       confidence: 0.8,
@@ -97,6 +143,7 @@ const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
   },
   {
     meta: {
+      decode: staticTopic,
       role: 'provider',
       broker: 'rabbitmq',
       confidence: 0.8,
@@ -112,6 +159,7 @@ const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
   },
   {
     meta: {
+      decode: staticTopic,
       role: 'consumer',
       broker: 'nats',
       confidence: 0.8,
@@ -127,6 +175,7 @@ const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
   },
   {
     meta: {
+      decode: staticTopic,
       role: 'provider',
       broker: 'nats',
       confidence: 0.8,

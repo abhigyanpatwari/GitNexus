@@ -398,6 +398,19 @@ process.once('beforeExit', () => {
   void closeAllCachedBridges();
 });
 
+// Keep the optional WAL and checkpoint snapshot paired with their database
+// during replacement and recovery. LadybugDB checks the database ID on open.
+async function moveBridgeSidecars(from: string, to: string): Promise<void> {
+  for (const suffix of LBUG_SIDECAR_SUFFIXES) {
+    try {
+      await fsp.access(from + suffix);
+      await retryRename(from + suffix, to + suffix);
+    } catch {
+      /* best effort, as for cleanup */
+    }
+  }
+}
+
 async function removeLbugFile(basePath: string): Promise<void> {
   const candidates = [basePath, ...LBUG_SIDECAR_SUFFIXES.map((s) => `${basePath}${s}`)];
   for (const f of candidates) {
@@ -1107,6 +1120,20 @@ export interface WriteBridgeReport {
 
 const MAX_SAMPLE_ERRORS = 10;
 
+// A name-only HEAD selection can gain a UID during contract deduplication.
+// Resolve it against the selected contract only, and only for a unique UID.
+function indexSelectedProvider(contracts: StoredContract[]) {
+  const ids = new Map<string, string | null>();
+  for (const { repo, contractId, type, role, symbolRef, symbolUid } of contracts) {
+    if (role !== 'provider' || type !== 'http' || !symbolUid) continue;
+    const { filePath, name } = symbolRef;
+    const key = contractNodeId(repo, contractId, role, filePath, '', name);
+    const id = contractNodeId(repo, contractId, role, filePath, symbolUid);
+    ids.set(key, ids.has(key) ? null : id);
+  }
+  return ids;
+}
+
 function errMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   try {
@@ -1217,6 +1244,7 @@ export async function writeBridgeUnlocked(
       // endpoints — see ContractLookupIndex.
       const lookupIndex = createContractLookupIndex();
       const insertedNodes = new Set<string>();
+      let selectedProviderIds: Map<string, string | null> | undefined;
 
       // Insert contracts — tolerate individual failures (e.g., a corrupt meta
       // that can't be serialized). The whole sync must not fail because one
@@ -1311,20 +1339,26 @@ export async function writeBridgeUnlocked(
         endpoint: CrossLink['from'],
         role: 'consumer' | 'provider',
       ) => {
+        const selected = role === 'provider' ? link.providerContractId : undefined;
         // One symbol can hold several contracts, and several symbols in a file can
         // share a name, so prefer the row of this exact contract and endpoint.
         const id = contractNodeId(
           endpoint.repo,
-          link.contractId,
+          selected ?? link.contractId,
           role,
           endpoint.symbolRef.filePath,
           endpoint.symbolUid,
           endpoint.symbolRef.name,
         );
         if (insertedNodes.has(id)) return id;
+        if (selected && !endpoint.symbolUid) {
+          selectedProviderIds ??= indexSelectedProvider(contracts);
+          const resolved = selectedProviderIds.get(id);
+          return resolved && insertedNodes.has(resolved) ? resolved : null;
+        }
         // Several Socket.IO contracts can share an indexed File UID, so only the
         // row for this direction, channel and event belongs to this link.
-        if (link.type === 'socketio') return null;
+        if (selected || link.type === 'socketio') return null;
         return findContractNode(
           lookupIndex,
           endpoint.repo,
@@ -1387,42 +1421,15 @@ export async function writeBridgeUnlocked(
     }
 
     // 3. Atomic swap: old→.bak, tmp→final, rm .bak
-    //
-    // The current database file (with its `.wal` / `.shadow` sidecars) is
-    // moved aside, then the freshly built tmp database takes its place.
-    // We move the sidecars together with the main file so the open below
-    // and any external readers see a consistent set; orphan sidecars from
-    // the tmp namespace are then removed because LadybugDB looks for them
-    // under the renamed-to base name and would reject mismatching IDs.
     try {
       await fsp.access(finalPath);
       await retryRename(finalPath, bakPath);
-      for (const suffix of LBUG_SIDECAR_SUFFIXES) {
-        try {
-          await fsp.access(`${finalPath}${suffix}`);
-          await retryRename(`${finalPath}${suffix}`, `${bakPath}${suffix}`);
-        } catch {
-          /* sidecar absent — nothing to move */
-        }
-      }
+      await moveBridgeSidecars(finalPath, bakPath);
     } catch {
       /* no existing db */
     }
     await retryRename(tmpPath, finalPath);
-    for (const suffix of LBUG_SIDECAR_SUFFIXES) {
-      // Rename — not delete — so the WAL (which may carry uncommitted-at-
-      // close-time pages on a graceful close, depending on
-      // `autoCheckpoint` / `checkpointThreshold`) and the `.shadow`
-      // checkpoint snapshot stay paired with the database file under its
-      // final name. LadybugDB 0.16.0's database-id check rejects an open
-      // when the sidecars belong to a different base name.
-      try {
-        await fsp.access(`${tmpPath}${suffix}`);
-        await retryRename(`${tmpPath}${suffix}`, `${finalPath}${suffix}`);
-      } catch {
-        /* sidecar absent — nothing to move */
-      }
-    }
+    await moveBridgeSidecars(tmpPath, finalPath);
     await removeLbugFile(bakPath);
 
     // 4. Write the new meta.json, STAMPED WITH THE FILE IT DESCRIBES.
@@ -1556,14 +1563,7 @@ async function ensureBridgeDbFileAvailable(groupDir: string): Promise<boolean> {
     try {
       await fsp.access(bakPath);
       await retryRename(bakPath, dbPath);
-      for (const suffix of LBUG_SIDECAR_SUFFIXES) {
-        try {
-          await fsp.access(`${bakPath}${suffix}`);
-          await retryRename(`${bakPath}${suffix}`, `${dbPath}${suffix}`);
-        } catch {
-          /* sidecar absent */
-        }
-      }
+      await moveBridgeSidecars(bakPath, dbPath);
       return true;
     } catch {
       return false;

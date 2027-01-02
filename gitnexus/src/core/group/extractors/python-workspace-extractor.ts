@@ -1,5 +1,7 @@
+import type { SyntaxNode } from 'tree-sitter';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { parse as parseToml } from 'smol-toml';
 import type { CypherExecutor } from '../contract-extractor.js';
 import type { GroupManifestLink, ContractRole } from '../types.js';
 import { getPythonParser } from '../../ingestion/languages/python/query.js';
@@ -50,59 +52,308 @@ async function parsePythonManifest(
   } catch {
     return null;
   }
-  return parseSetupPy(content);
+  return parseSetupPy(content, setupPyPath);
 }
 
 function parsePyproject(
   content: string,
 ): { name: string; importName: string; deps: string[] } | null {
-  const nameMatch = content.match(/^\[project\]\s*\n(?:[^\n\[]*\n)*?name\s*=\s*"([^"]+)"/m);
-  if (!nameMatch) return null;
-  const name = nameMatch[1];
-  const importName = toPythonImportName(name);
-
-  const deps: string[] = [];
-  const depsMatch = content.match(/^\[project\]\s*\n[\s\S]*?dependencies\s*=\s*\[([\s\S]*?)\]/m);
-  if (depsMatch) {
-    const depLines = depsMatch[1].matchAll(/"([^"]+)"/g);
-    for (const m of depLines) {
-      deps.push(extractPepName(m[1]));
+  let project;
+  try {
+    project = parseToml(content).project;
+  } catch {
+    return null;
+  }
+  if (
+    !project ||
+    typeof project !== 'object' ||
+    !('name' in project) ||
+    typeof project.name !== 'string'
+  )
+    return null;
+  const deps = new Set<string>();
+  function collect(list: unknown) {
+    if (!Array.isArray(list)) return;
+    for (const spec of list) {
+      if (typeof spec === 'string') deps.add(extractPepName(spec));
     }
   }
+  collect(project.dependencies);
+  const optional = project['optional-dependencies'];
+  if (optional && typeof optional === 'object') {
+    for (const list of Object.values(optional)) collect(list);
+  }
+  return { name: project.name, importName: toPythonImportName(project.name), deps: [...deps] };
+}
 
-  const optMatch = content.match(/\[project\.optional-dependencies\]\s*\n([\s\S]*?)(?=\n\[|$)/);
-  if (optMatch) {
-    const optDeps = optMatch[1].matchAll(/"([^"]+)"/g);
-    for (const m of optDeps) {
-      deps.push(extractPepName(m[1]));
+function setupNames(root: SyntaxNode): Set<string> {
+  const names = new Set(['setup', 'setuptools.setup', 'distutils.core.setup']);
+  const modules = new Set(['setuptools', 'distutils.core']);
+  for (const node of root.descendantsOfType(['aliased_import', 'dotted_name'])) {
+    const imported = node.childForFieldName('name')?.text ?? node.text;
+    const alias = node.childForFieldName('alias')?.text ?? imported;
+    const from = node.parent?.childForFieldName('module_name')?.text;
+    if (
+      (node.parent?.type === 'import_statement' && modules.has(imported)) ||
+      (from === 'distutils' && imported === 'core')
+    )
+      names.add(`${alias}.setup`);
+    if (from && modules.has(from) && imported === 'setup') names.add(alias);
+  }
+  return names;
+}
+
+const REQUIREMENT_BOUNDARY = /[[><=!~;]/;
+
+function setupLiteralParts(value: SyntaxNode) {
+  const pending = [value];
+  const parts: SyntaxNode[] = [];
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    if (node.type === 'comment') continue;
+    if (
+      node.type === 'concatenated_string' ||
+      node.type === 'parenthesized_expression' ||
+      (node.type === 'binary_operator' && node.childForFieldName('operator')?.text === '+')
+    ) {
+      const children = node.namedChildren;
+      for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+    } else {
+      parts.push(node);
     }
   }
+  return parts;
+}
 
-  return { name, importName, deps: [...new Set(deps)] };
+function setupStringContent(fragment: SyntaxNode) {
+  const text = fragment.text;
+  let start = 0;
+  let value = '';
+  // Only remove continuations the Python grammar marked as escapes. A
+  // backslash and newline in a raw string are part of the value.
+  for (const child of fragment.namedChildren) {
+    if (child.type !== 'escape_sequence' || !/^\\\r?\n$/.test(child.text)) continue;
+    value += text.slice(start, child.startIndex - fragment.startIndex);
+    start = child.endIndex - fragment.startIndex;
+  }
+  return value + text.slice(start);
+}
+
+function setupLiteral(value: SyntaxNode | null | undefined, requirement = false) {
+  if (!value) return;
+  const parts = setupLiteralParts(value);
+  if (parts.some((part) => part.type !== 'string' || !/^[ruf]*['"]/i.test(part.text))) return;
+  let text = '';
+  for (const fragment of parts.flatMap((part) => part.namedChildren)) {
+    if (fragment.type === 'string_content') text += setupStringContent(fragment);
+    // An interpolation after a version or extras delimiter cannot change the
+    // package name. Never guess a name containing an interpolation.
+    if (fragment.type === 'interpolation')
+      return requirement && REQUIREMENT_BOUNDARY.test(text) ? text.trim() : undefined;
+  }
+  return text.trim();
+}
+
+function expandedSetupArguments(splat: SyntaxNode, assignments: Map<string, SyntaxNode>) {
+  let args = splat.firstNamedChild;
+  if (args?.type === 'identifier') args = assignments.get(args.text);
+  if (args?.type === 'dictionary') return args.namedChildren;
+  if (args?.type === 'call' && args.childForFieldName('function')?.text === 'dict') {
+    return args.childForFieldName('arguments')?.namedChildren ?? [];
+  }
+  return [];
+}
+
+type SetupInvocation = { call: SyntaxNode; locals: ReadonlySet<string> };
+
+// An assignment anywhere in the wrapper binds a local name, even when the
+// branch that supplied its value isn't known at the setup call.
+function wrapperLocals(scope: SyntaxNode) {
+  const params = scope.childForFieldName('parameters')?.namedChildren ?? [];
+  const locals = new Set(
+    params.map((param) => (param.childForFieldName('name') ?? param.firstNamedChild ?? param).text),
+  );
+  for (const assignment of scope.descendantsOfType(['assignment', 'augmented_assignment'])) {
+    const name = assignment.childForFieldName('left');
+    if (name?.type !== 'identifier') continue;
+    const owner = assignment.closest(['function_definition', 'class_definition', 'lambda']);
+    if (owner?.id === scope.id) locals.add(name.text);
+  }
+  return locals;
+}
+
+function listMutation(call: SyntaxNode) {
+  if (call.type !== 'call' || call.parent?.type !== 'expression_statement') return;
+  const fn = call.childForFieldName('function');
+  const receiver = fn?.childForFieldName('object');
+  const method = fn?.childForFieldName('attribute')?.text;
+  if (receiver?.type !== 'identifier' || !method) return;
+  if (['append', 'extend', 'insert', 'clear', 'pop', 'remove'].includes(method))
+    return { receiver, method };
+}
+
+function collectAssignments(
+  statement: SyntaxNode,
+  assignments: Map<string, SyntaxNode>,
+  locals?: ReadonlySet<string>,
+) {
+  for (let s = statement.previousNamedSibling; s; s = s.previousNamedSibling) {
+    const expr = s.firstNamedChild;
+    if (!expr) continue;
+    const mutation = listMutation(expr);
+    if (!mutation && expr.type !== 'assignment' && expr.type !== 'augmented_assignment') continue;
+    // Keep the operation so dependencyItems can inspect the prior list.
+    const value = expr.type === 'assignment' ? expr.childForFieldName('right') : expr;
+    const name = mutation?.receiver ?? expr.childForFieldName('left');
+    if (name?.type !== 'identifier' || !value) continue;
+    if (!assignments.has(name.text) && !locals?.has(name.text)) assignments.set(name.text, value);
+  }
+}
+
+function setupAssignments(setup: SyntaxNode, invocation?: SetupInvocation) {
+  const assignments = new Map<string, SyntaxNode>();
+  let locals: ReadonlySet<string> | undefined;
+  // Walk backwards through the enclosing blocks, including a main guard.
+  // Assignments in sibling branches cannot supply a value here.
+  let node: SyntaxNode | null = setup;
+  while (node) {
+    if (invocation && node.type === 'function_definition') {
+      // Locals and parameters win. Global names are looked up at the call.
+      locals = invocation.locals;
+      node = invocation.call;
+    }
+    if (node.parent?.type === 'module' || node.parent?.type === 'block')
+      collectAssignments(node, assignments, locals);
+    node = node.parent;
+  }
+  return assignments;
+}
+
+function setupArguments(setup: SyntaxNode, invocation?: SetupInvocation) {
+  const assignments = setupAssignments(setup, invocation);
+  const values = new Map<string, SyntaxNode>();
+  const args = setup.childForFieldName('arguments')?.namedChildren ?? [];
+  const expanded = args.flatMap((arg) =>
+    arg.type === 'dictionary_splat' ? expandedSetupArguments(arg, assignments) : [arg],
+  );
+  for (const arg of expanded) {
+    const key = arg.childForFieldName('name')?.text ?? setupLiteral(arg.childForFieldName('key'));
+    const value = arg.childForFieldName('value');
+    if (key && value)
+      values.set(key, value.type === 'identifier' ? (assignments.get(value.text) ?? value) : value);
+  }
+  return values;
+}
+
+function* mutationItems(call: SyntaxNode, pending: SyntaxNode[]) {
+  const mutation = listMutation(call);
+  // clear empties the list. For pop and remove the surviving entries may
+  // depend on runtime values, so stop at that mutation.
+  if (!mutation || !['append', 'extend', 'insert'].includes(mutation.method)) return;
+  pending.push(mutation.receiver);
+  const args = call
+    .childForFieldName('arguments')
+    ?.namedChildren.filter((arg) => arg.type !== 'comment');
+  const added = args?.[mutation.method === 'insert' ? 1 : 0];
+  if (!added) return;
+  if (mutation.method === 'extend') pending.push(added);
+  else yield added;
+}
+
+function* dependencyItems(
+  value: SyntaxNode | undefined,
+  invocation?: SetupInvocation,
+): Iterable<SyntaxNode> {
+  const pending = value ? [value] : [];
+  const visited = new Set<number>();
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    if (visited.has(node.id)) continue;
+    visited.add(node.id);
+    if (node.type === 'list' || node.type === 'tuple') yield* node.namedChildren;
+    else if (node.type === 'call') yield* mutationItems(node, pending);
+    else if (node.type === 'identifier') {
+      const assigned = setupAssignments(node, invocation).get(node.text);
+      if (assigned) pending.push(assigned);
+    } else if (
+      node.type === 'parenthesized_expression' ||
+      ['+', '+='].includes(node.childForFieldName('operator')?.text ?? '')
+    ) {
+      for (const child of node.namedChildren) pending.push(child);
+    }
+  }
+}
+
+// setup.py often puts the setup call in main() and invokes it from a main
+// guard. Only consider a top-level wrapper we actually see being called.
+function invokedSetupWrappers(root: SyntaxNode) {
+  const definitions = new Map<string, number>();
+  const invoked = new Map<number, SyntaxNode>();
+  const fields: Record<string, string> = {
+    function_definition: 'name',
+    call: 'function',
+    assignment: 'left',
+  };
+  for (const node of root.descendantsOfType(Object.keys(fields))) {
+    if (node.closest(['class_definition', 'function_definition', 'lambda'])) continue;
+    const target = node.childForFieldName(fields[node.type]);
+    if (target?.type !== 'identifier') continue;
+    if (node.type === 'function_definition') {
+      definitions.set(target.text, node.id);
+    } else if (node.type === 'assignment') {
+      definitions.delete(target.text);
+    } else {
+      const id = definitions.get(target.text);
+      if (id !== undefined && !invoked.has(id)) invoked.set(id, node);
+    }
+  }
+  return invoked;
+}
+
+function setupRequirements(value: SyntaxNode | undefined, invocation?: SetupInvocation) {
+  const deps = new Set<string>();
+  for (const item of dependencyItems(value, invocation)) {
+    const spec = setupLiteral(item, true);
+    if (spec) deps.add(extractPepName(spec));
+  }
+  return [...deps];
 }
 
 function parseSetupPy(
   content: string,
+  file: string,
 ): { name: string; importName: string; deps: string[] } | null {
-  const nameMatch = content.match(/name\s*=\s*['"]([^'"]+)['"]/);
-  if (!nameMatch) return null;
-  const name = nameMatch[1];
-  const importName = toPythonImportName(name);
-
-  const deps: string[] = [];
-  const installMatch = content.match(/install_requires\s*=\s*\[([\s\S]*?)\]/);
-  if (installMatch) {
-    const depLines = installMatch[1].matchAll(/['"]([^'"]+)['"]/g);
-    for (const m of depLines) {
-      deps.push(extractPepName(m[1]));
+  let tree;
+  try {
+    tree = parseSourceSafe(getPythonParser(), content, undefined, undefined, file);
+  } catch (error) {
+    if (error instanceof ParseTimeoutError) {
+      logger.warn(
+        { file, budgetMs: error.budgetMs },
+        'Skipping package after setup.py parse timeout',
+      );
+      return null;
     }
+    throw error;
   }
-
-  return { name, importName, deps: [...new Set(deps)] };
+  const names = setupNames(tree.rootNode);
+  const wrappers = invokedSetupWrappers(tree.rootNode);
+  for (const call of tree.rootNode.descendantsOfType('call')) {
+    const fn = call.childForFieldName('function')?.text;
+    if (!fn || !names.has(fn)) continue;
+    const scope = call.closest(['class_definition', 'function_definition', 'lambda']);
+    const site = scope && wrappers.get(scope.id);
+    if (scope && !site) continue;
+    const invocation = scope && site ? { call: site, locals: wrapperLocals(scope) } : undefined;
+    const args = setupArguments(call, invocation);
+    const name = setupLiteral(args.get('name'));
+    if (!name) continue;
+    const deps = setupRequirements(args.get('install_requires'), invocation);
+    return { name, importName: toPythonImportName(name), deps };
+  }
+  return null;
 }
 
 function extractPepName(spec: string): string {
-  return spec.split(/[><=!~;\[]/)[0].trim();
+  return spec.split(REQUIREMENT_BOUNDARY)[0].trim();
 }
 
 function toPythonImportName(name: string): string {
