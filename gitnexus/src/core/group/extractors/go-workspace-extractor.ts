@@ -97,9 +97,10 @@ async function readPackageName(dir: string): Promise<string | null> {
     }
     const packageName = inferGoPackageName(content);
     if (!packageName || packageName === 'main' || packageName === 'documentation') continue;
-    const constraint = BUILD_CONSTRAINT_RE.exec(
-      content.slice(0, content.search(/^package\s/m)),
-    )?.[1];
+    // Constraints are line comments before the package name. A block comment can contain anything.
+    const lines = content.replace(/\/\*[\s\S]*?\*\//g, '');
+    const header = lines.slice(0, lines.search(/^\s*package\s/m));
+    const constraint = BUILD_CONSTRAINT_RE.exec(header)?.[1];
     if (constraint === undefined) return packageName;
     // A generator or a `tools.go` can have its own package name, so other files are better
     if (constraint !== 'ignore') constrained ??= packageName;

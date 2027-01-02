@@ -132,6 +132,10 @@ describe('GoWorkspaceExtractor', () => {
     await writeFile(`lib${folder}/a_test.go`, 'package lib_test\n');
     await writeFile(`lib${folder}/a_gen.go`, '//go:build ignore\n\npackage gen\n');
     await writeFile(`lib${folder}/a_old.go`, '// +build ignore\n\npackage old\n');
+    await writeFile(
+      `lib${folder}/a_note.go`,
+      '/*\npackage note\n*/\n//go:build ignore\n\npackage gen\n',
+    );
     await writeFile(`lib${folder}/a_cmd.go`, 'package main\n');
     await writeFile(`lib${folder}/a_doc.go`, 'package documentation\n');
     await writeFile(`lib${folder}/_a.go`, 'package draft\n');
@@ -241,6 +245,20 @@ describe('GoWorkspaceExtractor', () => {
     );
 
     expect(result.links.map((link) => link.contract)).toEqual(['org/lib/v2::Config']);
+  });
+
+  it('does not take a constraint in a block comment for a real one', async () => {
+    await writeFile('lib/go.mod', 'module org/lib/v2\n');
+    await writeFile('lib/lib.go', '/*\n//go:build ignore\n*/\npackage lib\n');
+    await writeFile('app/go.mod', 'module org/app\n\nrequire org/lib/v2 v2.0.0\n');
+    await writeFile('app/a.go', 'package main\n\nimport "org/lib/v2"\n\nvar c lib.Config\n');
+
+    const result = await extractGoWorkspaceLinks(
+      { lib: 'lib', app: 'app' },
+      new Map(['lib', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
+    );
+
+    expect(result.links).toHaveLength(1);
   });
 
   it('finds types through the name of the import', async () => {
