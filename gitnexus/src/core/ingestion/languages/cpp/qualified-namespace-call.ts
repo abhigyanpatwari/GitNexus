@@ -59,7 +59,12 @@ import {
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 import type { CppConstraintPayload } from './constraint-extractor.js';
 import { integerId, splitIntegerArgument } from './integer-literal.js';
-import { assumedCppResult, cppTransformedType } from './assumed-results.js';
+import {
+  assumedCppResult,
+  cppTransformedType,
+  withoutCppObjectCv,
+  withoutCppReference,
+} from './assumed-results.js';
 import type { cppTypeNameAt } from './member-lookup.js';
 import type { cppFactoryTypeArgument, CppDefaultSource } from './ctad.js';
 import {
@@ -655,14 +660,8 @@ function classFactoryResult(
 /** An auto function returns a copy. Like a parameter of type T, it drops a
  * reference first and then the const of the object, even if T is const User&. */
 function copiedResult(type: TypeRef): TypeRef {
-  const object = type.declaredSpelling?.replace(/&{1,2}\s*$/, '').trim();
-  if (!object) return type;
-  const words = object.split(/\s+/);
-  const isCv = (word?: string) => word === 'const' || word === 'volatile';
-  while (isCv(words.at(-1))) words.pop();
-  // The const in "const T*" belongs to the pointee.
-  if (!words.at(-1)?.endsWith('*')) while (isCv(words[0])) words.shift();
-  return { ...type, declaredSpelling: words.join(' ') };
+  const object = type.declaredSpelling && withoutCppReference(type.declaredSpelling).trim();
+  return object ? { ...type, declaredSpelling: withoutCppObjectCv(object) } : type;
 }
 
 /** The result of a call ::name() if the global namespace declares no function of that name.
@@ -724,7 +723,8 @@ function factoryResult(
   const isDeduced = isDeducedResult(producer);
   const written = isDeduced ? facts?.deducedReturn : producer.returnType;
   if (!written) return producer;
-  const returnType = cppTransformedType(written) ?? written;
+  const transformed = cppTransformedType(written);
+  const returnType = transformed?.type ?? written;
   const declared: TypeRef = {
     rawName: normalizeCppTypeName(returnType, { preserveGlobal: true }),
     declaredSpelling: returnType,
@@ -734,7 +734,7 @@ function factoryResult(
     lookupPurpose: 'type',
     source: 'return-annotation',
   };
-  const result = lookup.factoryTypeArgument(
+  const argument = lookup.factoryTypeArgument(
     producer,
     cppSlotArguments(facts, explicit ?? []),
     declared,
@@ -742,7 +742,11 @@ function factoryResult(
     (a, b) => lookup.sameFactoryArgument(a, b, site, scopes),
     scopes,
   );
-  if (!result) return;
+  if (!argument) return;
+  const spelling = argument.declaredSpelling ?? argument.rawName;
+  const result = transformed?.apply
+    ? { ...argument, declaredSpelling: transformed.apply(spelling) }
+    : argument;
   // decltype(auto) keeps the exact type, and auto& or const auto add their own.
   const isCopy =
     isDeduced &&
@@ -788,14 +792,16 @@ function eligibleMemberDeclarations(
   });
   const seen = members.filter(
     (def) =>
-      visible?.(def) ?? (unread.has(def) || declarationVisible(def, callsite, caller, scopes)),
+      visible?.(def) ??
+      (unread.declared.has(def) || declarationVisible(def, callsite, caller, scopes)),
   );
   const isOnlyVisible = seen.length > 0 || mayNameLibraryFunction(callsite, explicit);
   const elsewhere = isOnlyVisible ? seen : declaredElsewhere(members, caller, scopes);
   // If every declaration is in a file we know, the one before the call is
-  // unreadable, as in DECLARE(f). A definition below the call still names it.
-  const available =
-    isOnlyVisible || elsewhere.length ? elsewhere : members.filter((def) => hasBody(def, scopes));
+  // unreadable, as in DECLARE(f). A definition below the call still names it, but
+  // not if that declaration is known to have other parameter types.
+  const isOnlyElsewhere = isOnlyVisible || elsewhere.length > 0 || unread.isMissing;
+  const available = isOnlyElsewhere ? elsewhere : members.filter((def) => hasBody(def, scopes));
   const declarations = inheritedTemplateDefaults(available, explicit?.length ?? 0, scopes).filter(
     (def) => acceptsExplicitArguments(def, explicit, callsite, scopes, lookup),
   );

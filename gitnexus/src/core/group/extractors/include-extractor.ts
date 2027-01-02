@@ -23,7 +23,6 @@ try {
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
 import type { ExtractedContract, RepoHandle } from '../types.js';
 import { readSafe } from './fs-utils.js';
-import { CPP_STANDARD_HEADERS } from '../../ingestion/languages/cpp/standard-headers.js';
 import { buildSuffixIndex, type SuffixIndex } from '../../ingestion/utils/suffix-index.js';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import { getMaxFileSizeBytes } from '../../ingestion/utils/max-file-size.js';
@@ -73,8 +72,9 @@ const SOURCE_EXTENSIONS = new Set<string>([
 const INCLUDE_QUERY_SRC = '(preproc_include path: (_) @import.source) @import';
 
 /**
- * Well-known C/C++ standard library headers that can appear in `#include "…"`
- * form (some projects use quotes for system headers).
+ * Well-known C standard library headers that can appear in `#include "…"`
+ * form (some projects use quotes for system headers). C++ headers such as
+ * `vector` have no extension, so they are skipped together with macro names.
  */
 const SYSTEM_HEADERS = new Set([
   // C standard
@@ -107,7 +107,6 @@ const SYSTEM_HEADERS = new Set([
   'uchar.h',
   'wchar.h',
   'wctype.h',
-  ...CPP_STANDARD_HEADERS,
 ]);
 
 /** Path prefixes that indicate system/kernel headers. */

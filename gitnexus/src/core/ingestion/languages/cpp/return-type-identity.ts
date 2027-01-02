@@ -97,10 +97,7 @@ function redeclaredType(previous: DeclaredType, next: DeclaredType): DeclaredTyp
 export class CppNamespaceTypes {
   private readonly types = new Map<string, DeclaredType>();
   // By simple name, the paths through an unnamed or inline namespace.
-  private readonly added = new Map<
-    string,
-    { readonly path: string; readonly at: SourcePosition }[]
-  >();
+  private readonly added = new Map<string, string[]>();
   readonly defs = { get: (id: string) => this.get(id)?.def };
 
   private declare(name: string | undefined, scope: string, node: SyntaxNode, target?: string) {
@@ -117,10 +114,9 @@ export class CppNamespaceTypes {
     }
     this.types.set(path, type);
     if (!path.includes('@')) return;
-    const { at } = type;
     const added = this.added.get(name);
-    if (added) added.push({ path, at });
-    else this.added.set(name, [{ path, at }]);
+    if (added) added.push(path);
+    else this.added.set(name, [path]);
   }
 
   add(node: SyntaxNode, scope: string) {
@@ -165,10 +161,11 @@ export class CppNamespaceTypes {
     const direct = this.types.get(path);
     if (direct && comparePositions(direct.at, at) < 0) return direct.isUnclear ? null : direct;
     const name = path.slice(path.lastIndexOf(':') + 1);
-    const added = this.added
-      .get(name)
-      ?.filter((entry) => comparePositions(entry.at, at) < 0 && namesPath(path, entry.path));
-    if (added?.length) return (added.length === 1 && this.get(added[0].path)) || null;
+    const added = (this.added.get(name) ?? []).filter((full) => {
+      const type = this.types.get(full);
+      return type && comparePositions(type.at, at) < 0 && namesPath(path, full);
+    });
+    if (added.length) return (added.length === 1 && this.get(added[0])) || null;
   }
 
   /** Lexical lookup from a namespace, ignoring declarations that follow the use. */

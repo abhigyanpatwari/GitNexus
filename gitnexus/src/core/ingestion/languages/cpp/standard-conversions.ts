@@ -358,7 +358,7 @@ export function standardStringViewRank(
 ): number {
   if (isCppPointerTypeClass(arg) || isCppPointerTypeClass(param)) return Infinity;
   const from = conversionType(argType, arg);
-  const isString = from === 'std::string' || from === 'std::wstring';
+  const isString = /^std::(?:w|u8|u16|u32)?string$/.test(from);
   const isView = conversionType(paramType, param) === from + '_view';
   // The conversion function is const, so a volatile string cannot call it.
   const converts = isString && isView && !arg?.cv.includes('volatile');

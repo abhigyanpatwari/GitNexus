@@ -1,7 +1,7 @@
 import type { SourcePosition, SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
-import { type CppArityInfo, computeCppDeclarationArity } from './arity-metadata.js';
+import { type CppArityInfo, computeCppDeclarationArity, typeSpelling } from './arity-metadata.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 
 /** A function whose prototype has no readable name. The parser takes API for the
@@ -14,6 +14,7 @@ export interface CppUnreadPrototype {
   readonly signature?: string;
   /** The template arguments of its parameter types. */
   readonly templateArguments?: string;
+  /** Each parameter as in "int|const:pointer:1". */
   readonly types?: readonly string[];
 }
 
@@ -38,36 +39,51 @@ const signatureOf = ({ parameterTypes: types, parameterTypeClasses }: CppArityIn
 const templateArgumentsOf = ({ parameterTypeClasses }: CppArityInfo) =>
   JSON.stringify(parameterTypeClasses?.map((type) => type?.templateArguments ?? []));
 
-/** Num can be an alias of int, but int and char are two types. */
+const shapedTypesOf = ({ parameterTypes, parameterTypeClasses }: CppArityInfo) =>
+  parameterTypes?.map((type, i) => {
+    const shape = parameterTypeClasses?.[i];
+    const name = typeSpelling(shape?.typeIdentity ?? shape?.base ?? type);
+    if (!shape || shape.indirection === 'value') return name + '|';
+    return name + '|' + [shape.cv, shape.indirection, shape.pointerDepth].join(':');
+  });
+
+/** Num can be an alias of int or of const int*, but int and long are two types, and so
+ * are int* and const int*. */
+function possiblySameType(a: string, b: string) {
+  const [name, other] = [a, b].map((type) => type.slice(0, type.indexOf('|')));
+  if (name === other) return a === b;
+  return ![name, other].every((type) => CPP_FUNDAMENTAL_POINTEE.test(type));
+}
+
 const possiblySameTypes = (a: readonly string[] = [], b: readonly string[] = []) =>
-  a.length === b.length &&
-  a.every(
-    (type, i) => type === b[i] || ![type, b[i]].every((name) => CPP_FUNDAMENTAL_POINTEE.test(name)),
-  );
+  a.length === b.length && a.every((type, i) => possiblySameType(type, b[i]));
 
 /** The functions that a visible unread prototype declares. Another
- * spelling of a parameter type still counts if no function has the exact types. */
+ * spelling of a parameter type still counts if no function has the exact types.
+ * "isMissing" is set if a prototype declares none of them, but another function. */
 export function declaredByUnreadPrototype(
   functions: readonly SymbolDefinition[],
   isVisible: (filePath: string, at: SourcePosition) => boolean,
-): Set<SymbolDefinition> {
+): { readonly declared: ReadonlySet<SymbolDefinition>; readonly isMissing: boolean } {
   const declared = new Set<SymbolDefinition>();
+  let isMissing = false;
   for (const path of new Set(functions.map(pathOf))) {
     const prototypes = [...(filesByName.get(path) ?? [])].flatMap((file) =>
       cppUnreadPrototypes(file).filter(({ name, at }) => name === path && isVisible(file, at)),
     );
     const named = prototypes.length ? functions.filter((def) => pathOf(def) === path) : [];
     for (const prototype of prototypes) {
-      const similar = named.filter((def) => possiblySameTypes(def.parameterTypes, prototype.types));
+      const similar = named.filter((def) => possiblySameTypes(shapedTypesOf(def), prototype.types));
       const sameTypes = similar.filter((def) => signatureOf(def) === prototype.signature);
       const exact = sameTypes.filter(
         (def) => templateArgumentsOf(def) === prototype.templateArguments,
       );
       const closest = [exact, sameTypes, similar].find((defs) => defs.length) ?? [];
+      if (!closest.length) isMissing = true;
       for (const def of closest) declared.add(def);
     }
   }
-  return declared;
+  return { declared, isMissing };
 }
 
 function isUnreadPrototype(value: unknown): value is CppUnreadPrototype {
@@ -127,7 +143,7 @@ function unreadPrototype(node: SyntaxNode): CppUnreadPrototype[] {
       at: { startLine: row + 1, startCol: column },
       signature: signatureOf(arity),
       templateArguments: templateArgumentsOf(arity),
-      types: arity.parameterTypes,
+      types: shapedTypesOf(arity),
     },
   ];
 }

@@ -28,7 +28,12 @@ import {
   withoutTypeComments,
 } from '../../utils/type-parameters.js';
 import { MAX_CPP_TEMPLATE_ARG_LENGTH, normalizeCppTemplateArgType } from './arity-metadata.js';
-import { cppArrowOperators } from './arrow-operators.js';
+import {
+  cppArrowOperators,
+  selectCppArrowOperator,
+  type CppArrowReceiver,
+} from './arrow-operators.js';
+import { withoutCppReference } from './assumed-results.js';
 import { isCppAnonymousNamespaceScope } from './file-local-linkage.js';
 import {
   combineCppCv,
@@ -3591,15 +3596,13 @@ function standardNamespace(ref: TypeRef, index: AliasIndex) {
  * step is enough for the usual member types. */
 function memberTypeSpelling(type: string, scope: Scope): string {
   const pointer = type.endsWith('*');
-  const name = type
-    .replace(/^const /, '')
-    .replace(/\*$/, '')
-    .trim();
+  const [cv] = /^(?:(?:const|volatile) )*/.exec(type) ?? [''];
+  const name = type.slice(cv.length).replace(/\*$/, '').trim();
   const alias = scope.bindings.get(name)?.find(({ def }) => isAlias(def))?.def.declaredType;
   if (!alias) return type;
   // The const in "const pointer" belongs to the pointer itself.
   if (alias.endsWith('*')) return pointer ? type : alias;
-  return (type.startsWith('const ') ? 'const ' : '') + alias + (pointer ? '*' : '');
+  return cv + alias + (pointer ? '*' : '');
 }
 
 /** Ref<T> with the arguments that Derived<Node> gives to its own T. An argument that
@@ -3637,14 +3640,15 @@ function passedType(
 function chainedPointee(
   ref: TypeRef,
   target: SymbolDefinition,
-  result: { type: string; scope: Scope; point: Position },
+  result: { type: string; isTemporary: boolean; scope: Scope; point: Position },
   index: AliasIndex,
   depth: number,
 ): TypeRef | undefined {
-  const name = result.type.replace(/^const\b|\bconst$/g, '').trim();
+  const { type: name, cv } = splitObjectCv(result.type);
   const open = name.indexOf('<');
   const leaf = open < 0 ? name : name.slice(0, open);
-  const next = passedType(ref, target, { name: leaf, list: name.slice(leaf.length), ...result });
+  const list = name.slice(leaf.length);
+  const next = passedType(ref, target, { name: leaf, list, scope: result.scope });
   if (!next || /[*&]$/.test(name)) return;
   const standard = cppStandardFactory(name);
   if (standard && standardNamespace(next, index)(standard.namespace)) {
@@ -3657,20 +3661,21 @@ function chainedPointee(
     index: indexForTranslationUnit(index, result.scope.filePath),
   });
   if (!owner || 'tag' in owner || isAlias(owner)) return;
-  return declaredPointee(next, owner, result.type !== name, index, depth);
+  const object = { isConst: cv.includes('const'), isTemporary: result.isTemporary };
+  return declaredPointee(next, owner, object, index, depth);
 }
 
 /** The pointer that an inherited "operator->" returns, if only one base has one. */
 function inheritedPointee(
   ref: TypeRef,
   target: SymbolDefinition,
-  isConst: boolean,
+  object: CppArrowReceiver,
   { index, scope, depth }: { index: AliasIndex; scope: Scope; depth: number },
 ): TypeRef | undefined {
   const found = cppWrittenBases(target.nodeId).flatMap(({ id, templateArguments: list }) => {
     const base = id ? index.scopes.defs.get(id) : undefined;
     const type = base && passedType(ref, target, { name: base.qualifiedName ?? '', list, scope });
-    return (type && declaredPointee(type, base, isConst, index, depth)) ?? [];
+    return (type && declaredPointee(type, base, object, index, depth)) ?? [];
   });
   return found.length === 1 ? found[0] : undefined;
 }
@@ -3680,29 +3685,30 @@ function inheritedPointee(
 function declaredPointee(
   ref: TypeRef,
   target: SymbolDefinition,
-  isConst: boolean,
+  object: CppArrowReceiver,
   index: AliasIndex,
   depth = 0,
 ): TypeRef | undefined {
-  const operators = cppArrowOperators(target);
-  const operator = operators.find(({ onConst }) => onConst === isConst) ?? operators[0];
+  const operator = selectCppArrowOperator(cppArrowOperators(target), object);
   const scope = classScope(target.nodeId, index.scopes);
   if (!scope || depth > MAX_ARROW_STEPS) return;
-  if (!operator) return inheritedPointee(ref, target, isConst, { index, scope, depth: depth + 1 });
+  if (!operator) return inheritedPointee(ref, target, object, { index, scope, depth: depth + 1 });
   const at = { startLine: operator.startLine, startCol: operator.startCol };
-  const type = memberTypeSpelling(operator.type, scope);
+  // A reference to a pointer gives access to the same members as the pointer.
+  const written = withoutCppReference(operator.type);
+  const type = memberTypeSpelling(written, scope);
+  const isTemporary = operator.type.slice(written.length) !== '&';
   if (!type.endsWith('*'))
-    return chainedPointee(ref, target, { type, scope, point: at }, index, depth + 1);
-  const pointee = type.slice(0, -1).trim();
-  const name = pointee.replace(/^const\b|\bconst$/g, '').trim();
+    return chainedPointee(ref, target, { type, isTemporary, scope, point: at }, index, depth + 1);
+  const { type: name, cv } = splitObjectCv(type.slice(0, -1));
   if (!name || /[*&]/.test(name)) return;
   const slots = classParameterSlots(target);
   const slot = slots.findIndex((parameter) => parameter.name === name);
   if (slot >= 0) {
     const argument = typeApplicationArguments(ref.rawName)?.[slot];
     if (!argument || target.templateArguments) return;
-    const cv = name === pointee ? '' : 'const ';
-    return typeNamed(ref.typeArgs?.[slot] ?? ref, `${cv}${argument}*`);
+    const qualified = cv === 'none' ? argument : `${cv} ${argument}`;
+    return typeNamed(ref.typeArgs?.[slot] ?? ref, qualified + '*');
   }
   // A member such as "using element_type = T" depends on the arguments as well.
   const isDependent =
@@ -3774,13 +3780,17 @@ function returnedPointee(ref: TypeRef, index: AliasIndex, site?: ReferenceSite) 
   const isStandard = !!standard && standardNamespace(ref, index)(standard.namespace);
   const owner = isStandard ? undefined : receiverAlias(ref, index, site, true);
   if (owner?.indirection) return;
-  const isConstObject = () => {
-    const object = cppArrowObject(file, site);
-    return object === 'const' || (object === 'result' && pointeeCv(spelling).includes('const'));
-  };
+  const object = cppArrowObject(file, site);
+  const isExact = object === 'result' || object === 'exact';
+  const isConstObject = () =>
+    object === 'const' || (isExact && pointeeCv(spelling).includes('const'));
   if (owner) {
     const type = unaliasedType(ref, owner.target, index);
-    return type && declaredPointee(type, owner.target, isConstObject(), index);
+    // A function that returns W& or a variable names an object that stays alive.
+    const isTemporary = object === 'result' && !/(?:^|[^&])&$/.test(spelling.trim());
+    return (
+      type && declaredPointee(type, owner.target, { isConst: isConstObject(), isTemporary }, index)
+    );
   }
   const element = wrappedArgument(ref, isStandard, index);
   if (!element) return;

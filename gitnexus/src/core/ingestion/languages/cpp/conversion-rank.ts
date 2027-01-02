@@ -27,6 +27,8 @@ import { normalizeCppParamType } from './arity-metadata.js';
 import {
   cppNestedConversionType,
   hasIndexedCppNestedClass,
+  sameCppConversionClass,
+  takesEveryCppInstance,
   withoutCppClassAlias,
 } from './member-lookup.js';
 import {
@@ -149,13 +151,28 @@ function isUserDefinedRank(rank: number): boolean {
   return rank >= 4 && rank < 5;
 }
 
+/** Box<T> takes every Box, but f(Box<Alias>) next to it can be the better overload. */
+function takesEveryInstance(
+  argument: ParameterTypeClass,
+  param: ParameterTypeClass,
+  other: ParameterTypeClass,
+): boolean {
+  return (
+    !isAmbiguousCppConversionClass(param.base) &&
+    !sameCppConversionClass(param.base, other.base) &&
+    takesEveryCppInstance(param, argument)
+  );
+}
+
 function isOpenConversion(
   rank: number,
   argument: ParameterTypeClass,
   param: ParameterTypeClass,
+  other: ParameterTypeClass,
 ): boolean {
-  if (rank < 4) return isOpenStandardConversion(argument, param);
-  return isUserDefinedRank(rank) && isOpenUserDefinedConversion(argument, param);
+  if (rank < 4)
+    return isOpenStandardConversion(argument, param) && !takesEveryInstance(argument, param, other);
+  return isUserDefinedRank(rank) && isOpenUserDefinedConversion(argument, param, other);
 }
 
 /** Box<T> takes the type of the argument if T can be deduced. */
@@ -190,8 +207,8 @@ function compareConversions(
 ): number {
   const order = conversionOrder(leftRank, rightRank, argument, left, right);
   if (!argument || !left || !right) return order;
-  const openLeft = isOpenConversion(leftRank, argument, left);
-  const openRight = isOpenConversion(rightRank, argument, right);
+  const openLeft = isOpenConversion(leftRank, argument, left, right);
+  const openRight = isOpenConversion(rightRank, argument, right, left);
   if (openLeft && openRight) return isSameConversionType(left, right) ? order : Number.NaN;
   if (openLeft) return openOrder(order, rightRank, left);
   if (openRight) return 0 - openOrder(0 - order, leftRank, right);

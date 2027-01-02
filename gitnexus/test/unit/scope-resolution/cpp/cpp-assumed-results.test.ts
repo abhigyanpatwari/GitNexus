@@ -16,7 +16,25 @@ describe('C++ type transformations in a return type', () => {
     ['typename ::std::decay<T>::type', 'T'],
     ['std::remove_reference_t<n::Box<T, U>>', 'n::Box<T, U>'],
   ])('reads %s as %s', (written, expected) => {
-    expect(cppTransformedType(written)).toBe(expected);
+    expect(cppTransformedType(written)?.type).toBe(expected);
+  });
+
+  it.each([
+    ['decay', 'const Dog&', 'Dog'],
+    ['remove_cvref', 'const volatile Dog&&', 'Dog'],
+    ['remove_cv', 'const Dog', 'Dog'],
+    ['remove_cv', 'const Dog&', 'const Dog&'],
+    ['remove_cv', 'const Dog* const', 'const Dog*'],
+    ['remove_const', 'const volatile Dog', 'volatile Dog'],
+    ['remove_volatile', 'Dog const volatile', 'Dog const'],
+    ['remove_reference', 'const Dog&', 'const Dog'],
+    ['add_const', 'Dog*', 'Dog* const'],
+    ['add_const', 'Dog&', 'Dog&'],
+    ['add_lvalue_reference', 'Dog&&', 'Dog&'],
+    ['add_rvalue_reference', 'Dog&', 'Dog&'],
+    ['add_rvalue_reference', 'Dog', 'Dog&&'],
+  ])('applies %s to %s', (trait, type, expected) => {
+    expect(cppTransformedType(`std::${trait}_t<T>`)?.apply?.(type)).toBe(expected);
   });
 
   it.each([
@@ -37,6 +55,7 @@ describe('C++ results of casts that are declared elsewhere', () => {
     ['std', 'any_cast', 'Dog', 'Dog'],
     ['std', 'any_cast', 'Dog*', 'Dog*'],
     ['std', 'get_if', 'n::Dog', 'n::Dog*'],
+    ['std', 'get_if', 'Dog*', 'Dog**'],
     ['std', 'static_pointer_cast', 'const Dog', 'std::shared_ptr<const Dog>'],
     ['std', 'static_pointer_cast', 'Dog*', 'std::shared_ptr<Dog*>'],
     ['lib', 'make', 'Dog', 'Dog'],

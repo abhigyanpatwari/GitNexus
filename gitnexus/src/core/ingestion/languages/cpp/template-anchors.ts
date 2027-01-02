@@ -19,6 +19,21 @@ function numberedReturnType(def: SymbolDefinition): string | undefined {
   return tokens.filter((token) => token !== 'typename').join(' ');
 }
 
+/** The templates with one name and the same parameters. */
+interface TemplateOverloads {
+  /** The first declaration for each return type. */
+  readonly first: Map<string | undefined, SymbolDefinition>;
+  /** Those with a node that no other declaration has used yet. */
+  readonly single: Set<SymbolDefinition>;
+  /** Declarations without a node, and with a return type that no earlier one has. */
+  readonly open: SymbolDefinition[];
+}
+
+function anchorAt(def: SymbolDefinition, prior: SymbolDefinition) {
+  const { startLine = 0, startCol = 0 } = prior.declarationRange ?? {};
+  def.graphPosition ??= { startLine, startCol };
+}
+
 /** A prototype and its body in one file share a graph node, which has the
  * position of the first. Overloads that differ only in an enable_if return
  * type have the same name and parameters, so the other declaration can only
@@ -33,20 +48,33 @@ export function anchorCppTemplateRedeclarations(parsed: ParsedFile, lookup: Grap
         def.qualifiedName?.split('.').at(-1) ?? '',
       ),
     );
-  const first = new Map<string, SymbolDefinition>();
+  const signatures = new Map<string, TemplateOverloads>();
   for (const def of parsed.localDefs) {
     if (def.type !== 'Function' || !def.templateConstraints || !def.declarationRange) continue;
     const key = JSON.stringify([
       def.namespacePrefix,
       def.qualifiedName,
       cppTemplateSignature(def, def.parameterTypes ?? []),
-      numberedReturnType(def),
     ]);
-    const prior = first.get(key);
-    if (!prior) first.set(key, def);
-    else if (!def.graphPosition && nodeAt(def) === undefined && nodeAt(prior)) {
-      const { startLine, startCol } = prior.declarationRange!;
-      def.graphPosition = { startLine, startCol };
+    const overloads = signatures.get(key) ?? { first: new Map(), single: new Set(), open: [] };
+    signatures.set(key, overloads);
+    const { first, single, open } = overloads;
+    const hasNode = nodeAt(def) !== undefined;
+    const returnType = numberedReturnType(def);
+    const prior = first.get(returnType);
+    if (!prior) {
+      first.set(returnType, def);
+      if (nodeAt(def)) single.add(def);
+      else if (!hasNode) open.push(def);
+    } else if (!hasNode && nodeAt(prior)) {
+      anchorAt(def, prior);
+      single.delete(prior);
     }
+  }
+  // The names in "Number make(T)" and "int make(T)" can stand for one type. If one
+  // declaration and one body are left, they belong together.
+  for (const { single, open } of signatures.values()) {
+    const [prior] = single;
+    if (single.size === 1 && open.length === 1) anchorAt(open[0], prior);
   }
 }

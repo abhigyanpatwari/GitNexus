@@ -190,3 +190,27 @@ void different(Different& d) { d.run(); }`,
     },
     ['different -> any pair', 'fixed -> four', 'one -> one', 'two -> any count'],
   ));
+
+it('C++ sizes as arguments of an auto parameter', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `template <auto N> struct Deduced {
+  void run() {} // any deduced
+};
+template <> struct Deduced<sizeof(long)> {
+  void run() {} // size
+};
+template <int N> struct Fixed {
+  void run() {} // any fixed
+};
+template <> struct Fixed<sizeof(long)> {
+  void run() {} // width
+};
+void isInt() { Deduced<8> d; d.run(); }
+void isSize() { Deduced<sizeof(long)> d; d.run(); }
+void mayBeSize() { Deduced<8ul> d; d.run(); }
+void mayBeWidth() { Fixed<8> d; d.run(); }
+void isOther() { Fixed<3> d; d.run(); }`,
+    },
+    ['isInt -> any deduced', 'isOther -> any fixed', 'isSize -> size'],
+  ));

@@ -410,13 +410,22 @@ export function cppUserDefinedConversionRank(
   return match ? 4 : Infinity;
 }
 
-/** Whether the standard sequence inside a user-defined conversion depends on unknown arguments. */
+/**
+ * Whether the standard sequence inside a user-defined conversion depends on
+ * unknown arguments, or the conversion on a constraint that can be false. The
+ * constraint does not matter if the `other` parameter needs the same conversion.
+ */
 export function isOpenUserDefinedConversion(
   arg: ParameterTypeClass,
   param: ParameterTypeClass,
+  other: ParameterTypeClass,
 ): boolean {
   const match = selectedConversion(arg.base, param.base, arg, param);
-  return typeof match === 'object' && hasOpenSequence(match, arg, param);
+  if (typeof match !== 'object') return false;
+  if (hasOpenSequence(match, arg, param)) return true;
+  if (!match.isConstrained) return false;
+  // The ellipsis needs no conversion.
+  return other.base === '...' || match !== selectedConversion(arg.base, other.base, arg, other);
 }
 
 /**

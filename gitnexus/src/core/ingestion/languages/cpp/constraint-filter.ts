@@ -377,9 +377,10 @@ function fixedArgument(written: string, knownType?: CppTypeLookup): ConstraintAr
 function guardFails(
   guard: CppReturnGuard,
   argument: (name: string) => ConstraintArgClass,
+  namespace?: string,
 ): boolean {
   // With "using enable_if_t = T" a false condition does not remove the overload.
-  if (guard.guardName && cppRedefinesEnableIf(guard.guardName)) return false;
+  if (guard.guardName && cppRedefinesEnableIf(guard.guardName, namespace)) return false;
   const verdict = (expr: ConstraintExpr): ArityVerdict => {
     if (expr.kind === 'unknown') return 'unknown';
     if (expr.kind !== 'atomic') return evaluateLogical(expr, verdict);
@@ -406,7 +407,7 @@ export function cppConstraintCompatibility(
       ? certainArgument(arg, name, payload, knownType)
       : arg;
   };
-  if (returnGuard && guardFails(returnGuard, argument)) return 'incompatible';
+  if (returnGuard && guardFails(returnGuard, argument, def.namespacePrefix)) return 'incompatible';
   // A false local concept rejects a candidate even when a non-type
   // parameter prevents ordering. Raw trailing trait names lose their
   // qualifiers in the payload and cannot establish a verdict by name.

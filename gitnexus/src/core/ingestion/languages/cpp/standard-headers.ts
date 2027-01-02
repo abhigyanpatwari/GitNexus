@@ -1,4 +1,5 @@
-/** The headers of the C++ standard library. None of them has an extension. */
+/** The headers of the C++ standard library without an extension. All others, such as
+ * <stdio.h>, have names that C uses too. */
 export const CPP_STANDARD_HEADERS: ReadonlySet<string> = new Set([
   'algorithm',
   'any',

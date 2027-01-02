@@ -489,7 +489,7 @@ void volatileText(volatile std::string& s) { changing(s); }
 void qualified(Box<app::Part>* b) { app::pointer(b); }`,
   });
 
-  // openArgument has no call: T is deduced, which the comparison does not do.
+  // In openArgument, T is deduced, so the template fits without a conversion.
   it('compares the template arguments before any conversion', () => {
     const targets = getRelationships(result(), 'CALLS').map(({ source, rel }) => [
       source,
@@ -497,6 +497,7 @@ void qualified(Box<app::Part>* b) { app::pointer(b); }`,
     ]);
     expect(targets.sort()).toEqual([
       ['aliasedInstance', 'exact#1~Box'],
+      ['openArgument', 'deduced#1~Box'],
       ['otherInstance', 'exact'],
       ['qualified', 'pointer#1~Box'],
       ['sameInstance', 'exact#1~Box'],

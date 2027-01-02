@@ -1291,9 +1291,10 @@ function recordCppMemberObject(
 }
 
 function arrowObject(receiver: SyntaxNode, declarator?: SyntaxNode): CppArrowObject {
+  if (receiver.type === 'call_expression') return 'result';
   // decltype(auto) keeps the exact type of the result, and auto copies it.
   const type = declarator?.parent?.childForFieldName('type')?.text.replaceAll(/\s/g, '');
-  if (receiver.type === 'call_expression' || type === 'decltype(auto)') return 'result';
+  if (type === 'decltype(auto)') return 'exact';
   const auto = declarator && classifyAutoObject(declarator);
   return auto?.cv.includes('const') ? 'const' : true;
 }

@@ -192,3 +192,102 @@ void third() { n::trailing()->run(); }`,
       'third -> trailing',
     ],
   ));
+
+it('C++ arrow operators with qualifiers', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `struct Dog {
+  void run() {} // dog
+  void run() const {} // const dog
+  void run() volatile {} // volatile dog
+};
+struct Cat {
+  void run() {} // cat
+};
+struct Volatile { volatile Dog* operator->(); };
+struct Trailing { auto operator->() -> const Dog*; };
+struct Both {
+  Dog* operator->() &;
+  Cat* operator->() &&;
+};
+struct Swapped {
+  Cat* operator->() &&;
+  Dog* operator->() const&;
+};
+struct Value { Both operator->(); };
+struct Reference { Both& operator->(); };
+namespace n {
+template <class T> T make();
+template <class T> T& get();
+}
+void isVolatile() { n::make<Volatile>()->run(); }
+void isTrailing() { n::make<Trailing>()->run(); }
+void temporary() { n::make<Both>()->run(); }
+void reference() { n::get<Both>()->run(); }
+void variable() { auto x = n::make<Both>(); x->run(); }
+void swapped() { n::make<Swapped>()->run(); }
+void byValue() { n::make<Value>()->run(); }
+void byReference() { n::make<Reference>()->run(); }`,
+    },
+    [
+      'byReference -> dog',
+      'byReference -> make',
+      'byValue -> cat',
+      'byValue -> make',
+      'isTrailing -> const dog',
+      'isTrailing -> make',
+      'isVolatile -> make',
+      'isVolatile -> volatile dog',
+      'reference -> dog',
+      'reference -> get',
+      'swapped -> cat',
+      'swapped -> make',
+      'temporary -> cat',
+      'temporary -> make',
+      'variable -> dog',
+      'variable -> make',
+    ],
+  ));
+
+it('C++ results of type transformations', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include <type_traits>
+struct Dog {
+  void run() {} // mutable
+  void run() const {} // constant
+};
+template <class T> struct Box {
+  void run() {} // box
+};
+template <class T> using remove_cv_t = Box<T>;
+namespace n {
+template <class T> std::remove_const_t<T> unconst(T&);
+template <class T> std::add_const_t<T> added(T&);
+template <class T> typename std::decay<T>::type decayed(T&);
+template <class T> std::add_lvalue_reference_t<T> reference(T&);
+template <class T> std::remove_const_t<T&> kept(T&);
+template <class T> remove_cv_t<T> own(T&);
+}
+void viaUnconst(const Dog d) { n::unconst<const Dog>(d).run(); }
+void viaAdded(Dog d) { n::added<Dog>(d).run(); }
+void viaDecayed(const Dog d) { n::decayed<const Dog>(d).run(); }
+void viaReference(const Dog d) { n::reference<const Dog>(d).run(); }
+void viaKept(const Dog d) { n::kept<const Dog>(d).run(); }
+void viaOwn(Dog d) { n::own<Dog>(d).run(); }`,
+    },
+    [
+      'viaAdded -> added',
+      'viaAdded -> constant',
+      'viaDecayed -> decayed',
+      'viaDecayed -> mutable',
+      'viaKept -> constant',
+      'viaKept -> kept',
+      'viaOwn -> box',
+      'viaOwn -> own',
+      'viaReference -> constant',
+      'viaReference -> reference',
+      'viaUnconst -> mutable',
+      'viaUnconst -> unconst',
+    ],
+  ));

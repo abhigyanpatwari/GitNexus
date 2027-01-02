@@ -66,8 +66,13 @@ const pathsByName = new Map<string, Set<string>>();
 const otherTypes = new Map<string, boolean>();
 const parameterNames = new Set<string>();
 const declaredTraits = new Set<string>();
-/** Own versions of enable_if and enable_if_t. True if a false condition removes the overload. */
+/** The project's enable_if and enable_if_t by full path. True if a false condition removes
+ * the overload. */
 const enableIfs = new Map<string, boolean>();
+/** Aliases such as "using decay_t = Box<T>", which only share the name of a standard one. */
+const otherTransformations = new Set<string>();
+
+const TRANSFORMATION_ALIAS = /(?:^|\.)((?:decay|type_identity|(?:add|remove)_[a-z_]+)_t)$/;
 
 function declaredType(def: SymbolDefinition): DeclaredType | undefined {
   const path = [def.namespacePrefix, def.qualifiedName]
@@ -94,15 +99,23 @@ function declaredType(def: SymbolDefinition): DeclaredType | undefined {
 
 /** "using enable_if_t = T" accepts every condition, and so does a class enable_if
  * without a specialization. */
-function addEnableIf({ qualifiedName, type, declaredType, templateArguments }: SymbolDefinition) {
-  const name = /(?:^|\.)(enable_if(?:_t)?)$/.exec(qualifiedName ?? '')?.[1];
-  if (!name) return;
-  const before = enableIfs.get(name);
+function addEnableIf(def: SymbolDefinition) {
+  const { namespacePrefix, qualifiedName = '', type, declaredType, templateArguments } = def;
+  if (!/(?:^|\.)enable_if(?:_t)?$/.test(qualifiedName)) return;
+  const path = namespacePrefix ? `${namespacePrefix}.${qualifiedName}` : qualifiedName;
+  const before = enableIfs.get(path);
   const isAlias = type === 'Typedef' || type === 'TypeAlias';
   const isStandard = isAlias
     ? before !== false && /\benable_if/.test(declaredType ?? '')
     : before || !!templateArguments;
-  enableIfs.set(name, isStandard);
+  enableIfs.set(path, isStandard);
+}
+
+function addTransformation({ qualifiedName = '', type, declaredType = '' }: SymbolDefinition) {
+  const isAlias = type === 'Typedef' || type === 'TypeAlias';
+  const name = isAlias && TRANSFORMATION_ALIAS.exec(qualifiedName)?.[1];
+  // "using decay_t = typename std::decay<T>::type" has the usual meaning.
+  if (name && !/::\s*type$|_t\s*</.test(declaredType)) otherTransformations.add(name);
 }
 
 export function indexCppWorkspaceTypes(files: readonly ParsedFile[]): void {
@@ -112,12 +125,14 @@ export function indexCppWorkspaceTypes(files: readonly ParsedFile[]): void {
   parameterNames.clear();
   declaredTraits.clear();
   enableIfs.clear();
+  otherTransformations.clear();
   lookup = undefined;
   for (const def of files.flatMap((file) => file.localDefs)) {
     const trait = /(?:^|\.)(is_\w+?)(?:_v)?$/.exec(def.qualifiedName ?? '')?.[1];
     if (trait) declaredTraits.add(trait);
     for (const { name } of def.typeParameters ?? []) parameterNames.add(name);
     addEnableIf(def);
+    addTransformation(def);
     const type = declaredType(def);
     if (!type) continue;
     const name = type.path.slice(type.path.lastIndexOf(':') + 1);
@@ -147,9 +162,20 @@ export function cppDeclaresTrait(name: string): boolean {
   return declaredTraits.has(name.replace(/_v$/, ''));
 }
 
-/** Whether the project gives enable_if or enable_if_t a meaning of its own. */
-export function cppRedefinesEnableIf(name: string): boolean {
-  return enableIfs.get(name) === false;
+/** Whether enable_if or enable_if_t has a meaning of its own in this namespace. */
+export function cppRedefinesEnableIf(name: string, namespace = ''): boolean {
+  const scopes = namespace.split('.');
+  for (let depth = namespace ? scopes.length : 0; depth >= 0; depth--) {
+    const isStandard = enableIfs.get([...scopes.slice(0, depth), name].join('.'));
+    if (isStandard !== undefined) return !isStandard;
+  }
+  // A using directive can name the one of any other namespace.
+  return [...enableIfs].some(([path, isStandard]) => !isStandard && path.endsWith('.' + name));
+}
+
+/** Whether the project gives a name such as decay_t a meaning of its own. */
+export function cppRedefinesTransformation(name: string): boolean {
+  return otherTransformations.has(name);
 }
 
 /** The call behind a constraint check. */

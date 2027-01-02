@@ -1,12 +1,14 @@
 import type { SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
-/** What "operator->" of a class returns, as written, e.g. "const T*". */
+/** What "operator->" of a class returns, e.g. "const T*". The qualifiers come first. */
 export interface CppArrowOperator {
   /** Empty if the declaration cannot be read. */
   readonly type: string;
   /** Declared with a trailing const, so a const object can use it. */
   readonly onConst: boolean;
+  /** Declared with a trailing & or &&, which restricts the category of the object. */
+  readonly onRef?: '&' | '&&';
   readonly startLine: number;
   readonly startCol: number;
 }
@@ -32,10 +34,11 @@ export function cppArrowOperators({
 
 function isArrowOperator(value: unknown): value is CppArrowOperator {
   if (!value || typeof value !== 'object') return false;
-  const { type, onConst, startLine, startCol } = value as Partial<CppArrowOperator>;
+  const { type, onConst, onRef, startLine, startCol } = value as Partial<CppArrowOperator>;
   return (
     typeof type === 'string' &&
     typeof onConst === 'boolean' &&
+    (onRef === undefined || onRef === '&' || onRef === '&&') &&
     typeof startLine === 'number' &&
     typeof startCol === 'number'
   );
@@ -49,20 +52,52 @@ export function setCppArrowOperators(filePath: string, facts?: CppArrowOperators
     operatorsByFile.set(filePath, facts);
 }
 
+/** The object before an arrow. */
+export interface CppArrowReceiver {
+  readonly isConst: boolean;
+  /** The result of a call, and not an object that has a name or is returned by reference. */
+  readonly isTemporary: boolean;
+}
+
+/** The operator that an arrow on the object calls. */
+export function selectCppArrowOperator(
+  operators: readonly CppArrowOperator[],
+  object: CppArrowReceiver,
+): CppArrowOperator | undefined {
+  const viable = operators.filter(({ onConst, onRef }) => {
+    if (object.isConst && !onConst) return false;
+    return object.isTemporary ? onRef !== '&' || onConst : onRef !== '&&';
+  });
+  return (
+    viable.find(({ onRef }) => onRef === '&&') ??
+    viable.find(({ onConst }) => onConst === object.isConst) ??
+    viable[0] ??
+    operators[0]
+  );
+}
+
 const isConst = (node: SyntaxNode) => node.type === 'type_qualifier' && node.text === 'const';
+
+const REFERENCE_DECLARATOR = /^(?:abstract_)?reference_declarator$/;
+
+/** The * or & that a declarator adds to the type. */
+function declaratorSuffix({ type, text }: SyntaxNode) {
+  if (REFERENCE_DECLARATOR.test(type)) return text.startsWith('&&') ? '&&' : '&';
+  return type.endsWith('pointer_declarator') ? '*' : '';
+}
 
 /** The type after "->", as in "auto operator->() const -> const T*". */
 function trailingType(fn: SyntaxNode) {
   const trailing = fn.namedChildren.find(({ type }) => type === 'trailing_return_type');
   const written = trailing?.namedChildren.find(({ type }) => type === 'type_descriptor');
   if (!written) return;
-  let pointers = '';
+  let suffix = '';
   let layer = written.childForFieldName('declarator');
   while (layer) {
-    if (layer.type === 'abstract_pointer_declarator') pointers += '*';
+    suffix += declaratorSuffix(layer);
     layer = layer.namedChildren.find(({ type }) => type.startsWith('abstract_')) ?? null;
   }
-  return { written, pointers };
+  return { written, suffix };
 }
 
 function readArrowOperator(name: SyntaxNode): CppArrowOperator {
@@ -70,22 +105,26 @@ function readArrowOperator(name: SyntaxNode): CppArrowOperator {
   const unread = { type: '', onConst: false, startLine: 0, startCol: 0 };
   if (fn?.type !== 'function_declarator') return unread;
   let member = fn.parent;
-  let pointers = '';
-  // A reference to a pointer or to another wrapper gives access to the same members.
+  let suffix = '';
   while (member && /^(?:pointer|reference)_declarator$/.test(member.type)) {
-    if (member.type === 'pointer_declarator') pointers += '*';
+    suffix = declaratorSuffix(member) + suffix;
     member = member.parent;
   }
   const owner = member?.parent?.type === 'template_declaration' ? member.parent : member;
   if (!member || owner?.parent?.type !== 'field_declaration_list') return unread;
-  const result = trailingType(fn) ?? { written: member, pointers };
+  const result = trailingType(fn) ?? { written: member, suffix };
   const type = result.written.childForFieldName('type');
   const { row, column } = member.startPosition;
   const isRead = type && type.type !== 'placeholder_type_specifier';
-  const cv = result.written.children.some(isConst) ? 'const ' : '';
+  const qualifiers = result.written.children.filter((node) => node.type === 'type_qualifier');
+  const cv = qualifiers.flatMap(({ text }) =>
+    /^(?:const|volatile)$/.test(text) ? text + ' ' : [],
+  );
+  const ref = fn.children.find((node) => node.type === 'ref_qualifier')?.text;
   return {
-    type: isRead ? cv + type.text + result.pointers : '',
+    type: isRead ? cv.join('') + type.text + result.suffix : '',
     onConst: fn.children.some(isConst),
+    ...((ref === '&' || ref === '&&') && { onRef: ref }),
     startLine: row + 1,
     startCol: column,
   };

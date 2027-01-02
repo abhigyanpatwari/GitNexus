@@ -2,25 +2,67 @@ import type { ScopeId, TypeRef } from 'gitnexus-shared';
 import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { normalizeCppTypeName } from './interpret.js';
 import { baseArguments } from './template-parameters.js';
+import { cppRedefinesTransformation } from './workspace-types.js';
 
-const TRANSFORMATION = /^(?:typename\s+)?(?:(?:::\s*)?std\s*::\s*)?([a-z_]+)\s*</;
-// A copy of the result drops the qualifiers and the reference either way.
-const KEEPS_CLASS =
-  /^(?:decay|remove_(?:cvref|cv|const|volatile|reference)|add_(?:const|lvalue_reference|rvalue_reference)|type_identity)$/;
+const CV = new Set(['const', 'volatile']);
 
-/** T in a return type such as enable_if_t<P, T> or "typename decay<T>::type". */
-export function cppTransformedType(returnType: string): string | undefined {
+/** Remove qualifiers of the object itself. The const in "const T*" belongs to the pointee. */
+export function withoutCppObjectCv(type: string, removed: ReadonlySet<string> = CV): string {
+  const words = type.trim().split(/\s+/);
+  let end = words.length;
+  while (CV.has(words[end - 1])) end--;
+  let start = 0;
+  if (!words[end - 1]?.endsWith('*')) while (CV.has(words[start])) start++;
+  return words.filter((word, i) => (i >= start && i < end) || !removed.has(word)).join(' ');
+}
+
+const isReference = (type: string) => type.trimEnd().endsWith('&');
+export function withoutCppReference(type: string): string {
+  let object = type.trimEnd();
+  while (object.endsWith('&')) object = object.slice(0, -1);
+  return object.trimEnd();
+}
+const withoutCvref = (type: string) => withoutCppObjectCv(withoutCppReference(type));
+
+/** A reference has no qualifiers of its own, so these traits keep it as it is. */
+const unlessReference = (change: (type: string) => string) => (type: string) =>
+  isReference(type) ? type : change(type);
+
+type Transformation = (type: string) => string;
+const TRANSFORMATIONS = new Map<string, Transformation>([
+  ['decay', withoutCvref],
+  ['remove_cvref', withoutCvref],
+  ['remove_cv', unlessReference((type) => withoutCppObjectCv(type))],
+  ['remove_const', unlessReference((type) => withoutCppObjectCv(type, new Set(['const'])))],
+  ['remove_volatile', unlessReference((type) => withoutCppObjectCv(type, new Set(['volatile'])))],
+  ['remove_reference', withoutCppReference],
+  [
+    'add_const',
+    unlessReference((type) => (type.endsWith('*') ? type + ' const' : 'const ' + type)),
+  ],
+  ['add_lvalue_reference', (type) => withoutCppReference(type) + '&'],
+  ['add_rvalue_reference', unlessReference((type) => type + '&&')],
+  ['type_identity', (type) => type],
+]);
+
+const TRANSFORMATION = /^(?:typename\s+)?((?:::\s*)?std\s*::\s*)?([a-z_]+)\s*</;
+
+/** The T in a return type such as enable_if_t<P, T> or "typename decay<T>::type", and
+ * what happens to the type that T stands for. */
+export function cppTransformedType(
+  returnType: string,
+): { readonly type: string; readonly apply?: Transformation } | undefined {
   const text = withoutTypeComments(returnType).trim();
-  const written = TRANSFORMATION.exec(text)?.[1];
-  if (!written) return;
+  const [, std, written] = TRANSFORMATION.exec(text) ?? [];
+  if (!written || (!std && cppRedefinesTransformation(written))) return;
   const isMember = /::\s*type$/.test(text);
   if (isMember === written.endsWith('_t')) return;
   const list = isMember ? text.slice(0, text.lastIndexOf('::')).trimEnd() : text;
   const args = list.endsWith('>') ? baseArguments(list) : undefined;
   const name = isMember ? written : written.slice(0, -2);
-  if (name === 'enable_if') return args?.[1];
-  if (args?.length !== 1) return;
-  return KEEPS_CLASS.test(name) ? args[0] : undefined;
+  if (name === 'enable_if') return args?.[1] ? { type: args[1] } : undefined;
+  const apply = TRANSFORMATIONS.get(name);
+  return apply && args?.length === 1 ? { type: args[0], apply } : undefined;
 }
 
 const RETURNS_POINTER = /^(?:get_if|launder|start_lifetime_as)$/;
@@ -59,8 +101,8 @@ export function assumedCppResult(
   });
   // A cast of another library returns a pointer that works in the same way.
   if (isShared) return result(`std::shared_ptr<${written}>`);
-  if (star) return result(written);
   if (RETURNS_POINTER.test(name)) return result(`${written}*`);
+  if (star) return result(written);
   // Without a purpose and a spelling, both "." and "->" reach the class.
   const { rawName, source } = result(className);
   return { rawName, declaredAtScope, lookupPosition, source };

@@ -108,7 +108,7 @@ template <class T> std::enable_if_t<!std::is_integral_v<T>,int> pick(T) { second
 void whole() { pick(1); }
 void fraction() { pick(1.5); }`,
     },
-    ['fraction -> other', 'pick -> first', 'pick -> second', 'whole -> integral'],
+    ['fraction -> other', 'integral -> first', 'other -> second', 'whole -> integral'],
   ));
 
 it('C++ prototypes behind a macro that do not declare another overload', () =>
@@ -150,7 +150,8 @@ template <class T> int make(T) { second(); return 2; }
 }
 void both() { n::make<int, int>(1); }`,
     },
-    ['both -> two', 'make -> first', 'make -> second'],
+    // The two templates share a graph node, which has the position of the first.
+    ['both -> two', 'two -> first', 'two -> second'],
   ));
 
 it('C++ templates with a requires expression in front', () =>
@@ -183,4 +184,60 @@ template <class T> Item make(T, int) { first(); return {}; }
 template <class T> T make(T value, int) { second(); return value; }`,
     },
     ['make -> first', 'make -> second'],
+  ));
+
+it('C++ return types declared again in an inline namespace', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `inline namespace v {
+extern "C++" { using Number = int; }
+}
+template <class T> Number make(T, int); // number
+template <class T> T make(T, int); // same
+inline namespace v { using Number = int; }
+void first() {}
+void second() {}
+template <class T> int make(T, int) { first(); return 1; }
+template <class T> T make(T value, int) { second(); return value; }`,
+    },
+    ['number -> first', 'same -> second'],
+  ));
+
+it('C++ prototypes behind a macro that no function here matches', () =>
+  assertMarkedCalls(
+    {
+      'api.h': `#pragma once
+#include "export.h"
+struct Status {};
+namespace n {
+API Status open(const int*);
+API Status shut(long);
+API Status same(unsigned long int, char const*);
+}`,
+      'main.cpp': `#include "api.h"
+void viaOpen(int* p) { n::open(p); }
+void viaShut() { n::shut(1); }
+void viaSame() { n::same(1, ""); }
+namespace n {
+Status open(int*) { return {}; }
+Status shut(int) { return {}; }
+Status same(unsigned long, const char*) { return {}; }
+}`,
+    },
+    ['viaSame -> same'],
+  ));
+
+it('C++ return types that only the prototype spells with an alias', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `struct Item {};
+namespace n { using Thing = Item; }
+template <class T> n::Thing make(T, int); // item
+template <class T> T make(T, int); // same
+void first() {}
+void second() {}
+template <class T> Item make(T, int) { first(); return {}; }
+template <class T> T make(T value, int) { second(); return value; }`,
+    },
+    ['item -> first', 'same -> second'],
   ));

@@ -663,6 +663,8 @@ function sameArgumentLists(
 ): boolean | undefined {
   const a = instanceArguments(left, info);
   const b = instanceArguments(right, info);
+  // Sig<Args...> takes any number of arguments.
+  if ([...left, ...right].some((arg) => arg.endsWith('...'))) return;
   if (a.length !== b.length) return false;
   return provenSame(
     a.map((arg, i) => {
@@ -789,6 +791,26 @@ export function sameCppTemplateInstance(
     left.base === right.base || sameConversionClass(left.base, right.base),
     sameArgumentLists(a, b, id ? conversionTemplates.get(id) : undefined),
   ]);
+}
+
+/** Whether a parameter such as Box<T, U> takes the argument with any template arguments.
+ * Box<T> does not if the argument replaces a default, as in Box<int, Other>. */
+export function takesEveryCppInstance(
+  param: ParameterTypeClass,
+  argument: ParameterTypeClass,
+): boolean {
+  const names = param.templateArguments ?? [];
+  const written = argument.templateArguments ?? [];
+  const isDeduced = (name: string) =>
+    isCppTemplateParameterName(name) &&
+    !conversionAliases.has(name) &&
+    !conversionClassIds.has(name);
+  return (
+    sameConversionClass(argument.base, param.base) === true &&
+    new Set(names).size === names.length &&
+    (written.length <= names.length || !!names.at(-1)?.endsWith('...')) &&
+    names.every((name) => isDeduced(name.replace(/\.{3}$/, '')))
+  );
 }
 
 /** Whether two parameters certainly have one type, even if only one names its namespace. */

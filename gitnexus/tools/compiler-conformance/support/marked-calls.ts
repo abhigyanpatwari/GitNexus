@@ -10,8 +10,8 @@ import {
   writeFixtureRepo,
 } from './fixtures.js';
 
-/** Check all calls of a project, each written as "caller -> mark". The mark is
- * the comment that ends the line of the called declaration, or else its name. */
+/** Check all calls of a project, each written as "caller -> callee". Both are the
+ * comment that ends the line of the declaration, or else its name. */
 export async function assertMarkedCalls(
   files: Record<string, string>,
   expected: readonly string[],
@@ -26,7 +26,7 @@ export async function assertMarkedCalls(
       return line?.split(' // ')[1] ?? name;
     };
     const calls = getRelationships(result, 'CALLS').map(
-      ({ source, rel }) => `${source} -> ${markOf(rel.targetId)}`,
+      ({ rel }) => `${markOf(rel.sourceId)} -> ${markOf(rel.targetId)}`,
     );
     expect(calls.sort(compareCodeUnits)).toEqual(expected);
   } finally {

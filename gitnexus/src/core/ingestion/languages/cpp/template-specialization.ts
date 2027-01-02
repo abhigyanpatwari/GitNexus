@@ -962,8 +962,14 @@ const TARGET_WIDTHS = new Map([
 ]);
 
 /** Whether the two can be equal because one is an unknown size. Any type without a
- * listed width can have every size except zero, but always the same one. */
-function mayEqualSize(left: CppTypeTerm, right: CppTypeTerm, sizes: Map<string, string>): boolean {
+ * listed width can have every size except zero, but always the same one. For a
+ * template<auto> parameter, 4 is an int and 4ul can have the type of a size. */
+function mayEqualSize(
+  left: CppTypeTerm,
+  right: CppTypeTerm,
+  sizes: Map<string, string>,
+  isDeduced: boolean,
+): boolean {
   if (left.kind !== 'named' || right.kind !== 'named' || left.name === right.name) return false;
   const isSize = (name: string) => name.startsWith('sizeof(');
   const [written, other] = isSize(left.name) ? [left.name, right.name] : [right.name, left.name];
@@ -971,7 +977,7 @@ function mayEqualSize(left: CppTypeTerm, right: CppTypeTerm, sizes: Map<string, 
   // The type of the parameter can follow the expression. An unsigned type is as large
   // as the signed one.
   const size = written.split('\0', 1)[0].replace('(unsigned ', '(');
-  const number = /^[1-9]\d*/.exec(other)?.[0];
+  const number = (isDeduced ? /^([1-9]\d*)u(?:ll?|z)$/ : /^([1-9]\d*)/).exec(other)?.[1];
   const widths = TARGET_WIDTHS.get(size);
   if (!number || (widths && !widths.includes(number))) return false;
   const known = sizes.get(size) ?? number;
@@ -983,12 +989,13 @@ function mayEqualSize(left: CppTypeTerm, right: CppTypeTerm, sizes: Map<string, 
 function mayMatchBySize(
   patterns: readonly CppTypeTerm[],
   wanted: readonly CppTypeTerm[],
+  kinds: ParameterKinds,
   params: ReadonlySet<string> = new Set(),
 ): boolean {
   if (patterns.length !== wanted.length) return false;
   const sizes = new Map<string, string>();
   const assumed = patterns.map((term, i) =>
-    mayEqualSize(term, wanted[i], sizes) ? wanted[i] : term,
+    mayEqualSize(term, wanted[i], sizes, kinds?.[i] === 'auto') ? wanted[i] : term,
   );
   const isOpen = assumed.some((term, i) => term !== patterns[i]);
   return isOpen && canUnifyTermSequence(assumed, wanted, params, false);
@@ -1069,7 +1076,7 @@ export function matchCppTemplateSpecializations(
     },
     // A lookup that sees only a specialization cannot tell whether the parameter
     // is auto. The next one sees the primary template too.
-    !!kinds,
+    { comparesSizes: !!kinds, kinds },
   );
 }
 
@@ -1079,12 +1086,12 @@ export function matchCppSpecializationTerms(
   candidates: readonly SymbolDefinition[],
   parsedWanted: readonly CppTypeTerm[],
   readPatterns: SpecializationPatterns,
-  comparesSizes = true,
+  { comparesSizes = true, kinds }: { comparesSizes?: boolean; kinds?: ParameterKinds } = {},
 ): readonly SymbolDefinition[] | 'ambiguous' {
   let isOpen = false;
   const patternsFor: SpecializationPatterns = (def, params) => {
     const patterns = readPatterns(def, params);
-    isOpen ||= comparesSizes && !!patterns && mayMatchBySize(patterns, parsedWanted, params);
+    isOpen ||= comparesSizes && !!patterns && mayMatchBySize(patterns, parsedWanted, kinds, params);
     return patterns;
   };
   // 1. Explicit full specializations (`template<> struct S<int*>`) take precedence.

@@ -184,3 +184,77 @@ void viaClass(b::Alias* v) { b::take(v); }`,
     },
     ['viaAlias -> alias', 'viaClass -> class'],
   ));
+
+it('C++ versions of enable_if in two namespaces', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include <type_traits>
+namespace a {
+template <bool, class T> struct enable_if { using type = T; };
+template <class T> typename enable_if<std::is_pointer<T>::value, int>::type pick(T) { return 1; } // any
+}
+namespace b {
+template <bool, class T> struct enable_if {};
+template <class T> struct enable_if<true, T> { using type = T; };
+template <class T> typename enable_if<std::is_pointer<T>::value, int>::type pick(T) { return 1; } // pointer
+template <class T> typename enable_if<!std::is_pointer<T>::value, int>::type pick(T) { return 2; } // other
+}
+void accepted() { a::pick(1); }
+void removed() { b::pick(1); }`,
+    },
+    ['accepted -> any', 'removed -> other'],
+  ));
+
+it('C++ strings passed as views', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include <string>
+#include <string_view>
+void take(std::u16string_view) {} // view
+void take(...) {} // anything
+void call(std::u16string s) { take(s); }`,
+    },
+    ['call -> view'],
+  ));
+
+it('C++ conversions whose constraint can be false', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `template <bool B> struct Source {
+  operator int() const requires(B) { return 1; }
+};
+void open(long) {} // number
+void open(...) {} // anything
+void only(long) {} // only
+void nearest(int) {} // nearest
+void nearest(long) {} // other
+void undecided() { open(Source<false>{}); }
+void single() { only(Source<true>{}); }
+void shared() { nearest(Source<true>{}); }`,
+    },
+    ['shared -> nearest', 'single -> only'],
+  ));
+
+it('C++ template instances next to a parameter they convert to', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `struct Base {};
+template <class T, class Mode = int> struct Box { operator int() const { return 1; } };
+template <class... Args> struct Signal { operator bool() const { return true; } };
+template <class T> struct Derived : Base {};
+template <class T> void one(const Box<T>&) {} // one box
+void one(long) {} // one number
+template <class T, class Mode> void all(Box<T, Mode>) {} // all boxes
+void all(...) {} // all others
+template <class... Args> void pack(Signal<Args...>) {} // signal
+void pack(bool) {} // flag
+template <class T> void base(Derived<T>) {} // derived
+void base(Base) {} // base
+void defaulted() { one(Box<int>{}); }
+void replaced() { one(Box<int, char>{}); }
+void both() { all(Box<int, char>{}); all(Box<int>{}); }
+void signals() { pack(Signal<int, char>{}); pack(Signal<>{}); }
+void hierarchy() { base(Derived<int>{}); }`,
+    },
+    ['both -> all boxes', 'defaulted -> one box', 'hierarchy -> derived', 'signals -> signal'],
+  ));
