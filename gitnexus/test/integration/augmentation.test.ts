@@ -28,6 +28,7 @@ const AUGMENT_SEED_DATA = [
   ),
 
   `CREATE (n:Function {id: 'func:id$', name: 'id$', filePath: 'src/rx.ts', startLine: 1, endLine: 2, isExported: true, content: '', description: ''})`,
+  `CREATE (n:Function {id: 'func:Credentials$Proxy', name: 'Credentials$Proxy', filePath: 'src/rx.ts', startLine: 3, endLine: 4, isExported: true, content: '', description: ''})`,
 
   // Class / Method / Interface nodes
   `CREATE (n:Class {id: 'class:AuthService', name: 'AuthService', filePath: 'src/auth.ts', startLine: 30, endLine: 60, isExported: true, content: 'class AuthService handles authentication', description: 'auth service'})`,
@@ -130,6 +131,16 @@ withTestLbugDB(
         const lines = (await augment(pattern, handle.dbPath)).split('\n');
         const found = lines.filter((line) => line.endsWith(')') && !line.startsWith(' '));
         expect(found.map((line) => line.split(' ')[0]).sort()).toEqual(names);
+      });
+
+      it('reads Credentials$ as a regex although another name contains that text', async () => {
+        expect(await augment('Credentials$', handle.dbPath)).toContain('Credentials (src/auth.ts)');
+      });
+
+      it('counts a repeated alternative once', async () => {
+        const result = await augment(['validate|validate|validate', 'hash'], handle.dbPath);
+        expect(result).toContain('validate (src/auth.ts)');
+        expect(result).toContain('hash (src/utils.ts)');
       });
 
       it('returns empty string for a non-matching pattern', async () => {

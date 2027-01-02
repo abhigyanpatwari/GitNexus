@@ -227,14 +227,23 @@ export async function augment(patterns: string | readonly string[], cwd?: string
       return symbolMatches.slice(0, limit);
     };
 
-    // The text itself comes first: a literal search can look for a name like `id$`.
-    const lookups: string[] = [];
+    // A symbol with exactly this name wins: a literal search can look for `id$`.
+    const isSymbolName = async (pattern: string): Promise<boolean> => {
+      const rows = await executeQuery(
+        repoId,
+        `MATCH (n) WHERE n.name = '${escapeCypherString(pattern)}' RETURN n.id AS id LIMIT 1`,
+      ).catch(() => []);
+      return rows.length > 0;
+    };
+    const names = new Set<string>();
     for (const pattern of searches) {
-      const names = namesInPattern(pattern).filter((name) => name.length >= 3);
-      const isLiteral = names[0] === pattern || (await findSymbols(pattern, 1)).length > 0;
-      lookups.push(...(isLiteral ? [pattern] : names));
+      const inPattern = namesInPattern(pattern);
+      const isName = inPattern[0] === pattern || (await isSymbolName(pattern));
+      for (const name of isName ? [pattern] : inPattern) {
+        if (name.length >= 3) names.add(name);
+      }
     }
-    lookups.splice(MAX_AUGMENT_PATTERNS);
+    const lookups = [...names].slice(0, MAX_AUGMENT_PATTERNS);
 
     // One pattern keeps its top 5 symbols; several share MAX_AUGMENT_SYMBOLS.
     const perPattern = lookups.length === 1 ? 5 : Math.floor(MAX_AUGMENT_SYMBOLS / lookups.length);
