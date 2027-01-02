@@ -29,6 +29,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { logger } from '../../../logger.js';
 import type { PhpSiblingInputs } from './namespace-siblings.js';
+import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { getPhpParser } from './query.js';
 
 /** What PHP name resolution reads off the calling file. */
@@ -48,6 +49,10 @@ interface PhpFunctionIndex {
   readonly functionsByFqn: ReadonlyMap<string, readonly SymbolDefinition[]>;
   /** Namespace ownership could not be recovered for these named declarations. */
   readonly unownedNames: ReadonlySet<string>;
+  /** ASCII-case-folded fully qualified name → every class-like def declaring it. */
+  readonly classesByFqn: ReadonlyMap<string, readonly SymbolDefinition[]>;
+  /** Folded simple names of classes whose namespace could not be recovered. */
+  readonly unownedClassNames: ReadonlySet<string>;
   /** Known function identity, but no trustworthy scope for its return annotation. */
   readonly unownedProducerIds: ReadonlySet<string>;
 }
@@ -118,8 +123,28 @@ export function recordPhpFunctionIndex(
   const functionsByFqn = new Map<string, SymbolDefinition[]>();
   const unownedNames = new Set<string>();
   const unownedProducerIds = new Set<string>();
+  const classesByFqn = new Map<string, SymbolDefinition[]>();
+  const unownedClassNames = new Set<string>();
+  const recordClasses = (parsed: ParsedFile, namespace: string | undefined): void => {
+    for (const def of parsed.localDefs) {
+      if (!isClassLike(def.type)) continue;
+      const name = (def.qualifiedName ?? '').split('\\').at(-1) ?? '';
+      if (!IDENTIFIER_RE.test(name)) continue;
+      if (namespace === undefined) {
+        unownedClassNames.add(asciiLowerCase(name));
+        continue;
+      }
+      const key = asciiLowerCase(within(namespace, name));
+      const defs = classesByFqn.get(key);
+      if (defs === undefined) classesByFqn.set(key, [def]);
+      else defs.push(def);
+    }
+  };
   for (const parsed of parsedFiles) {
-    if (!namespaceByFile.has(parsed.filePath)) continue;
+    if (!namespaceByFile.has(parsed.filePath)) {
+      recordClasses(parsed, undefined);
+      continue;
+    }
     const multipleNamespaces =
       parsed.scopes.filter((scope) => scope.kind === 'Namespace').length > 1;
     const namespace = multipleNamespaces
@@ -130,6 +155,7 @@ export function recordPhpFunctionIndex(
       : undefined;
     if (!multipleNamespaces && namespace !== undefined)
       contextByFile.set(parsed.filePath, { namespace, imports: parsed.parsedImports });
+    recordClasses(parsed, multipleNamespaces ? undefined : namespace);
     for (const def of parsed.localDefs) {
       if (def.type !== 'Function') continue;
       const name = (def.qualifiedName ?? '').split('\\').at(-1) ?? '';
@@ -149,7 +175,39 @@ export function recordPhpFunctionIndex(
       else defs.push(def);
     }
   }
-  indexByPass.set(indexes, { contextByFile, functionsByFqn, unownedNames, unownedProducerIds });
+  indexByPass.set(indexes, {
+    contextByFile,
+    functionsByFqn,
+    unownedNames,
+    unownedProducerIds,
+    classesByFqn,
+    unownedClassNames,
+  });
+}
+
+/**
+ * The class a name in `X::method()` stands for, by PHP's name rules: `null` when
+ * the file's namespace and `use` table give a path that no workspace class has,
+ * `undefined` when that cannot be told.
+ */
+export function resolvePhpClassName(
+  name: string,
+  filePath: string,
+  indexes: ScopeResolutionIndexes,
+): SymbolDefinition | null | undefined {
+  const index = indexByPass.get(indexes);
+  // A leading `\` needs nothing from the file.
+  const context =
+    index?.contextByFile.get(filePath) ??
+    (name.startsWith('\\') ? { namespace: '', imports: [] } : undefined);
+  if (index === undefined || context === undefined) return undefined;
+  const fqn = phpTypeFqn(name, context);
+  if (fqn === undefined) return undefined;
+  const key = asciiLowerCase(fqn);
+  if (index.unownedClassNames.has(key.slice(key.lastIndexOf('\\') + 1))) return undefined;
+  const defs = index.classesByFqn.get(key) ?? [];
+  if (defs.length === 0) return null;
+  return defs.length === 1 ? defs[0] : undefined;
 }
 
 /** Scope anchors identify the actual header even when an uncached scanner misses it. */

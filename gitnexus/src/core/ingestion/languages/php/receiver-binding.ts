@@ -1,8 +1,8 @@
 /**
- * Synthesize `@type-binding.self` captures for PHP instance methods —
- * one for `$this` (always on non-static methods inside a type
- * declaration) and optionally one for `parent` (only on class methods
- * when the enclosing class has an explicit `base_clause`).
+ * Synthesize `@type-binding.self` captures for PHP methods — `self` and
+ * `static` on every method inside a type declaration, `$this` on the
+ * non-static ones, and optionally `parent` (only on class methods when the
+ * enclosing class has an explicit `base_clause`).
  *
  * Mirrors `languages/csharp/receiver-binding.ts` in structure. PHP's
  * grammar doesn't give us a clean `.scm` pattern for "implicit receiver
@@ -34,6 +34,9 @@ const TYPE_DECL_NODE_TYPES = new Set([
   // an anon class nested in a named class would mis-bind $this to the outer class).
   'anonymous_class',
 ]);
+
+/** The names a class has for itself in a static call. */
+export const PHP_OWN_CLASS_NAMES: readonly string[] = ['self', 'static'];
 
 const FUNCTION_NODE_TYPES = new Set([
   'method_declaration',
@@ -147,9 +150,10 @@ function isStaticMethod(fnNode: SyntaxNode): boolean {
  *    enum body;
  *  - `parent` for a non-static class method when the class has an explicit
  *    `base_clause`;
- *  - `self` for any method of a trait, static or not: `self::m()` there names
- *    the using class, which the call resolver reads off the trait's users.
- *    (Elsewhere `self::` is the enclosing class and the lexical lookup finds it.)
+ *  - `self` and `static` for any method, static or not, whose body has the word.
+ *    In a trait they name the using class, which the call resolver reads off
+ *    the trait's users. `static` may be a subclass at run time; like `$this`, it
+ *    is typed as the class the call is written in.
  *
  * The caller is responsible for guaranteeing
  * `FUNCTION_NODE_TYPES.has(fnNode.type)`.
@@ -176,8 +180,9 @@ export function synthesizePhpReceiverBinding(fnNode: SyntaxNode): CaptureMatch[]
 
   const out: CaptureMatch[] = [];
   if (!isStatic) out.push(buildReceiverMatch(bodyNode, '$this', enclosingName));
-  if (enclosingType.type === 'trait_declaration') {
-    out.push(buildReceiverMatch(bodyNode, 'self', enclosingName));
+  const bodyText = bodyNode.text.toLowerCase();
+  for (const name of PHP_OWN_CLASS_NAMES) {
+    if (bodyText.includes(name)) out.push(buildReceiverMatch(bodyNode, name, enclosingName));
   }
 
   // `parent` applies only to class methods with an explicit base_clause.

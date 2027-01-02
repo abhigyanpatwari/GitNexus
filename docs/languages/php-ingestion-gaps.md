@@ -40,6 +40,12 @@ Typed return annotations make the plain/deep/nullsafe chains resolve. `indexElem
 - Cost: one decision per documented callable, shared by the parameter binding, the foreach element type, the mask and the local-binding drop, from one descendant scan of the body (linear in the body, whatever the number of tags). Callables without a `@param` tag do no scan.
 - Pre-existing, unchanged: `[$a, $user] = …`, `foreach (<array literal> as $user)` and `$user ??= …` get no constructor/element type from the PHP queries, so a call on such a local stays unresolved. An interface method's `@param` never leaked: its binding landed on the interface's own scope, which is not an ancestor of the implementing class's methods. The four routes above still apply to an UNDOCUMENTED parameter or local; this guard only stops a documented parameter from reaching them.
 
+### The class of a static call
+
+`self::` and `static::` name the class that the call is written in, and `parent::` its parent class. `static::` can reach an override in a subclass at run time; the edge goes to the method that the written class has, as for `$this->`. In a trait both names stand for the classes that use it. In an anonymous class they link nothing, because that class has no name in the graph.
+
+Any other class name follows PHP's rules: a leading `\` starts at the global namespace, a path starts at the file's `use` table or namespace, and letter case does not matter (nor does it in a method name). A path that no workspace class has links nothing. A class declared twice, or in a file with several namespaces, keeps the older lookup by spelling. Regression: [php-static-scope-calls.test.ts](../../gitnexus/tools/compiler-conformance/php/test/resolution/php-static-scope-calls.test.ts).
+
 ## Planning candidates
 
 | ID     | Evidence            | Gap or boundary                                                                                                                                                             | Next planning step and acceptance                                                                                                                              |
