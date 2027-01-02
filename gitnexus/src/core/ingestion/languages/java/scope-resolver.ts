@@ -69,7 +69,9 @@ import {
 } from './capture-side-channel.js';
 import {
   resolveJavaConstructorCall,
-  populateJavaIterableBindings,
+  isJavaJdkElementAssignment,
+  populateJavaElementBindings,
+  resolveJavaJdkElementReceiver,
   javaExternalCallTarget,
   resolveJavaReceiverMember,
   resolveJavaSelectedMethodImplementation,
@@ -150,6 +152,8 @@ const javaScopeResolver: ScopeResolver = {
   // from its selected overload, one element per index step through
   // `elementTypeOf`; resolveJavaReceiverMember re-validates that selection.
   receiverCallSite: resolveJavaReceiverCallSite,
+  // `users.get(0).save()`: the element type of a JDK container.
+  resolveReceiverChainOwner: resolveJavaJdkElementReceiver,
   elementTypeOf: javaArrayElementType,
   // `for (var x : xs)` over a selected method's result: only the element of
   // that method's own proven JDK container return type. An implicitly typed
@@ -164,8 +168,10 @@ const javaScopeResolver: ScopeResolver = {
         ? javaEnclosingLocalAliasType(returned, route, scopes)
         : javaCallResultElementType(callee, returned, route, scopes),
   // A lambda that capture typed through a JDK container reading of its
-  // receiver falls back to that route only where the reading was refuted.
+  // receiver falls back to that route only where the reading was refuted. A
+  // `var` typed from a JDK container has no workspace callee to wait for.
   callResultAssignmentApplies: (site, scopes) =>
+    !isJavaJdkElementAssignment(site, scopes) &&
     !javaAliasReadsInheritedField(site.element, scopes) &&
     javaCallResultAssignmentApplies(site, scopes),
   qualifiedTypeLookupSpelling: javaQualifiedTypeLookupSpelling,
@@ -195,7 +201,7 @@ const javaScopeResolver: ScopeResolver = {
   resolveImplicitInheritanceBase: resolveJavaSamePackageBase,
   populateRangeBindings: (files, indexes, context) => {
     populateJavaCrossFileReturnTypes(files, indexes);
-    if (context.model) populateJavaIterableBindings(files, indexes, context.model);
+    if (context.model) populateJavaElementBindings(files, indexes, context.model);
   },
   emitPostResolutionEdges: (graph, parsedFiles, nodeLookup, indexes, ctx) => {
     attachSpringBeanCandidateMetadata(graph, parsedFiles, nodeLookup, indexes);

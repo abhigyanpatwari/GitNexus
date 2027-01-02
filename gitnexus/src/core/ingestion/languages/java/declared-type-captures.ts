@@ -214,7 +214,7 @@ const LEXICAL_CONTAINERS = new Set([
   'try_with_resources_statement',
 ]);
 // Each type's single type parameter is its Iterable element type.
-const ITERABLE_TYPES = new Set([
+export const ITERABLE_TYPES = new Set([
   'java.lang.Iterable',
   ...[
     'Collection',
@@ -257,7 +257,7 @@ const ITERABLE_TYPES = new Set([
   ].map((name) => `java.util.concurrent.${name}`),
 ]);
 // Each type's parameters are <K, V>: `keySet()` yields K, `values()` V.
-const MAP_TYPES = new Set([
+export const MAP_TYPES = new Set([
   ...[
     'Map',
     'SortedMap',

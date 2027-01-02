@@ -21,7 +21,9 @@ export type JavaType =
     }
   | { readonly kind: 'array'; readonly component: JavaType }
   | { readonly kind: 'null' }
-  | { readonly kind: 'unknown' };
+  /** A `? extends T` type argument keeps `T`: it is no known type itself, but
+   * a value read through it is a `T`. */
+  | { readonly kind: 'unknown'; readonly upperBound?: JavaType };
 
 export type JavaReferenceType = Extract<JavaType, { kind: 'reference' }>;
 export type JavaInvocationPhase = 'strict' | 'loose' | 'variable';
@@ -82,6 +84,9 @@ const comparable = 'java.lang.Comparable';
 const numericBoxParents = ['java.lang.Number', comparable];
 const comparableValueParents = ['java.lang.Object', 'java.io.Serializable', comparable];
 
+/** What `ConcurrentHashMap<K, V>.keySet()` returns: a `Set<K>` with two type parameters. */
+export const JAVA_KEY_SET_VIEW = 'java.util.concurrent.ConcurrentHashMap.KeySetView';
+
 /** These summaries are only used after a provider proves qualified JDK type
  * identity. Collection edges preserve their invariant element arguments. */
 const jdkParents: Readonly<Record<string, readonly string[]>> = {
@@ -112,6 +117,9 @@ const jdkParents: Readonly<Record<string, readonly string[]>> = {
   'java.util.Collection': ['java.lang.Iterable'],
   'java.util.List': ['java.util.Collection'],
   'java.util.Set': ['java.util.Collection'],
+  'java.util.SortedSet': ['java.util.Set'],
+  'java.util.NavigableSet': ['java.util.SortedSet'],
+  [JAVA_KEY_SET_VIEW]: ['java.util.Set', 'java.io.Serializable'],
   'java.util.ArrayList': ['java.util.List', 'java.lang.Cloneable', 'java.io.Serializable'],
   'java.util.LinkedList': ['java.util.List', 'java.lang.Cloneable', 'java.io.Serializable'],
   'java.util.HashSet': ['java.util.Set', 'java.lang.Cloneable', 'java.io.Serializable'],
@@ -123,6 +131,8 @@ const parameterizedJdk = new Set([
   'java.util.Collection',
   'java.util.List',
   'java.util.Set',
+  'java.util.SortedSet',
+  'java.util.NavigableSet',
   'java.util.ArrayList',
   'java.util.LinkedList',
   'java.util.HashSet',
@@ -168,10 +178,11 @@ export function sameJavaType(left: JavaType, right: JavaType, depth = 0): JavaVe
 function platformParentType(parent: string, from: JavaReferenceType): JavaReferenceType {
   // String and each boxed primitive implement Comparable of their own class.
   if (parent === comparable) return { kind: 'reference', name: parent, arguments: [from] };
+  const inherited = from.name === JAVA_KEY_SET_VIEW ? from.arguments.slice(0, 1) : from.arguments;
   return {
     kind: 'reference',
     name: parent,
-    arguments: parameterizedJdk.has(parent) ? from.arguments : [],
+    arguments: parameterizedJdk.has(parent) ? inherited : [],
   };
 }
 

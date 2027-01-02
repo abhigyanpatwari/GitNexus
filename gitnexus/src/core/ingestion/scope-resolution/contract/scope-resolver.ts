@@ -2270,6 +2270,8 @@ export interface ScopeResolver {
 
   /** Supply the receiver of a member chain when declaration-site type
    * substitutions determine its owner. Decline for ordinary chain folding.
+   * `receiverChain` can be absent, for example when the receiver starts with an
+   * unqualified call (`make().get()`), so a provider that reads it must check.
    * The shared pass still owns member selection and edge publication. */
   readonly resolveReceiverChainOwner?: (
     site: ReferenceSite,
