@@ -1632,6 +1632,412 @@ public class Mixed {
     assert.deepEqual(ingestionRoutes(files), expected);
   });
 
+  // `RequestMappingHandlerMapping` of Spring MVC 6.1.14 registers each non-empty list. javac 21
+  // rejects the sources of the empty ones, except the class that two modules declare.
+  const PACKAGE_IMPORTS = {
+    'src/main/java/api/paths/Paths.java': `package api.paths;
+public final class Paths {
+  public static final String ORDERS = "/orders";
+  public static final class V2 { public static final String ORDERS = "/v2/orders"; }
+}`,
+    'src/main/java/api/more/Derived.java': `package api.more;
+import api.paths.*;
+public interface Derived { String ITEMS = Paths.ORDERS + "/items"; }`,
+    'src/main/java/api/other/Paths.java': `package api.other;
+public final class Paths { public static final String ORDERS = "/other"; }`,
+    'src/main/java/api/own/Paths.java': `package api.own;
+class Paths { static final String ORDERS = "/own"; }`,
+    'src/main/java/api/hidden/Paths.java': `package api.hidden;
+/* not public */ final class Paths { public static final String ORDERS = "/hidden"; }`,
+    'a/src/main/java/twice/Shared.java': `package twice;
+public class Shared { public static final String X = "/a"; }`,
+    'b/src/main/java/twice/Shared.java': `package twice;
+public class Shared { public static final String X = "/b"; }`,
+    'src/main/java/alone/Shared.java': `package alone;
+public class Shared { public static final String X = "/alone"; }`,
+  };
+  for (const [label, pkg, imports, body, expected] of [
+    ['a class', 'web', 'import api.paths.*;', 'Paths.ORDERS', ['GET /orders']],
+    ['a nested class', 'web', 'import api.paths.*;', 'Paths.V2.ORDERS', ['GET /v2/orders']],
+    [
+      'an interface whose constant is built the same way',
+      'web',
+      'import api.more.*;',
+      'Derived.ITEMS',
+      ['GET /orders/items'],
+    ],
+    [
+      'one of two packages',
+      'web',
+      'import api.more.*; import api.paths.*;',
+      'Paths.ORDERS',
+      ['GET /orders'],
+    ],
+    [
+      'a package that a single-type import overrides',
+      'web',
+      'import api.paths.*; import api.other.Paths;',
+      'Paths.ORDERS',
+      ['GET /other'],
+    ],
+    [
+      'a package whose class the own package also declares',
+      'api.own',
+      'import api.paths.*;',
+      'Paths.ORDERS',
+      ['GET /own'],
+    ],
+    [
+      'two packages that both declare the class',
+      'web',
+      'import api.paths.*; import api.other.*;',
+      'Paths.ORDERS',
+      [],
+    ],
+    [
+      'a package beside another whose class is not public',
+      'web',
+      'import api.hidden.*; import api.paths.*;',
+      'Paths.ORDERS',
+      ['GET /orders'],
+    ],
+    ['a package whose class is not public', 'web', 'import api.hidden.*;', 'Paths.ORDERS', []],
+    ['a package that two modules declare', 'web', 'import twice.*;', 'Shared.X', []],
+    [
+      'a package that two modules declare, beside another one',
+      'web',
+      'import alone.*; import twice.*;',
+      'Shared.X',
+      [],
+    ],
+    ['the parent package', 'web', 'import api.*;', 'Paths.ORDERS', []],
+    ['the member types of the class only', 'web', 'import api.paths.Paths.*;', 'Paths.ORDERS', []],
+  ] as const) {
+    it(`reads a constant through a package import: ${label}`, async () => {
+      await assertWorkerAndGroup(
+        {
+          ...PACKAGE_IMPORTS,
+          [`src/main/java/${pkg.replaceAll('.', '/')}/Ctl.java`]: `package ${pkg};
+import ${web}.*;
+${imports}
+@RestController
+public class Ctl { @GetMapping(${body}) public String get() { return ""; } }`,
+        },
+        [...expected],
+      );
+    });
+  }
+
+  it('joins a Kafka producer and listener whose topic comes through a package import', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'java-package-import-topic-'));
+    try {
+      writeFixtureRepo(root, {
+        'src/main/java/api/paths/Topics.java': `package api.paths;
+public final class Topics { public static final String CREATED = "orders.created"; }`,
+        'src/main/java/web/Listener.java': `package web;
+import api.paths.Topics;
+import org.springframework.kafka.annotation.KafkaListener;
+class Listener { @KafkaListener(topics = Topics.CREATED) void on(String order) {} }`,
+        'src/main/java/web/Producer.java': `package web;
+import api.paths.*;
+import org.springframework.kafka.core.KafkaTemplate;
+class Producer {
+  KafkaTemplate<String, String> kafkaTemplate;
+  void send(String order) { kafkaTemplate.send(Topics.CREATED, order); }
+}`,
+      });
+      const { graph } = await runPipelineFromRepo(root, () => {}, { workerPoolSize: 1 });
+      const topics = [...graph.iterNodes()].filter((n) => n.label === 'Destination');
+      assert.deepEqual(
+        topics.map((n) => n.properties.name),
+        ['orders.created'],
+      );
+      const linked = [...graph.iterRelationships()].filter((e) => e.targetId === topics[0].id);
+      assert.deepEqual(linked.map((e) => e.type).sort(compareCodeUnits), [
+        'CONSUMES_FROM',
+        'PUBLISHES_TO',
+      ]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a nested class ahead of the one a package import supplies', async () => {
+    await assertWorkerAndGroup(
+      {
+        ...PACKAGE_IMPORTS,
+        'src/main/java/web/Ctl.java': `package web;
+import ${web}.*;
+import api.paths.*;
+@RestController
+public class Ctl {
+  static class Paths { static final String ORDERS = "/nested"; }
+  @GetMapping(Paths.ORDERS) public String get() { return ""; }
+}`,
+      },
+      ['GET /nested'],
+    );
+  });
+
+  // javac 21 gives each expected value. It rejects the sources where two types are inherited.
+  const MEMBER = 'static class Paths { public static final String ORDERS = "/inherited"; }';
+  const LIB_BASE = (access: string, kind = 'class') => ({
+    'src/main/java/lib/Base.java': `package lib; public ${kind} Base { ${access} ${MEMBER} }`,
+  });
+  const WEB = (source: string) => ({ 'src/main/java/web/Base.java': `package web; ${source}` });
+  for (const [label, files, header, expected, imports] of [
+    ['a superclass', WEB(`class Base { ${MEMBER} }`), 'class Ctl extends Base', '/inherited'],
+    [
+      'a superclass, ahead of a single-type import',
+      WEB(`class Base { ${MEMBER} }`),
+      'class Ctl extends Base',
+      '/inherited',
+      'import api.paths.Paths;',
+    ],
+    [
+      'a superclass of another package',
+      LIB_BASE('protected'),
+      'class Ctl extends lib.Base',
+      '/inherited',
+    ],
+    [
+      'a generic superclass behind a package import',
+      { 'src/main/java/lib/Base.java': `package lib; public class Base<T> { public ${MEMBER} }` },
+      'class Ctl extends Base<String>',
+      '/inherited',
+      'import api.paths.*; import lib.*;',
+    ],
+    [
+      'an interface',
+      LIB_BASE('', 'interface'),
+      'class Ctl implements Runnable, Base',
+      '/inherited',
+      'import api.paths.*; import lib.Base;',
+    ],
+    [
+      'an interface that two interfaces extend',
+      WEB(`interface Base { ${MEMBER} } interface A extends Base {} interface B extends Base {}`),
+      'class Ctl implements A, B',
+      '/inherited',
+    ],
+    [
+      'a member class imported by name',
+      {
+        'src/main/java/lib/Holder.java': `package lib;
+public class Holder { public static class Base { public ${MEMBER} } }`,
+      },
+      'class Ctl extends Base',
+      '/inherited',
+      'import api.paths.*; import lib.Holder.Base;',
+    ],
+    [
+      'a member class imported by a static import',
+      {
+        'src/main/java/lib/Holder.java': `package lib;
+public class Holder { public static class Base { public ${MEMBER} } }`,
+      },
+      'class Ctl extends Base',
+      '/inherited',
+      'import api.paths.*; import static lib.Holder.Base;',
+    ],
+    [
+      'an inner class of a generic class',
+      WEB(`class Holder<T> { class Base { ${MEMBER} } }`),
+      'class Outer extends Holder<String> { @RestController class Ctl extends Holder<String>.Base',
+      '/inherited',
+    ],
+    [
+      'the superclass of an enclosing class',
+      WEB(`class Base { ${MEMBER} }`),
+      'class Outer extends Base { @RestController static class Ctl',
+      '/inherited',
+    ],
+    [
+      'a superclass that the enclosing class inherits, ahead of a type of that class',
+      WEB(`class Base { static class Up { ${MEMBER} } }`),
+      `class Outer extends Base { static class Paths { static final String ORDERS = "/outer"; }
+@RestController static class Ctl extends Up`,
+      '/inherited',
+    ],
+    [
+      'two interfaces that hand down different ones',
+      WEB(`interface Base { ${MEMBER} } interface Other { ${MEMBER} }`),
+      'class Ctl implements Base, Other',
+      null,
+    ],
+    [
+      'two interfaces at the same path in two packages',
+      { ...LIB_BASE('', 'interface'), ...WEB(`interface Base { ${MEMBER} }`) },
+      'class Ctl implements Base, lib.Base',
+      null,
+    ],
+    [
+      'an enclosing class with two interfaces that hand down different ones',
+      WEB(`interface Base { ${MEMBER} } interface Other { ${MEMBER} }`),
+      'class Outer implements Base, Other { @RestController static class Ctl',
+      null,
+    ],
+    [
+      'a superclass that is not indexed, while a class has a member of that name',
+      WEB(`class Base { ${MEMBER} }`),
+      'class Ctl extends java.util.Observable',
+      null,
+    ],
+    [
+      'a superclass that is not indexed, with no such member anywhere',
+      {},
+      'class Ctl extends java.util.Observable',
+      '/orders',
+    ],
+    [
+      'a superclass that is not indexed, with a type of that name in the package',
+      {
+        ...WEB(`class Base { ${MEMBER} }`),
+        'src/main/java/web/Paths.java':
+          'package web; class Paths { static final String ORDERS = "/own"; }',
+      },
+      'class Ctl extends java.util.Observable',
+      '/own',
+    ],
+    [
+      'a superclass without such a member, while another class has one',
+      WEB(`class Base {} class Other { ${MEMBER} }`),
+      'class Ctl extends /* the */ Base',
+      '/orders',
+    ],
+    [
+      'no superclass, while a class has a member of that name',
+      WEB(`class Base { ${MEMBER} }`),
+      'class Ctl',
+      '/orders',
+    ],
+    [
+      'a private member',
+      WEB(`class Base { private ${MEMBER} }`),
+      'class Ctl extends Base',
+      '/orders',
+    ],
+    [
+      'a package-private member of another package',
+      LIB_BASE(''),
+      'class Ctl extends lib.Base',
+      '/orders',
+    ],
+    [
+      'a private member that hides an inherited one',
+      WEB(`class Base { ${MEMBER} }
+class Mid extends Base { private static class Paths { static final String ORDERS = "/mid"; } }`),
+      'class Ctl extends Mid',
+      '/orders',
+    ],
+  ] as [string, Record<string, string>, string, string | null, string?][]) {
+    it(`looks up an inherited member type before the imports: ${label}`, async () => {
+      const nested = header.includes('{') ? '}' : '';
+      await assertWorkerAndGroup(
+        {
+          ...PACKAGE_IMPORTS,
+          ...files,
+          'src/main/java/web/Ctl.java': `package web;
+import ${web}.*;
+${imports ?? 'import api.paths.*;'}
+${nested ? '' : '@RestController'}
+${header} { @GetMapping(Paths.ORDERS) public String get() { return ""; } public void run() {} }
+${nested}`,
+        },
+        expected === null ? [] : [`GET ${expected}`],
+      );
+    });
+  }
+
+  it('looks up an inherited member type in the unnamed package', async () => {
+    await assertWorkerAndGroup(
+      {
+        'src/main/java/Ctl.java': `import ${web}.*;
+@RestController
+public class Ctl extends Base {
+  @GetMapping(Paths.Admin.ORDERS) public String get() { return ""; }
+}
+class Base { static class Paths { static class Admin { static final String ORDERS = "/admin"; } } }`,
+      },
+      ['GET /admin'],
+    );
+  });
+
+  it('folds a constant where the inherited type declares it', async () => {
+    await assertWorkerAndGroup(
+      {
+        ...PACKAGE_IMPORTS,
+        'src/main/java/lib/Base.java': `package lib;
+public class Base {
+  static final String ROOT = "/root";
+  public static class Paths { public static final String ORDERS = ROOT + "/orders"; }
+}`,
+        'src/main/java/lib/Derived.java': `package lib;
+import api.paths.*;
+public class Derived extends Base { public static final String ITEMS = Paths.ORDERS + "/items"; }`,
+        'src/main/java/web/Ctl.java': `package web;
+import ${web}.*;
+import lib.Derived;
+@RestController
+public class Ctl { @GetMapping(Derived.ITEMS) public String get() { return ""; } }`,
+      },
+      ['GET /root/orders/items'],
+    );
+  });
+
+  it('takes a superclass from its own package before a package import, without constants', async () => {
+    await assertWorkerAndGroup(
+      {
+        ...PACKAGE_IMPORTS,
+        'src/main/java/lib/Root.java': `package lib; public class Root { public ${MEMBER} }`,
+        // Read for its constants, although it has none that can be folded.
+        'src/main/java/lib/Base.java': `package lib;
+public abstract class Base extends Root {
+  private static final Object LOCK = null;
+  protected String name() { String name = "base"; return name; }
+}`,
+        ...WEB('abstract class Base {}'),
+        'src/main/java/web/Ctl.java': `package web;
+import ${web}.*;
+import api.paths.*;
+import lib.*;
+@RestController
+public class Ctl extends Base { @GetMapping(Paths.ORDERS) public String get() { return ""; } }`,
+      },
+      ['GET /orders'],
+    );
+  });
+
+  // The group prepass parses the files that declare constants or compete with them. A class in
+  // between is not one of them. With a package import, the contract is then left out.
+  it('follows a class without constants in the graph, and leaves the contract out', async () => {
+    const files = {
+      ...PACKAGE_IMPORTS,
+      ...WEB(`class Base { ${MEMBER} }`),
+      'src/main/java/web/Mid.java': 'package web; class Mid extends Base {}',
+      'src/main/java/web/Ctl.java': `package web;
+import ${web}.*;
+import api.paths.*;
+@RestController
+public class Ctl extends Mid { @GetMapping(Paths.ORDERS) public String get() { return ""; } }`,
+    };
+    assert.deepEqual(ingestionRoutes(files), ['GET /inherited']);
+    assert.deepEqual(await groupProviders(files), []);
+  });
+
+  it('ends on classes that extend each other', () => {
+    const files = {
+      ...PACKAGE_IMPORTS,
+      ...WEB(`class Base extends Ctl {} class Other { ${MEMBER} }`),
+      'src/main/java/web/Ctl.java': `package web;
+import ${web}.*;
+import api.paths.*;
+@RestController
+public class Ctl extends Base { @GetMapping(Paths.ORDERS) public String get() { return ""; } }`,
+    };
+    assert.deepEqual(ingestionRoutes(files), []);
+  });
+
   it('never borrows a same-named class from an unrelated package', async () => {
     const files = {
       'src/main/java/probe8/Consts.java': `package probe8;
