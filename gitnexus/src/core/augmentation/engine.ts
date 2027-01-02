@@ -239,7 +239,9 @@ export async function augment(patterns: string | readonly string[], cwd?: string
     for (const pattern of searches) {
       const inPattern = namesInPattern(pattern);
       const isName = inPattern[0] === pattern || (await isSymbolName(pattern));
-      alternatives.push((isName ? [pattern] : inPattern).filter((name) => name.length >= 3));
+      const readable = isName ? [] : inPattern.filter((name) => name.length >= 3);
+      // Without a name to look up, the text itself can be part of one: `id$` in `id$Proxy`.
+      alternatives.push(readable.length > 0 ? readable : [pattern]);
     }
     // One name of each pattern in turn, so a long `A|B|C` leaves room for the next `-e`.
     const names = new Set<string>();

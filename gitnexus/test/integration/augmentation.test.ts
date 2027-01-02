@@ -28,6 +28,7 @@ const AUGMENT_SEED_DATA = [
   ),
 
   `CREATE (n:Function {id: 'func:id$', name: 'id$', filePath: 'src/rx.ts', startLine: 1, endLine: 2, isExported: true, content: '', description: ''})`,
+  `CREATE (n:Function {id: 'func:db$Proxy', name: 'db$Proxy', filePath: 'src/rx.ts', startLine: 5, endLine: 6, isExported: true, content: '', description: ''})`,
   `CREATE (n:Function {id: 'func:Credentials$Proxy', name: 'Credentials$Proxy', filePath: 'src/rx.ts', startLine: 3, endLine: 4, isExported: true, content: '', description: ''})`,
 
   // Class / Method / Interface nodes
@@ -121,6 +122,11 @@ withTestLbugDB(
         [String.raw`validate\|hash`, ['hash', 'validate']],
         // A name that looks like a regex
         ['id$', ['id$']],
+        // The start of such a name
+        ['db$', ['db$Proxy']],
+        // Names that are too short
+        [String.raw`\bid\b`, []],
+        ['id|db', []],
         // Parts of a name, and phrases
         ['validate.*', []],
         ['validate[A-Z]', []],
