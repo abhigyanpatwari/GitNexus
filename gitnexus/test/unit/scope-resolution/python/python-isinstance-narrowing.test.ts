@@ -77,6 +77,10 @@ describe('Python isinstance narrowing', () => {
       'a method',
       'class C:\n    def f(self, x):\n        if isinstance(x, Cat):\n            x.speak()\n',
     ],
+    [
+      'the first parameter of a static method',
+      'class C:\n    @staticmethod\n    def f(x):\n        if isinstance(x, Cat):\n            x.speak()\n',
+    ],
   ])('types the parameter in %s', (_label, code) => {
     expect(classesOfX(code)).toEqual(['Cat']);
   });
@@ -125,6 +129,22 @@ describe('Python isinstance narrowing', () => {
       'def f(x, y: Dog):\n    if isinstance(x, y):\n        x.speak()\n',
     ],
     [
+      'a nested function that spells the parameter in another Unicode form',
+      'def f(x):\n    def g():\n        nonlocal \uff58\n        \uff58 = 1\n    if isinstance(x, Cat):\n        g()\n        x.speak()\n',
+    ],
+    [
+      'a class that another function replaces',
+      'def g():\n    global Cat\n    Cat = Dog\ndef f(x):\n    if isinstance(x, Cat):\n        x.speak()\n',
+    ],
+    [
+      'an isinstance that another function replaces',
+      'def g():\n    global isinstance\n    isinstance = print\ndef f(x):\n    if isinstance(x, Cat):\n        x.speak()\n',
+    ],
+    [
+      'an isinstance that a wildcard import can replace',
+      'from helpers import *\ndef f(x):\n    if isinstance(x, Cat):\n        x.speak()\n',
+    ],
+    [
       'another isinstance',
       'def f(x, isinstance):\n    if isinstance(x, Cat):\n        x.speak()\n',
     ],
@@ -136,6 +156,12 @@ describe('Python isinstance narrowing', () => {
     expect(classesOfX('def f(x: Dog):\n    if isinstance(x, Cat):\n        x.speak()\n')).toEqual([
       'Dog',
     ]);
+  });
+
+  it('keeps the class of the first parameter of a method', () => {
+    const check = 'if isinstance(x, Cat):\n            x.speak()\n';
+    expect(classesOfX(`class A:\n    def __new__(x):\n        ${check}`)).toEqual(['A']);
+    expect(classesOfX(`class A:\n    def f(x):\n        ${check}`)).toEqual(['A']);
   });
 
   it('handles a very long condition', () => {

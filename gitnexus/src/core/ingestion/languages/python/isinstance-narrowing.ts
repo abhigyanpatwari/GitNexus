@@ -11,7 +11,11 @@
  */
 import type { CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { pythonValueBindingsInScope } from './builtin-descriptors.js';
+import {
+  decoratorNames,
+  isBuiltinDescriptor,
+  pythonValueBindingsInScope,
+} from './builtin-descriptors.js';
 
 const OPEN_ANNOTATIONS = new Set(['object', 'Any', 'typing.Any']);
 const PARAMETERS = new Set(['typed_parameter', 'default_parameter', 'typed_default_parameter']);
@@ -53,10 +57,10 @@ function visibleBindings(fn: SyntaxNode, name: string): readonly SyntaxNode[] {
 }
 
 /** The type is a class by its own name, not a variable that holds some value. */
-function namesClass(fn: SyntaxNode, type: SyntaxNode): boolean {
+function namesClass(fn: SyntaxNode, type: SyntaxNode, shared: ReadonlySet<string>): boolean {
   let head = type;
   while (head.type === 'attribute' && head.firstNamedChild) head = head.firstNamedChild;
-  if (head.type !== 'identifier') return false;
+  if (head.type !== 'identifier' || shared.has(canonical(head.text))) return false;
   return visibleBindings(fn, head.text).every((binding) =>
     CLASS_BINDERS.has(binding.parent?.type ?? ''),
   );
@@ -76,16 +80,27 @@ function isOpenParameter(fn: SyntaxNode, name: string): boolean {
   // `self` and `cls` already have the class of their method.
   const holder = fn.parent?.type === 'decorated_definition' ? fn.parent.parent : fn.parent;
   const isMethod = holder?.parent?.type === 'class_definition';
-  return !isMethod || parts(parameters)[0]?.id !== parameter.id;
+  if (!isMethod || parts(parameters)[0]?.id !== parameter.id) return true;
+  return decoratorNames(fn).some((decorator) => isBuiltinDescriptor(fn, decorator, 'staticmethod'));
 }
 
-/** `name@<function id>` for every function around a `nonlocal name`. */
+/** Python compares names in this form. */
+const canonical = (name: string): string => name.normalize('NFKC');
+
+/**
+ * Names that another function can assign, through `global` or `nonlocal`: each name
+ * itself, and `name@<function id>` for every function around a `nonlocal name`.
+ */
 function sharedNames(root: SyntaxNode): ReadonlySet<string> {
   const shared = new Set<string>();
-  for (const statement of root.descendantsOfType('nonlocal_statement'))
+  for (const statement of root.descendantsOfType(['global_statement', 'nonlocal_statement'])) {
+    const names = statement.namedChildren.map((name) => canonical(name.text));
+    for (const name of names) shared.add(name);
+    if (statement.type === 'global_statement') continue;
     for (let scope = statement.parent; scope !== null; scope = scope.parent)
       if (scope.type === 'function_definition')
-        for (const name of statement.namedChildren) shared.add(`${name.text}@${scope.id}`);
+        for (const name of names) shared.add(`${name}@${scope.id}`);
+  }
   return shared;
 }
 
@@ -180,9 +195,12 @@ function regionBinding(
 export function pythonIsinstanceBindings(root: SyntaxNode): CaptureMatch[] {
   const bindings: CaptureMatch[] = [];
   const shared = sharedNames(root);
+  // Either can put another function behind the name `isinstance`.
+  if (shared.has('isinstance') || root.descendantsOfType('wildcard_import').length > 0)
+    return bindings;
   const open = new Map<string, boolean>();
   const isOpen = (fn: SyntaxNode, name: string): boolean => {
-    const key = `${name}@${fn.id}`;
+    const key = `${canonical(name)}@${fn.id}`;
     let known = open.get(key);
     if (known === undefined) {
       known =
@@ -197,7 +215,7 @@ export function pythonIsinstanceBindings(root: SyntaxNode): CaptureMatch[] {
     if (call.childForFieldName('function')?.text !== 'isinstance') return;
     const [subject, type, ...rest] = parts(call.childForFieldName('arguments'));
     if (subject?.type !== 'identifier' || !type || rest.length > 0) return;
-    if (isOpen(fn, subject.text) && namesClass(fn, type))
+    if (isOpen(fn, subject.text) && namesClass(fn, type, shared))
       bindings.push(regionBinding(call, subject, type, region));
   };
 
