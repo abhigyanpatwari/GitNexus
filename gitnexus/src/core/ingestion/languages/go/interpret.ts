@@ -423,6 +423,18 @@ function qualifiedStructPointer(
   return owner?.type === 'Struct' ? spelling : null;
 }
 
+/** `spelling` is one pointer to a struct of an imported package, `*pkg.T` or `*pkg.T[A]`. */
+export function isGoQualifiedStructPointer(
+  ref: TypeRef,
+  spelling: string,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const base = goPointerBaseType(spelling);
+  if (base === undefined || base.startsWith('*') || isGoUnnamedContainerType(base)) return false;
+  const name = normalizeGoReturnType(base);
+  return GO_QUALIFIED_TYPE_NAME_RE.test(name) && qualifiedStructPointer(ref, name, scopes) !== null;
+}
+
 // Field names do not shadow the package qualifier in their own type.
 function goAnnotationLookup(typeRef: GoInitializerType, scopes: ScopeResolutionIndexes) {
   // An index step preserves the pointer on its element type (e.g. *pkg.Row).
