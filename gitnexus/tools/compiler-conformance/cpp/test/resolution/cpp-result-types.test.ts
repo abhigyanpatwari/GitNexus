@@ -1,9 +1,10 @@
-import { checkCalls } from '../../../support/marked-calls.js';
+import { it } from '../../../support/fixtures.js';
+import { assertMarkedCalls } from '../../../support/marked-calls.js';
 
-checkCalls(
-  'C++ casts and factories of the standard library',
-  {
-    'main.cpp': `#include <any>
+it('C++ casts and factories of the standard library', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include <any>
 #include <bit>
 #include <memory>
 #include <variant>
@@ -32,23 +33,23 @@ void shared(std::shared_ptr<Dog> a) { auto p = std::dynamic_pointer_cast<Puppy>(
 void readonly(std::shared_ptr<Dog> a) { auto p = std::static_pointer_cast<const Dog>(a); p->run(); }
 void pointee() { auto p = std::make_shared<Dog>(); p->reset(); }
 void wrapper() { auto p = std::make_shared<Dog>(); p.reset(); }`,
-  },
-  [
-    'any -> dog',
-    'anyPointer -> dog',
-    'bits -> bits',
-    'held -> dog',
-    'heldPointer -> dog reset',
-    'pointee -> dog reset',
-    'readonly -> const dog',
-    'shared -> nap',
-  ],
-);
+    },
+    [
+      'any -> dog',
+      'anyPointer -> dog',
+      'bits -> bits',
+      'held -> dog',
+      'heldPointer -> dog reset',
+      'pointee -> dog reset',
+      'readonly -> const dog',
+      'shared -> nap',
+    ],
+  ));
 
-checkCalls(
-  'C++ factories guarded by enable_if',
-  {
-    'main.cpp': `#include <type_traits>
+it('C++ factories guarded by enable_if', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include <type_traits>
 struct Dog {
   void run() {} // dog
 };
@@ -58,14 +59,14 @@ template <class T> typename std::enable_if<true, T>::type value() { return T(); 
 }
 void pointer() { auto p = lib::make<Dog>(); p->run(); }
 void object() { auto v = lib::value<Dog>(); v.run(); }`,
-  },
-  ['object -> dog', 'object -> value', 'pointer -> dog', 'pointer -> make'],
-);
+    },
+    ['object -> dog', 'object -> value', 'pointer -> dog', 'pointer -> make'],
+  ));
 
-checkCalls(
-  'C++ results deduced from a function body',
-  {
-    'main.cpp': `struct Dog {
+it('C++ results deduced from a function body', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `struct Dog {
   void run() {} // dog
   void reset() {} // dog reset
 };
@@ -87,28 +88,28 @@ void factory(Dog* d) { auto p = lib::fresh<Dog>(d); p->run(); }
 void variable() { auto p = lib::stored<Dog>(); p->run(); }
 void casted(void* v) { auto p = lib::cast<Dog>(v); p->run(); }
 void lambda() { auto d = lib::nested<Dog>(); d.run(); }`,
-  },
-  [
-    'casted -> cast',
-    'casted -> dog',
-    'factory -> dog',
-    'factory -> fresh',
-    'lambda -> dog',
-    'lambda -> nested',
-    'pointee -> Dog',
-    'pointee -> dog reset',
-    'stored -> raw',
-    'variable -> dog',
-    'variable -> stored',
-    'wrapper -> Dog',
-    'wrapper -> ref reset',
-  ],
-);
+    },
+    [
+      'casted -> cast',
+      'casted -> dog',
+      'factory -> dog',
+      'factory -> fresh',
+      'lambda -> dog',
+      'lambda -> nested',
+      'pointee -> Dog',
+      'pointee -> dog reset',
+      'stored -> raw',
+      'variable -> dog',
+      'variable -> stored',
+      'wrapper -> Dog',
+      'wrapper -> ref reset',
+    ],
+  ));
 
-checkCalls(
-  'C++ arrows on constant and mutable wrappers',
-  {
-    'main.cpp': `struct Dog {
+it('C++ arrows on constant and mutable wrappers', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `struct Dog {
   void run() {} // dog
   void run() const {} // const dog
 };
@@ -132,32 +133,62 @@ void mutableObject() { lib::open()->run(); }
 void copied() { auto r = lib::fixed(); r->run(); }
 void constTemporary() { lib::temporary()->run(); }
 void templated() { lib::make<Dog>()->run(); }`,
-  },
-  [
-    'constTemporary -> const dog',
-    'constTemporary -> temporary',
-    'constant -> const dog',
-    'constant -> fixed',
-    'copied -> dog',
-    'copied -> fixed',
-    'mutableObject -> dog',
-    'mutableObject -> open',
-    'templated -> dog',
-    'templated -> make',
-  ],
-);
+    },
+    [
+      'constTemporary -> const dog',
+      'constTemporary -> temporary',
+      'constant -> const dog',
+      'constant -> fixed',
+      'copied -> dog',
+      'copied -> fixed',
+      'mutableObject -> dog',
+      'mutableObject -> open',
+      'templated -> dog',
+      'templated -> make',
+    ],
+  ));
 
 // The holder is unknown here, so the call must not go to its template argument.
-checkCalls(
-  'C++ factories from a file that is not indexed',
-  {
-    'api.def': `template <class T> struct Holder { void run() {} };
+it('C++ factories from a file that is not indexed', () =>
+  assertMarkedCalls(
+    {
+      'api.def': `template <class T> struct Holder { void run() {} };
 template <class T> Holder<T> hold() { return {}; }`,
-    'main.cpp': `#include "api.def"
+      'main.cpp': `#include "api.def"
 struct User {
   void run() {} // user
 };
 void global() { ::hold<User>().run(); }`,
-  },
-  [],
-);
+    },
+    [],
+  ));
+
+it('C++ arrow operators that return a reference or a template', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `struct Dog {
+  void run() {} // dog
+};
+struct Proxy { Dog* d; Dog* operator->() { return d; } };
+template <class T> struct Ptr { T* d; T* operator->() { return d; } };
+struct ByReference { Proxy p; Proxy& operator->() { return p; } };
+struct ToPointer { Dog* d; Dog* const& operator->() { return d; } };
+struct Trailing { Ptr<Dog> p; auto operator->() -> Ptr<Dog> { return p; } };
+namespace n {
+ByReference byReference() { return {}; } // by reference
+ToPointer toPointer() { return {}; } // to pointer
+Trailing trailing() { return {}; } // trailing
+}
+void first() { n::byReference()->run(); }
+void second() { n::toPointer()->run(); }
+void third() { n::trailing()->run(); }`,
+    },
+    [
+      'first -> by reference',
+      'first -> dog',
+      'second -> dog',
+      'second -> to pointer',
+      'third -> dog',
+      'third -> trailing',
+    ],
+  ));

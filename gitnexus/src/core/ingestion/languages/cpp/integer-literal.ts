@@ -44,7 +44,8 @@ export function integerLiteralValue(digits: string): bigint | undefined {
 // Model the ASCII-compatible execution character sets used by our Clang and
 // GCC checks. The index has no per-file execution charset flags. Within this
 // range 'x', L'x' and 120 agree for a fixed parameter. Keep the prefix for
-// auto, and leave larger values opaque because char signedness can differ.
+// auto: u8'x' has a type of its own since C++20. Leave larger values opaque
+// because char signedness can differ.
 export function characterId(text: string, deduced: boolean): string | undefined {
   const match = /^(u8|[LUu])?'(?:\\x([\da-fA-F]+)|\\([0-7]{1,3})|([^'\\\r\n]))'$/u.exec(text);
   if (!match) return;

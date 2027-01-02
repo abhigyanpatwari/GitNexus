@@ -21,6 +21,7 @@ import {
   createIncludeClosure,
 } from './include-closure.js';
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
+import { CPP_STANDARD_HEADERS } from './standard-headers.js';
 
 /** Namespace lookup facts, deliberately distinct from preprocessor file imports. */
 export interface CppUsingDeclaration {
@@ -251,8 +252,7 @@ type Located = Pick<Scope, 'filePath' | 'range'>;
 type IncludesOf = (file: ParsedFile) => Iterable<HeaderEvent>;
 
 /** The first include of each file that reads a standard header which is not
- * indexed. Only these have no directory and no extension, as in <vector>. Any
- * other missing header does not show that ::std exists. */
+ * indexed. Any other missing header does not show that ::std exists. */
 function missingLibraryHeaders(
   parsedFiles: readonly ParsedFile[],
   includesOf: IncludesOf,
@@ -260,7 +260,9 @@ function missingLibraryHeaders(
   return parsedFiles.flatMap((file) => {
     const library = file.parsedImports.filter(
       (include) =>
-        include.kind === 'wildcard' && include.isSystem && !/[./]/.test(include.targetRaw ?? ''),
+        include.kind === 'wildcard' &&
+        include.isSystem &&
+        CPP_STANDARD_HEADERS.has(include.targetRaw ?? ''),
     );
     if (!library.length) return [];
     const found = new Set(Array.from(includesOf(file), ({ range }) => range.startLine));

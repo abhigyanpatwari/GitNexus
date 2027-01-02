@@ -1924,7 +1924,7 @@ function qualifiedBasePath(baseNode: SyntaxNode, keepScopeArguments: boolean): s
   const left =
     keepScopeArguments && scope?.type === 'template_type'
       ? withoutTypeComments(scope.text)
-      : scope && extractQualifiedBaseName(scope);
+      : scope && extractQualifiedBaseName(scope, keepScopeArguments);
   const right = name && extractQualifiedBaseName(name, keepScopeArguments);
   if (!right) return left ?? '';
   if (left) return left + '::' + right;

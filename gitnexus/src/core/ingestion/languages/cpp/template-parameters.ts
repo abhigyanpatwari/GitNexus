@@ -361,7 +361,7 @@ function trailingReturnType(fn: SyntaxNode) {
   return trailing?.namedChildren.find((child) => child.type === 'type_descriptor');
 }
 
-const NESTED_FUNCTION = ['lambda_expression', 'function_definition'];
+const NESTED_FUNCTION = new Set(['lambda_expression', 'function_definition']);
 const RETURN_CONTEXT = [
   'return_statement',
   'if_statement',
@@ -380,7 +380,7 @@ function returnedValues(body: SyntaxNode): (SyntaxNode | null)[] {
   // The nodes are in source order, so one pass knows what encloses a return.
   for (const node of body.descendantsOfType(RETURN_CONTEXT)) {
     if (node.startIndex < nestedEnd) continue;
-    if (NESTED_FUNCTION.includes(node.type)) nestedEnd = node.endIndex;
+    if (NESTED_FUNCTION.has(node.type)) nestedEnd = node.endIndex;
     else if (node.type !== 'return_statement') {
       const isOptional =
         node.type !== 'if_statement' || node.children.some((part) => part.type === 'constexpr');
@@ -504,7 +504,7 @@ export function cppPathWithoutArguments(path: string): string {
   if (!path.includes('<')) return path;
   let depth = 0;
   let written = '';
-  for (const i of syntaxOffsets(path)) {
+  for (const i of ungroupedOffsets(path)) {
     if (path[i] === '<') depth++;
     else if (path[i] === '>') depth--;
     else if (depth === 0) written += path[i];

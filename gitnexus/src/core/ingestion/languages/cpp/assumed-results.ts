@@ -25,7 +25,6 @@ export function cppTransformedType(returnType: string): string | undefined {
 
 const RETURNS_POINTER = /^(?:get_if|launder|start_lifetime_as)$/;
 const RETURNS_ARGUMENT = /^(?:any_cast|bit_cast|clamp|exchange|get|max|min)$/;
-const RETURNS_SHARED = /_pointer_cast$/;
 const POINTER = /\*(?:\s*const)?$/;
 const CLASS_NAME = /^(?:::\s*)?\p{XID_Start}[^*&()[\]]*$/u;
 
@@ -39,7 +38,8 @@ export function assumedCppResult(
   declaredAtScope: ScopeId,
   lookupPosition: TypeRef['lookupPosition'],
 ): TypeRef | undefined {
-  const isKnown = [RETURNS_ARGUMENT, RETURNS_POINTER, RETURNS_SHARED].some((re) => re.test(name));
+  const isShared = name.endsWith('_pointer_cast');
+  const isKnown = isShared || RETURNS_ARGUMENT.test(name) || RETURNS_POINTER.test(name);
   if (!isKnown && /^(?:::\s*)?std\b/.test(namespace)) return;
   const written = withoutTypeComments(argument).trim();
   const star = POINTER.exec(written);
@@ -57,8 +57,9 @@ export function assumedCppResult(
     lookupPurpose: 'type',
     source: 'return-annotation',
   });
+  // A cast of another library returns a pointer that works in the same way.
+  if (isShared) return result(`std::shared_ptr<${written}>`);
   if (star) return result(written);
-  if (RETURNS_SHARED.test(name)) return result(`std::shared_ptr<${written}>`);
   if (RETURNS_POINTER.test(name)) return result(`${written}*`);
   // Without a purpose and a spelling, both "." and "->" reach the class.
   const { rawName, source } = result(className);

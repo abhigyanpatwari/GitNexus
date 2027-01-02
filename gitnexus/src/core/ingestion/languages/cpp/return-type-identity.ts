@@ -110,7 +110,9 @@ export class CppNamespaceTypes {
     const previous = this.types.get(path);
     if (previous) {
       const merged = previous.isUnclear ? null : redeclaredType(previous, type);
-      this.types.set(path, merged ?? { ...previous, isUnclear: true });
+      // The contents of a linkage block are read after the declarations behind it.
+      const at = comparePositions(type.at, previous.at) < 0 ? type.at : previous.at;
+      this.types.set(path, { ...(merged ?? { ...previous, isUnclear: true }), at });
       return;
     }
     this.types.set(path, type);

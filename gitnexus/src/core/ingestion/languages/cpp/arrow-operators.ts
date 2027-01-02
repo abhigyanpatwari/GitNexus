@@ -55,8 +55,14 @@ const isConst = (node: SyntaxNode) => node.type === 'type_qualifier' && node.tex
 function trailingType(fn: SyntaxNode) {
   const trailing = fn.namedChildren.find(({ type }) => type === 'trailing_return_type');
   const written = trailing?.namedChildren.find(({ type }) => type === 'type_descriptor');
-  const stars = written?.descendantsOfType('abstract_pointer_declarator') ?? [];
-  return written && { written, pointers: '*'.repeat(stars.length) };
+  if (!written) return;
+  let pointers = '';
+  let layer = written.childForFieldName('declarator');
+  while (layer) {
+    if (layer.type === 'abstract_pointer_declarator') pointers += '*';
+    layer = layer.namedChildren.find(({ type }) => type.startsWith('abstract_')) ?? null;
+  }
+  return { written, pointers };
 }
 
 function readArrowOperator(name: SyntaxNode): CppArrowOperator {
@@ -65,7 +71,11 @@ function readArrowOperator(name: SyntaxNode): CppArrowOperator {
   if (fn?.type !== 'function_declarator') return unread;
   let member = fn.parent;
   let pointers = '';
-  for (; member?.type === 'pointer_declarator'; member = member.parent) pointers += '*';
+  // A reference to a pointer or to another wrapper gives access to the same members.
+  while (member && /^(?:pointer|reference)_declarator$/.test(member.type)) {
+    if (member.type === 'pointer_declarator') pointers += '*';
+    member = member.parent;
+  }
   const owner = member?.parent?.type === 'template_declaration' ? member.parent : member;
   if (!member || owner?.parent?.type !== 'field_declaration_list') return unread;
   const result = trailingType(fn) ?? { written: member, pointers };

@@ -270,8 +270,10 @@ export function buildGraphNodeLookup(
           node.label,
           `${keyQualified}${templateConstraintsIdTag(tConstraints)}`,
         );
-        // Overloads can also share their constraints. Such a key names no node.
+        // Overloads can also share their constraints. Such a key names no node,
+        // unless the overloads have different parameter counts.
         registerShapeKey(lookup, cKey, node.id);
+        registerShapeKey(lookup, `${cKey}#${pCount}`, node.id);
       }
       if (
         (node.label === 'Class' ||

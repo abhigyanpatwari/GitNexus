@@ -504,9 +504,11 @@ function resolveDefGraphIdUncached(
       (def.type === 'Function' || def.type === 'Method') &&
       def.templateConstraints !== undefined
     ) {
-      const cHit = lookupTagged(templateConstraintsIdTag(def.templateConstraints));
-      if (cHit) return cHit;
+      const tag = templateConstraintsIdTag(def.templateConstraints);
+      const cHit = lookupTagged(tag);
       sharesConstraints = cHit === AMBIGUOUS_POSITION;
+      const hit = sharesConstraints ? lookupTagged(`${tag}#${def.parameterCount}`) : cHit;
+      if (hit) return hit;
     }
     if (isOverloadableCallable(def.type)) {
       const shapeTag = parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses, true);

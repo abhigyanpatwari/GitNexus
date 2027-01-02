@@ -201,7 +201,9 @@ const REGISTRY = new Map<string, AtomicEvaluator>([
       // Two arrays can have different elements or bounds.
       if ([typeClass, other.typeClass].some((type) => /^un(?:known|decayed)$/.test(type)))
         return 'unknown';
-      return typeClass === other.typeClass ? 'compatible' : 'incompatible';
+      if (typeClass !== other.typeClass) return 'incompatible';
+      // The shape of an alias such as a_t does not show which integer it names.
+      return args[0].shape || other.shape ? 'unknown' : 'compatible';
     },
   ],
 ]);

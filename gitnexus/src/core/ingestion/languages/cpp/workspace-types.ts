@@ -257,9 +257,10 @@ const isReference = ({ indirection }: ParameterTypeClass) => indirection.endsWit
 
 /** Put the type behind an alias in the place of its name. */
 function replaceAlias(shape: ParameterTypeClass, target: string): ParameterTypeClass | undefined {
-  // Arrays, functions and pointers to members have no shape of their own.
+  // Arrays, functions, constant pointers and pointers to members have no shape of their own.
   const isFunctionPointer = /^[^()]*\(\s*\*\s*\)\s*\([^()]*\)$/.test(target);
-  if (!target || (!isFunctionPointer && /[[(]|::\s*\*/.test(target))) return;
+  if (!target || (!isFunctionPointer && /[[(]|::\s*\*|\*\s*(?:const|volatile)\b/.test(target)))
+    return;
   const type = writtenCppShape(target);
   if (type.indirection === 'unknown' || type.cv === 'unknown' || shape.cv === 'unknown') return;
   if (isReference(type)) {

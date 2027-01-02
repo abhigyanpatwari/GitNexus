@@ -2,6 +2,7 @@ import type { SourcePosition, SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
 import { type CppArityInfo, computeCppDeclarationArity } from './arity-metadata.js';
+import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 
 /** A function whose prototype has no readable name. The parser takes API for the
  * type in "API Status open(int);" and reads "Status open" as a qualified name
@@ -13,7 +14,7 @@ export interface CppUnreadPrototype {
   readonly signature?: string;
   /** The template arguments of its parameter types. */
   readonly templateArguments?: string;
-  readonly count?: number;
+  readonly types?: readonly string[];
 }
 
 const prototypesByFile = new Map<string, readonly CppUnreadPrototype[]>();
@@ -37,6 +38,13 @@ const signatureOf = ({ parameterTypes: types, parameterTypeClasses }: CppArityIn
 const templateArgumentsOf = ({ parameterTypeClasses }: CppArityInfo) =>
   JSON.stringify(parameterTypeClasses?.map((type) => type?.templateArguments ?? []));
 
+/** Num can be an alias of int, but int and char are two types. */
+const possiblySameTypes = (a: readonly string[] = [], b: readonly string[] = []) =>
+  a.length === b.length &&
+  a.every(
+    (type, i) => type === b[i] || ![type, b[i]].every((name) => CPP_FUNDAMENTAL_POINTEE.test(name)),
+  );
+
 /** The functions that a visible unread prototype declares. Another
  * spelling of a parameter type still counts if no function has the exact types. */
 export function declaredByUnreadPrototype(
@@ -50,7 +58,7 @@ export function declaredByUnreadPrototype(
     );
     const named = prototypes.length ? functions.filter((def) => pathOf(def) === path) : [];
     for (const prototype of prototypes) {
-      const similar = named.filter((def) => def.parameterTypes?.length === prototype.count);
+      const similar = named.filter((def) => possiblySameTypes(def.parameterTypes, prototype.types));
       const sameTypes = similar.filter((def) => signatureOf(def) === prototype.signature);
       const exact = sameTypes.filter(
         (def) => templateArgumentsOf(def) === prototype.templateArguments,
@@ -64,14 +72,15 @@ export function declaredByUnreadPrototype(
 
 function isUnreadPrototype(value: unknown): value is CppUnreadPrototype {
   if (!value || typeof value !== 'object') return false;
-  const { name, at, signature, templateArguments, count } = value as Partial<CppUnreadPrototype>;
+  const { name, at, signature, templateArguments, types } = value as Partial<CppUnreadPrototype>;
   return (
     typeof name === 'string' &&
     typeof at?.startLine === 'number' &&
     typeof at.startCol === 'number' &&
     (signature === undefined || typeof signature === 'string') &&
     (templateArguments === undefined || typeof templateArguments === 'string') &&
-    (count === undefined || typeof count === 'number')
+    (types === undefined ||
+      (Array.isArray(types) && types.every((type) => typeof type === 'string')))
   );
 }
 
@@ -104,22 +113,21 @@ function unreadPrototype(node: SyntaxNode): CppUnreadPrototype[] {
   const path = [fn.name];
   let declaration = node;
   for (let parent = node.parent; parent; parent = parent.parent) {
-    // A member is visible wherever its class is.
-    if (parent.type === 'field_declaration_list') return [];
+    // A member is visible wherever its class is, and a local prototype only in its block.
+    if (/^(?:field_declaration_list|compound_statement)$/.test(parent.type)) return [];
     if (parent.type === 'declaration') declaration = parent;
     const namespace = parent.type === 'namespace_definition' && parent.childForFieldName('name');
     if (namespace) path.unshift(...namespace.text.split('::').map((part) => part.trim()));
   }
   const { row, column } = declaration.startPosition;
   const arity = computeCppDeclarationArity(fn.declarator ?? declaration);
-  const count = arity.parameterTypes?.length;
   return [
     {
       name: path.join('.'),
       at: { startLine: row + 1, startCol: column },
       signature: signatureOf(arity),
       templateArguments: templateArgumentsOf(arity),
-      count,
+      types: arity.parameterTypes,
     },
   ];
 }

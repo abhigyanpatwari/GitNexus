@@ -179,7 +179,8 @@ function openOrder(order: number, provenRank: number, open: ParameterTypeClass):
 
 /** A conversion that assumes the same class is either as good as it looks or not
  * viable at all. It loses against a better proven one, and against an identity,
- * because two overloads cannot both take the type of the argument. */
+ * because two overloads cannot both take the type of the argument. If f(Box<A>) and
+ * f(Box<B>&) do so on a target where A is B, the call does not compile there. */
 function compareConversions(
   leftRank: number,
   rightRank: number,

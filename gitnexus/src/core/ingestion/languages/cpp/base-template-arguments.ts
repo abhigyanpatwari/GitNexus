@@ -14,6 +14,7 @@ import {
   splitIntegerArgument,
   valueParameterKind,
   type CppParameterKind,
+  integerId,
 } from './integer-literal.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import type { CppTemplateFacts } from './template-parameters.js';
@@ -360,7 +361,8 @@ export function templateArgumentKeys(
     // [temp.arg.nontype] An integer keeps its value in a type from outside the
     // index, such as std::size_t. Only a deduced parameter needs that type.
     // A constant of such a type keeps a value that fits in every integer type.
-    const [number, constant] = arg.id.split(CPP_UNKNOWN_KIND);
+    const [written, constant] = arg.id.split(CPP_UNKNOWN_KIND);
+    const number = integerId(written, false);
     const isKept = /^\d+$/.test(number) && (constant === undefined || Number(number) <= 127);
     if (!type && isKept) return { ...arg, id: number + CPP_UNKNOWN_KIND };
     if (!type || !CPP_FUNDAMENTAL_POINTEE.test(type.id)) return;

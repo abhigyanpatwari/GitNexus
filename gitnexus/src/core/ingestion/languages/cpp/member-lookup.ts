@@ -225,16 +225,24 @@ function baseAliasKey(name: string, args = '', enclosing: readonly string[] = []
   return base + (templateArgumentsOf(args) ?? args) + '|' + outer;
 }
 
+/** The path of a dependent base can have been completed to ::ns::Outer::Base. */
+function baseAliasAt(aliases: ReadonlyMap<string, BaseAlias> | undefined, key: string) {
+  const exact = aliases?.get(key);
+  if (exact || !aliases) return exact;
+  const longer = [...aliases].filter(([path]) => path.startsWith('.') && path.endsWith('.' + key));
+  return longer.length === 1 ? longer[0][1] : undefined;
+}
+
 function cppBaseAlias(child: SymbolDefinition, edge: CapturedBaseEdge): BaseAlias | undefined {
   const aliases = cppBaseAliases.get(child.nodeId);
   const { templateArguments: args, enclosingArguments: enclosing } = edge;
   const name = edge.baseQualifiedName ?? edge.baseName;
-  const alias = aliases?.get(baseAliasKey(name, args));
+  const alias = baseAliasAt(aliases, baseAliasKey(name, args));
   if (alias || !aliases || !enclosing) return alias;
-  const nested = aliases.get(baseAliasKey(name, args, enclosing));
+  const nested = baseAliasAt(aliases, baseAliasKey(name, args, enclosing));
   if (nested || !args) return nested;
   // The reference to O<int>::I<char> does not have the arguments of I.
-  const template = aliases.get(baseAliasKey(name, '', enclosing));
+  const template = baseAliasAt(aliases, baseAliasKey(name, '', enclosing));
   return template && { ...template, typeArguments: extractTemplateArguments(args) };
 }
 
@@ -591,8 +599,8 @@ let classesBehindAlias = new WeakMap<ParameterTypeClass, ParameterTypeClass>();
 function aliasedClass(name: string, depth = 0): string | undefined {
   // A class of that name can be meant as well.
   if (depth > 8 || conversionClassIds.has(name)) return;
-  const target = !isCppTemplateParameterName(name) && conversionAliases.get(name);
-  const path = target && target.replace(/^(?:struct|class|union|enum)\s+/, '').trim();
+  const target = isCppTemplateParameterName(name) ? undefined : conversionAliases.get(name);
+  const path = target?.replace(/^(?:struct|class|union|enum)\s+/, '').trim();
   if (!path || NO_CLASS_PATH.test(path) || CPP_FUNDAMENTAL_POINTEE.test(path)) return;
   return aliasedClass(path, depth + 1) ?? path;
 }
@@ -600,7 +608,12 @@ function aliasedClass(name: string, depth = 0): string | undefined {
 /** Spell BoxI as Box<int> and BoxI::Item as Box<int>::Item. Otherwise two names of one
  * class look like two classes. */
 export function withoutCppClassAlias(shape: ParameterTypeClass): ParameterTypeClass {
-  const [name] = shape.base.split('::', 1);
+  const [first] = shape.base.split('::', 1);
+  // The other type can be written without n::, so the short name must have one meaning too.
+  const isAlias = [shape.base, trailingIdentifier(shape.base)].every(
+    (name) => conversionAliases.get(name) && !conversionClassIds.has(name),
+  );
+  const name = isAlias ? shape.base : first;
   if (!conversionAliases.get(name) || shape.pointeeKind) return shape;
   let result = classesBehindAlias.get(shape);
   if (!result) {
@@ -3424,6 +3437,12 @@ function indexNamespacePaths(parsedFiles: readonly ParsedFile[]): void {
       if (namespacePrefix) namespacePaths.add(namespacePrefix.replaceAll('.', '::'));
 }
 
+/** Record the type behind an alias, or an empty one if its name has several targets. */
+function addConversionAlias(name: string, type: string) {
+  const known = conversionAliases.get(name) ?? type;
+  conversionAliases.set(name, known === type ? type : '');
+}
+
 function indexConversionAliases(parsedFiles: readonly ParsedFile[]): void {
   conversionAliases.clear();
   classesBehindAlias = new WeakMap();
@@ -3431,9 +3450,8 @@ function indexConversionAliases(parsedFiles: readonly ParsedFile[]): void {
   for (const { localDefs } of parsedFiles) {
     for (const def of localDefs) {
       if (def.type !== 'Typedef' && def.type !== 'TypeAlias') continue;
-      const name = simpleName(def);
       const type = def.typeParameters?.length ? '' : (def.declaredType ?? '');
-      conversionAliases.set(name, (conversionAliases.get(name) ?? type) === type ? type : '');
+      for (const name of conversionSpellings(def)) addConversionAlias(name, type);
     }
   }
 }

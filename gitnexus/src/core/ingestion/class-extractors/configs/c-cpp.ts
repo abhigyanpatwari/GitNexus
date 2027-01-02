@@ -231,7 +231,8 @@ class LambdaScanner {
     this.ranges.push([body.introducer, at]);
   }
 
-  /** Between an introducer and its body there are only parameters, specifiers and types. */
+  /** Between an introducer and its body there are only parameters, specifiers and types.
+   * The scan leaves out the arrow before a return type. */
   private scanHeader(ch: string) {
     if (ch === '<') this.bracket.angles++;
     else if (ch === '>' && this.bracket.angles) this.bracket.angles--;

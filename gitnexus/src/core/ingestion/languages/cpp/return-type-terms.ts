@@ -68,7 +68,7 @@ function* writtenNames(tokens: readonly (readonly [string, boolean])[]) {
   for (let i = 0; i < tokens.length; i++) {
     const start = i;
     // After a template-id, :: continues its type instead of a global name.
-    if (tokens[i][0] === '::' && tokens[i - 1]?.[0] !== '>') i++;
+    if (tokens[i][0] === '::' && tokens[i][1] && tokens[i - 1]?.[0] !== '>') i++;
     const [first, bindable] = tokens[i] ?? ['', false];
     if (!/^[_\p{XID_Start}]/u.test(first) || TYPE_KEYWORD.test(first)) continue;
     if (!bindable && i === start) continue;
@@ -166,7 +166,9 @@ function expressionType(
   nameOf: (id: string) => string,
 ) {
   // C++20 lets a declaration omit typename, so its definition can differ here.
-  const tokens = Array.from(cppTemplateTokens(value)).filter(([token]) => token !== 'typename');
+  const tokens = Array.from(cppTemplateTokens(value)).filter(
+    ([token, isCode]) => !isCode || token !== 'typename',
+  );
   const text = tokens.map(([token]) => token);
   spellBuiltins(text, tokens);
   for (const { start, end, name, applied } of writtenNames(tokens)) {

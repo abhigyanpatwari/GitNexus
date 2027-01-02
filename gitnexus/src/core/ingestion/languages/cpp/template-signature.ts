@@ -43,7 +43,8 @@ export function cppTemplateSignature(def: TemplateFunction, types: readonly stri
   const template = def.templateConstraints as CppConstraintPayload | undefined;
   const parameters = template?.parameterListTokens
     ? valueTemplateSlots(def, template.parameterListTokens)
-    : template?.templateParams?.length;
+    : // The payload has no name for the last parameter of <class T, class = void>.
+      (def.typeParameters ?? template?.templateParams)?.length;
   if (
     !parameters ||
     template?.expr?.kind !== 'unknown' ||
@@ -72,7 +73,13 @@ export function cppTemplateSignature(def: TemplateFunction, types: readonly stri
     });
   // Defaults, including expressions such as Box<T>, can be supplied
   // by a different declaration. The default alone is not a constraint.
-  const expr = { ...template.expr, defaultType: undefined };
+  const { parameters: declared, requirements } = template.expr;
+  const expr = {
+    ...template.expr,
+    defaultType: undefined,
+    parameters: clause(declared),
+    requirements: requirements?.map((item) => ({ ...item, tokens: clause(item.tokens) })),
+  };
   return [
     types.map(canonical),
     def.parameterTypeClasses?.map((shape) => ({ ...shape, base: canonical(shape.base) })),

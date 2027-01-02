@@ -117,6 +117,21 @@ describe('overloads that share their constraints', () => {
     expect(resolveDefGraphId(file, def, lookup(['T', 'U']))).toBeUndefined();
   });
 
+  it('tells them apart by their parameter count', () => {
+    const graph = createKnowledgeGraph();
+    for (const parameterCount of [1, 0])
+      graph.addNode({
+        id: `Function:${file}:choose#${parameterCount}`,
+        label: 'Function',
+        properties: { filePath: file, name: 'choose', parameterCount, templateConstraints },
+      });
+    const nodes = buildGraphNodeLookup(graph);
+    for (const parameterCount of [0, 1])
+      expect(resolveDefGraphId(file, { ...def, parameterCount }, nodes)).toBe(
+        `Function:${file}:choose#${parameterCount}`,
+      );
+  });
+
   it('still finds the only overload with the constraints', () => {
     expect(resolveDefGraphId(file, def, lookup(['T']))).toBe(`Function:${file}:choose#1~T`);
   });

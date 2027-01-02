@@ -1343,6 +1343,8 @@ function collectDefinitions(
   const defined = classes.filter((def) => !def.isForwardDeclaration);
   if (defined.length === 0 || defined.length === classes.length)
     return { ids, classes, declared: classes };
+  // A lookup by this name alone wants a class with a body, also if another
+  // namespace only declares one. A::X finds its declaration in the scope of A.
   return {
     ids: ids.filter((id) => !scopes.defs.get(id)?.isForwardDeclaration),
     classes: defined,

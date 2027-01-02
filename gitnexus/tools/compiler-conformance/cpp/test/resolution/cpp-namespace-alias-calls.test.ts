@@ -6,6 +6,7 @@ import {
   it,
   useFixture,
 } from '../../../support/fixtures.js';
+import { assertMarkedCalls } from '../../../support/marked-calls.js';
 
 describe('C++ calls qualified through a namespace alias', () => {
   const result = useFixture('cpp-namespace-alias-calls', {
@@ -417,3 +418,15 @@ void call() { api::work(); }`;
     expect(getRelationships(result(), 'CALLS')).toEqual([]);
   });
 });
+
+it('C++ namespace alias next to a header that is not from the standard library', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include <vendor>
+namespace lib { namespace std { void run() {} } }
+using namespace lib;
+namespace api = std;
+void call() { api::run(); }`,
+    },
+    ['call -> run'],
+  ));

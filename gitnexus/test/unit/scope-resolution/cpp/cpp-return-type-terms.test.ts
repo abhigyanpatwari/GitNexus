@@ -20,6 +20,8 @@ const identity = (type: string) =>
     facts: () => undefined,
   }).text;
 
+const callWith = (text: string) => identity(`decltype(call<T>("${text}"))`);
+
 describe('C++ return types of two declarations', () => {
   it('can be equal if one of them is an expression that is not evaluated', () => {
     const unread = identity('decltype(value())');
@@ -30,5 +32,13 @@ describe('C++ return types of two declarations', () => {
 
   it('differ if both of them are known', () => {
     expect(possiblySameReturnType(identity('int'), identity('char'))).toBe(false);
+  });
+
+  it.each([
+    ['::a', '::b'],
+    ['typename', ''],
+  ])('keep the text of the literals "%s" and "%s"', (left, right) => {
+    expect(possiblySameReturnType(callWith(left), callWith(left))).toBe(true);
+    expect(possiblySameReturnType(callWith(left), callWith(right))).toBe(false);
   });
 });

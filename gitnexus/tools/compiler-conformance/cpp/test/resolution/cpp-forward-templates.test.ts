@@ -1,6 +1,6 @@
 import { it } from '../../../support/fixtures.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
-import { checkCalls } from '../../../support/marked-calls.js';
+import { assertMarkedCalls } from '../../../support/marked-calls.js';
 
 const FORWARD = 'namespace n { template <class T> struct Box; }\n';
 const BOX = `namespace n {
@@ -64,13 +64,13 @@ const PROJECTS: Record<string, Record<string, string>> = {
 };
 
 for (const [place, files] of Object.entries(PROJECTS)) {
-  checkCalls('C++ template also declared ' + place, files, CALLS);
+  it('C++ template also declared ' + place, () => assertMarkedCalls(files, CALLS));
 }
 
-checkCalls(
-  'C++ templates of two namespaces, one without a body',
-  {
-    'main.cpp': `namespace a {
+it('C++ templates of two namespaces, one without a body', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `namespace a {
 template <class T> class Box;
 void own(Box<int>& box) { box.run(); }
 }
@@ -84,36 +84,36 @@ void sibling(Box<int>& box) { box.run(); }
 void qualified(b::Box<int>& box) { box.run(); }
 using namespace b;
 void directive(Box<int>& box) { box.run(); }`,
-  },
-  ['directive -> b', 'qualified -> b', 'sibling -> b'],
-);
+    },
+    ['directive -> b', 'qualified -> b', 'sibling -> b'],
+  ));
 
-checkCalls(
-  'C++ templates of which only specializations have a body',
-  {
-    'traits.h': `template <class T> struct Traits;
+it('C++ templates of which only specializations have a body', () =>
+  assertMarkedCalls(
+    {
+      'traits.h': `template <class T> struct Traits;
 template <> struct Traits<int> {
   void run() {} // int
 };
 template <class T> struct Traits<T*> {
   void run() {} // pointer
 };`,
-    'main.cpp': `#include "traits.h"
+      'main.cpp': `#include "traits.h"
 struct Whole : Traits<int> {};
 struct Pointer : Traits<char*> {};
 void whole(Whole& d) { d.run(); }
 void pointer(Pointer& d) { d.run(); }
 void direct(Traits<int>& t) { t.run(); }`,
-  },
-  ['direct -> int', 'pointer -> pointer', 'whole -> int'],
-);
+    },
+    ['direct -> int', 'pointer -> pointer', 'whole -> int'],
+  ));
 
-checkCalls(
-  'C++ defaults that only the forward declaration has',
-  {
-    'fwd.h': `#pragma once
+it('C++ defaults that only the forward declaration has', () =>
+  assertMarkedCalls(
+    {
+      'fwd.h': `#pragma once
 template <class T, class A = int> class List;`,
-    'list.h': `#pragma once
+      'list.h': `#pragma once
 #include "fwd.h"
 template <class T, class A> class List {
 public:
@@ -123,12 +123,12 @@ template <class T> class List<T, int> {
 public:
   void run() {} // specialized
 };`,
-    'main.cpp': `#include "list.h"
+      'main.cpp': `#include "list.h"
 void omitted(List<char>& l) { l.run(); }
 void given(List<char, long>& l) { l.run(); }`,
-  },
-  ['given -> primary', 'omitted -> specialized'],
-);
+    },
+    ['given -> primary', 'omitted -> specialized'],
+  ));
 
 it('keeps forward declarations apart in the parse cache', () =>
   assertCachedCalls(

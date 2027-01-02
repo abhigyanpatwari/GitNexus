@@ -415,12 +415,17 @@ export function populateCppDependentBases(parsedFiles: ParsedFile[], imports?: B
     if (!paths) continue;
     const referenceSites = file.referenceSites.map((site) => {
       if (site.kind !== 'inherits') return site;
-      const written = cppPathWithoutArguments(site.rawQualifiedName ?? site.name);
+      const spelling = site.rawQualifiedName ?? site.name;
+      const written = cppPathWithoutArguments(spelling);
       const match = paths.get(site.inScope)?.get(written);
       if (!match) return site;
       // Bind an imported or nested base in its declaration scope. Preserve
       // the derived class as the structural owner of the EXTENDS edge.
-      const rawQualifiedName = '::' + match.nsPrefix.replaceAll('.', '::') + '::' + site.name;
+      const path = '::' + match.nsPrefix.replaceAll('.', '::') + '::' + site.name;
+      // The arguments of Outer<int>::Base select a specialization of Outer.
+      const outer = written.startsWith('::') ? '' : path.slice(0, -written.length);
+      const isSuffix = outer + written === path && /^$|::$/.test(outer);
+      const rawQualifiedName = isSuffix ? outer + spelling : path;
       return { ...site, rawQualifiedName, lookupScope: match.lookupScope ?? site.lookupScope };
     });
     parsedFiles[i] = { ...file, referenceSites };

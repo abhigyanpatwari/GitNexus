@@ -55,6 +55,8 @@ interface CppConversion {
   /** Never converts implicitly, but still hides an inherited member. */
   readonly isExplicit?: boolean;
   readonly constructorParameter?: ParameterTypeClass;
+  /** A function template that the argument does not deduce. */
+  readonly isTemplate?: boolean;
   readonly deducedPackSource?: boolean;
 }
 
@@ -328,7 +330,11 @@ function compareSelection(
     if (left.deducedPackSource || right.deducedPackSource) return Number.NaN;
     const rank = (source: ParameterTypeClass) =>
       cppStandardConversionRank(arg.base, source.base, arg, source);
-    return compareCppConversions(rank(a), rank(b), arg, a, b);
+    // Between equal conversions, a function wins over a function template.
+    return (
+      compareCppConversions(rank(a), rank(b), arg, a, b) ||
+      Number(!!left.isTemplate) - Number(!!right.isTemplate)
+    );
   }
   if (a || b || !result || !otherResult) return Number.NaN;
   const object = { cv: 'none', category: arg.valueCategory } as const;
@@ -486,6 +492,7 @@ function recordMethodConversions(
       registerPendingCppUserDefinedConversion(def.parameterTypes[0], target, target, {
         targetTypeClass: classifyCppParameterType(target),
         constructorParameter: source,
+        isTemplate: !!def.typeParameters?.length,
         deducedPackSource: constraints?.deducedPackSource,
         requiresSelection: requiresSelection || constraints?.emptyPackNeedsSelection,
         isDeleted,

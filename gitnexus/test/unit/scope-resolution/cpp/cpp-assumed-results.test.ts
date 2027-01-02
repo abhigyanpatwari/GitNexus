@@ -38,6 +38,7 @@ describe('C++ results of casts that are declared elsewhere', () => {
     ['std', 'any_cast', 'Dog*', 'Dog*'],
     ['std', 'get_if', 'n::Dog', 'n::Dog*'],
     ['std', 'static_pointer_cast', 'const Dog', 'std::shared_ptr<const Dog>'],
+    ['std', 'static_pointer_cast', 'Dog*', 'std::shared_ptr<Dog*>'],
     ['lib', 'make', 'Dog', 'Dog'],
   ])('types %s::%s<%s>() as %s', (namespace, name, argument, expected) => {
     expect(spelling(namespace, name, argument)).toBe(expected);

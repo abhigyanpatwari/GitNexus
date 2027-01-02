@@ -139,10 +139,8 @@ export function parseCppTypeTerm(
   // guessing a target ABI or evaluating a scope-dependent expression.
   if (trimmed.startsWith('sizeof')) {
     const type = /^sizeof\s*\(([^()]*)\)$/.exec(trimmed)?.[1];
-    const words = type
-      ?.split(/\s+/)
-      .filter((word) => word && !/^(?:const|volatile)$/.test(word))
-      .join(' ');
+    const words =
+      type && fundamentalSpelling(type.replaceAll(/\b(?:const|volatile)\b/g, ' ').trim());
     if (words && CPP_FUNDAMENTAL_POINTEE.test(words)) {
       const canonical = FUNDAMENTAL_ALIASES[words] ?? words;
       return { kind: 'named', name: `sizeof(${canonical})`, qualifier: '', cv: EMPTY_CV };
@@ -246,6 +244,14 @@ function fundamentalOrder(word: string) {
   return 2;
 }
 
+/** "int unsigned" and "unsigned int" are one type. */
+function fundamentalSpelling(type: string) {
+  const words = type.split(/\s+/);
+  if (words.length > 1 && CPP_FUNDAMENTAL_POINTEE.test(type))
+    words.sort((a, b) => fundamentalOrder(a) - fundamentalOrder(b));
+  return words.join(' ');
+}
+
 function parseBaseTerm(text: string, knownParamNames?: TemplateSpelling): CppTypeTerm | null {
   const { core, cv: baseCv } = extractTopLevelSpecifiers(text, knownParamNames);
   if (core.length === 0) return null;
@@ -264,10 +270,7 @@ function parseBaseTerm(text: string, knownParamNames?: TemplateSpelling): CppTyp
     return name ? { kind: 'named', name, qualifier, cv } : null;
   }
 
-  const words = tail.split(/\s+/);
-  if (words.length > 1 && CPP_FUNDAMENTAL_POINTEE.test(tail))
-    words.sort((a, b) => fundamentalOrder(a) - fundamentalOrder(b));
-  const normalizedMultiWord = words.join(' ');
+  const normalizedMultiWord = fundamentalSpelling(tail);
   const canonical = FUNDAMENTAL_ALIASES[normalizedMultiWord] ?? normalizedMultiWord;
   if (VALID_SIMPLE_NAME_RE.test(canonical)) {
     return { kind: 'named', name: canonical, qualifier, cv };
@@ -955,20 +958,25 @@ function withFixedSizes(terms: readonly CppTypeTerm[], kinds: ParameterKinds) {
 
 const TARGET_WIDTHS = new Map([
   ['sizeof(long)', ['4', '8']],
-  ['sizeof(unsigned long)', ['4', '8']],
   ['sizeof(wchar_t)', ['2', '4']],
 ]);
 
-/** The size of any other type can be every number except zero. */
-function mayEqualSize(left: CppTypeTerm, right: CppTypeTerm): boolean {
+/** Whether the two can be equal because one is an unknown size. Any type without a
+ * listed width can have every size except zero, but always the same one. */
+function mayEqualSize(left: CppTypeTerm, right: CppTypeTerm, sizes: Map<string, string>): boolean {
   if (left.kind !== 'named' || right.kind !== 'named' || left.name === right.name) return false;
   const isSize = (name: string) => name.startsWith('sizeof(');
-  const [size, other] = isSize(left.name) ? [left.name, right.name] : [right.name, left.name];
-  if (!isSize(size) || isSize(other)) return isSize(other);
+  const [written, other] = isSize(left.name) ? [left.name, right.name] : [right.name, left.name];
+  if (!isSize(written) || isSize(other)) return isSize(other);
+  // The type of the parameter can follow the expression. An unsigned type is as large
+  // as the signed one.
+  const size = written.split('\0', 1)[0].replace('(unsigned ', '(');
   const number = /^[1-9]\d*/.exec(other)?.[0];
-  // The type of the parameter can follow the expression.
-  const widths = TARGET_WIDTHS.get(size.split('\0', 1)[0]);
-  return !!number && (!widths || widths.includes(number));
+  const widths = TARGET_WIDTHS.get(size);
+  if (!number || (widths && !widths.includes(number))) return false;
+  const known = sizes.get(size) ?? number;
+  sizes.set(size, known);
+  return known === number;
 }
 
 /** Whether the pattern matches if its unknown sizes have the wanted values. */
@@ -978,7 +986,10 @@ function mayMatchBySize(
   params: ReadonlySet<string> = new Set(),
 ): boolean {
   if (patterns.length !== wanted.length) return false;
-  const assumed = patterns.map((term, i) => (mayEqualSize(term, wanted[i]) ? wanted[i] : term));
+  const sizes = new Map<string, string>();
+  const assumed = patterns.map((term, i) =>
+    mayEqualSize(term, wanted[i], sizes) ? wanted[i] : term,
+  );
   const isOpen = assumed.some((term, i) => term !== patterns[i]);
   return isOpen && canUnifyTermSequence(assumed, wanted, params, false);
 }

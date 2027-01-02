@@ -3,16 +3,20 @@ import {
   positionKey,
   type GraphNodeLookup,
 } from '../../scope-resolution/graph-bridge/node-lookup.js';
+import { cppTemplateTokens } from './template-parameters.js';
 import { cppTemplateSignature } from './template-signature.js';
 
-/** The return type with its template parameters numbered, as in the signature. */
+/** The tokens of the return type, with its template parameters numbered as in the
+ * signature. A definition can have other spaces, and C++20 lets it omit typename. */
 function numberedReturnType(def: SymbolDefinition): string | undefined {
   const names = def.typeParameters?.map(({ name }) => name) ?? [];
-  // The match includes a qualifier, so the T in lib::T is not the parameter T.
-  return def.returnType?.replace(/(?:::\s*)?\b[A-Za-z_]\w*/g, (word) => {
-    const slot = names.indexOf(word);
-    return slot < 0 ? word : `$${slot}`;
+  if (!def.returnType) return;
+  const tokens = Array.from(cppTemplateTokens(def.returnType), ([token, bindable]) => {
+    // The T in lib::T is not the parameter T.
+    const slot = bindable ? names.indexOf(token) : -1;
+    return slot < 0 ? token : `$${slot}`;
   });
+  return tokens.filter((token) => token !== 'typename').join(' ');
 }
 
 /** A prototype and its body in one file share a graph node, which has the
