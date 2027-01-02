@@ -609,8 +609,12 @@ export function formatQueryResult(result: any): string {
   const symbols = result.process_symbols || [];
   const defs = result.definitions || [];
 
+  // A degraded search can miss matches, so its warning belongs to the answer.
+  if (result.warning) lines.push(`Warning: ${result.warning}\n`);
+
   if (processes.length === 0 && defs.length === 0) {
-    return 'No matching execution flows found. Try a different search term or use grep.';
+    lines.push('No matching execution flows found. Try a different search term or use grep.');
+    return lines.join('\n');
   }
 
   lines.push(`Found ${processes.length} execution flow(s):\n`);

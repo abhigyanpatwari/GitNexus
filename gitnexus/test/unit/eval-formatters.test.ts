@@ -93,6 +93,18 @@ describe('formatQueryResult', () => {
     expect(result).toContain('No matching execution flows');
   });
 
+  it('shows the warning of a degraded search, with and without results', () => {
+    const warning = 'FTS disabled for this index.';
+    const definition = { type: 'Function', name: 'login', filePath: 'src/auth.ts' };
+
+    expect(formatQueryResult({ processes: [], definitions: [], warning })).toBe(
+      `Warning: ${warning}\n\nNo matching execution flows found. Try a different search term or use grep.`,
+    );
+    expect(formatQueryResult({ processes: [], definitions: [definition], warning })).toBe(
+      `Warning: ${warning}\n\n${formatQueryResult({ processes: [], definitions: [definition] })}`,
+    );
+  });
+
   it('lists a shared hub under each process that has an attach (R7)', () => {
     const result = formatQueryResult({
       processes: [
