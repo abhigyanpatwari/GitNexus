@@ -20,7 +20,8 @@ import type { HttpDetection, HttpLanguagePlugin } from './types.js';
  *   - net/http-style providers — `HandleFunc` / `Handle` on a proven net/http,
  *     gorilla or chi router, method-agnostic unless a Go 1.22 pattern or
  *     gorilla `.Methods` names it
- *   - net/http consumer — `http.Get(...)`, `http.NewRequest("METHOD", ...)`
+ *   - net/http consumer — `http.Get(...)`, `http.NewRequest("METHOD", ...)`,
+ *     `http.NewRequestWithContext(ctx, http.MethodPost, ...)`
  *   - resty consumer — `client.R().Delete("/path")`
  */
 
@@ -941,7 +942,11 @@ const HTTP_CLIENT_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
+const HTTP_METHOD_CONSTANT = /^http\.Method(Get|Head|Post|Put|Patch|Delete|Connect|Options|Trace)$/;
+
 // ─── Consumer: net/http `http.NewRequest("METHOD", "/path", ...)` ────
+// Also `http.NewRequestWithContext(ctx, "METHOD", "/path", ...)`. scan picks the
+// method and the path by position among the code arguments.
 const NEW_REQUEST_PATTERNS = compilePatterns({
   name: 'go-new-request',
   language: Go,
@@ -952,15 +957,21 @@ const NEW_REQUEST_PATTERNS = compilePatterns({
         (call_expression
           function: (selector_expression
             operand: (identifier) @pkg (#eq? @pkg "http")
-            field: (field_identifier) @fn (#eq? @fn "NewRequest"))
-          arguments: (argument_list
-            .
-            (interpreted_string_literal) @http_method
-            (interpreted_string_literal) @path))
+            field: (field_identifier) @fn (#match? @fn "^NewRequest(WithContext)?$"))
+          arguments: (argument_list) @args)
       `,
     },
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
+
+/** The verb of `"POST"` or of the net/http constant `http.MethodPost`, or null. */
+function requestMethod(arg: Parser.SyntaxNode | undefined): string | null {
+  const verb =
+    arg?.type === 'selector_expression'
+      ? HTTP_METHOD_CONSTANT.exec(arg.text)?.[1]
+      : stringLiteral(arg);
+  return verb?.toUpperCase() ?? null;
+}
 
 // ─── Consumer: resty `client.R().Delete("/path")` ─────────────────────
 // Matches any chained call whose receiver is `something.R()` and whose
@@ -1109,18 +1120,19 @@ export const GO_HTTP_PLUGIN: HttpLanguagePlugin = {
       });
     }
 
-    // net/http NewRequest
+    // net/http NewRequest and NewRequestWithContext
     for (const match of runCompiledPatterns(NEW_REQUEST_PATTERNS, tree)) {
-      const methodNode = match.captures.http_method;
-      const pathNode = match.captures.path;
-      if (!methodNode || !pathNode) continue;
-      const method = stringLiteral(methodNode);
+      const args = codeChildren(match.captures.args);
+      // The context comes before the method.
+      if (match.captures.fn?.text === 'NewRequestWithContext') args.shift();
+      const [methodNode, pathNode] = args;
+      const method = requestMethod(methodNode);
       const path = stringLiteral(pathNode);
       if (method === null || path === null) continue;
       out.push({
         role: 'consumer',
         framework: 'go-stdlib',
-        method: method.toUpperCase(),
+        method,
         path,
         name: null,
         line: pathNode.startPosition.row + 1,
