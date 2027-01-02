@@ -4,6 +4,7 @@ import type { RenameOccurrence, RenameProvider, RenameSource } from '../../renam
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { graphRenameFamily } from '../rename-family.js';
+import { rubyHeredocBodies } from './captures.js';
 import { isRubySingleton } from './member-dispatch.js';
 import { rubySuperCalls } from './super-calls.js';
 import {
@@ -119,7 +120,9 @@ export const rubyRenameProvider: RenameProvider = {
     });
     const superTokens = new Map(
       source.tree
-        ? rubySuperCalls(source.tree.rootNode).map(({ node }) => [rangeKey(nodeRange(node)), node])
+        ? rubySuperCalls(source.tree.rootNode, rubyHeredocBodies(source.tree.rootNode)).map(
+            ({ node }) => [rangeKey(nodeRange(node)), node],
+          )
         : [],
     );
     // `super` does not spell the method's name, but the method it reaches must

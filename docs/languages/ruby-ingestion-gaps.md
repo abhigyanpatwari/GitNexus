@@ -93,7 +93,7 @@ These stay without an edge:
 - `super` in an operator method (`def ==(other)`), which has no method node, and in a writer whose parent version comes from `attr_writer` or `attr_accessor`.
 - `super` in a file that reopens a class without naming its parent class.
 
-`super.name` calls `name` on the returned value. That value has no type here, so only the `super` part is linked.
+`super.name` calls `name` on the returned value. That value has no type here, so only the `super` part is linked. `defined?(super)` does not run `super`, so it is not a call. `super` in a heredoc belongs to the method that opens the heredoc.
 
 ## Planning candidates
 

@@ -5,7 +5,7 @@ import { assertCloneable } from '../../workers/clone-safety.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
-import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { findEnclosingClassDef, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
 
@@ -242,7 +242,7 @@ export const resolveRubyReceiverMember: NonNullable<ScopeResolver['resolveReceiv
   for (const ancestor of ancestors) {
     const candidates = rubyMethodsIn(ancestor, name, model);
     if (!candidates.length) {
-      const property = rubyReaderIn(ancestor, name, model);
+      const [property] = rubyReadersIn(ancestor, name, model);
       if (property)
         return site.arity === undefined || site.arity === 0
           ? { kind: 'resolved', definition: property }
@@ -294,12 +294,12 @@ function rubyMethodsIn(
  * Attribute macros create methods, but ingestion stores their declarations in
  * the field registry. Check each owner before advancing to its parent.
  */
-function rubyReaderIn(
+function rubyReadersIn(
   table: RubyMethodTable,
   name: string,
   model: SemanticModel,
-): SymbolDefinition | undefined {
-  return model.fields.lookupAllByOwner(table.ownerId, name).find((def) => {
+): SymbolDefinition[] {
+  return model.fields.lookupAllByOwner(table.ownerId, name).filter((def) => {
     const position = definitionIdPosition(def.nodeId, def.filePath);
     const facts =
       position &&
@@ -310,6 +310,15 @@ function rubyReaderIn(
         );
     return facts?.singleton === table.singleton && facts.readable;
   });
+}
+
+/** Whether `later` stands after `earlier` in one file, so that it replaces it. */
+function replaces(later: SymbolDefinition, earlier: SymbolDefinition): boolean {
+  if (later.filePath !== earlier.filePath) return false;
+  const a = definitionIdPosition(earlier.nodeId, earlier.filePath);
+  const b = definitionIdPosition(later.nodeId, later.filePath);
+  if (a === undefined || b === undefined) return false;
+  return a.line < b.line || (a.line === b.line && a.column < b.column);
 }
 
 /**
@@ -324,11 +333,19 @@ export const resolveRubySuperMember: NonNullable<ScopeResolver['resolveSuperMemb
   indexes,
   model,
 ) => {
-  const singleton = selfIsRubyClass(site.inScope, indexes);
-  for (const table of rubySuperTables(enclosingClass.nodeId, singleton)) {
-    const methods = rubyMethodsIn(table, name, model);
+  // A heredoc body can stand outside of the method, or even the class, that runs it.
+  const owner =
+    site.callerScope === undefined
+      ? enclosingClass
+      : findEnclosingClassDef(site.callerScope, indexes);
+  if (owner === undefined) return { kind: 'unknown', candidateIds: [] };
+  const singleton = selfIsRubyClass(site.callerScope ?? site.inScope, indexes);
+  for (const table of rubySuperTables(owner.nodeId, singleton)) {
+    const reader = rubyReadersIn(table, name, model).at(-1);
+    const methods = rubyMethodsIn(table, name, model).filter(
+      (method) => reader === undefined || !replaces(reader, method),
+    );
     if (methods.length === 0) {
-      const reader = rubyReaderIn(table, name, model);
       if (reader !== undefined) return { kind: 'resolved', definition: reader };
       continue;
     }

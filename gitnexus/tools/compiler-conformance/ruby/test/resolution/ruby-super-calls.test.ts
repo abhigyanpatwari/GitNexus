@@ -261,7 +261,9 @@ end
 });
 
 /** Modules and classes around one `super`, and the method that Ruby runs next. */
-const ORDERS: ReadonlyArray<readonly [name: string, source: string, target: string | undefined]> = [
+const ORDERS: ReadonlyArray<
+  readonly [name: string, source: string, target: string | undefined, label?: 'Property']
+> = [
   [
     'keeps the place of a module that two modules share',
     `module Shared; def go; end; end
@@ -328,6 +330,72 @@ class Host < Base; def self.setup; def self.go; super; end; end; end`,
     'Base.go',
   ],
   [
+    'takes a reader that replaces an earlier method',
+    `class Base; def go; end; attr_reader :go; end
+class Host < Base; def go; super; end; end`,
+    'Base.go',
+    'Property',
+  ],
+  [
+    'takes a method that replaces an earlier reader',
+    `class Base; attr_reader :go; def go; end; end
+class Host < Base; def go; super; end; end`,
+    'Base.go',
+  ],
+  [
+    'does not count `defined?` as a call',
+    `class Base; def go; end; end
+class Host < Base
+def go; defined?(super); end
+def self.go; defined? super; end
+def other; defined?(super(1)); end
+end`,
+    undefined,
+  ],
+  [
+    'finds the call that `defined?` guards',
+    `class Base; def go; end; end
+class Host < Base; def go; super if defined?(super); end; end`,
+    'Base.go',
+  ],
+  [
+    'finds a call that `defined?` needs for its question',
+    `class Base; def go; end; end
+class Host < Base; def go; defined?(super.size); end; end`,
+    'Base.go',
+  ],
+  [
+    'follows a heredoc to the method that opens it',
+    `class Base; def go; end; end
+class Host < Base
+def go; <<~TEXT; end
+  #{super}
+TEXT
+end`,
+    'Base.go',
+  ],
+  [
+    'follows a heredoc to a class-level method',
+    `class Base; def self.go; end; end
+class Host < Base
+def self.go; <<~TEXT; end
+  #{super}
+TEXT
+end`,
+    'Base.go',
+  ],
+  [
+    'does not take the class around the text of a heredoc',
+    `class Base; def go; end; end
+class Wrong; def go; end; end
+class Outer < Wrong
+class Host < Base; def go; <<~TEXT; end; end
+  #{super}
+TEXT
+end`,
+    'Base.go',
+  ],
+  [
     'does not take a method of one object for a class-level method',
     `class Base; def self.go; end; end
 class Host < Base; def setup; def self.go; super; end; end; end`,
@@ -350,17 +418,18 @@ describe('Ruby super order', () => {
     { skipGraphPhases: true },
   );
 
-  ORDERS.forEach(([name, , target], i) => {
+  ORDERS.forEach(([name, , target, label = 'Method'], i) => {
+    const isHost = (id: string) => new RegExp(`:Case${i}\\.(Outer\\.)?Host\\.`).test(id);
     it(name, () => {
       let callers = 0;
       result().graph.forEachNode((node) => {
-        if (node.label === 'Method' && node.id.includes(`:Case${i}.Host.`)) callers++;
+        if (node.label === 'Method' && isHost(node.id)) callers++;
       });
       expect(callers).toBeGreaterThan(0);
       const targets = getRelationships(result(), 'CALLS')
-        .filter(({ rel }) => rel.sourceId.includes(`:Case${i}.Host.`))
-        .map(({ rel }) => rel.targetId.replace(/^.*\.rb:/, '').replace(/#\d+$/, ''));
-      expect(targets).toEqual(target === undefined ? [] : [`Case${i}.${target}`]);
+        .filter(({ rel }) => isHost(rel.sourceId))
+        .map(({ rel }) => rel.targetId.replace(/:case\d+\.rb:/, ' ').replace(/#\d+$/, ''));
+      expect(targets).toEqual(target === undefined ? [] : [`${label} Case${i}.${target}`]);
     });
   });
 });

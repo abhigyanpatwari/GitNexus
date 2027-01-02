@@ -18,6 +18,8 @@ interface SuperContext {
   readonly singleton: boolean;
   /** Name of the method that a `super` here continues. */
   readonly method: string | undefined;
+  /** Whether `defined?` only asks about the expression here and does not run it. */
+  readonly asked: boolean;
 }
 
 const NO_CONTEXT: SuperContext = {
@@ -25,6 +27,7 @@ const NO_CONTEXT: SuperContext = {
   selfIsOwner: false,
   singleton: false,
   method: undefined,
+  asked: false,
 };
 
 /** Parts of a definition that Ruby evaluates outside of its body. */
@@ -51,8 +54,15 @@ const UNCOUNTED_ARGUMENTS: ReadonlySet<string> = new Set([
  * or module body. A `def` inside a block (`Class.new do … end`,
  * `class_methods do … end`) belongs to a class the source does not name here,
  * and so does a `def` on another object; their `super` is left out.
+ *
+ * `heredocBodies` maps the id of each heredoc opener to its body. The body
+ * runs where the opener stands, which can be another method than the one
+ * around its text. A body without a known opener is left out.
  */
-export function rubySuperCalls(root: SyntaxNode): RubySuperCall[] {
+export function rubySuperCalls(
+  root: SyntaxNode,
+  heredocBodies: ReadonlyMap<number, SyntaxNode>,
+): RubySuperCall[] {
   const calls: RubySuperCall[] = [];
   const pending: Array<{ node: SyntaxNode; context: SuperContext; outer: SuperContext }> = [
     { node: root, context: NO_CONTEXT, outer: NO_CONTEXT },
@@ -62,13 +72,18 @@ export function rubySuperCalls(root: SyntaxNode): RubySuperCall[] {
     const headers = (HEADER_FIELDS[node.type] ?? []).map(
       (field) => node.childForFieldName(field)?.id,
     );
-    const children = node.namedChildren;
+    // `defined?(super.name)` runs `super`, because it needs the object to ask about.
+    const receiverId =
+      context.asked && node.type === 'call' ? node.childForFieldName('receiver')?.id : undefined;
+    const children = (heredocBodies.get(node.id) ?? node).namedChildren;
     for (let i = children.length - 1; i >= 0; i--) {
       const child = children[i]!;
-      const around = headers.includes(child.id) ? outer : context;
+      if (child.type === 'heredoc_body') continue; // Visited at its opener.
+      const base = headers.includes(child.id) ? outer : context;
+      const around = child.id === receiverId ? { ...base, asked: false } : base;
       if (child.type !== 'super') {
         pending.push({ node: child, context: innerContext(child, node, around), outer: around });
-      } else if (around.method !== undefined) {
+      } else if (around.method !== undefined && !around.asked) {
         const arity = superArity(child, node);
         calls.push({
           node: child,
@@ -90,31 +105,25 @@ function innerContext(node: SyntaxNode, parent: SyntaxNode, context: SuperContex
   switch (node.type) {
     case 'class':
     case 'module':
-      return {
-        owner: node.childForFieldName('name')?.text,
-        selfIsOwner: true,
-        singleton: false,
-        method: undefined,
-      };
+      return { ...NO_CONTEXT, owner: node.childForFieldName('name')?.text, selfIsOwner: true };
     case 'singleton_class':
       return isOwner(node.childForFieldName('value'))
-        ? { owner: context.owner, selfIsOwner: false, singleton: true, method: undefined }
+        ? { ...NO_CONTEXT, owner: context.owner, singleton: true }
         : NO_CONTEXT;
     case 'method':
       return {
+        ...NO_CONTEXT,
         // A `def` inside a method of `class << self` is class-level too. The
         // recorded method facts do not say so, so nothing is claimed for it.
         owner: context.singleton ? undefined : context.owner,
-        selfIsOwner: false,
-        singleton: false,
         method: definedName(),
       };
     case 'singleton_method': {
       const onOwner = isOwner(node.childForFieldName('object'));
       return {
+        ...NO_CONTEXT,
         owner: context.owner,
         selfIsOwner: onOwner,
-        singleton: false,
         method: onOwner ? definedName() : undefined,
       };
     }
@@ -122,10 +131,13 @@ function innerContext(node: SyntaxNode, parent: SyntaxNode, context: SuperContex
     case 'do_block':
       return {
         ...NO_CONTEXT,
+        asked: context.asked,
         method: METHOD_DEFINERS.has(parent.childForFieldName('method')?.text ?? '')
           ? undefined
           : context.method,
       };
+    case 'unary':
+      return node.child(0)?.type === 'defined?' ? { ...context, asked: true } : context;
     default:
       return context;
   }
