@@ -187,6 +187,84 @@ service OrderService {
     ]);
   });
 
+  it('includes the methods a service inherits', async () => {
+    writeFile(
+      'idl/shared/core.thrift',
+      'namespace java demo.core\nservice Core extends Missing { void reset() }',
+    );
+    writeFile(
+      'idl/base.thrift',
+      'namespace java demo.base\ninclude "shared/core.thrift"\nservice Base extends core.Core { string ping() }',
+    );
+    // Files with the same names, which are not included
+    writeFile('old/base.thrift', 'namespace java demo.old\nservice Base { void removed() }');
+    writeFile('idl/core.thrift', 'namespace java demo.old\nservice Core { void removed() }');
+    writeFile(
+      'idl/user.thrift',
+      `namespace java demo.user
+include "base.thrift"
+service UserService extends base.Base { string getUser(1: i64 id) }
+service AdminService
+  extends UserService { void ban(1: i64 id) }
+service LoopA extends LoopB { void a() }
+service LoopB extends LoopA { void b() }`,
+    );
+    const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+    const found = contracts
+      .filter((c) => c.symbolRef.filePath === 'idl/user.thrift')
+      .map((c) => c.contractId.replace('thrift::demo.', ''));
+
+    expect(found).toEqual([
+      'user.UserService/getUser',
+      'user.UserService/ping',
+      'user.UserService/reset',
+      'user.AdminService/ban',
+      'user.AdminService/getUser',
+      'user.AdminService/ping',
+      'user.AdminService/reset',
+      'user.LoopA/a',
+      'user.LoopA/b',
+      'user.LoopB/b',
+      'user.LoopB/a',
+    ]);
+  });
+
+  it.each([
+    ['found through a search folder', 'include "common/base.thrift"', ['own', 'ping']],
+    ['found with ../ from a search folder', 'include "../common/base.thrift"', ['own', 'ping']],
+    ['found with ./ in the path', 'include "./common/base.thrift"', ['own', 'ping']],
+    [
+      'in one of two included files',
+      'include "no/base.thrift"\ninclude "common/base.thrift"',
+      ['own', 'ping'],
+    ],
+    [
+      'included after a comment',
+      '/* x */ include /* "y" */ \'common/base.thrift\'',
+      ['own', 'ping'],
+    ],
+    [
+      'included once, and once in a comment',
+      '/*\ninclude "other/base.thrift"\n*/\ninclude "common/base.thrift"',
+      ['own', 'ping'],
+    ],
+    ['only included in a comment', '/*\ninclude "common/base.thrift"\n*/', ['own']],
+    ['only included in a text', 'const string A = \'\ninclude "common/base.thrift"\'', ['own']],
+    ['included from two possible folders', 'include "base.thrift"', ['own']],
+    ['not in the repository', 'include "missing/base.thrift"', ['own']],
+  ])('handles a base service that is %s', async (_, include, methods) => {
+    writeFile('idl/common/base.thrift', 'service Base { string ping() }');
+    writeFile('other/base.thrift', 'service Base { void removed() }');
+    writeFile(
+      'services/user.thrift',
+      `${include}\nservice UserService extends base.Base { void own() }`,
+    );
+
+    const { servicesByName } = await buildThriftContext(tmpDir);
+
+    expect(servicesByName.get('UserService')?.[0].methods).toEqual(methods);
+  });
+
   it('test_extract_thrift_malformed_unclosed_service_is_skipped', async () => {
     writeFile(
       'idl/broken.thrift',

@@ -823,6 +823,72 @@ export class AuthController {
       expect(providers[0].confidence).toBe(0.8);
     });
 
+    it.each(['ts', 'tsx', 'js'])(
+      'takes the names a NestJS gRPC decorator leaves out from the handler and its class (.%s)',
+      async (extension) => {
+        writeFile(
+          `src/hero.controller.${extension}`,
+          `@Controller()
+export class HeroService {
+  @GrpcMethod('HeroService', 'FindOne')
+  one() {}
+
+  @GrpcMethod('OtherService')
+  // comment
+  @UseGuards(AuthGuard)
+  async findMany() {}
+
+  @GrpcMethod()
+  removeOne() {}
+
+  @UseGuards(AuthGuard) @GrpcStreamMethod('HeroService', 'Watch')
+  watchAll() {}
+
+  @GrpcStreamCall('HeroService')
+  upload() {}
+
+  @GrpcMethod('HeroService')
+  'quoted'() {}
+  @GrpcMethod('HeroService')
+  ['bracketed']() {}
+
+  // Names that are not static
+  @GrpcMethod(SERVICE_NAME, 'A')
+  a() {}
+  @GrpcMethod('HeroService', METHOD_NAME)
+  b() {}
+  @GrpcMethod(SERVICE_NAME)
+  c() {}
+  @GrpcMethod('HeroService')
+  [computed]() {}
+  @GrpcMethod(\`\${prefix}Service\`)
+  f() {}
+  @GrpcMethod('Hero\\x53ervice')
+  g() {}
+  @MessagePattern('HeroService')
+  d() {}
+}
+
+export default class {
+  @GrpcMethod()
+  e() {}
+}`,
+        );
+
+        const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+        expect(contracts.map((c) => `${c.role} ${c.contractId}`).sort()).toEqual([
+          'provider grpc::HeroService/Bracketed',
+          'provider grpc::HeroService/FindOne',
+          'provider grpc::HeroService/Quoted',
+          'provider grpc::HeroService/RemoveOne',
+          'provider grpc::HeroService/Upload',
+          'provider grpc::HeroService/Watch',
+          'provider grpc::OtherService/FindMany',
+        ]);
+      },
+    );
+
     it('test_extract_ts_grpc_client_decorator_returns_consumer', async () => {
       writeFile(
         'proto/auth.proto',
@@ -897,6 +963,152 @@ export const authClient = new AuthServiceClient('localhost:50051', credentials.c
 
       expect(consumers).toHaveLength(1);
       expect(consumers[0].contractId).toBe('grpc::auth.v1.AuthService/*');
+    });
+
+    it.each([
+      ['ts', "import * as services from './generated/auth_grpc_pb';", ''],
+      ['js', "const services = require('./generated/auth_grpc_pb');", ''],
+      [
+        'ts',
+        "import services from './generated/auth_grpc_pb';",
+        "import { credentials } from '@grpc/grpc-js';",
+      ],
+      ['ts', "import services = require('./generated/auth_grpc_pb');", ''],
+      // A file can also load other services at runtime
+      [
+        'ts',
+        "import * as services from './generated/auth_grpc_pb';",
+        'const proto = grpc.loadPackageDefinition(definition);',
+      ],
+    ])('finds a generated client through its module (.%s, %s %s)', async (extension, ...lines) => {
+      writeFile(
+        `src/auth.client.${extension}`,
+        `${lines.join('\n')}
+export const authClient = new services.AuthServiceClient('localhost:50051', credentials);`,
+      );
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+      expect(contracts.map((c) => `${c.role} ${c.contractId}`)).toEqual([
+        'consumer grpc::AuthService/*',
+      ]);
+    });
+
+    it.each([
+      // No gRPC module in the file
+      ["import * as services from './rest';", 'services', []],
+      // Another module in the file is a gRPC module, this one is not
+      ["import * as grpc from '@grpc/grpc-js';\nimport * as rest from './rest';", 'rest', []],
+      ["const grpc = require('@grpc/grpc-js');\nconst rest = require('./rest');", 'rest', []],
+      // The name also stands for something else in the file
+      [
+        `import * as grpc from '@grpc/grpc-js';
+function one() { const services = require('./auth_grpc_pb'); }
+const services = grpc.loadPackageDefinition(definition);`,
+        'services',
+        ['consumer grpc::AuthServiceClient/*'],
+      ],
+      ["import * as auth from './auth_grpc_pb';\nfunction one(auth: Rest) {}", 'auth', []],
+      [
+        `function one() { const api = require('./rest'); }
+function two() { const api = require('./auth_grpc_pb'); }`,
+        'api',
+        [],
+      ],
+      ["import * as auth from './auth_grpc_pb';\nconst one = auth => 1;", 'auth', []],
+      // Not a module
+      ["import * as grpc from '@grpc/grpc-js';", 'services', []],
+      // A service that is really named like this, loaded at runtime
+      [
+        "import * as grpc from '@grpc/grpc-js';\nconst proto = grpc.loadPackageDefinition(definition);",
+        'proto.auth.v1',
+        ['consumer grpc::AuthServiceClient/*'],
+      ],
+    ])(
+      'does not take %s with new %s.AuthServiceClient() for a generated client',
+      async (imports, object, expected) => {
+        writeFile('src/client.ts', `${imports}\nnew ${object}.AuthServiceClient('localhost:1');`);
+
+        const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+        expect(contracts.map((c) => `${c.role} ${c.contractId}`)).toEqual(expected);
+      },
+    );
+
+    it.each(['ts', 'js'])(
+      'recognizes a gRPC client by its credentials (.%s)',
+      async (extension) => {
+        writeFile(
+          `src/client.${extension}`,
+          `import * as grpc from '@grpc/grpc-js';
+import * as auth from './generated/auth';
+import * as rest from './rest';
+new auth.AuthServiceClient('localhost:1', grpc.credentials.createInsecure());
+new rest.UserServiceClient('localhost:2', { credentials: 'include', ssl: helper.createSsl() });
+new rest.OrderServiceClient('credentials.createSsl()' /* credentials.createInsecure() */);`,
+        );
+
+        const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+        expect(contracts.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
+      },
+    );
+
+    it.each([
+      ['ts', 'function one(services?: Rest) {}'],
+      ['ts', 'function one(services: Rest = rest) {}'],
+      ['js', 'function one(services = rest) {}'],
+      ['js', 'function one(first, ...services) {}'],
+      ['js', 'const { services } = rest;'],
+      ['js', 'const { api: services } = rest;'],
+      ['js', 'const [services] = rest;'],
+      ['js', 'for (const services of rest) {}'],
+      ['js', 'services = rest;'],
+      ['js', 'services &&= rest;'],
+      ['js', '{ class services {} }'],
+      ['ts', '{ class services {} }'],
+      ['ts', '{ abstract class services {} }'],
+      ['ts', '{ enum services {} }'],
+      ['js', 'function services() {}'],
+      ['js', "import { rest as services } from './rest';"],
+      ['js', 'try {} catch (services) {}'],
+    ])('does not guess when the module name is declared again (.%s, %s)', async (ext, line) => {
+      writeFile(
+        `src/client.${ext}`,
+        `import * as services from './auth_grpc_pb';\n${line}\nnew services.AuthServiceClient(1);`,
+      );
+
+      expect(await extractor.extract(null, tmpDir, makeRepo(tmpDir))).toEqual([]);
+    });
+
+    it.each(['ts', 'js'])('accepts other uses of the module name (.%s)', async (extension) => {
+      writeFile(
+        `src/client.${extension}`,
+        `import * as services from './auth_grpc_pb';
+const copy = services;
+this.copy = services;
+const getServices = () => services;
+function makeClient(api = services) {}
+class Login extends services.Login {}
+function one() { const services = require("./auth_grpc_pb"); }
+register(services, services.Login);
+new services.AuthServiceClient(1);`,
+      );
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+      expect(contracts.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
+    });
+
+    it('finds a service loaded at runtime that is created without brackets', async () => {
+      writeFile(
+        'src/client.js',
+        'const proto = grpc.loadPackageDefinition(definition);\nconst client = new proto.Greeter;',
+      );
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+      expect(contracts.map((c) => c.contractId)).toEqual(['grpc::Greeter/*']);
     });
 
     it('test_extract_ts_non_service_client_constructor_is_ignored', async () => {

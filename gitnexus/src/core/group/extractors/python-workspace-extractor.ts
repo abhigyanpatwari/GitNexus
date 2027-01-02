@@ -53,6 +53,26 @@ async function parsePythonManifest(
   return parseSetupPy(content);
 }
 
+/**
+ * A quoted string, or a triple-quoted one that may span lines and, in TOML, end in one or two
+ * quotes of its own. The lookaheads leave only one way to read each quote, so a list without its
+ * closing `]` fails fast.
+ */
+const STRING = [
+  String.raw`"""(?:\\[\s\S]|"(?!"")|[^"\\])*"{3,5}(?!")`,
+  String.raw`'''(?:\\[\s\S]|'(?!'')|[^'\\])*'{3,5}(?!')`,
+  String.raw`"(?!"")(?:\\[\s\S]|[^"\\\n])*"`,
+  String.raw`'(?!'')(?:\\[\s\S]|[^'\\\n])*'`,
+].join('|');
+/** Strings and comments are consumed whole: the `]` in "uvicorn[standard]" does not end the list. */
+const LIST = String.raw`\[((?:[^\]"'#]|${STRING}|#[^\n]*\n)*)\]`;
+const PROJECT_DEPENDENCIES = new RegExp(
+  String.raw`^\[project\]\s*\n[\s\S]*?dependencies\s*=\s*${LIST}`,
+  'm',
+);
+const INSTALL_REQUIRES = new RegExp(String.raw`install_requires\s*=\s*${LIST}`);
+const STRING_OR_COMMENT = new RegExp(String.raw`(${STRING})|#[^\n]*`, 'g');
+
 function parsePyproject(
   content: string,
 ): { name: string; importName: string; deps: string[] } | null {
@@ -62,12 +82,9 @@ function parsePyproject(
   const importName = toPythonImportName(name);
 
   const deps: string[] = [];
-  const depsMatch = content.match(/^\[project\]\s*\n[\s\S]*?dependencies\s*=\s*\[([\s\S]*?)\]/m);
+  const depsMatch = content.match(PROJECT_DEPENDENCIES);
   if (depsMatch) {
-    const depLines = depsMatch[1].matchAll(/"([^"]+)"/g);
-    for (const m of depLines) {
-      deps.push(extractPepName(m[1]));
-    }
+    for (const dep of listedStrings(depsMatch[1], '"')) deps.push(extractPepName(dep));
   }
 
   const optMatch = content.match(/\[project\.optional-dependencies\]\s*\n([\s\S]*?)(?=\n\[|$)/);
@@ -90,15 +107,19 @@ function parseSetupPy(
   const importName = toPythonImportName(name);
 
   const deps: string[] = [];
-  const installMatch = content.match(/install_requires\s*=\s*\[([\s\S]*?)\]/);
+  const installMatch = content.match(INSTALL_REQUIRES);
   if (installMatch) {
-    const depLines = installMatch[1].matchAll(/['"]([^'"]+)['"]/g);
-    for (const m of depLines) {
-      deps.push(extractPepName(m[1]));
-    }
+    for (const dep of listedStrings(installMatch[1], `"'`)) deps.push(extractPepName(dep));
   }
 
   return { name, importName, deps: [...new Set(deps)] };
+}
+
+/** The text of each string in a dependency list that uses one of `quotes`. Comments are skipped. */
+function listedStrings(list: string, quotes: string): string[] {
+  return [...list.matchAll(STRING_OR_COMMENT)]
+    .filter((match) => match[1] && quotes.includes(match[1][0]))
+    .map((match) => match[1].replace(/^("""|'''|["'])([\s\S]*)\1$/, '$2'));
 }
 
 function extractPepName(spec: string): string {

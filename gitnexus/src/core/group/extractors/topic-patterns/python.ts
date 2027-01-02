@@ -2,11 +2,16 @@ import Python from 'tree-sitter-python';
 import { compilePatterns, type LanguagePatterns } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
 
+/** A string without `{…}` fields: the name in an f-string that has them is only known at run time. */
+const STATIC_STRING = '(string (string_start) . (string_content) . (string_end))';
+
 /**
  * Python topic extraction patterns.
  *
- * Detects kafka-python, pika (RabbitMQ), and nats-py producer/consumer APIs:
- *   - `KafkaConsumer('topic', ...)`
+ * Detects kafka-python, confluent-kafka, pika (RabbitMQ), and nats-py
+ * producer/consumer APIs:
+ *   - `KafkaConsumer('topic', 'topic2', ...)`
+ *   - `consumer.subscribe(['topic', 'topic2'], ...)`
  *   - `producer.send('topic', ...)` / `producer.produce('topic', ...)`
  *   - `channel.basic_consume(queue='xxx', ...)`
  *   - `channel.basic_publish(exchange='xxx', ...)`
@@ -29,7 +34,22 @@ const PYTHON_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
       query: `
         (call
           function: (identifier) @func (#eq? @func "KafkaConsumer")
-          arguments: (argument_list . (string) @value))
+          arguments: (argument_list ${STATIC_STRING} @value))
+      `,
+    },
+    {
+      meta: {
+        role: 'consumer',
+        broker: 'kafka',
+        confidence: 0.7,
+        symbolName: 'consumer.subscribe',
+      },
+      query: `
+        (call
+          function: (attribute
+            object: (identifier) @obj (#eq? @obj "consumer")
+            attribute: (identifier) @method (#eq? @method "subscribe"))
+          arguments: (argument_list . (comment)* . (list ${STATIC_STRING} @value)))
       `,
     },
     {

@@ -18,9 +18,9 @@ export type GrpcRole = 'provider' | 'consumer';
  * contract id and choose a confidence based on whether the proto was
  * found.
  *
- * Most patterns produce service-level detections; `TS @GrpcMethod` is
- * the only pattern that captures an explicit `methodName`, producing
- * a method-level contract (`grpc::pkg.Service/Method`).
+ * Most patterns produce service-level detections; the NestJS decorators
+ * (`@GrpcMethod`, `@GrpcStreamMethod`, `@GrpcStreamCall`) also set
+ * `methodName`, producing a method-level contract (`grpc::pkg.Service/Method`).
  */
 export interface GrpcDetection {
   role: GrpcRole;
@@ -30,7 +30,7 @@ export interface GrpcDetection {
   symbolName: string;
   /** Metadata source label (goes into `meta.source`). */
   source: string;
-  /** Explicit method name; set only by TS `@GrpcMethod`. */
+  /** Method name; set by the NestJS decorators such as `@GrpcMethod`. */
   methodName?: string;
   /** Confidence when the proto map resolves the service. */
   confidenceWithProto: number;

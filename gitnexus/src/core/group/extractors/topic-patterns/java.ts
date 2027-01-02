@@ -2,12 +2,15 @@ import Java from 'tree-sitter-java';
 import { compilePatterns, type LanguagePatterns } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
 
+/** A listed name without `${…}` or `#{…}`: Spring only knows the value of those at run time. */
+const STATIC_ITEM = '(string_literal) @value @item (#not-match? @item "[$#][{]")';
+
 /**
  * Java topic extraction patterns.
  *
  * Detects Kafka and RabbitMQ (Spring conventions) producer/consumer APIs:
- *   - `@KafkaListener(topics = "xxx")`
- *   - `@RabbitListener(queues = "xxx")`
+ *   - `@KafkaListener(topics = "xxx")` / `@KafkaListener(topics = {"xxx", "yyy"})`
+ *   - `@RabbitListener(queues = "xxx")` / `@RabbitListener(queues = {"xxx", "yyy"})`
  *   - `kafkaTemplate.send("xxx", ...)`
  *   - `rabbitTemplate.convertAndSend("xxx", ...)`
  *
@@ -30,7 +33,10 @@ const JAVA_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
           arguments: (annotation_argument_list
             (element_value_pair
               key: (identifier) @key (#eq? @key "topics")
-              value: (string_literal) @value)))
+              value: [
+                (string_literal) @value
+                (element_value_array_initializer ${STATIC_ITEM})
+              ])))
       `,
     },
     {
@@ -46,7 +52,10 @@ const JAVA_TOPIC_SPEC: LanguagePatterns<TopicMeta> = {
           arguments: (annotation_argument_list
             (element_value_pair
               key: (identifier) @key (#eq? @key "queues")
-              value: (string_literal) @value)))
+              value: [
+                (string_literal) @value
+                (element_value_array_initializer ${STATIC_ITEM})
+              ])))
       `,
     },
     {

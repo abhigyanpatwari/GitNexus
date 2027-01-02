@@ -331,4 +331,97 @@ describe('RustWorkspaceExtractor', () => {
     const contracts = result.links.map((l) => l.contract).sort();
     expect(contracts).toEqual(['shared::Token', 'shared::User']);
   });
+
+  it.each([
+    ['one line (control)', 'use shared::{Bar, Foo};\n', ['Bar', 'Foo']],
+    ['wrapped by rustfmt', 'use shared::{\n    Bar,\n    Foo,\n};\n', ['Bar', 'Foo']],
+    [
+      'wrapped under a module path',
+      'use shared::model::{\n    Bar,\n    Foo,\n};\n',
+      ['Bar', 'Foo'],
+    ],
+    [
+      'next to other declarations (control)',
+      'use std::fmt;\nuse shared::Foo;\nuse shared::Bar;\n',
+      ['Bar', 'Foo'],
+    ],
+    [
+      'below an unfinished example in a block comment',
+      '/*\nuse example::Thing\n*/\nuse shared::Foo;\n',
+      ['Foo'],
+    ],
+    [
+      'with comments inside the group',
+      'use shared::{\n    Bar, // the bar; not the baz\n    /* and */ Foo,\n};\n',
+      ['Bar', 'Foo'],
+    ],
+    [
+      'with a nested block comment inside the group',
+      'use shared::{Bar, /* outer /* inner; */ end */ Foo};\n',
+      ['Bar', 'Foo'],
+    ],
+    ['through a module with a non-ASCII name', 'use shared::módulo::Foo;\n', ['Foo']],
+    [
+      'between unfinished ones',
+      'use other::{\n    Thing,\n\nuse shared::Foo;\nuse shared::{\n\nfn main() { let a = Foo::Ghost; }\n',
+      ['Foo'],
+    ],
+    [
+      'below a wrapped example in a block comment',
+      '/* don\'t "copy:\nuse shared::{\n    Ghost,\n};\n*/\nuse shared::Foo;\n',
+      ['Foo'],
+    ],
+    [
+      'below a wrapped example in a string',
+      'const CODE: &str = r#"\nuse shared::{\n    Ghost,\n};\n"#;\nuse shared::Foo;\n',
+      ['Foo'],
+    ],
+    [
+      'between quotes that are not strings',
+      "const Q: [char; 2] = ['\"', '\\''];\nuse shared::Foo;\nfn f<'a>(s: &'a str) {}\nuse shared::Bar; // \"\n",
+      ['Bar', 'Foo'],
+    ],
+  ])('links a use declaration %s', async (_name, source, symbols) => {
+    await writeCrates(source);
+    expect(await linkedContracts()).toEqual(symbols.map((s) => `shared::${s}`));
+  });
+
+  it.each([
+    [
+      'an unfinished use declaration with many comment marks',
+      `use other::{\n    ${'//x'.repeat(16)}\n    a / b\n`,
+    ],
+    ['many unfinished use declarations', 'use other::{\n'.repeat(5000)],
+  ])('skips %s in under 50 ms', async (_name, unfinished) => {
+    await writeCrates(`${unfinished}\nuse shared::Foo;\n`);
+
+    // The best of five, so that a busy machine does not fail it.
+    let fastest = Infinity;
+    for (let run = 0; run < 5 && fastest >= 50; run += 1) {
+      const started = performance.now();
+      expect(await linkedContracts()).toEqual(['shared::Foo']);
+      fastest = Math.min(fastest, performance.now() - started);
+    }
+    expect(fastest).toBeLessThan(50);
+  });
+
+  async function writeCrates(source: string): Promise<void> {
+    await writeFile('lib/Cargo.toml', '[package]\nname = "shared"\nversion = "0.1.0"\n');
+    await writeFile(
+      'app/Cargo.toml',
+      '[package]\nname = "myapp"\nversion = "0.1.0"\n\n[dependencies]\nshared = { path = "../lib" }\n',
+    );
+    await writeFile('app/src/main.rs', source);
+  }
+
+  async function linkedContracts(): Promise<string[]> {
+    const result = await extractRustWorkspaceLinks(
+      { lib: 'shared', app: 'myapp' },
+      new Map([
+        ['lib', path.join(tmpDir, 'lib')],
+        ['app', path.join(tmpDir, 'app')],
+      ]),
+    );
+    return result.links.map((link) => link.contract).sort();
+  }
 });

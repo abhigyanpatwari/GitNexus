@@ -13,10 +13,13 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
 
 /**
  * Node.js / TypeScript gRPC plugin family. Detects:
- *   - Provider: NestJS `@GrpcMethod('Service', 'Method')` decorators
+ *   - Provider: NestJS `@GrpcMethod('Service', 'Method')`, `@GrpcStreamMethod`
+ *     and `@GrpcStreamCall` decorators; both arguments are optional
  *   - Consumer: NestJS `@GrpcClient(...) readonly x!: XxxServiceClient`
  *   - Consumer: `client.getService<X>('AuthService')`
  *   - Consumer: `new XxxServiceClient(...)` (generated client constructor)
+ *   - Consumer: `new services.XxxServiceClient(...)` when `services` is an
+ *     imported module, and its path or the credentials show that it is gRPC
  *   - Consumer: `new foo.bar.Xxx(...)` when the file uses
  *     `loadPackageDefinition` (gRPC dynamic proto loader)
  *
@@ -25,19 +28,18 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  * `Parser.Query` is not portable across grammar objects.
  */
 
+const GRPC_CREDENTIALS_RE = /credentials\s*\.\s*create(?:Insecure|Ssl)$/i;
 const SERVICE_CLIENT_RE = /^(\w+Service)Client$/;
 const CAPITALIZED_SERVICE_RE = /^[A-Z]\w+$/;
 
-// @GrpcMethod('Service', 'Method')
+// @GrpcMethod('Service', 'Method'), @GrpcMethod('Service'), @GrpcMethod()
 const GRPC_METHOD_SPEC: PatternSpec<Record<string, never>> = {
   meta: {},
   query: `
     (decorator
       (call_expression
-        function: (identifier) @dec (#eq? @dec "GrpcMethod")
-        arguments: (arguments
-          . [(string) (template_string)] @service
-          . [(string) (template_string)] @method)))
+        function: (identifier) @dec (#match? @dec "^Grpc(Method|StreamMethod|StreamCall)$")
+        arguments: (arguments) @args)) @decorator
   `,
 };
 
@@ -72,15 +74,66 @@ const NEW_SIMPLE_CTOR_SPEC: PatternSpec<Record<string, never>> = {
   `,
 };
 
-// `new foo.bar.XxxService(...)` — qualified constructor.
+// `new foo.bar.XxxService(...)` or `new services.XxxServiceClient(...)` — qualified constructor.
 const NEW_QUALIFIED_CTOR_SPEC: PatternSpec<Record<string, never>> = {
   meta: {},
   query: `
     (new_expression
       constructor: (member_expression
-        property: (property_identifier) @ctor))
+        object: (_) @object
+        property: (property_identifier) @ctor)
+      arguments: (arguments)? @args)
   `,
 };
+
+// Whole modules the file loads: the local name and where it comes from.
+const MODULE_SPECS: PatternSpec<Record<string, never>>[] = [
+  {
+    meta: {},
+    query: `
+      (import_statement
+        (import_clause (namespace_import (identifier) @name))
+        source: (string) @source)
+    `,
+  },
+  {
+    meta: {},
+    query: `
+      (import_statement
+        (import_clause (identifier) @name)
+        source: (string) @source)
+    `,
+  },
+  {
+    meta: {},
+    query: `
+      (variable_declarator
+        name: (identifier) @name
+        value: (call_expression
+          function: (identifier) @fn (#eq? @fn "require")
+          arguments: (arguments . (string) @source)))
+    `,
+  },
+];
+
+const IMPORT_EQUALS_SPEC: PatternSpec<Record<string, never>> = {
+  meta: {},
+  query: `(import_require_clause (identifier) @name source: (string) @source)`,
+};
+
+// Every plain name in the file, and the nodes in which such a name gets a new meaning:
+// a variable, a parameter, a part of a destructuring pattern, a function, a class, a loop,
+// an import or an assignment.
+const NAME_SPECS: PatternSpec<Record<string, never>>[] = [
+  { meta: {}, query: `(identifier) @name` },
+  { meta: {}, query: `(shorthand_property_identifier_pattern) @name` },
+];
+const TYPE_NAME_SPEC: PatternSpec<Record<string, never>> = {
+  meta: {},
+  query: `(type_identifier) @name`, // the name of a class in TypeScript
+};
+const DECLARATION_RE =
+  /declarator$|parameters?$|pattern$|^arrow_function$|^function|^(?:assignment_expression|augmented_assignment_expression|class|class_declaration|abstract_class_declaration|enum_declaration|internal_module|for_in_statement|catch_clause|import_specifier)$/;
 
 // Detect whether the file uses `loadPackageDefinition` (gRPC dynamic
 // proto loader). Matches either a bare call or an `obj.loadPackageDefinition(...)`
@@ -120,6 +173,8 @@ interface NodeGrpcPatternBundle {
   getService: CompiledPatterns<Record<string, never>>;
   newSimpleCtor: CompiledPatterns<Record<string, never>>;
   newQualifiedCtor: CompiledPatterns<Record<string, never>>;
+  modules: CompiledPatterns<Record<string, never>>;
+  names: CompiledPatterns<Record<string, never>>;
   loadPackageDefinition: CompiledPatterns<Record<string, never>>;
 }
 
@@ -139,6 +194,11 @@ function compileBundle(language: Parser.Language, name: string): NodeGrpcPattern
     getService: mk(GET_SERVICE_SPEC, 'get-service'),
     newSimpleCtor: mk(NEW_SIMPLE_CTOR_SPEC, 'new-simple-ctor'),
     newQualifiedCtor: mk(NEW_QUALIFIED_CTOR_SPEC, 'new-qualified-ctor'),
+    modules: mk(
+      language === JavaScript ? MODULE_SPECS : [...MODULE_SPECS, IMPORT_EQUALS_SPEC],
+      'modules',
+    ),
+    names: mk(language === JavaScript ? NAME_SPECS : [...NAME_SPECS, TYPE_NAME_SPEC], 'names'),
     loadPackageDefinition: mk(LOAD_PACKAGE_DEFINITION_SPECS, 'load-package-definition'),
   };
 }
@@ -146,6 +206,50 @@ function compileBundle(language: Parser.Language, name: string): NodeGrpcPattern
 const JAVASCRIPT_BUNDLE = compileBundle(JavaScript, 'javascript-grpc');
 const TYPESCRIPT_BUNDLE = compileBundle(TypeScript.typescript, 'typescript-grpc');
 const TSX_BUNDLE = compileBundle(TypeScript.tsx, 'tsx-grpc');
+
+/** The text of a string without `${...}` and escapes, or null for any other expression. */
+function staticString(node: Parser.SyntaxNode): string | null {
+  const isStatic =
+    (node.type === 'string' || node.type === 'template_string') &&
+    !node.namedChildren.some(
+      (child) => child.type === 'template_substitution' || child.type === 'escape_sequence',
+    );
+  return isStatic ? unquoteLiteral(node.text) : null;
+}
+
+/**
+ * The service and method of a `@GrpcMethod(...)` decorator. As in NestJS, the
+ * class name stands in for a missing service, and the handler name with a
+ * capital first letter for a missing method. Null when a name is not static.
+ */
+function resolveGrpcMethodNames(
+  decoratorNode: Parser.SyntaxNode,
+  argsNode: Parser.SyntaxNode,
+): { service: string; method: string } | null {
+  const [serviceArg, methodArg] = argsNode.namedChildren.filter((arg) => arg.type !== 'comment');
+
+  // JavaScript puts the decorator inside the method, TypeScript in front of it.
+  let handler: Parser.SyntaxNode | null = decoratorNode.parent;
+  if (handler?.type !== 'method_definition') {
+    handler = decoratorNode.nextNamedSibling;
+    while (handler?.type === 'decorator' || handler?.type === 'comment') {
+      handler = handler.nextNamedSibling;
+    }
+  }
+  let nameNode = handler?.type === 'method_definition' ? handler.childForFieldName('name') : null;
+  // `['findOne']() {}`
+  if (nameNode?.type === 'computed_property_name') nameNode = nameNode.firstNamedChild;
+  const handlerName =
+    nameNode?.type === 'property_identifier' ? nameNode.text : nameNode && staticString(nameNode);
+
+  const service = serviceArg
+    ? staticString(serviceArg)
+    : handler?.parent?.parent?.childForFieldName('name')?.text;
+  const method = methodArg
+    ? staticString(methodArg)
+    : handlerName && handlerName.charAt(0).toUpperCase() + handlerName.slice(1);
+  return service && method ? { service, method } : null;
+}
 
 /**
  * Given a `@GrpcClient(...)` decorator node, find the type annotation
@@ -213,17 +317,48 @@ function findFirstTypeAnnotationText(node: Parser.SyntaxNode): string | null {
   return null;
 }
 
+/**
+ * Local names of the whole modules in a file, and the path each one comes from.
+ * A name that the file also gives to something else is left out, because it is
+ * unclear which one a constructor call means.
+ */
+function moduleSources(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): Map<string, string> {
+  const sources = new Map<string, string>();
+  const moduleNodes = new Set<number>();
+  const ambiguous = new Set<string>();
+  for (const { captures } of runCompiledPatterns(bundle.modules, tree)) {
+    if (!captures.name || !captures.source) continue;
+    const name = captures.name.text;
+    const source = unquoteLiteral(captures.source.text) ?? '';
+    if ((sources.get(name) ?? source) !== source) ambiguous.add(name);
+    sources.set(name, source);
+    moduleNodes.add(captures.name.startIndex);
+  }
+  for (const { captures } of runCompiledPatterns(bundle.names, tree)) {
+    const node = captures.name;
+    if (!node?.parent || !sources.has(node.text) || moduleNodes.has(node.startIndex)) continue;
+    // `const copy = services`, `(api = services) => 1` and `() => services` use the name, they do
+    // not declare it. In `{ api: services }` the value is the new name.
+    const fields = node.parent.type === 'pair_pattern' ? [] : ['value', 'right', 'body'];
+    const isValue = fields.some(
+      (field) => node.parent?.childForFieldName(field)?.startIndex === node.startIndex,
+    );
+    if (DECLARATION_RE.test(node.parent.type) && !isValue) ambiguous.add(node.text);
+  }
+  for (const name of ambiguous) sources.delete(name);
+  return sources;
+}
+
 function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetection[] {
   const out: GrpcDetection[] = [];
 
-  // ─── Provider: @GrpcMethod('Service', 'Method') ──────────────────
+  // ─── Provider: @GrpcMethod, @GrpcStreamMethod, @GrpcStreamCall ────
   for (const match of runCompiledPatterns(bundle.grpcMethod, tree)) {
-    const svcNode = match.captures.service;
-    const methodNode = match.captures.method;
-    if (!svcNode || !methodNode) continue;
-    const svc = unquoteLiteral(svcNode.text);
-    const mth = unquoteLiteral(methodNode.text);
-    if (!svc || !mth) continue;
+    const { decorator, args } = match.captures;
+    if (!decorator || !args) continue;
+    const names = resolveGrpcMethodNames(decorator, args);
+    if (!names) continue;
+    const { service: svc, method: mth } = names;
     out.push({
       role: 'provider',
       serviceName: svc,
@@ -272,8 +407,26 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
     });
   }
 
-  // ─── Consumer: new XxxServiceClient(...) ─────────────────────────
-  for (const match of runCompiledPatterns(bundle.newSimpleCtor, tree)) {
+  // ─── Consumer: new XxxServiceClient(...), new services.XxxServiceClient(...) ──
+  const qualifiedCtors = runCompiledPatterns(bundle.newQualifiedCtor, tree);
+  const modules = qualifiedCtors.some(({ captures }) => SERVICE_CLIENT_RE.test(captures.ctor?.text))
+    ? moduleSources(bundle, tree)
+    : new Map<string, string>();
+  const isGeneratedClient = ({ captures }: (typeof qualifiedCtors)[number]) => {
+    const source = modules.get(captures.object?.text);
+    if (source === undefined || !SERVICE_CLIENT_RE.test(captures.ctor?.text)) return false;
+    // `./auth_grpc_pb`, or `./auth` with `credentials.createInsecure()` as an argument
+    return (
+      /grpc/i.test(source) ||
+      (captures.args?.descendantsOfType('call_expression') ?? []).some((call) =>
+        GRPC_CREDENTIALS_RE.test(call.childForFieldName('function')?.text ?? ''),
+      )
+    );
+  };
+  for (const match of [
+    ...runCompiledPatterns(bundle.newSimpleCtor, tree),
+    ...qualifiedCtors.filter(isGeneratedClient),
+  ]) {
     const ctorNode = match.captures.ctor;
     if (!ctorNode) continue;
     const svcMatch = SERVICE_CLIENT_RE.exec(ctorNode.text);
@@ -297,10 +450,11 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
   // file (expensive on large files).
   const usesLoadPackage = runCompiledPatterns(bundle.loadPackageDefinition, tree).length > 0;
   if (usesLoadPackage) {
-    for (const match of runCompiledPatterns(bundle.newQualifiedCtor, tree)) {
+    for (const match of qualifiedCtors) {
       const ctorNode = match.captures.ctor;
       if (!ctorNode) continue;
       if (!CAPITALIZED_SERVICE_RE.test(ctorNode.text)) continue;
+      if (isGeneratedClient(match)) continue; // see above
       out.push({
         role: 'consumer',
         serviceName: ctorNode.text,

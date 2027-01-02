@@ -127,17 +127,18 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
     const absPath = path.join(repoPath, relFile);
     let content: string;
     try {
-      content = await fs.readFile(absPath, 'utf-8');
+      content = codeOnly(await fs.readFile(absPath, 'utf-8'));
     } catch {
       continue;
     }
 
-    // Match patterns:
+    // Match patterns, also when rustfmt wraps the group over several lines:
     //   use crate_name::Type;
     //   use crate_name::module::Type;
     //   use crate_name::{Type1, Type2};
     //   use crate_name::module::{Type1, Type2};
-    const useRegex = /^use\s+(\w+)::(.+);/gm;
+    // An unfinished declaration ends before the next one, so it can't hide it.
+    const useRegex = /^use\s+(\w+)::((?:[\p{ID_Continue}\t\r :{},*#]|\n(?!use\s))+);/gmu;
     let match;
     while ((match = useRegex.exec(content)) !== null) {
       const crateName = match[1];
@@ -166,6 +167,37 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
   }
 
   return results;
+}
+
+/** A line comment, the start of a block comment, a string (raw or not, closed or not) or a character. */
+const COMMENT_OR_STRING =
+  /\/\/[^\n]*|\/\*|r(#*)"[\s\S]*?(?:"\1|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\.[^'\n]*|[^\\'\n])'/g;
+
+/** Rust source with each comment and string replaced by a space: a `use` in one is not an import. */
+function codeOnly(source: string): string {
+  let code = '';
+  let end = 0;
+  let match;
+  COMMENT_OR_STRING.lastIndex = 0;
+  while ((match = COMMENT_OR_STRING.exec(source)) !== null) {
+    code += `${source.slice(end, match.index)} `;
+    end = COMMENT_OR_STRING.lastIndex;
+    if (match[0] === '/*') end = blockCommentEnd(source, end);
+    COMMENT_OR_STRING.lastIndex = end;
+  }
+  return code + source.slice(end);
+}
+
+/** Block comments nest in Rust, so a pattern can't find the end of one. */
+function blockCommentEnd(source: string, start: number): number {
+  const mark = /\/\*|\*\//g;
+  mark.lastIndex = start;
+  for (let depth = 1; depth > 0; ) {
+    const match = mark.exec(source);
+    if (!match) return source.length;
+    depth += match[0] === '/*' ? 1 : -1;
+  }
+  return mark.lastIndex;
 }
 
 /** Extract the final symbol name from a path like `module::submod::TypeName`. */

@@ -13,6 +13,7 @@ import type { TopicMeta } from './types.js';
  * Detects kafkajs, amqplib (RabbitMQ), and nats.js producer/consumer APIs:
  *   - `producer.send({ topic: 'xxx', ... })` (kafkajs)
  *   - `consumer.subscribe({ topic: 'xxx', ... })` (kafkajs)
+ *   - `consumer.subscribe({ topics: ['xxx', 'yyy'], ... })` (kafkajs 2)
  *   - `channel.consume("queue", ...)` / `channel.publish(...)` / `channel.sendToQueue(...)`
  *   - `nc.subscribe("topic")` / `js.subscribe("topic")`
  *   - `nc.publish("topic", ...)` / `js.publish("topic", ...)`
@@ -63,6 +64,25 @@ const NODE_TOPIC_PATTERNS: PatternSpec<TopicMeta>[] = [
             (pair
               key: (property_identifier) @key (#eq? @key "topic")
               value: [(string) (template_string)] @value))))
+    `,
+  },
+  {
+    meta: {
+      role: 'consumer',
+      broker: 'kafka',
+      confidence: 0.8,
+      symbolName: 'consumer.subscribe',
+    },
+    query: `
+      (call_expression
+        function: (member_expression
+          object: (identifier) @obj (#eq? @obj "consumer")
+          property: (property_identifier) @prop (#eq? @prop "subscribe"))
+        arguments: (arguments
+          (object
+            (pair
+              key: (property_identifier) @key (#eq? @key "topics")
+              value: (array [(string) (template_string . (string_fragment) .)] @value)))))
     `,
   },
   {

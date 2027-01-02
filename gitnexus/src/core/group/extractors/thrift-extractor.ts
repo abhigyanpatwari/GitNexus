@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { inSeries } from '../../../lib/utils.js';
 import { glob } from 'glob';
 import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
@@ -17,6 +18,7 @@ import {
 export interface ThriftServiceInfo {
   namespace: string;
   serviceName: string;
+  /** Own methods, then those of the services it extends. */
   methods: string[];
   thriftPath: string;
 }
@@ -47,9 +49,10 @@ export function thriftServiceContractId(namespace: string, serviceName: string):
 /**
  * Replace Thrift comments and string literals with spaces while preserving
  * newlines and character offsets. Service block scanning can then count braces
- * without being confused by examples or comments inside the IDL.
+ * without being confused by examples or comments inside the IDL. With
+ * `keepStrings` only the comments are replaced.
  */
-function stripThriftCommentsAndStrings(content: string): string {
+function stripThriftComments(content: string, keepStrings = false): string {
   const out = new Array<string>(content.length);
   let i = 0;
 
@@ -97,6 +100,7 @@ function stripThriftCommentsAndStrings(content: string): string {
 
     if (ch === '"' || ch === "'") {
       const quote = ch;
+      const start = i;
       out[i] = ' ';
       i++;
       while (i < content.length) {
@@ -115,6 +119,7 @@ function stripThriftCommentsAndStrings(content: string): string {
         out[i] = c === '\n' || c === '\r' ? c : ' ';
         i++;
       }
+      if (keepStrings) for (let at = start; at < i; at++) out[at] = content[at];
       continue;
     }
 
@@ -141,9 +146,16 @@ function extractNamespace(sanitizedContent: string): string {
   );
 }
 
-function extractServiceBlocks(sanitizedContent: string): Array<{ name: string; body: string }> {
-  const results: Array<{ name: string; body: string }> = [];
-  const headerRe = /service\s+([A-Za-z_]\w*)\s*(?:extends\s+[A-Za-z_][\w.]*)?\s*\{/g;
+interface ServiceBlock {
+  name: string;
+  /** The name after `extends`: `Base`, or `shared.Base` for one from `shared.thrift`. */
+  parent: string | undefined;
+  body: string;
+}
+
+function extractServiceBlocks(sanitizedContent: string): ServiceBlock[] {
+  const results: ServiceBlock[] = [];
+  const headerRe = /service\s+([A-Za-z_]\w*)\s*(?:extends\s+([A-Za-z_][\w.]*))?\s*\{/g;
   let headerMatch: RegExpExecArray | null;
 
   while ((headerMatch = headerRe.exec(sanitizedContent)) !== null) {
@@ -163,6 +175,7 @@ function extractServiceBlocks(sanitizedContent: string): Array<{ name: string; b
 
     results.push({
       name: serviceName,
+      parent: headerMatch[2],
       body: sanitizedContent.slice(bodyStart, pos - 1),
     });
   }
@@ -181,6 +194,37 @@ function extractMethods(sanitizedServiceBody: string): string[] {
   }
 
   return methods;
+}
+
+/** The paths a file includes. `sanitizedContent` has the same length as `content`. */
+function extractIncludes(content: string, sanitizedContent: string): string[] {
+  return [...stripThriftComments(content, true).matchAll(/\binclude\s*(["'])(.+?)\1/g)]
+    .filter((match) => sanitizedContent.startsWith('include', match.index)) // not inside a string
+    .map((match) => path.posix.normalize(match[2]));
+}
+
+/** The service a name after `extends` stands for, or undefined when it is missing or ambiguous. */
+function findParentService(
+  parent: string,
+  childPath: string,
+  includes: string[],
+  servicesByName: ThriftContext['servicesByName'],
+): ThriftServiceInfo | undefined {
+  const dot = parent.lastIndexOf('.');
+  const candidates = servicesByName.get(parent.slice(dot + 1)) ?? [];
+  if (dot === -1) return candidates.find((info) => info.thriftPath === childPath);
+
+  const fileName = `${parent.slice(0, dot)}.thrift`;
+  const matching = includes.filter((entry) => path.posix.basename(entry) === fileName);
+  const relative = matching.map((entry) => path.posix.join(path.posix.dirname(childPath), entry));
+  const exact = candidates.find((info) => relative.includes(info.thriftPath));
+  if (exact) return exact;
+  // The compiler also searches the folders of its `-I` option, which are unknown here.
+  const ends = matching.map((entry) => `/${entry.replace(/^(?:\.\.\/)+/, '')}`);
+  const searched = candidates.filter((info) =>
+    ends.some((end) => `/${info.thriftPath}`.endsWith(end)),
+  );
+  return searched.length === 1 ? searched[0] : undefined;
 }
 
 function thriftSourceScanSymbolUid(
@@ -227,15 +271,18 @@ export async function buildThriftContext(repoPath: string): Promise<ThriftContex
   });
   const namespacesByThrift = new Map<string, string>();
   const servicesByName = new Map<string, ThriftServiceInfo[]>();
+  const parents = new Map<ThriftServiceInfo, string>();
+  const includesByThrift = new Map<string, string[]>();
 
   for (const rel of thriftFiles) {
     const thriftPath = normalizeThriftPath(rel);
     const content = readSafe(repoPath, rel);
     if (!content) continue;
 
-    const sanitized = stripThriftCommentsAndStrings(content);
+    const sanitized = stripThriftComments(content);
     const namespace = extractNamespace(sanitized);
     namespacesByThrift.set(thriftPath, namespace);
+    includesByThrift.set(thriftPath, extractIncludes(content, sanitized));
 
     for (const block of extractServiceBlocks(sanitized)) {
       const methods = extractMethods(block.body);
@@ -248,7 +295,19 @@ export async function buildThriftContext(repoPath: string): Promise<ThriftContex
       const existing = servicesByName.get(block.name) ?? [];
       existing.push(info);
       servicesByName.set(block.name, existing);
+      if (block.parent) parents.set(info, block.parent);
     }
+  }
+
+  for (const service of parents.keys()) {
+    const ancestors = new Set([service]);
+    for (const info of ancestors) {
+      const parent = parents.get(info);
+      const includes = includesByThrift.get(info.thriftPath) ?? [];
+      const found = parent && findParentService(parent, info.thriftPath, includes, servicesByName);
+      if (found) ancestors.add(found);
+    }
+    service.methods = [...new Set([...ancestors].flatMap((info) => info.methods))];
   }
 
   return { namespacesByThrift, servicesByName };
