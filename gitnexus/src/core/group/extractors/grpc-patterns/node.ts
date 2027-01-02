@@ -16,8 +16,9 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  *   - Provider: NestJS `@GrpcMethod('Service', 'Method')` decorators
  *   - Consumer: NestJS `@GrpcClient(...) readonly x!: XxxServiceClient`
  *   - Consumer: `client.getService<X>('AuthService')`
- *   - Consumer: `new XxxServiceClient(...)` or `new services.XxxServiceClient(...)`
- *     (generated client constructor)
+ *   - Consumer: `new XxxServiceClient(...)` (generated client constructor)
+ *   - Consumer: `new services.XxxServiceClient(...)` when `services` is an
+ *     imported module and the file imports a gRPC module
  *   - Consumer: `new foo.bar.Xxx(...)` when the file uses
  *     `loadPackageDefinition` (gRPC dynamic proto loader)
  *
@@ -79,9 +80,34 @@ const NEW_QUALIFIED_CTOR_SPEC: PatternSpec<Record<string, never>> = {
   query: `
     (new_expression
       constructor: (member_expression
+        object: (_) @object
         property: (property_identifier) @ctor))
   `,
 };
+
+// Modules the file loads, and the local name of each whole module.
+const MODULE_SPECS: PatternSpec<Record<string, never>>[] = [
+  { meta: {}, query: `(import_statement source: (string) @source)` },
+  {
+    meta: {},
+    query: `
+      (call_expression
+        function: (identifier) @fn (#eq? @fn "require")
+        arguments: (arguments . (string) @source))
+    `,
+  },
+  { meta: {}, query: `(import_clause (namespace_import (identifier) @name))` },
+  { meta: {}, query: `(import_clause (identifier) @name)` },
+  {
+    meta: {},
+    query: `
+      (variable_declarator
+        name: (identifier) @name
+        value: (call_expression
+          function: (identifier) @fn (#eq? @fn "require")))
+    `,
+  },
+];
 
 // Detect whether the file uses `loadPackageDefinition` (gRPC dynamic
 // proto loader). Matches either a bare call or an `obj.loadPackageDefinition(...)`
@@ -121,6 +147,7 @@ interface NodeGrpcPatternBundle {
   getService: CompiledPatterns<Record<string, never>>;
   newSimpleCtor: CompiledPatterns<Record<string, never>>;
   newQualifiedCtor: CompiledPatterns<Record<string, never>>;
+  modules: CompiledPatterns<Record<string, never>>;
   loadPackageDefinition: CompiledPatterns<Record<string, never>>;
 }
 
@@ -140,6 +167,7 @@ function compileBundle(language: Parser.Language, name: string): NodeGrpcPattern
     getService: mk(GET_SERVICE_SPEC, 'get-service'),
     newSimpleCtor: mk(NEW_SIMPLE_CTOR_SPEC, 'new-simple-ctor'),
     newQualifiedCtor: mk(NEW_QUALIFIED_CTOR_SPEC, 'new-qualified-ctor'),
+    modules: mk(MODULE_SPECS, 'modules'),
     loadPackageDefinition: mk(LOAD_PACKAGE_DEFINITION_SPECS, 'load-package-definition'),
   };
 }
@@ -214,6 +242,18 @@ function findFirstTypeAnnotationText(node: Parser.SyntaxNode): string | null {
   return null;
 }
 
+/** Local names of whole modules, or an empty set when the file loads no gRPC module. */
+function moduleNamesInGrpcFile(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): Set<string> {
+  const names = new Set<string>();
+  let usesGrpc = false;
+  for (const { captures } of runCompiledPatterns(bundle.modules, tree)) {
+    // `@grpc/grpc-js`, `grpc-web`, or a generated `auth_grpc_pb`
+    if (captures.source && /grpc/i.test(captures.source.text)) usesGrpc = true;
+    if (captures.name) names.add(captures.name.text);
+  }
+  return usesGrpc ? names : new Set();
+}
+
 function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetection[] {
   const out: GrpcDetection[] = [];
 
@@ -275,7 +315,15 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
 
   // ─── Consumer: new XxxServiceClient(...), new services.XxxServiceClient(...) ──
   const qualifiedCtors = runCompiledPatterns(bundle.newQualifiedCtor, tree);
-  for (const match of [...runCompiledPatterns(bundle.newSimpleCtor, tree), ...qualifiedCtors]) {
+  const modules = qualifiedCtors.some(({ captures }) => SERVICE_CLIENT_RE.test(captures.ctor?.text))
+    ? moduleNamesInGrpcFile(bundle, tree)
+    : new Set<string>();
+  const isGeneratedClient = ({ captures }: (typeof qualifiedCtors)[number]) =>
+    SERVICE_CLIENT_RE.test(captures.ctor?.text) && modules.has(captures.object?.text);
+  for (const match of [
+    ...runCompiledPatterns(bundle.newSimpleCtor, tree),
+    ...qualifiedCtors.filter(isGeneratedClient),
+  ]) {
     const ctorNode = match.captures.ctor;
     if (!ctorNode) continue;
     const svcMatch = SERVICE_CLIENT_RE.exec(ctorNode.text);
@@ -303,7 +351,7 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
       const ctorNode = match.captures.ctor;
       if (!ctorNode) continue;
       if (!CAPITALIZED_SERVICE_RE.test(ctorNode.text)) continue;
-      if (SERVICE_CLIENT_RE.test(ctorNode.text)) continue; // a generated client, see above
+      if (isGeneratedClient(match)) continue; // see above
       out.push({
         role: 'consumer',
         serviceName: ctorNode.text,
