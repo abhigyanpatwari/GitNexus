@@ -82,6 +82,7 @@ export const PYTHON_SCOPE_QUERY = `
 ;; \`(a, b) = (...)\` or \`[a, b] = [...]\`. Each target takes the call in the
 ;; same position. The anchors make both sides the same width, and every value
 ;; must be a call, so a mixed \`a, b = Repo(), None\` binds nothing.
+;; A comment between two calls of a bracketed value is allowed.
 (assignment
   left: [
     (pattern_list . (identifier) @type-binding.name . (_) .)
@@ -90,8 +91,8 @@ export const PYTHON_SCOPE_QUERY = `
   ]
   right: [
     (expression_list . (call function: [(identifier) (attribute)] @type-binding.type) . (call) .)
-    (tuple . (call function: [(identifier) (attribute)] @type-binding.type) . (call) .)
-    (list . (call function: [(identifier) (attribute)] @type-binding.type) . (call) .)
+    (tuple . (call function: [(identifier) (attribute)] @type-binding.type) . (comment)* . (call) .)
+    (list . (call function: [(identifier) (attribute)] @type-binding.type) . (comment)* . (call) .)
   ]) @type-binding.constructor
 
 (assignment
@@ -102,8 +103,8 @@ export const PYTHON_SCOPE_QUERY = `
   ]
   right: [
     (expression_list . (call) . (call function: [(identifier) (attribute)] @type-binding.type) .)
-    (tuple . (call) . (call function: [(identifier) (attribute)] @type-binding.type) .)
-    (list . (call) . (call function: [(identifier) (attribute)] @type-binding.type) .)
+    (tuple . (call) . (comment)* . (call function: [(identifier) (attribute)] @type-binding.type) .)
+    (list . (call) . (comment)* . (call function: [(identifier) (attribute)] @type-binding.type) .)
   ]) @type-binding.constructor
 
 (assignment
@@ -114,8 +115,8 @@ export const PYTHON_SCOPE_QUERY = `
   ]
   right: [
     (expression_list . (call function: [(identifier) (attribute)] @type-binding.type) . (call) . (call) .)
-    (tuple . (call function: [(identifier) (attribute)] @type-binding.type) . (call) . (call) .)
-    (list . (call function: [(identifier) (attribute)] @type-binding.type) . (call) . (call) .)
+    (tuple . (call function: [(identifier) (attribute)] @type-binding.type) . (comment)* . (call) . (comment)* . (call) .)
+    (list . (call function: [(identifier) (attribute)] @type-binding.type) . (comment)* . (call) . (comment)* . (call) .)
   ]) @type-binding.constructor
 
 (assignment
@@ -126,8 +127,8 @@ export const PYTHON_SCOPE_QUERY = `
   ]
   right: [
     (expression_list . (call) . (call function: [(identifier) (attribute)] @type-binding.type) . (call) .)
-    (tuple . (call) . (call function: [(identifier) (attribute)] @type-binding.type) . (call) .)
-    (list . (call) . (call function: [(identifier) (attribute)] @type-binding.type) . (call) .)
+    (tuple . (call) . (comment)* . (call function: [(identifier) (attribute)] @type-binding.type) . (comment)* . (call) .)
+    (list . (call) . (comment)* . (call function: [(identifier) (attribute)] @type-binding.type) . (comment)* . (call) .)
   ]) @type-binding.constructor
 
 (assignment
@@ -138,8 +139,8 @@ export const PYTHON_SCOPE_QUERY = `
   ]
   right: [
     (expression_list . (call) . (call) . (call function: [(identifier) (attribute)] @type-binding.type) .)
-    (tuple . (call) . (call) . (call function: [(identifier) (attribute)] @type-binding.type) .)
-    (list . (call) . (call) . (call function: [(identifier) (attribute)] @type-binding.type) .)
+    (tuple . (call) . (comment)* . (call) . (comment)* . (call function: [(identifier) (attribute)] @type-binding.type) .)
+    (list . (call) . (comment)* . (call) . (comment)* . (call function: [(identifier) (attribute)] @type-binding.type) .)
   ]) @type-binding.constructor
 
 ;; Walrus operator: \`(u := User(...))\`. Python 3.8+ named expression.

@@ -41,3 +41,17 @@ def three_target():
     a.run()
     b.save()
     return c.run()
+
+
+def split_target():
+    a, b = (Repo(),
+            Other())
+    a.save()
+    return b.run()
+
+
+def commented_target():
+    a, b = (Repo(),  # first result
+            Other())
+    a.save()
+    return b.run()
