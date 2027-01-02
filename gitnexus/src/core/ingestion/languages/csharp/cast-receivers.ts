@@ -15,6 +15,7 @@ import {
   MAX_CHAIN_DEPTH,
   unwrapTransparentReceiver,
   type ElementIndexEvidence,
+  type MixedChainStep,
 } from '../../utils/call-analysis.js';
 import {
   conditionalAccessResult,
@@ -58,6 +59,31 @@ function leadingCast(receiver: SyntaxNode): SyntaxNode | undefined {
 }
 
 /**
+ * The steps from the cast to `receiver`. The shared walk ends at a step in parentheses,
+ * `(((Cat)o).Friend).Next()`, so it is continued from there.
+ */
+function stepsFromCast(
+  receiver: SyntaxNode,
+  cast: SyntaxNode,
+  indexOperand: ElementIndexEvidence,
+): MixedChainStep[] | undefined {
+  const steps: MixedChainStep[] = [];
+  let current = unwrapTransparentReceiver(receiver);
+  while (steps.length < MAX_CHAIN_DEPTH) {
+    const walked = extractMixedChain(current, undefined, indexOperand);
+    if (!walked?.baseReceiverName) return undefined;
+    steps.unshift(...walked.chain);
+    if (walked.baseReceiverName === cast.text) return steps;
+    do {
+      const inner = accessedExpression(current);
+      if (!inner || inner.id === current.id) return undefined;
+      current = unwrapTransparentReceiver(inner);
+    } while (current.text !== walked.baseReceiverName);
+  }
+  return undefined;
+}
+
+/**
  * Names the cast at the start of `receiver` in the reference's captures, and returns
  * the binding that types that name. Run it before the receiver chain is captured: the
  * chain's format has no room for the cast's own text, `o as Cat`.
@@ -77,9 +103,8 @@ export function bindCsharpCastReceiver(
   if (unwrapTransparentReceiver(receiver).id === cast.id) {
     group['@reference.receiver'] = { ...group['@reference.receiver'], text: name };
   } else {
-    const extracted = extractMixedChain(receiver, undefined, indexOperand);
-    if (extracted?.baseReceiverName !== cast.text) return undefined;
-    const chain = encodeReceiverChain(name, extracted.chain);
+    const steps = stepsFromCast(receiver, cast, indexOperand);
+    const chain = steps && encodeReceiverChain(name, steps);
     if (chain === undefined) return undefined;
     const tag = '@reference.receiver-chain';
     group[tag] = syntheticCapture(tag, receiver, chain);

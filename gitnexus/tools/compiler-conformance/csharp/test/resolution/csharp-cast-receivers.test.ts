@@ -58,6 +58,16 @@ const CALLS: [string, string, string, string[]][] = [
   ['Member', 'object o', '((Cat)o).Friend.Speak();', ['Cat.Speak#0']],
   ['Result', 'object o', '((Cat)o).Next().Speak();', ['Cat.Next#0', 'Cat.Speak#0']],
   ['AsChain', 'object o', '(o as Cat).Friend.Next().Speak();', ['Cat.Next#0', 'Cat.Speak#0']],
+  ['ParenMember', 'object o', '(((Cat)o).Friend).Speak();', ['Cat.Speak#0']],
+  ['ParenStep', 'object o', '(((Cat)o).Friend).Next().Speak();', ['Cat.Next#0', 'Cat.Speak#0']],
+  ['ParenCall', 'object o', '(((Cat)o).Next()).Friend.Speak();', ['Cat.Next#0', 'Cat.Speak#0']],
+  ['BangStep', 'object o', '((Cat)o).Friend!.Next().Speak();', ['Cat.Next#0', 'Cat.Speak#0']],
+  [
+    'TwoParens',
+    'object o',
+    '(((o as Cat).Friend).Friend).Next().Speak();',
+    ['Cat.Next#0', 'Cat.Speak#0'],
+  ],
   ['NullChain', 'object o', '(o as Cat)?.Friend?.Speak();', ['Cat.Speak#0']],
   ['Array', 'object o', '((Cat[])o)[0].Speak();', ['Cat.Speak#0']],
   // A type that is not in the repository must not fall back to the operand's.
