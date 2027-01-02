@@ -521,29 +521,29 @@ async function scanJavaImports(
 
   // A package often differs from the coordinates: `com.acme:auth-client` can contain `com.acme.auth`.
   // So look for the declared type first. Generated types have no source, for them the name decides.
-  const owners = new Map<string, JavaProjectMeta | undefined>();
-  async function findProvider(
-    importedName: string,
-    testSource: boolean,
-  ): Promise<JavaProjectMeta | undefined> {
+  // Null means a local or ambiguous declaration. Only a missing declaration
+  // (undefined) may fall back to a generated type's package coordinates.
+  type Owner = JavaProjectMeta | null | undefined;
+  const owners = new Map<string, Owner>();
+  async function findProvider(importedName: string, testSource: boolean): Promise<Owner> {
     if (!importedName.includes('.')) return undefined;
     const key = `${testSource}:${importedName}`;
     if (!owners.has(key)) owners.set(key, await resolveOwner(importedName, testSource));
     return owners.get(key);
   }
 
-  async function resolveOwner(
-    type: string,
-    testSource: boolean,
-  ): Promise<JavaProjectMeta | undefined> {
-    if (await declaresType(repoPath, type, testSource)) return undefined;
+  async function resolveOwner(type: string, testSource: boolean): Promise<Owner> {
+    if (await declaresType(repoPath, type, testSource)) return null;
     let owner: JavaProjectMeta | undefined;
     for (const dep of dependencies) {
       if (!(await declaresType(dep.repoPath, type))) continue;
-      if (owner) return undefined; // ambiguous declaration
+      if (owner) return null; // ambiguous declaration
       owner = dep;
     }
-    if (owner) return owner;
+    return owner;
+  }
+
+  function coordinateOwner(type: string) {
     const candidates = dependencies.filter(
       (dep) => type === dep.basePackage || type.startsWith(dep.basePackage + '.'),
     );
@@ -564,12 +564,14 @@ async function scanJavaImports(
     const parent = name.slice(0, dot);
     let owner = isStatic ? parent : name;
     let provider = await findProvider(owner, testSource);
-    if (!provider && ref.mayImportMembers && dot > 0) {
-      // Only a declared type can prove a non-static member's owner.
-      provider = await findProvider(parent, testSource);
-      if (!provider || !(await declaresType(provider.repoPath, parent))) return;
-      owner = parent;
+    if (provider === undefined && ref.mayImportMembers && dot > 0) {
+      const enclosing = await findProvider(parent, testSource);
+      if (enclosing !== undefined) {
+        owner = parent;
+        provider = enclosing;
+      }
     }
+    if (provider === undefined) provider = coordinateOwner(owner);
     if (!provider) return;
     if (isStatic && !name.endsWith('.*') && (await declaresType(provider.repoPath, name)))
       owner = name;

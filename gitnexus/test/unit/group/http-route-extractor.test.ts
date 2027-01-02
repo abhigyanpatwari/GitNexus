@@ -5385,7 +5385,21 @@ async def standalone():
         source: "fetch('/orders', { method: 'HEAD' });\nfunction unrelated() {}",
         reason: 'fetch-url-match|site:1:0:HEAD:-',
         symbols: [['unrelated', 1]],
-        expected: [''],
+        expected: [['', 'HEAD']],
+      },
+      {
+        scenario: 'legacy edge with two different verbs',
+        source:
+          "function a(){ fetch('/orders',{method:'POST'}) }\nfunction b(){ fetch('/orders',{method:'PUT'}) }",
+        reason: 'fetch-url-match|via:a|via:b',
+        symbols: [
+          ['a', 0],
+          ['b', 1],
+        ],
+        expected: [
+          ['a', 'POST'],
+          ['b', 'PUT'],
+        ],
       },
       {
         scenario: 'two resolved callers of a legacy edge',
@@ -5395,7 +5409,10 @@ async def standalone():
           ['a', 0],
           ['b', 1],
         ],
-        expected: ['a', 'b'],
+        expected: [
+          ['a', 'GET'],
+          ['b', 'GET'],
+        ],
       },
     ] as const)(
       'avoids duplicate callers for a $scenario',
@@ -5423,8 +5440,8 @@ async def standalone():
         expect(
           contracts
             .filter((c) => c.role === 'consumer')
-            .map((c) => c.symbolUid)
-            .sort(),
+            .sort((a, b) => a.symbolUid.localeCompare(b.symbolUid))
+            .map((c) => [c.symbolUid, c.meta.method]),
         ).toEqual(expected);
       },
     );

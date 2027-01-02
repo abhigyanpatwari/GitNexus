@@ -261,6 +261,24 @@ kotlin {
     },
   );
 
+  it.each(['VALUE', '*', 'parse'])(
+    'prefers a declared object over a package prefix for Tokens.%s',
+    async (member) => {
+      await writeFile('lib/pom.xml', pomTemplate('org.example', 'auth'));
+      await writeFile(
+        'lib/src/main/kotlin/Models.kt',
+        'package org.example.auth\nobject Tokens { const val VALUE = 1; fun parse() = 2 }\n',
+      );
+      await writeFile('app/pom.xml', pomTemplate('org.example', 'app', ['org.example:auth']));
+      await writeFile(
+        'app/src/main/kotlin/App.kt',
+        `package app\nimport org.example.auth.Tokens.${member}\nclass App\n`,
+      );
+      const result = await extractNamed(['lib', 'app']);
+      expect(result.links.map((l) => l.contract)).toEqual(['auth::Tokens']);
+    },
+  );
+
   it('pins the provider file if two packages declare the same class', async () => {
     await writeFile('lib/pom.xml', pomTemplate('com.acme', 'auth-client'));
     for (const name of ['a', 'z'])

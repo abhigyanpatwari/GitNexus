@@ -160,14 +160,48 @@ function extractIncludes(content: string, sanitizedContent: string): string[] {
     .map((match) => path.posix.normalize(match[2]));
 }
 
+// When no relative target exists we don't know the compiler's -I flags.
+// Count paths, including ignored files, before considering a suffix unique.
+// This names-only walk runs at most once and only for a possible search hit.
+// Ignored files are never read or eligible as service definitions.
+function searchIncludePaths(repoPath: string) {
+  let pathsByName: Map<string, string[]> | undefined;
+  return async (suffixes: string[], candidate: string) => {
+    if (!pathsByName) {
+      pathsByName = new Map();
+      const paths = await glob('**/*.thrift', {
+        cwd: await resolveGlobRoot(repoPath),
+        nodir: true,
+        follow: false,
+      });
+      for (const rel of paths) {
+        const file = normalizeThriftPath(rel);
+        const key = path.posix.basename(file);
+        const group = pathsByName.get(key) ?? [];
+        group.push(file);
+        pathsByName.set(key, group);
+      }
+    }
+    const files = pathsByName.get(path.posix.basename(candidate)) ?? [];
+    return (
+      files.includes(candidate) &&
+      !files.some(
+        (file) =>
+          file !== candidate && suffixes.some((suffix) => ('/' + file).endsWith('/' + suffix)),
+      )
+    );
+  };
+}
+
 /** The service a name after `extends` stands for, or undefined when it is missing or ambiguous. */
-function findParentService(
+async function findParentService(
   repoPath: string,
   parent: string,
   childPath: string,
   includes: string[],
   servicesByName: ThriftContext['servicesByName'],
-): ThriftServiceInfo | undefined {
+  isUnique: ReturnType<typeof searchIncludePaths>,
+): Promise<ThriftServiceInfo | undefined> {
   const dot = parent.lastIndexOf('.');
   const candidates = servicesByName.get(parent.slice(dot + 1)) ?? [];
   if (dot === -1) return candidates.find((info) => info.thriftPath === childPath);
@@ -199,7 +233,8 @@ function findParentService(
   const searched = candidates.filter((info) =>
     ends.some((end) => `/${info.thriftPath}`.endsWith(`/${end}`)),
   );
-  return searched.length === 1 ? searched[0] : undefined;
+  if (searched.length !== 1) return;
+  return (await isUnique(ends, searched[0].thriftPath)) ? searched[0] : undefined;
 }
 
 function thriftSourceScanSymbolUid(
@@ -291,9 +326,17 @@ export async function buildThriftContext(repoPath: string): Promise<ThriftContex
   }
 
   const direct = new Map<ThriftServiceInfo, ThriftServiceInfo>();
+  const isUnique = searchIncludePaths(repoPath);
   for (const [child, parent] of parents) {
     const includes = includesByThrift.get(child.thriftPath) ?? [];
-    const found = findParentService(repoPath, parent, child.thriftPath, includes, servicesByName);
+    const found = await findParentService(
+      repoPath,
+      parent,
+      child.thriftPath,
+      includes,
+      servicesByName,
+      isUnique,
+    );
     if (found) direct.set(child, found);
   }
 

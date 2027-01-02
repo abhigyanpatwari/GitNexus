@@ -332,6 +332,26 @@ func routes() {
     ]);
   });
 
+  it('adds HEAD metadata to the matching graph handler across services', async () => {
+    const routes = ['orders', 'catalog'].map((name) => ({
+      filePath: name + '.go',
+      routePath: '/items',
+      routeMethod: 'GET',
+      handlerSymbolId: name,
+    }));
+    fs.writeFileSync(
+      path.join(tmpDir, 'orders.go'),
+      'package main\nimport "net/http"\nfunc setup() { http.HandleFunc("GET /items", orders) }\n',
+    );
+    const contracts = await new HttpRouteExtractor().extract(
+      async (query) => (query.includes('HANDLES_ROUTE') ? routes : []),
+      tmpDir,
+      repoHandle(tmpDir, 'backend'),
+    );
+    expect(contracts).toHaveLength(2);
+    expect(contracts.filter((c) => c.meta.acceptsHead).map((c) => c.symbolUid)).toEqual(['orders']);
+  });
+
   it('links consumers of every verb to a method-agnostic ServeMux route', async () => {
     const backend = path.join(tmpDir, 'backend');
     const web = path.join(tmpDir, 'web');

@@ -486,6 +486,14 @@ function requestsForFetchContract(
   const sites = [...reason.matchAll(/\|site:(\d+:\d+):([A-Z]*):([^|]*)(?=\||$)/g)];
   if (!sites.length) {
     const candidates = requestsOfEdge(consumers, pathNorm, basesOfEdge(reason));
+    // A legacy edge can represent multiple direct calls, even with different
+    // verbs. Keep each proven call instead of inventing an aggregate GET.
+    if (
+      candidates.length > 1 &&
+      candidates.every((d) => normalizeConsumerPath(d.path) === pathNorm)
+    ) {
+      return candidates.map((detection) => ({ method: detection.method, detection }));
+    }
     const methods = new Set(candidates.map((d) => d.method));
     return [
       {

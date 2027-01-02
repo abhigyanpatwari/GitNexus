@@ -67,6 +67,7 @@ describe('PHP consumers with a double-quoted URL', () => {
 
   it.each([
     [String.raw`"/caf\xC3" . "\xA9"`, '/café'],
+    [String.raw`"\u{FEFF}/api/account"`, '\uFEFF/api/account'],
     [String.raw`"/api/" . "\u{FEFF}account"`, '/api/\uFEFFaccount'],
   ])('decodes concatenated PHP bytes once in %s', (expr, value) => {
     const tree = parser.parse(`Route::get(${expr},handler);`);

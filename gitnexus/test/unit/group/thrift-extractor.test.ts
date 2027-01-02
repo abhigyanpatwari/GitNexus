@@ -286,6 +286,21 @@ service LoopB extends LoopA { void b() }`,
     const { servicesByName } = await buildThriftContext(tmpDir);
     expect(servicesByName.get('Client')?.[0].methods).toEqual(['own']);
   });
+  it.each(['vendor', 'ignored'])(
+    'does not mistake a qualified search suffix for a unique include with %s shadowing it',
+    async (folder) => {
+      writeFile('.gitnexusignore', 'ignored/\n');
+      writeFile(folder + '/generated/common/base.thrift', 'service Base { void external() }');
+      writeFile('legacy/common/base.thrift', 'service Base { void wrong() }');
+      writeFile(
+        'idl/client.thrift',
+        'include "common/base.thrift"\nservice Client extends base.Base { void own() }',
+      );
+      const { servicesByName } = await buildThriftContext(tmpDir);
+      expect(servicesByName.get('Client')?.[0].methods).toEqual(['own']);
+    },
+  );
+
   it('does not replace an ignored local include with an unrelated file', async () => {
     writeFile('.gitnexusignore', 'idl/base.thrift\n');
     writeFile('idl/base.thrift', 'service Base { void ping() }');
