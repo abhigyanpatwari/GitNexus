@@ -126,6 +126,22 @@ export function normalizeContractId(id: string): string {
   }
 }
 
+/**
+ * The ids under which consumers can find a provider. C and C++ projects usually add their
+ * `include` folder to the search path, so `include/acme/auth.h` is used as `acme/auth.h`.
+ */
+function providerKeys(contractId: string): string[] {
+  const id = normalizeContractId(contractId);
+  if (!id.startsWith('include::')) return [id];
+  const folders = id.slice('include::'.length).split('/');
+  const shorter = folders.flatMap((folder, index) =>
+    folder === 'include' || folder === 'inc'
+      ? [`include::${folders.slice(index + 1).join('/')}`]
+      : [],
+  );
+  return [id, ...shorter];
+}
+
 function findMatchingKeys(contractId: string, index: Map<string, StoredContract[]>): string[] {
   const normalized = normalizeContractId(contractId);
 
@@ -228,10 +244,11 @@ export function buildProviderIndex(
   const providers = contracts.filter((c) => c.role === 'provider' && !isNoisy(c.contractId));
   const index = new Map<string, StoredContract[]>();
   for (const p of providers) {
-    const key = normalizeContractId(p.contractId);
-    const list = index.get(key) || [];
-    list.push(p);
-    index.set(key, list);
+    for (const key of providerKeys(p.contractId)) {
+      const list = index.get(key) || [];
+      list.push(p);
+      index.set(key, list);
+    }
   }
   return index;
 }
@@ -364,18 +381,20 @@ export function findLinkedContracts(
       const ids = idsBySymbol.get(symbolKey(role, contract));
       if (!ids) return false;
       if (role === 'consumer') return ids.has(contractId);
-      const id = normalizeContractId(contractId);
+      const keys = providerKeys(contractId);
       // Thrift's bare-name fallback depends on exact keys and ambiguity
       // across all providers. Other protocols can test just this contract,
       // avoiding a full index scan for every HTTP wildcard.
       let index: Map<string, StoredContract[]>;
-      if (id.startsWith('thrift::')) {
+      if (keys[0].startsWith('thrift::')) {
         thriftIndex ??= buildProviderIndex(contracts);
         index = thriftIndex;
       } else {
-        index = new Map([[id, [contract]]]);
+        index = new Map(keys.map((key) => [key, [contract]]));
       }
-      return [...ids].some((linkId) => findMatchingKeys(linkId, index).includes(id));
+      return [...ids].some((linkId) =>
+        findMatchingKeys(linkId, index).some((key) => keys.includes(key)),
+      );
     }),
   );
 }

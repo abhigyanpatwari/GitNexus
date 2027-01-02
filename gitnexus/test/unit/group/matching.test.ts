@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  findLinkedContracts,
   runExactMatch,
   normalizeContractId,
   buildProviderIndex,
@@ -282,6 +283,47 @@ function makeThriftContract(
     ...overrides,
   };
 }
+
+describe('headers in an include folder', () => {
+  const header = (role: 'provider' | 'consumer', headerPath: string): StoredContract => ({
+    contractId: `include::${headerPath.toLowerCase()}`,
+    type: 'include',
+    role,
+    symbolUid: `File:${role === 'provider' ? headerPath : 'src/main.cpp'}`,
+    symbolRef: { filePath: role === 'provider' ? headerPath : 'src/main.cpp', name: headerPath },
+    symbolName: headerPath,
+    confidence: 1,
+    meta: {},
+    repo: role === 'provider' ? 'lib' : 'app',
+  });
+
+  it.each([
+    ['include/acme/auth.h', 'acme/auth.h'],
+    ['inc/auth.h', 'auth.h'],
+    ['libs/auth/include/acme/auth.h', 'acme/auth.h'],
+    ['include/acme/auth.h', 'include/acme/auth.h'],
+    ['Include/Acme/Auth.h', 'Acme/Auth.h'],
+  ])('links %s to #include "%s"', (file, include) => {
+    const contracts = [header('provider', file), header('consumer', include)];
+
+    const { matched, unmatched } = runExactMatch(contracts);
+
+    expect(matched.map((link) => link.to.symbolRef.filePath)).toEqual([file]);
+    expect(unmatched).toEqual([]);
+    expect(findLinkedContracts(contracts, matched)).toEqual(new Set(contracts));
+  });
+
+  it.each([
+    ['src/acme/auth.h', 'acme/auth.h'],
+    ['include/acme/auth.h', 'auth.h'],
+    ['my-include/auth.h', 'auth.h'],
+  ])('does not link %s to #include "%s"', (file, include) => {
+    const contracts = [header('provider', file), header('consumer', include)];
+
+    expect(runExactMatch(contracts).matched).toEqual([]);
+    expect(runExactMatch(contracts).unmatched).toEqual(contracts);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // buildProviderIndex
