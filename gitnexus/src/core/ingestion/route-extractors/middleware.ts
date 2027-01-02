@@ -3,6 +3,8 @@
  * Detects wrapper patterns like: export const POST = withA(withB(withC(handler)))
  */
 
+import { posix } from 'node:path';
+
 /** Keywords that terminate middleware chain walking (not wrapper function names) */
 /** Names that are composition wrappers, not middleware functions themselves. */
 const COMPOSER_NAMES = new Set(['middleware', 'default', 'chain', 'compose']);
@@ -88,29 +90,27 @@ export interface NextjsMiddlewareFile {
  *
  * `proxy` is a common name outside Next.js, so a proxy file counts only next to
  * the `app` or `pages` folder of a Next.js route, which is where Next.js looks
- * for it, and only in a project without a middleware file: Next.js 16 refuses
- * to build with both.
+ * for it.
  */
 export function findNextjsMiddlewareFiles(
   paths: readonly string[],
   nextjsRouteFiles: readonly string[],
 ): NextjsMiddlewareFile[] {
-  const middlewareFiles: NextjsMiddlewareFile[] = [];
-  const proxyFiles: NextjsMiddlewareFile[] = [];
+  const files: NextjsMiddlewareFile[] = [];
   for (const path of paths) {
     const match = /^(src\/)?(middleware|proxy)\.[jt]sx?$/.exec(path);
     if (!match) continue;
     if (match[2] === 'middleware') {
-      middlewareFiles.push({ path, convention: 'middleware' });
+      files.push({ path, convention: 'middleware' });
       continue;
     }
     const root = match[1] ?? '';
     const isNextToRoutes = nextjsRouteFiles.some(
       (file) => file.startsWith(`${root}app/`) || file.startsWith(`${root}pages/`),
     );
-    if (isNextToRoutes) proxyFiles.push({ path, convention: 'proxy' });
+    if (isNextToRoutes) files.push({ path, convention: 'proxy' });
   }
-  return middlewareFiles.length > 0 ? middlewareFiles : proxyFiles;
+  return files;
 }
 
 export interface NextjsMiddlewareConfig {
@@ -211,6 +211,30 @@ export function extractNextjsMiddlewareConfig(
   }
 
   return { matchers, exportedName, wrappedFunctions };
+}
+
+/**
+ * Keep the files that export a Next.js middleware or proxy, with what they export.
+ *
+ * Next.js 16 refuses to build a project with both, so a proxy file next to a
+ * Next.js middleware is something else. A middleware file of another framework
+ * exports neither and leaves the proxy alone.
+ */
+export function selectNextjsMiddleware(
+  files: readonly NextjsMiddlewareFile[],
+  contents: ReadonlyMap<string, string>,
+): (NextjsMiddlewareFile & { config: NextjsMiddlewareConfig })[] {
+  const exporting = files.flatMap((file) => {
+    const config = extractNextjsMiddlewareConfig(contents.get(file.path) ?? '', file.convention);
+    return config ? [{ ...file, config }] : [];
+  });
+  const isMiddleware = (file: NextjsMiddlewareFile) => file.convention === 'middleware';
+  const middlewareFolders = new Set(
+    exporting.filter(isMiddleware).map((file) => posix.dirname(file.path)),
+  );
+  return exporting.filter(
+    (file) => isMiddleware(file) || !middlewareFolders.has(posix.dirname(file.path)),
+  );
 }
 
 /** Pre-compiled matcher for efficient per-route testing. */

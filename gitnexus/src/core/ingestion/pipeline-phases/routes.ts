@@ -31,8 +31,8 @@ import {
 } from '../route-extractors/response-shapes.js';
 import {
   extractMiddlewareChain,
-  extractNextjsMiddlewareConfig,
   findNextjsMiddlewareFiles,
+  selectNextjsMiddleware,
   compileMatcher,
   compiledMatcherMatchesRoute,
 } from '../route-extractors/middleware.js';
@@ -703,11 +703,10 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
           ctx.repoPath,
           middlewareCandidates.map((file) => file.path),
         );
-        for (const { path: mwPath, convention } of middlewareCandidates) {
-          const mwContent = mwContents.get(mwPath);
-          if (mwContent === undefined) continue;
-          const config = extractNextjsMiddlewareConfig(mwContent, convention);
-          if (!config) continue;
+        for (const { path: mwPath, config } of selectNextjsMiddleware(
+          middlewareCandidates,
+          mwContents,
+        )) {
           const mwLabel =
             config.wrappedFunctions.length > 0 ? config.wrappedFunctions : [config.exportedName];
 

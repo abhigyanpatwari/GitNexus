@@ -96,4 +96,16 @@ describe('Next.js 16 proxy.ts route mapping', () => {
     expect(middlewareOf('/api/orders')).toEqual(['proxy']);
     expect(middlewareOf('/api/health') ?? []).toEqual([]);
   });
+
+  it('links src/proxy.ts when the repository also has an Express middleware.ts', async () => {
+    const mixed = await runPipelineFromRepo(
+      path.join(FIXTURES, 'nextjs-proxy-unrelated-middleware'),
+      () => {},
+    );
+    const routes = getNodesByLabelFull(mixed, 'Route');
+
+    expect(routes.map((r) => [r.name, r.properties.middleware])).toEqual([
+      ['/api/orders', ['proxy']],
+    ]);
+  }, 60000);
 });

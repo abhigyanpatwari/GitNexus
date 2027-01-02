@@ -17,6 +17,7 @@ import {
   extractMiddlewareChain,
   extractNextjsMiddlewareConfig,
   findNextjsMiddlewareFiles,
+  selectNextjsMiddleware,
   middlewareMatcherMatchesRoute,
 } from '../../src/core/ingestion/route-extractors/middleware.js';
 import {
@@ -894,12 +895,44 @@ describe('findNextjsMiddlewareFiles', () => {
   ])('ignores a proxy file when %s', (_reason, files, routeFiles) => {
     expect(findNextjsMiddlewareFiles(files, routeFiles)).toEqual([]);
   });
+});
 
-  it('ignores a proxy file when the project still uses middleware', () => {
-    const files = ['src/middleware.ts', 'src/proxy.ts'];
-    expect(findNextjsMiddlewareFiles(files, ['src/app/api/orders/route.ts'])).toEqual([
-      { path: 'src/middleware.ts', convention: 'middleware' },
-    ]);
+describe('selectNextjsMiddleware', () => {
+  const nextjsMiddleware = 'export function middleware(request) {}';
+  const expressMiddleware = 'export const middleware: RequestHandler[] = [];';
+  const nextjsProxy = 'export function proxy(request) {}';
+  const devServerProxy = "export const proxyTable = { '/api': 'http://localhost:3000' };";
+
+  it.each([
+    [
+      'the middleware of a project that has a proxy file too',
+      { 'src/middleware.ts': nextjsMiddleware, 'src/proxy.ts': nextjsProxy },
+      ['src/middleware.ts'],
+    ],
+    [
+      'the proxy when the middleware file next to it is not for Next.js',
+      { 'src/middleware.ts': expressMiddleware, 'src/proxy.ts': nextjsProxy },
+      ['src/proxy.ts'],
+    ],
+    [
+      'the proxy when a middleware file outside the project is not for Next.js',
+      { 'middleware.ts': expressMiddleware, 'src/proxy.ts': nextjsProxy },
+      ['src/proxy.ts'],
+    ],
+    [
+      'the proxy of one project and the middleware of another',
+      { 'middleware.ts': nextjsMiddleware, 'src/proxy.ts': nextjsProxy },
+      ['middleware.ts', 'src/proxy.ts'],
+    ],
+    [
+      'nothing when neither file exports one',
+      { 'src/middleware.ts': expressMiddleware, 'src/proxy.ts': devServerProxy },
+      [],
+    ],
+  ])('picks %s', (_reason, sources, expected) => {
+    const contents = new Map(Object.entries(sources));
+    const files = findNextjsMiddlewareFiles([...contents.keys()], ['src/app/api/orders/route.ts']);
+    expect(selectNextjsMiddleware(files, contents).map((file) => file.path)).toEqual(expected);
   });
 });
 
