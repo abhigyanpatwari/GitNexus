@@ -89,7 +89,7 @@ def _search_option(tool: str, token: str) -> tuple[str, str | None]:
 # Read one shell argument at a time. Quoted fragments can adjoin plain text (-e"foo").
 _FRAGMENT = re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*+"|[^\s'"\\;&|()<>`]+''')
 _EXPANSION = re.compile(r"\$[\w{(@*#?$!\[\-]|`")
-_BRACE_EXPANSION = re.compile(r"\{[^{}]*,[^{}]*\}")
+_BRACE_EXPANSION = re.compile(r"\{(?:[^{}]*,[^{}]*|[^{}]*\.\.[^{}]*)\}")
 
 
 def _literal_fragment(raw: str, *, before_single_quote: bool) -> str:
@@ -140,6 +140,19 @@ def _after_shell_command(arguments: str) -> str:
             continue
         if arguments[pos] == "#":
             return arguments[pos:].partition("\n")[2]
+        if arguments.startswith("$(", pos):
+            depth = 1
+            pos += 2
+            while pos < len(arguments) and depth:
+                if arguments[pos] == "\\":
+                    pos += 2
+                    continue
+                if arguments[pos] == "(":
+                    depth += 1
+                elif arguments[pos] == ")":
+                    depth -= 1
+                pos += 1
+            continue
         fragment = _FRAGMENT.match(arguments, pos)
         if not fragment:
             raise ValueError("Cannot identify the end of the shell command")
@@ -220,7 +233,7 @@ def _in_shell_quote(command: str, end: int) -> bool:
 
 
 def _unwrap_shell(command: str) -> str:
-    """Unwrap a shell -c script even when it follows another command."""
+    """Unwrap shell -c scripts, including wrappers after earlier commands."""
     shell = next(
         (
             match
@@ -237,14 +250,20 @@ def _unwrap_shell(command: str) -> str:
     try:
         script = next(_search_words(arguments), "")
     except ValueError:
+        try:
+            suffix = _after_shell_command(arguments).lstrip(";&| \t")
+        except ValueError:
+            suffix = ""
+        return _unwrap_shell(f"{prefix}{suffix}") if suffix else prefix
+    try:
         suffix = _after_shell_command(arguments).lstrip(";&| \t")
-        return f"{prefix}{suffix}" if suffix else prefix
-    # Keep searching outer commands after the unwrapped script.
-    suffix = _after_shell_command(arguments).lstrip(";&| \t")
+    except ValueError:
+        suffix = ""
     if re.search(r"(?:grep|rg|ag)[ \t]", script):
         combined = f"{script}\n{suffix}" if suffix else script
         return f"{prefix}{combined}"
-    return command
+    # The first wrapper may be unrelated; continue with any later shell command.
+    return _unwrap_shell(f"{prefix}{suffix}") if suffix else prefix
 
 
 def _search_operand(tool: str, arguments: str) -> str | None:
@@ -433,5 +452,6 @@ class GitNexusMetrics:
             "augmentation_time_seconds": round(self.augmentation_time, 2),
             "index_time_seconds": round(self.index_time, 2),
         }
+  
   
   
