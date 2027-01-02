@@ -119,6 +119,37 @@ export interface NextjsMiddlewareConfig {
   wrappedFunctions: string[];
 }
 
+/** The name of the function a middleware file exports, or undefined when it exports none. */
+function findExportedName(
+  content: string,
+  convention: NextjsMiddlewareConvention,
+): string | undefined {
+  const isNamedMw = new RegExp(String.raw`export\s+(?:async\s+)?function\s+${convention}\b`).test(
+    content,
+  );
+  // Express and others export typed `middleware` lists too, so only `proxy` may carry a type.
+  const isConstMw =
+    convention === 'proxy'
+      ? /export\s+const\s+proxy\s*[:=]/.test(content)
+      : /export\s+const\s+middleware\s*=/.test(content);
+  const isDefaultArrowProxy =
+    convention === 'proxy' && /export\s+default\s+(?:async\s*)?(?:\(|\w+\s*=>)/.test(content);
+  if (isNamedMw || isConstMw || isDefaultArrowProxy) return convention;
+
+  const defaultFunctionMatch = /export\s+default\s+(?:async\s+)?function(?:\s+(\w+))?/.exec(
+    content,
+  );
+  if (defaultFunctionMatch) return defaultFunctionMatch[1] ?? convention;
+  return /export\s+default\s+(?!function\b)(\w+)/.exec(content)?.[1];
+}
+
+/** The wrappers of `export default withA(withB(handler))`, outermost first. */
+function findDefaultExportWrappers(content: string): string[] {
+  const match = /export\s+default\s+(\w+)\s*\(/.exec(content);
+  if (!match || match[1] === 'function' || match[1] === 'async') return [];
+  return [match[1], ...walkNestedWrappers(content, match.index + match[0].length)];
+}
+
 /**
  * Parse a Next.js project-level middleware.ts or proxy.ts file and extract:
  * - config.matcher patterns (string or string[])
@@ -147,29 +178,8 @@ export function extractNextjsMiddlewareConfig(
     }
   }
 
-  let exportedName: string = convention;
-  const isNamedMw = new RegExp(`export\\s+(?:async\\s+)?function\\s+${convention}\\b`).test(
-    content,
-  );
-  // Express and others export typed `middleware` lists too, so only `proxy` may carry a type.
-  const isConstMw =
-    convention === 'proxy'
-      ? /export\s+const\s+proxy\s*[:=]/.test(content)
-      : /export\s+const\s+middleware\s*=/.test(content);
-  const isDefaultArrowProxy =
-    convention === 'proxy' && /export\s+default\s+(?:async\s*)?(?:\(|\w+\s*=>)/.test(content);
-  const defaultFunctionMatch = /export\s+default\s+(?:async\s+)?function(?:\s+(\w+))?/.exec(
-    content,
-  );
-  const defaultIdentifierMatch = /export\s+default\s+(?!function\b)(\w+)/.exec(content);
-
-  if (!isNamedMw && !isConstMw && !isDefaultArrowProxy) {
-    if (defaultFunctionMatch) {
-      exportedName = defaultFunctionMatch[1] ?? convention;
-    } else if (defaultIdentifierMatch) {
-      exportedName = defaultIdentifierMatch[1];
-    }
-  }
+  const foundName = findExportedName(content, convention);
+  const exportedName = foundName ?? convention;
 
   // --- wrapper composition ---
   const wrappedFunctions: string[] = [];
@@ -184,16 +194,8 @@ export function extractNextjsMiddlewareConfig(
     wrappedFunctions.push(...fns);
   }
   // Pattern: export default withA(withB(handler))
-  const wrapperRe = /export\s+default\s+(\w+)\s*\(/;
-  const wrapperMatch = wrapperRe.exec(content);
-  if (wrapperMatch && wrappedFunctions.length === 0) {
-    const name = wrapperMatch[1];
-    if (name !== 'function' && name !== 'async') {
-      wrappedFunctions.push(name);
-      wrappedFunctions.push(
-        ...walkNestedWrappers(content, wrapperMatch.index + wrapperMatch[0].length),
-      );
-    }
+  if (wrappedFunctions.length === 0) {
+    wrappedFunctions.push(...findDefaultExportWrappers(content));
   }
 
   if (
@@ -204,13 +206,9 @@ export function extractNextjsMiddlewareConfig(
     wrappedFunctions.unshift(exportedName);
   }
 
-  const hasExport =
-    isNamedMw ||
-    isConstMw ||
-    isDefaultArrowProxy ||
-    !!defaultFunctionMatch ||
-    !!defaultIdentifierMatch;
-  if (!hasExport && matchers.length === 0 && wrappedFunctions.length === 0) return undefined;
+  if (foundName === undefined && matchers.length === 0 && wrappedFunctions.length === 0) {
+    return undefined;
+  }
 
   return { matchers, exportedName, wrappedFunctions };
 }
