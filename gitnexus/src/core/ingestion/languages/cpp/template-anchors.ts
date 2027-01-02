@@ -1,5 +1,6 @@
 import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
 import {
+  exactPositionKey,
   positionKey,
   type GraphNodeLookup,
 } from '../../scope-resolution/graph-bridge/node-lookup.js';
@@ -11,12 +12,13 @@ import { cppTemplateSignature } from './template-signature.js';
 function numberedReturnType(def: SymbolDefinition): string | undefined {
   const names = def.typeParameters?.map(({ name }) => name) ?? [];
   if (!def.returnType) return;
-  const tokens = Array.from(cppTemplateTokens(def.returnType), ([token, bindable]) => {
-    // The T in lib::T is not the parameter T.
+  const tokens: string[] = [];
+  for (const [token, bindable] of cppTemplateTokens(def.returnType)) {
+    // The T in lib::T is not the parameter T, and a literal can hold any word.
     const slot = bindable ? names.indexOf(token) : -1;
-    return slot < 0 ? token : `$${slot}`;
-  });
-  return tokens.filter((token) => token !== 'typename').join(' ');
+    if (!bindable || token !== 'typename') tokens.push(slot < 0 ? token : `$${slot}`);
+  }
+  return tokens.join(' ');
 }
 
 /** The templates with one name and the same parameters. */
@@ -39,15 +41,15 @@ function anchorAt(def: SymbolDefinition, prior: SymbolDefinition) {
  * type have the same name and parameters, so the other declaration can only
  * find its node through the first one. */
 export function anchorCppTemplateRedeclarations(parsed: ParsedFile, lookup: GraphNodeLookup): void {
-  const nodeAt = (def: SymbolDefinition) =>
-    lookup.get(
-      positionKey(
-        def.filePath,
-        'Function',
-        (def.declarationRange?.startLine ?? 0) - 1,
-        def.qualifiedName?.split('.').at(-1) ?? '',
-      ),
+  const nodeAt = ({ filePath, declarationRange, qualifiedName }: SymbolDefinition) => {
+    const line = (declarationRange?.startLine ?? 0) - 1;
+    const name = qualifiedName?.split('.').at(-1) ?? '';
+    // Two prototypes can share a line.
+    return (
+      lookup.get(exactPositionKey(filePath, 'Function', line, declarationRange?.startCol ?? 0)) ??
+      lookup.get(positionKey(filePath, 'Function', line, name))
     );
+  };
   const signatures = new Map<string, TemplateOverloads>();
   for (const def of parsed.localDefs) {
     if (def.type !== 'Function' || !def.templateConstraints || !def.declarationRange) continue;

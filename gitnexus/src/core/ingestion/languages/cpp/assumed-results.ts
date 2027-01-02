@@ -8,10 +8,11 @@ import {
   isCppReference,
   splitCppObjectCv,
   withCppObjectCv,
+  withCppReference,
   withoutCppObjectCv,
   withoutCppReference,
 } from './type-qualifiers.js';
-import { cppRedefinesTransformation } from './workspace-types.js';
+import { cppRedefinesEnableIf, cppRedefinesTransformation } from './workspace-types.js';
 
 type Transformation = (type: string) => string;
 
@@ -41,8 +42,8 @@ const TRANSFORMATIONS = new Map<string, Transformation>([
   ['remove_volatile', withOnly('const')],
   ['remove_reference', withoutCppReference],
   ['add_const', withConst],
-  ['add_lvalue_reference', (type) => withoutCppReference(type) + '&'],
-  ['add_rvalue_reference', unlessReference((type) => type + '&&')],
+  ['add_lvalue_reference', (type) => withCppReference(withoutCppReference(type), '&')],
+  ['add_rvalue_reference', unlessReference((type) => withCppReference(type, '&&'))],
   ['type_identity', (type) => type],
 ]);
 
@@ -55,7 +56,8 @@ export function cppTransformedType(
 ): { readonly type: string; readonly apply?: Transformation } | undefined {
   const text = withoutTypeComments(returnType).trim();
   const [, std, written] = TRANSFORMATION.exec(text) ?? [];
-  if (!written || (!std && cppRedefinesTransformation(written))) return;
+  if (!written) return;
+  if (!std && (cppRedefinesTransformation(written) || cppRedefinesEnableIf(written))) return;
   const isMember = /::\s*type$/.test(text);
   if (isMember === written.endsWith('_t')) return;
   const list = isMember ? text.slice(0, text.lastIndexOf('::')).trimEnd() : text;
@@ -68,10 +70,10 @@ export function cppTransformedType(
 
 const RETURNS_POINTER = /^(?:get_if|launder|start_lifetime_as)$/;
 /** The result points into the argument, so it is const if the argument is. */
-const POINTS_INTO_ARGUMENT = /^(?:get_if|start_lifetime_as)$/;
+const POINTS_INTO_ARGUMENT = /^(?:any_cast|get_if|start_lifetime_as)$/;
 const RETURNS_ARGUMENT = /^(?:any_cast|bit_cast|clamp|exchange|get|max|min)$/;
 const POINTER = /\*(?:\s*const)?$/;
-const CLASS_NAME = /^(?:::\s*)?\p{XID_Start}[^*&()[\]]*$/u;
+const CLASS_NAME = /^(?:::\s*)?[_\p{XID_Start}][^*&()[\]]*$/u;
 
 type AssumedCall = Pick<ReferenceSite, 'inScope' | 'atRange' | 'argumentTypeClasses'>;
 
@@ -91,6 +93,16 @@ function resultArgument(explicit: readonly string[], { argumentTypeClasses: args
   });
   const isConversion = args?.length === 1 && args[0].base === 'unknown';
   return possible.length === 1 || isConversion ? possible.at(-1) : undefined;
+}
+
+/** The qualifiers of the object that the returned pointer points to, or nothing if the
+ * call returns no pointer. */
+function pointeeCv(name: string, { argumentTypeClasses }: AssumedCall) {
+  const { cv = 'unknown', indirection = 'unknown' } = argumentTypeClasses?.[0] ?? {};
+  // any_cast<Dog>(&value) returns a pointer, and any_cast<Dog>(value) a Dog.
+  const isPointerCast = name === 'any_cast' && indirection === 'pointer';
+  if (!isPointerCast && !RETURNS_POINTER.test(name)) return;
+  return POINTS_INTO_ARGUMENT.test(name) ? cv : 'none';
 }
 
 /** The stored result of ns::cast<Dog>(x) if nothing here declares cast. Most such
@@ -126,13 +138,11 @@ export function assumedCppResult(
   });
   // A cast of another library returns a pointer that works in the same way.
   if (isShared) return result(`std::shared_ptr<${written}>`);
-  const source = POINTS_INTO_ARGUMENT.test(name)
-    ? (call.argumentTypeClasses?.[0]?.cv ?? 'unknown')
-    : 'none';
-  const isOpen = source === 'unknown' && !star;
-  if (RETURNS_POINTER.test(name) && !isOpen)
-    return result(`${source.includes('const') ? withConst(written) : written}*`);
-  if (star) return result(written);
+  const cv = pointeeCv(name, call);
+  if (cv && cv !== 'unknown')
+    return result(`${cv.includes('const') ? withConst(written) : written}*`);
+  // Without the qualifiers of the argument, a Dog** can be a Dog* const*.
+  if (star) return cv ? undefined : result(written);
   // Without a purpose and a spelling, both "." and "->" reach the class, and it is
   // open whether the object is const.
   const { rawName } = result(className);

@@ -50,6 +50,7 @@ import {
   isOpenUserDefinedConversion,
   mayHaveOtherCppConversion,
 } from './user-defined-conversions.js';
+import { cppTemplateTokens } from './template-parameters.js';
 import { isCppTemplateParameterName } from './workspace-types.js';
 
 export const CPP_BRACED_INIT_TYPE_PREFIX = 'braced-init:';
@@ -177,10 +178,9 @@ function isOpenConversion(
 
 /** Box<T> takes the type of the argument if T can be deduced. */
 function deducesArguments({ templateArguments }: ParameterTypeClass): boolean {
-  const names = templateArguments?.flatMap(
-    (argument) => argument.match(/\p{XID_Continue}+/gu) ?? [],
-  );
-  return !!names?.some(isCppTemplateParameterName);
+  // The T in ext::T is a member of ext.
+  const tokens = templateArguments?.flatMap((argument) => [...cppTemplateTokens(argument)]);
+  return !!tokens?.some(([name, bindable]) => bindable && isCppTemplateParameterName(name));
 }
 
 /** The order of an open conversion relative to a proven one. Positive if it is worse.
@@ -271,8 +271,18 @@ function rankConversion(
   if (standard !== Infinity) return standard;
   return Math.min(
     standardStringViewRank(from, to, argTypeClass, paramTypeClass),
-    cppUserDefinedConversionRank(from, to, argTypeClass, paramTypeClass),
+    cppUserDefinedConversionRank(
+      templateName(from, argTypeClass),
+      to,
+      argTypeClass,
+      paramTypeClass,
+    ),
   );
+}
+
+/** The conversions of Box<int> are listed under Box. */
+function templateName(type: string, shape?: ParameterTypeClass): string {
+  return shape && type.startsWith(shape.base + '<') ? shape.base : type;
 }
 
 function forwardingReferenceRank(

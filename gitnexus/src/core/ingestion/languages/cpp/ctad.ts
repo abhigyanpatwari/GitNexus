@@ -1602,16 +1602,15 @@ function factoryArgument(
     supplied ?? substituteBindingsInRawType(raw, context.names, context.bindings, 'source');
   // As in fillTemplateArgs, cap defaults such as Pair<T, T> that double.
   if (!spelling || spelling.length > 4096) return;
-  const ref = supplied
-    ? {
-        ...declared,
-        declaredAtScope: origin?.declaredAtScope ?? site.inScope,
-        lookupPosition: origin ? (origin.lookupPosition ?? origin.bindingRange) : site.atRange,
-        declaredSpelling: factoryExpressionSpelling(supplied),
-        rawName: normalizeCppTypeName(supplied, { preserveGlobal: true }),
-      }
-    : factoryDefaultRef(raw, spelling, context.declared, context.origins);
-  return { spelling, ref };
+  if (!supplied)
+    return { spelling, ref: factoryDefaultRef(raw, spelling, context.declared, context.origins) };
+  // The Dog in Box<Dog> is found where the caller writes it, too.
+  const written = {
+    ...declared,
+    declaredAtScope: origin?.declaredAtScope ?? site.inScope,
+    lookupPosition: origin ? (origin.lookupPosition ?? origin.bindingRange) : site.atRange,
+  };
+  return { spelling, ref: factoryDefaultRef(supplied, supplied, written, new Map()) };
 }
 
 export interface CppDefaultSource {

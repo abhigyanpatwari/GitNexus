@@ -259,17 +259,15 @@ type Located = Pick<Scope, 'filePath' | 'range'>;
 type IncludesOf = (file: ParsedFile) => Iterable<HeaderEvent>;
 
 /** The first include of each file that reads a standard header which is not
- * indexed. Any other missing header does not show that ::std exists. */
+ * indexed. Any other missing header does not show that ::std exists. A quoted
+ * "vector" is the standard one if the project has no such file. */
 function missingLibraryHeaders(
   parsedFiles: readonly ParsedFile[],
   includesOf: IncludesOf,
 ): Located[] {
   return parsedFiles.flatMap((file) => {
     const library = file.parsedImports.filter(
-      (include) =>
-        include.kind === 'wildcard' &&
-        include.isSystem &&
-        CPP_STANDARD_HEADERS.has(include.targetRaw ?? ''),
+      (include) => include.kind === 'wildcard' && CPP_STANDARD_HEADERS.has(include.targetRaw ?? ''),
     );
     if (!library.length) return [];
     const found = new Set(Array.from(includesOf(file), ({ range }) => range.startLine));

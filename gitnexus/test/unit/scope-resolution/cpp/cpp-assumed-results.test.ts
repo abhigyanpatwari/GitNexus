@@ -10,10 +10,11 @@ const resultOf = (
   namespace: string,
   name: string,
   explicit: readonly string[],
-  argument?: Pick<ParameterTypeClass, 'base' | 'cv'>,
+  argument?: Pick<ParameterTypeClass, 'base' | 'cv'> &
+    Partial<Pick<ParameterTypeClass, 'indirection'>>,
 ) => {
   const argumentTypeClasses = argument && [
-    { ...argument, indirection: 'value' as const, pointerDepth: 0 },
+    { indirection: 'value' as const, pointerDepth: 0, ...argument },
   ];
   return assumedCppResult(namespace, name, explicit, {
     inScope: 'scope',
@@ -50,6 +51,12 @@ describe('C++ type transformations in a return type', () => {
     ['add_lvalue_reference', 'Dog&&', 'Dog&'],
     ['add_rvalue_reference', 'Dog&', 'Dog&'],
     ['add_rvalue_reference', 'Dog', 'Dog&&'],
+    ['add_lvalue_reference', 'Dog[3]', 'Dog (&)[3]'],
+    ['add_const', 'Dog[3]', 'const Dog[3]'],
+    ['remove_const', 'Dog* const[3]', 'Dog*[3]'],
+    ['decay', 'Dog (&)[3]', 'Dog*'],
+    ['decay', 'Dog[2][3]', 'Dog (*)[3]'],
+    ['decay', 'Dog()', 'Dog (*)()'],
   ])('applies %s to %s', (trait, type, expected) => {
     expect(cppTransformedType(`std::${trait}_t<T>`)?.apply?.(type)).toBe(expected);
   });
@@ -71,7 +78,7 @@ describe('C++ results of casts that are declared elsewhere', () => {
   it.each([
     ['std', 'any_cast', 'Dog', 'Dog'],
     ['std', 'any_cast', 'Dog*', 'Dog*'],
-    ['std', 'get_if', 'Dog*', 'Dog**'],
+    ['lib', 'make', '_Dog', '_Dog'],
     ['std', 'launder', 'n::Dog', 'n::Dog*'],
     ['std', 'static_pointer_cast', 'const Dog', 'std::shared_ptr<const Dog>'],
     ['std', 'static_pointer_cast', 'Dog*', 'std::shared_ptr<Dog*>'],
@@ -85,6 +92,27 @@ describe('C++ results of casts that are declared elsewhere', () => {
     ['const', 'const Dog*'],
   ] as const)('returns a pointer into an object with cv "%s" as %s', (cv, expected) => {
     expect(spelling('std', 'get_if', ['Dog'], { base: 'std::variant', cv })).toBe(expected);
+  });
+
+  it.each([
+    ['Dog', 'none', 'Dog*'],
+    ['Dog', 'const', 'const Dog*'],
+    ['Dog*', 'none', 'Dog**'],
+    ['Dog*', 'const', 'Dog* const*'],
+  ] as const)(
+    'returns any_cast<%s> of a pointer to an any with cv "%s" as %s',
+    (type, cv, expected) => {
+      const argument = { base: 'std::any', cv, indirection: 'pointer' } as const;
+      expect(spelling('std', 'any_cast', [type], argument)).toBe(expected);
+    },
+  );
+
+  it.each([
+    ['none', 'Dog**'],
+    ['const', 'Dog* const*'],
+    ['unknown', undefined],
+  ] as const)('returns a pointer to a pointer in an object with cv "%s" as %s', (cv, expected) => {
+    expect(spelling('std', 'get_if', ['Dog*'], { base: 'std::variant', cv })).toBe(expected);
   });
 
   it('leaves it open whether a pointer into an unknown object is const', () => {

@@ -35,6 +35,22 @@ describe('C++ return types of two declarations', () => {
   });
 
   it.each([
+    ['A<T>*', 'B<T>&', false],
+    ['A<T>*', 'B<T>*', true],
+    ['A<T>*&', 'B<T>&', true],
+  ])('compare the end of %s and %s', (left, right, expected) => {
+    expect(possiblySameReturnType(identity(left), identity(right))).toBe(expected);
+  });
+
+  it.each([
+    ['std::is_integral<T>::value', 'is_integral<T>::value', true],
+    ['std::is_integral<T>::value', 'std::is_floating_point<T>::value', false],
+  ])('compare the conditions %s and %s', (left, right, expected) => {
+    const guarded = (condition: string) => identity(`std::enable_if_t<${condition}, int>`);
+    expect(possiblySameReturnType(guarded(left), guarded(right))).toBe(expected);
+  });
+
+  it.each([
     ['::a', '::b'],
     ['typename', ''],
   ])('keep the text of the literals "%s" and "%s"', (left, right) => {

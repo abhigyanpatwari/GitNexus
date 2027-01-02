@@ -1018,15 +1018,17 @@ function mayEqualSize(
 ): boolean {
   if (left.kind !== 'named' || right.kind !== 'named' || left.name === right.name) return false;
   const isSize = (name: string) => name.startsWith('sizeof(');
-  const [written, other] = isSize(left.name) ? [left.name, right.name] : [right.name, left.name];
-  const isFixed = (name: string) => /^sizeof\(\d+\)$/.test(name);
-  if (!isSize(written)) return false;
-  if (isSize(other)) return !isFixed(written) || !isFixed(other);
+  const fixed = (name: string) => /^sizeof\((\d+)\)$/.exec(name)?.[1];
+  const isOpen = (name: string) => isSize(name) && !fixed(name);
+  const [written, other] = isOpen(left.name) ? [left.name, right.name] : [right.name, left.name];
+  if (!isOpen(written)) return false;
+  if (isOpen(other)) return true;
   // The type of the parameter can follow the expression. An unsigned type is as large
   // as the signed one.
   const size = written.split('\0', 1)[0].replace('(unsigned ', '(');
-  const number = (isDeduced ? /^([1-9]\d*)u(?:ll?|z)$/ : /^([1-9]\d*)/).exec(other)?.[1];
-  const widths = isFixed(size) ? [size.slice('sizeof('.length, -1)] : TARGET_WIDTHS.get(size);
+  const literal = isDeduced ? /^([1-9]\d*)u(?:ll?|z)$/ : /^([1-9]\d*)/;
+  const number = fixed(other) ?? literal.exec(other)?.[1];
+  const widths = TARGET_WIDTHS.get(size);
   if (!number || (widths && !widths.includes(number))) return false;
   const known = sizes.get(size) ?? number;
   sizes.set(size, known);

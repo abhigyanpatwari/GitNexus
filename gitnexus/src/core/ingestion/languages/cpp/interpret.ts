@@ -85,7 +85,12 @@ function matchingGroups(text: string) {
   return stack.length === 0;
 }
 
-export function cppStandardFactoryElement(spelling: string, isStandard: (name: string) => boolean) {
+/** The class that "->" reaches, or that a subscript reaches if the factory makes an array. */
+export function cppStandardFactoryElement(
+  spelling: string,
+  isStandard: (name: string) => boolean,
+  isIndexed = false,
+) {
   const factory = cppStandardFactory(spelling);
   if (!factory || !isStandard(factory.namespace)) return;
   const text = factory.text.trimEnd();
@@ -96,8 +101,9 @@ export function cppStandardFactoryElement(spelling: string, isStandard: (name: s
     if (!argument || !matchingGroups(argument)) return;
     element ??= argument;
     if (text[end] === '>') {
-      if (end === text.length - 1 && !/[*&\]]$/.test(element)) return element;
-      return;
+      if (end !== text.length - 1 || element.endsWith(']') !== isIndexed) return;
+      const object = isIndexed ? element.slice(0, element.lastIndexOf('[')).trimEnd() : element;
+      return /[*&\]]$/.test(object) ? undefined : object;
     }
     start = end + 1;
   }

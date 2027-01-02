@@ -715,12 +715,14 @@ function indexClassAliases(scope: Scope, index: AliasIndex): void {
 
 /** The class template that a scope declares, unless it is a specialization. */
 function declaredClassTemplate(scope: Scope, index: AliasIndex) {
-  const fact = scope.kind === 'Class' && cppTypeNameAt(scope.filePath, scope.range);
-  if (!fact || !fact.templateArity || fact.specialization) return [];
+  if (scope.kind !== 'Class') return [];
+  const fact = cppTypeNameAt(scope.filePath, scope.range);
+  if (!fact?.templateArity || fact.specialization) return [];
   // A declaration without members has no definition that owns itself.
   const isSelf = (own: SymbolDefinition) => (own.ownerId ?? own.nodeId) === own.nodeId;
-  const def = scope.ownedDefs.filter((own) => isClassLike(own.type) && isSelf(own)).at(-1);
-  return def ? [{ name: classSpecializationKey(scope, fact.name, index), def, fact }] : [];
+  const defs = scope.ownedDefs.filter((own) => isClassLike(own.type) && isSelf(own));
+  const name = classSpecializationKey(scope, fact.name, index);
+  return defs.slice(-1).map((def) => ({ name, def, fact }));
 }
 
 /** Combine a class template with the defaults of its declarations in other files. */
@@ -2131,7 +2133,7 @@ export function cppAliasSpecializationMatcher(
   const kinds = cppTemplateFacts(primary)?.parameterKinds;
   const namesValue = (arg: string, i: number) =>
     !!kinds?.[i] && kinds[i] !== 'type' && writtenTypeArgument(arg) === undefined;
-  const hasConstant = !!index.constants && wanted.some(namesValue);
+  const hasConstant = !!index.constants && wanted.some((arg, i) => namesValue(arg, i));
   if (spelled && !body && !hasConstant) return;
   return (terms: readonly CppTypeTerm[]) => {
     const site = { inScope: scopeId };
@@ -3923,12 +3925,14 @@ function returnedPointee(ref: TypeRef, index: AliasIndex, site?: ReferenceSite) 
   };
 }
 
-/** The element of a stored make_unique<T>() or unique_ptr<T>(…). */
-function standardElement(ref: TypeRef, index: AliasIndex) {
+/** The element of a stored make_unique<T>() or unique_ptr<T>(…). Only an array has a
+ * subscript. */
+function standardElement(ref: TypeRef, index: AliasIndex, isIndexed = false) {
   if (ref.source !== 'constructor-inferred') return;
   const spelling = ref.declaredSpelling ?? ref.rawName;
   const factory = cppStandardFactory(spelling);
-  const element = factory && cppStandardFactoryElement(spelling, standardNamespace(ref, index));
+  const element =
+    factory && cppStandardFactoryElement(spelling, standardNamespace(ref, index), isIndexed);
   if (!element) return;
   return { factory, element, type: typeNamed(ref, element) };
 }
@@ -3950,7 +3954,7 @@ function factoryPointee(
   // The arrow after a subscript belongs to the element, not to the result.
   if (ref.source !== 'constructor-inferred')
     return indexed ? undefined : returnedPointee(ref, index, site);
-  const standard = standardElement(ref, index);
+  const standard = standardElement(ref, index, indexed);
   // ns::Ref<Dog>(p) can have an arrow of its own, like the result of a function.
   if (!standard)
     return indexed

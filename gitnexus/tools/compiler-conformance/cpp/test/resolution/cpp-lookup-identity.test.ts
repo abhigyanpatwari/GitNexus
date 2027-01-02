@@ -1073,3 +1073,68 @@ template<class T> Placed<int, Far> six();
     expect(returnNames(result(), /^six$/)).toEqual(['Placed<>', 'Placed<int, Far>']);
   });
 });
+
+describe('C++ guarded prototypes on one line', () => {
+  const result = useFixture('cpp-prototypes-on-one-line', {
+    'main.cpp': `#include <type_traits>
+template<class T> std::enable_if_t<std::is_class_v<T>> keep(T); template<class T> std::enable_if_t<!std::is_class_v<T>> keep(T);
+template<class T> std::enable_if_t<std::is_class_v<T>> keep(T) {}
+template<class T> std::enable_if_t<!std::is_class_v<T>> keep(T) {}
+struct Dog {};
+void object() { keep(Dog{}); }
+void number() { keep(1); }`,
+  });
+
+  it('keeps each one apart', () => {
+    const guards = [
+      'std::enable_if_t<!std::is_class_v<T>>',
+      'std::enable_if_t<std::is_class_v<T>>',
+    ];
+    expect(returnNames(result(), /^keep$/)).toEqual(guards);
+    const targets = new Map(calls(result()) as [string, string][]);
+    expect(decodeURIComponent(targets.get('object') ?? '')).toContain(guards[1]);
+    expect(decodeURIComponent(targets.get('number') ?? '')).toContain(guards[0]);
+  });
+});
+
+describe('C++ spaces before the :: of a template argument', () => {
+  const result = useFixture('cpp-spaced-scope', {
+    'main.cpp': `namespace N { struct T {}; }
+template<class T> struct Box {};
+template<> struct Box<N::T> { struct Inner { void run(); }; };
+void Box<N ::T>::Inner::run() {}`,
+  });
+
+  it('give the member of a nested class one node', () => {
+    const ids = [...result().graph.iterNodes()]
+      .filter(({ properties }) => properties.name === 'run')
+      .map(({ id }) => id);
+    expect(ids).toEqual(['Method:main.cpp:Box<N.T>.Inner.run#0']);
+  });
+});
+
+describe('C++ return types that differ in a literal', () => {
+  const result = useFixture('cpp-literal-return-types', {
+    'main.cpp': `template<unsigned N> struct Tag {};
+void first();
+void second();
+template<class T> Tag<sizeof(T) + sizeof("typename")> keep(T);
+template<class T> Tag<sizeof(T) + sizeof("")> keep(T);
+template<class T> Tag<sizeof(T) + sizeof("")> keep(T) { second(); return {}; }
+template<class T> Tag<sizeof(T) + sizeof("typename")> keep(T) { first(); return {}; }`,
+  });
+
+  it('keep the body of each function', () => {
+    const { graph } = result();
+    const called = [...graph.iterRelationships()]
+      .filter(({ type }) => type === 'CALLS')
+      .map(({ sourceId, targetId }) => [
+        graph.getNode(sourceId)?.properties.startLine,
+        graph.getNode(targetId)?.properties.name,
+      ]);
+    expect(called.sort(([a], [b]) => Number(a) - Number(b))).toEqual([
+      [3, 'first'],
+      [4, 'second'],
+    ]);
+  });
+});

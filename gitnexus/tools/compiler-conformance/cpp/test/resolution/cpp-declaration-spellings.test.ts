@@ -329,3 +329,74 @@ void parentheses() { Number<(2)>::In::run(); }`,
     },
     ['constant -> two', 'literal -> two', 'other -> primary'],
   ));
+
+// Nothing here tells what ext::R is. Only the prototype in a.h is visible at the calls.
+it('C++ prototypes that could declare one of two functions', () =>
+  assertMarkedCalls(
+    {
+      'a.h': `#pragma once
+#include <library.h>
+namespace n {
+template <class T> ext::R make(T); // visible
+}`,
+      'b.h': `#pragma once
+namespace n {
+template <class T> int make(T); // int
+}`,
+      'c.h': `#pragma once
+namespace n {
+template <class T> double make(T); // double
+}`,
+      'main.cpp': `#include "a.h"
+void qualified() { n::make(1); }
+namespace n {
+void unqualified() { make(1); }
+}`,
+    },
+    ['qualified -> visible', 'unqualified -> visible'],
+  ));
+
+// The project has no file "vector", so the global std exists, and std is not lib::std.
+it('C++ standard headers in quotes', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include "vector"
+namespace lib {
+namespace std {
+void sort(int) {} // project
+}
+}
+using namespace lib;
+namespace api = ::std;
+void standard() { api::sort(1); }
+void project() { lib::std::sort(1); }`,
+    },
+    ['project -> project'],
+  ));
+
+// At early() only the prototype for Box<int> is visible, and a Box<double> converts to it.
+it('C++ prototypes behind a macro with other template arguments', () =>
+  assertMarkedCalls(
+    {
+      'api.h': `#pragma once
+#define API __attribute__((visibility("default")))
+struct Status {};
+template <class T> struct Box {
+  Box() {}
+  template <class U> Box(const Box<U>&) {} // convert
+};
+namespace app {
+API Status open(Box<int>);
+API Status shut(Box<int>);
+}`,
+      'main.cpp': `#include "api.h"
+void early(Box<double> box) { app::open(box); }
+void same(Box<int> box) { app::shut(box); }
+namespace app {
+Status open(Box<double>) { return {}; } // open
+Status shut(Box<int>) { return {}; } // shut
+}
+void late(Box<double> box) { app::open(box); }`,
+    },
+    ['late -> open', 'same -> shut'],
+  ));

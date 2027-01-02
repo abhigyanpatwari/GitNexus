@@ -354,3 +354,73 @@ void unknown() { n::make(ext::value())->run(); }`,
     },
     ['number -> dog', 'number -> int', 'real -> cat', 'real -> float'],
   ));
+
+it('C++ casts of a pointer to a std::any', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include <any>
+struct Dog {
+  void run() {} // dog
+  void run() const {} // const dog
+};
+struct _cat {
+  void run() {} // cat
+};
+void pointer(std::any *a) { auto p = std::any_cast<Dog>(a); p->run(); }
+void readonly(const std::any *a) { auto p = std::any_cast<Dog>(a); p->run(); }
+void underscore(std::any a) { auto p = std::any_cast<_cat>(a); p.run(); }`,
+    },
+    ['pointer -> dog', 'readonly -> const dog', 'underscore -> cat'],
+  ));
+
+it('C++ arrays from a standard factory', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include <memory>
+struct Dog {
+  void run() {} // dog
+  void run() const {} // const dog
+};
+void unique() { auto dogs = std::make_unique<Dog[]>(3); dogs[0].run(); }
+void shared() { auto dogs = std::make_shared<Dog[3]>(); dogs[1].run(); }
+void readonly() { auto dogs = std::make_unique<const Dog[]>(3); dogs[0].run(); }
+void constantPointer() { const auto dogs = std::make_unique<Dog[]>(3); dogs[0].run(); }
+void single() { auto dog = std::make_unique<Dog>(); dog->run(); }`,
+    },
+    [
+      'constantPointer -> dog',
+      'readonly -> const dog',
+      'shared -> dog',
+      'single -> dog',
+      'unique -> dog',
+    ],
+  ));
+
+// The compiler calls the operator whose constraint holds. The analyzer does not evaluate
+// it, so it only links if every operator leads to the same class.
+it('C++ arrow operators with a constraint', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `struct Dog {
+  void run() {} // dog
+};
+struct Cat {
+  void run() {} // cat
+};
+namespace lib {
+template <class T, bool B> struct Either {
+  T *operator->() requires B { return nullptr; }
+  Cat *operator->() requires(!B) { return nullptr; }
+};
+template <class T> struct Same {
+  T *operator->() requires(sizeof(T) > 1) { return nullptr; }
+  T *operator->() { return nullptr; }
+};
+template <class T> Either<T, false> other() { return {}; } // other
+template <class T> Same<T> same() { return {}; } // same
+}
+void open() { lib::other<Dog>()->run(); }
+void known() { lib::same<Dog>()->run(); }`,
+    },
+    ['known -> dog', 'known -> same', 'open -> other'],
+  ));

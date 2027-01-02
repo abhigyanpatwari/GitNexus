@@ -257,6 +257,12 @@ function decayFunctionLvalue(arg?: Shape, param?: Shape): Shape | undefined {
   return arg;
 }
 
+/** Only Derived* converts to Base*. Two pointers to pointers are unrelated. */
+function mayBindBasePointer(arg: Shape, param: Shape): boolean {
+  const isPlain = (shape: Shape) => shape.pointerDepth === 1 && !shape.pointeeKind;
+  return isPlain(arg) && isPlain(param) && acceptsTemporary(param);
+}
+
 function pointerToPointerRank(from: string, to: string, arg: Shape, param: Shape): number {
   if (
     from === to &&
@@ -266,12 +272,8 @@ function pointerToPointerRank(from: string, to: string, arg: Shape, param: Shape
     return sameTypeBindingRank(arg, param);
   }
   if (
-    arg.pointerDepth === 1 &&
-    param.pointerDepth === 1 &&
-    !arg.pointeeKind &&
-    !param.pointeeKind &&
+    mayBindBasePointer(arg, param) &&
     cppMayDeriveFrom(from, to) &&
-    acceptsTemporary(param) &&
     Number.isFinite(sameTypeBindingRank(arg, param))
   )
     return cppBaseConversionRank(from, to);
@@ -383,12 +385,12 @@ export function standardStringViewRank(
 }
 
 /** From Box<int> to Box<char>, which can be its base. The bare names are equal. */
-function otherInstanceRank(argType: string, name: string, arg: Shape, param: Shape): number {
+function otherInstanceRank(arg: Shape, param: Shape): number {
+  const isPointer = isCppPointerTypeClass(arg);
+  if (isPointer !== isCppPointerTypeClass(param)) return Infinity;
+  if (isPointer && !mayBindBasePointer(arg, param)) return Infinity;
   if (derivesFromCppInstance(arg, param) === false) return Infinity;
-  const binding = isCppPointerTypeClass(arg)
-    ? pointerConversionRank(argType, name, name, arg, param)
-    : sameTypeBindingRank(arg, param);
-  return Math.max(binding, 2);
+  return Math.max(sameTypeBindingRank(arg, param), 2);
 }
 
 /** Only conversions established by the argument and parameter sidecars participate. */
@@ -409,7 +411,7 @@ export function cppStandardConversionRank(
   const isSameName = sameCppConversionClass(from, target);
   // A variable spells its type as Box<int>, and a temporary as Box.
   if (isInstance && sameInstance === false && sameCppConversionClass(arg.base, param.base))
-    return otherInstanceRank(argType, from, arg, param);
+    return otherInstanceRank(arg, param);
   const isSame = isInstance && sameInstance !== false;
   const to = isSame || isSameName ? from : target;
   if (isCppPointerTypeClass(arg) || isCppPointerTypeClass(param)) {

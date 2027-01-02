@@ -26,6 +26,8 @@ interface DeclaredType {
   readonly typeClass: TypeClass;
   /** The type behind an alias, empty for an alias template. */
   readonly target?: string;
+  /** Where that type is written. */
+  readonly use?: TypeUse;
 }
 
 export interface CppKnownType {
@@ -58,6 +60,8 @@ let lookup: { scopes: WeakRef<ScopeResolutionIndexes>; find: FindType } | undefi
 /** Overload narrowing passes on the argument types of a call, but not the call. */
 const callsByArguments = new WeakMap<readonly ParameterTypeClass[], ReferenceSite>();
 
+const aliasScopes = new WeakMap<SymbolDefinition, ScopeId>();
+
 /** By full path. */
 const declaredTypes = new Map<string, DeclaredType[]>();
 /** The full paths for each last component. */
@@ -69,10 +73,14 @@ const declaredTraits = new Set<string>();
 /** The project's enable_if and enable_if_t by full path. True if a false condition removes
  * the overload. */
 const enableIfs = new Map<string, boolean>();
+/** The paths of each class enable_if that has a type for every condition. */
+const unconditional = new Set<string>();
 /** Aliases such as "using decay_t = Box<T>", which only share the name of a standard one. */
 const otherTransformations = new Set<string>();
 
 const TRANSFORMATION_ALIAS = /(?:^|\.)((?:decay|type_identity|(?:add|remove)_[a-z_]+)_t)$/;
+
+const isAlias = ({ type }: SymbolDefinition) => type === 'Typedef' || type === 'TypeAlias';
 
 function declaredType(def: SymbolDefinition): DeclaredType | undefined {
   const path = [def.namespacePrefix, def.qualifiedName]
@@ -90,32 +98,54 @@ function declaredType(def: SymbolDefinition): DeclaredType | undefined {
     case 'Typedef':
     case 'TypeAlias': {
       const target = def.typeParameters?.length ? '' : (def.declaredType ?? '');
-      return { path, typeClass: 'unknown', target };
+      const scope = aliasScopes.get(def);
+      const use = scope && { scope, at: def.declarationRange };
+      return { path, typeClass: 'unknown', target, use };
     }
     default:
       return undefined;
   }
 }
 
+/** The classes that have a member "type". */
+function classesWithType(files: readonly ParsedFile[]): ReadonlySet<string | undefined> {
+  const members = files.flatMap(({ localDefs }) =>
+    localDefs.filter(({ qualifiedName = '' }) => /(?:^|\.)enable_if\.type$/.test(qualifiedName)),
+  );
+  return new Set(members.map(({ ownerId }) => ownerId));
+}
+
 /** "using enable_if_t = T" accepts every condition, and so does a class enable_if
- * without a specialization. */
-function addEnableIf(def: SymbolDefinition) {
-  const { namespacePrefix, qualifiedName = '', type, declaredType, templateArguments } = def;
+ * without a specialization, or with a type for every condition. */
+function addEnableIf(def: SymbolDefinition, withType: ReadonlySet<string | undefined>) {
+  const { namespacePrefix, qualifiedName = '', declaredType, templateArguments } = def;
   if (!/(?:^|\.)enable_if(?:_t)?$/.test(qualifiedName)) return;
   const path = namespacePrefix ? `${namespacePrefix}.${qualifiedName}` : qualifiedName;
   const before = enableIfs.get(path);
-  const isAlias = type === 'Typedef' || type === 'TypeAlias';
-  const isStandard = isAlias
+  const isStandard = isAlias(def)
     ? before !== false && /\benable_if/.test(declaredType ?? '')
     : before || !!templateArguments;
-  enableIfs.set(path, isStandard);
+  if (!isAlias(def) && !templateArguments && withType.has(def.nodeId)) unconditional.add(path);
+  enableIfs.set(path, isStandard && !unconditional.has(path));
 }
 
-function addTransformation({ qualifiedName = '', type, declaredType = '' }: SymbolDefinition) {
-  const isAlias = type === 'Typedef' || type === 'TypeAlias';
-  const name = isAlias && TRANSFORMATION_ALIAS.exec(qualifiedName)?.[1];
+function addTransformation(def: SymbolDefinition) {
+  const { qualifiedName = '', declaredType = '' } = def;
+  const name = isAlias(def) && TRANSFORMATION_ALIAS.exec(qualifiedName)?.[1];
   // "using decay_t = typename std::decay<T>::type" has the usual meaning.
   if (name && !/::\s*type$|_t\s*</.test(declaredType)) otherTransformations.add(name);
+}
+
+function addDeclaredType(def: SymbolDefinition) {
+  const type = declaredType(def);
+  if (!type) return;
+  const name = type.path.slice(type.path.lastIndexOf(':') + 1);
+  // C code often writes typedef struct S {…} S.
+  if (type.target === name) return;
+  const same = declaredTypes.get(type.path);
+  if (same) same.push(type);
+  else declaredTypes.set(type.path, [type]);
+  pathsByName.set(name, (pathsByName.get(name) ?? new Set()).add(type.path));
 }
 
 export function indexCppWorkspaceTypes(files: readonly ParsedFile[]): void {
@@ -125,23 +155,19 @@ export function indexCppWorkspaceTypes(files: readonly ParsedFile[]): void {
   parameterNames.clear();
   declaredTraits.clear();
   enableIfs.clear();
+  unconditional.clear();
   otherTransformations.clear();
   lookup = undefined;
+  const withType = classesWithType(files);
+  for (const { id, ownedDefs } of files.flatMap(({ scopes }) => scopes))
+    for (const def of ownedDefs) if (isAlias(def)) aliasScopes.set(def, id);
   for (const def of files.flatMap((file) => file.localDefs)) {
     const trait = /(?:^|\.)(is_\w+?)(?:_v)?$/.exec(def.qualifiedName ?? '')?.[1];
     if (trait) declaredTraits.add(trait);
     for (const { name } of def.typeParameters ?? []) parameterNames.add(name);
-    addEnableIf(def);
+    addEnableIf(def, withType);
     addTransformation(def);
-    const type = declaredType(def);
-    if (!type) continue;
-    const name = type.path.slice(type.path.lastIndexOf(':') + 1);
-    // C code often writes typedef struct S {…} S.
-    if (type.target === name) continue;
-    const same = declaredTypes.get(type.path);
-    if (same) same.push(type);
-    else declaredTypes.set(type.path, [type]);
-    pathsByName.set(name, (pathsByName.get(name) ?? new Set()).add(type.path));
+    addDeclaredType(def);
   }
 }
 
@@ -232,14 +258,20 @@ function findDeclared(written: string, owner: string | undefined): DeclaredType 
   return !isGlobal && hasOtherType(name) ? null : undefined;
 }
 
-/** The declaration of a name at the place that writes it. */
-function findAt(name: string, use: TypeUse | undefined): DeclaredType | null | undefined {
+/** The declaration of a name at the place that writes it, which can be in the class or
+ * namespace `owner`. */
+function findAt(
+  name: string,
+  use: TypeUse | undefined,
+  owner?: string,
+): DeclaredType | null | undefined {
   const scopes = lookup?.scopes.deref();
-  if (!use || !scopes) return findDeclared(name, undefined);
+  if (!use || !scopes) return findDeclared(name, owner);
   const def = lookup?.find(name, use, scopes);
   if (def) return declaredType(def) ?? null;
   if (def === null) return null;
-  return findDeclared(name, enclosingNamespaces(scopes, use.scope, 'callable').join('::'));
+  const from = owner ?? enclosingNamespaces(scopes, use.scope, 'callable').join('::');
+  return findDeclared(name, from);
 }
 
 /** Names that no lookup here can settle: a template parameter, and a member of an
@@ -315,11 +347,13 @@ function typeName(shape: ParameterTypeClass): string {
   return spelling.replace(/^(?:struct|class|union|enum|typename)\s+/, '');
 }
 
-/** Find a written name at its use, or the target of an alias in the alias's `owner`. */
-function findNamed(name: string, use: ReturnType<typeof typeUse>, owner: string | undefined) {
+/** Find a written name at its use, or the target of an alias at the alias. */
+function findNamed(name: string, written: TypeUse | undefined, alias: DeclaredType | undefined) {
+  const use = alias ? alias.use : written;
   // The target of an alias can name a parameter of the class around the alias.
-  if (isOpenName(name, owner === undefined ? use : undefined)) return null;
-  return owner === undefined ? findAt(name, use) : findDeclared(name, owner);
+  if (isOpenName(name, use)) return null;
+  const owner = alias?.path.slice(0, Math.max(alias.path.lastIndexOf('::'), 0));
+  return findAt(name, use, owner);
 }
 
 /** Look through the aliases of a type. Undefined if its name is not certain. The
@@ -332,14 +366,14 @@ export function cppKnownType(
   let shape = written;
   const use = typeUse(site, argument);
   let isNormalized = isCppNormalizedType(use?.spelling ?? '');
-  let owner: string | undefined;
+  let alias: DeclaredType | undefined;
   // An alias can be declared in terms of itself in broken code.
   for (let hops = 0; hops < 8; hops++) {
     if (shape.base.startsWith('enum:'))
       return { shape, typeClass: 'enum', isExact: false, isNormalized };
     const name = typeName(shape);
     const isBuiltin = CPP_FUNDAMENTAL_POINTEE.test(name);
-    const found = isBuiltin ? undefined : findNamed(name, use, owner);
+    const found = isBuiltin ? undefined : findNamed(name, use, alias);
     if (found === null) return;
     if (!found) {
       const isExact = !isNormalized && isBuiltin;
@@ -353,7 +387,7 @@ export function cppKnownType(
     const next = replaceAlias(shape, found.target);
     if (!next) return;
     shape = next;
-    owner = found.path.slice(0, Math.max(found.path.lastIndexOf('::'), 0));
+    alias = found;
     isNormalized ||= isCppNormalizedType(found.target);
   }
 }

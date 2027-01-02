@@ -471,8 +471,8 @@
   {
     "project": "cpp-trait-results",
     "families": ["run"],
-    "sites": 8,
-    "edges": 8
+    "sites": 11,
+    "edges": 11
   },
   {
     "project": "cpp-standard-specializations",
@@ -492,28 +492,47 @@
       "link",
       "length",
       "take",
-      "tag"
+      "tag",
+      "count"
     ],
-    "sites": 14,
-    "edges": 14
+    "sites": 15,
+    "edges": 15
+  },
+  {
+    "project": "cpp-inherited-conversions",
+    "families": ["only", "pick", "any", "narrow", "scan", "skip"],
+    "sites": 19,
+    "edges": 19
   },
   {
     "project": "cpp-size-arguments",
     "families": ["run"],
-    "sites": 4,
-    "edges": 4
+    "sites": 7,
+    "edges": 7
   },
   {
     "project": "cpp-renamed-redeclarations",
-    "families": ["read", "named", "written", "typed", "split", "enabled", "put", "store"],
-    "sites": 11,
-    "edges": 11
+    "families": [
+      "read",
+      "named",
+      "written",
+      "typed",
+      "split",
+      "enabled",
+      "put",
+      "store",
+      "fill",
+      "check",
+      "kind"
+    ],
+    "sites": 15,
+    "edges": 15
   },
   {
     "project": "cpp-instance-conversions",
-    "families": ["link", "read", "enter", "limit", "draw", "show"],
-    "sites": 17,
-    "edges": 17
+    "families": ["link", "read", "enter", "limit", "draw", "show", "relink", "rebind", "point"],
+    "sites": 22,
+    "edges": 22
   },
   {
     "project": "cpp-nested-specializations",
@@ -526,5 +545,23 @@
     "families": ["log", "write"],
     "sites": 9,
     "edges": 9
+  },
+  {
+    "project": "cpp-arrow-declarations",
+    "families": ["run"],
+    "sites": 7,
+    "edges": 7
+  },
+  {
+    "project": "cpp-argument-scopes",
+    "families": ["run"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "cpp-own-traits",
+    "families": ["run", "take", "mix"],
+    "sites": 6,
+    "edges": 6
   }
 ]

@@ -124,7 +124,8 @@ export function cppTypedefOwner(node: SyntaxNode | null | undefined): SyntaxNode
 }
 
 // A leading :: follows a delimiter or a cv qualifier rather than a name.
-function globalSeparator(before: string) {
+function globalSeparator(text: string) {
+  const before = text.trimEnd();
   if (/(?<!\p{XID_Continue})(?:const|volatile)$/u.test(before)) return ' ';
   return /[\p{XID_Continue}>]$/u.test(before) ? '.' : '';
 }
@@ -264,8 +265,10 @@ function enclosingArgument(written: string, atGlobalScope: boolean) {
     const [separator] = /^(?:::|\.(?=[_\p{XID_Start}]))/u.exec(written.slice(i, i + 3)) ?? [];
     if (!separator) continue;
     const before = written.slice(end, i);
-    const scope = atGlobalScope && !inLambda ? globalSeparator(before) : '.';
-    segment += before + (separator === '.' ? ' .' : scope);
+    const joint = globalSeparator(before);
+    const scope = atGlobalScope && !inLambda ? joint : '.';
+    // "N ::T" is N::T.
+    segment += (joint === '.' ? before.trimEnd() : before) + (separator === '.' ? ' .' : scope);
     end = i + separator.length;
   }
   return segment + written.slice(end);

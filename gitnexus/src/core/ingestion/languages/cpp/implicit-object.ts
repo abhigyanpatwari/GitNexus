@@ -58,7 +58,7 @@ const CV_VALUES: readonly KnownCv[] = ['none', 'const', 'volatile', 'const volat
 export function isCppImplicitObject(object: Partial<CppImplicitObject> | undefined): boolean {
   return (
     !!object &&
-    CV_VALUES.some((cv) => cv === object.cv) &&
+    (CV_VALUES as readonly unknown[]).includes(object.cv) &&
     [undefined, 'rvalue', 'lvalue'].includes(object.category)
   );
 }

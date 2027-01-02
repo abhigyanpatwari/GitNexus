@@ -26,3 +26,9 @@ void arrayVariable() {
 }
 void removedReference() { make::decayed<Dog &>().run(); }
 void removedConst() { make::decayed<const Dog &>().run(); }
+void spacedArrayPointer() { make::decayed<Dog const[3]>()->run(); }
+void arrayElement() {
+  auto dogs = make::decayed<Dog[3]>();
+  dogs[0].run();
+}
+void constantArrayElement() { make::decayed<Dog const[3]>()[0].run(); }

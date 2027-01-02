@@ -287,3 +287,18 @@ void character(Base<int> base) { base.take('c'); }`,
     },
     ['number -> own'],
   ));
+
+// ext::T is a class of the library and no template parameter. Which overload takes the box
+// depends on that library, so both calls stay open.
+it('C++ type names of a library that templates also use', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include <library.h>
+template <class T> struct Box {};
+void take(Box<ext::T>, int) {} // first
+void take(Box<ext::U>, long) {} // second
+void same(Box<ext::U> box, int i) { take(box, i); }
+void other(Box<ext::T> box, long i) { take(box, i); }`,
+    },
+    [],
+  ));

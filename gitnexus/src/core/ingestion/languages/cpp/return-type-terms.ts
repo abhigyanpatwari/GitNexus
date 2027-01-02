@@ -44,16 +44,23 @@ export interface CppReturnIdentity {
 /** Whether two declarations can return the same type. An open name matches anything,
  * and a using directive can supply the std:: that one of them writes. */
 export function possiblySameReturnType(a: CppReturnType, b: CppReturnType) {
-  if (a.open === b.open) return a.type === b.type;
   const names = new Set([...a.open.split(','), ...b.open.split(',')]);
   const tokensOf = ({ type }: CppReturnType) => type.match(/[<>,*&()[\]]|[^\s<>,*&()[\]]+/g) ?? [];
   const isOpen = (token = '') => token.startsWith('?') && names.has(token.slice(1));
   const plain = (token = '') => token.replace(/^\?(?:::)?std::/, '?');
   const [left, right] = [tokensOf(a), tokensOf(b)];
+  const isSame = (i: number) => plain(left.at(i)) === plain(right.at(i));
   const length = Math.max(left.length, right.length);
-  for (let i = 0; i < length; i++)
-    if (plain(left[i]) !== plain(right[i])) return isOpen(left[i]) || isOpen(right[i]);
-  return true;
+  let start = 0;
+  while (start < length && isSame(start)) start++;
+  if (start === length) return true;
+  if (a.open === b.open) return false;
+  // R* is never equal to S&, whatever R and S are.
+  let end = -1;
+  while (-end <= length && isSame(end)) end--;
+  const isIndirection = (token = '') => token === '*' || token === '&';
+  if (isIndirection(left.at(end)) && isIndirection(right.at(end))) return false;
+  return isOpen(left[start]) || isOpen(right[start]);
 }
 
 /** Compare the declarations of one signature by structure. If one of them

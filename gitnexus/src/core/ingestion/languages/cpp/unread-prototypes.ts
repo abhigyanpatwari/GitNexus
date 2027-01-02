@@ -60,6 +60,14 @@ function possiblySameType(a: string, b: string) {
 const possiblySameTypes = (a: readonly string[] = [], b: readonly string[] = []) =>
   a.length === b.length && a.every((type, i) => possiblySameType(type, b[i]));
 
+/** Box<int> and Box<long> are two types, but Box<Num> can be each of them. */
+function possiblySameArguments(a = '[]', b = '[]'): boolean {
+  const [own, others] = [a, b].map((list) => JSON.parse(list) as string[][]);
+  return own.every((args, i) =>
+    args.every((arg, j) => possiblySameType(arg + '|', (others[i]?.[j] ?? arg) + '|')),
+  );
+}
+
 /** The functions that a visible unread prototype declares. Another
  * spelling of a parameter type still counts if no function has the exact types.
  * "isMissing" is set if a prototype declares none of them, but another function. */
@@ -75,7 +83,11 @@ export function declaredByUnreadPrototype(
     );
     const named = prototypes.length ? functions.filter((def) => pathOf(def) === path) : [];
     for (const prototype of prototypes) {
-      const similar = named.filter((def) => possiblySameTypes(shapedTypesOf(def), prototype.types));
+      const similar = named.filter(
+        (def) =>
+          possiblySameTypes(shapedTypesOf(def), prototype.types) &&
+          possiblySameArguments(templateArgumentsOf(def), prototype.templateArguments),
+      );
       const sameTypes = similar.filter((def) => signatureOf(def) === prototype.signature);
       const exact = sameTypes.filter(
         (def) => templateArgumentsOf(def) === prototype.templateArguments,

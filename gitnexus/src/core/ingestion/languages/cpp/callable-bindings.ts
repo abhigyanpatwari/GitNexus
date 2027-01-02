@@ -522,13 +522,18 @@ export function hasBody(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
 
 // An uncertain redeclaration can supply defaults, or the only body. It never
 // replaces a body or a prototype whose return type is known. It is an overload
-// of its own if each function that it can belong to already has a body.
+// of its own if each function that it can belong to already has a body, or if it is
+// the only one that the caller can see.
 function likelyRedeclarations(
   { own, possible, alternatives }: RedeclarationGroup,
   scopes: ScopeResolutionIndexes,
+  isVisible: (defs: readonly SymbolDefinition[]) => boolean,
 ): readonly SymbolDefinition[] {
   const defined = (defs: readonly SymbolDefinition[]) => defs.some((def) => hasBody(def, scopes));
-  if (alternatives.length && !(defined(own) && alternatives.every(defined))) return [];
+  if (alternatives.length && !(defined(own) && alternatives.every(defined))) {
+    const isOnlyOne = ![own, ...alternatives].some(defined) && !alternatives.some(isVisible);
+    return isOnlyOne && isVisible(own) ? own : [];
+  }
   if (!possible.length) return own;
   const bodies = possible.filter((def) => hasBody(def, scopes));
   if (defined(own)) return [...own, ...possible.filter((def) => !bodies.includes(def))];
@@ -571,8 +576,12 @@ export function collapseCppRedeclarations(
   visible?: (def: SymbolDefinition) => boolean,
 ): SymbolDefinition[] {
   if (defs.length < 2) return visible ? defs.filter(visible) : [...defs];
+  const isVisible = (group: readonly SymbolDefinition[]) => {
+    if (visible) return group.some(visible);
+    return !caller || visiblePrototypes(group, scopes, caller).length > 0;
+  };
   const groups = redeclarationGroups(defs, scopes)
-    .map((group) => likelyRedeclarations(group, scopes))
+    .map((group) => likelyRedeclarations(group, scopes, isVisible))
     .filter((group) => group.length > 0);
   if (groups.length === defs.length && groups.every((group) => group.length === 1))
     return visible ? defs.filter(visible) : [...defs];

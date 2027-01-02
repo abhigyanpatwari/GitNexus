@@ -15,6 +15,7 @@ import {
   type CppImplicitObject,
 } from './implicit-object.js';
 import {
+  cppBaseConversionRank,
   cppConversionBaseNames,
   cppConversionClass,
   cppConversionTemplateOwners,
@@ -350,6 +351,14 @@ function compareSelection(
   return order || kind(result) - kind(otherResult);
 }
 
+/** Whether the object has one public base that declares the conversion function. */
+function reachesBase(type: string, conversion: CppConversion): boolean {
+  const base = [...(cppConversionBaseNames(type) ?? [])].find((name) =>
+    lookupConversionTargets(name, '*')?.includes(conversion),
+  );
+  return !!base && cppBaseConversionRank(type, base) === 2;
+}
+
 /** Arithmetic conversions have no order beyond their rank. The promotions of wchar_t depend on the target. */
 function isScalar(type?: ParameterTypeClass): boolean {
   const name = type?.typeIdentity ?? type?.base ?? '';
@@ -379,7 +388,12 @@ function selectedConversion(
     (candidate) => !viable.some((other) => compareSelection(other, candidate, arg, param) < 0),
   );
   if (best.length <= 1) return usable(best[0]);
-  if (best.some((candidate) => candidate.isConstrained)) return 'unresolved';
+  const certain = best.filter((candidate) => !candidate.isConstrained);
+  // If a constraint holds, the call is ambiguous. So in a valid one the other is selected.
+  if (certain.length < best.length)
+    return certain.length === 1 && !best.some((candidate) => hasOpenSequence(candidate, arg, param))
+      ? usable(certain[0])
+      : 'unresolved';
   const tied = best.every(({ constructorParameter, targetTypeClass }) =>
     constructorParameter
       ? isScalar(arg) && isScalar(constructorParameter)
@@ -391,9 +405,10 @@ function selectedConversion(
     if (!selected) return;
     if (selected.isDeleted) return selected.isConstrained ? 'unresolved' : 'invalid';
     // The path to a base may be private or repeated.
-    const undecided =
-      inherited.includes(selected) || needsConversionSelection(selected, argType, arg);
-    return undecided ? 'unresolved' : selected;
+    const isReachable = !inherited.includes(selected) || reachesBase(argType, selected);
+    return !isReachable || needsConversionSelection(selected, argType, arg)
+      ? 'unresolved'
+      : selected;
   }
 }
 

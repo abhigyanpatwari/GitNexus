@@ -298,6 +298,7 @@ int badArrayOnly() { return pick_badArrayOnly("text"); }
 const selected = [
   ['hiddenBaseOperator', 'takeConverted', 'int takeConverted(int)'],
   ['hiddenOnTemporary', 'takeConverted', 'int takeConverted(...)'],
+  ['differentBaseOperator', 'takeConverted', 'int takeConverted(int)'],
   ['hiddenClassOperator', 'takeClass', 'int takeClass(ClassTarget)'],
   ['hiddenClassTemporary', 'takeClass', 'int takeClass(...)'],
   ['narrowWidth', 'selectWidth', 'int selectWidth(int)'],
@@ -417,7 +418,6 @@ describe('C++ overload conversion boundaries', () => {
   // `shadowed` is true). The index cannot prove those, so it records no edge.
   it.each([
     ['constProbe', 'constDest'],
-    ['differentBaseOperator', 'takeConverted'],
     ['dependentExplicit', 'numeric'],
     ['shadowedExplicit', 'numeric'],
     ['hiddenEnumerator', 'numeric'],

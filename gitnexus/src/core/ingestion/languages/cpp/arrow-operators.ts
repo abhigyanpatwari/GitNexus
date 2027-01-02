@@ -1,5 +1,6 @@
 import type { SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 import {
   cppMethodQualifiers,
   cppObjectCanBind,
@@ -14,6 +15,8 @@ export interface CppArrowOperator {
   readonly type: string;
   /** Its trailing const, volatile, & or &&, which decide the objects that can use it. */
   readonly object: CppImplicitObject;
+  /** It has a "requires" clause. */
+  readonly isConstrained?: true;
   readonly startLine: number;
   readonly startCol: number;
 }
@@ -39,9 +42,10 @@ export function cppArrowOperators({
 
 function isArrowOperator(value: unknown): value is CppArrowOperator {
   if (!value || typeof value !== 'object') return false;
-  const { type, object, startLine, startCol } = value as Partial<CppArrowOperator>;
+  const { type, object, isConstrained, startLine, startCol } = value as Partial<CppArrowOperator>;
   return (
     typeof type === 'string' &&
+    (isConstrained === undefined || isConstrained) &&
     isCppImplicitObject(object) &&
     typeof startLine === 'number' &&
     typeof startCol === 'number'
@@ -65,7 +69,14 @@ export function selectCppArrowOperator(
   const isBetter = ({ object: left }: CppArrowOperator, { object: right }: CppArrowOperator) =>
     cppObjectNoWorse(left, right, receiver) && !cppObjectNoWorse(right, left, receiver);
   const best = viable.find((operator) => !viable.some((other) => isBetter(other, operator)));
-  return best ?? operators[0];
+  if (!best) return operators[0];
+  // A "requires" clause can remove one of them, and then another one is called.
+  const isOpen = viable.some(
+    (other) =>
+      other.type !== best.type &&
+      (best.isConstrained || (other.isConstrained && !isBetter(best, other))),
+  );
+  return isOpen ? { ...best, type: '' } : best;
 }
 
 const REFERENCE_DECLARATOR = /^(?:abstract_)?reference_declarator$/;
@@ -110,25 +121,39 @@ function readArrowOperator(name: SyntaxNode): CppArrowOperator {
   const cv = qualifiers.flatMap(({ text }) =>
     /^(?:const|volatile)$/.test(text) ? text + ' ' : [],
   );
+  const isConstrained = [fn, member, owner].some((node) =>
+    node.namedChildren.some((child) => child.type === 'requires_clause'),
+  );
   return {
     type: isRead ? cv.join('') + type.text + result.suffix : '',
     object: cppMethodQualifiers(fn),
+    ...(isConstrained && { isConstrained: true as const }),
     startLine: row + 1,
     startCol: column,
   };
 }
 
-function enclosingClass(node: SyntaxNode) {
+const NO_DECLARATION =
+  /^(?:using_declaration|compound_statement|qualified_identifier|field_expression)$/;
+
+/** The class that declares the operator. A using-declaration or a call only names one. */
+function declaringClass(node: SyntaxNode) {
   let body = node.parent;
-  while (body && body.type !== 'field_declaration_list') body = body.parent;
+  while (body && body.type !== 'field_declaration_list') {
+    if (NO_DECLARATION.test(body.type)) return;
+    body = body.parent;
+  }
   return body?.parent;
 }
 
 export function captureCppArrowOperators(root: SyntaxNode, filePath: string): void {
   const facts: Record<string, CppArrowOperator[]> = {};
-  const names = /\boperator\s*->/.test(root.text) ? root.descendantsOfType('operator_name') : [];
+  // A comment can stand before the arrow.
+  const mayDeclare = /\boperator\s*(?:->|\/[*/])/.test(root.text);
+  const names = mayDeclare ? root.descendantsOfType('operator_name') : [];
   for (const name of names) {
-    const owner = name.text.replace(/\s/g, '') === 'operator->' && enclosingClass(name);
+    const isArrow = withoutTypeComments(name.text).replace(/\s/g, '') === 'operator->';
+    const owner = isArrow && declaringClass(name);
     if (!owner) continue;
     const { row, column } = owner.startPosition;
     const key = `${row + 1}:${column}`;

@@ -48,3 +48,17 @@ void sameShape(geo::Shape<int> *shape) { geo::draw(shape); }
 void shapeObject(geo::Shape<int> shape) { geo::show(shape); }
 void derivedShapeObject(geo::Shape<char> shape) { geo::show(shape); }
 void otherShapeObject(geo::Shape<double> shape) { geo::show(shape); }
+
+// Only a pointer to the class itself converts to a pointer to its base.
+void relink(Node<int> **node);
+void relink(...);
+void rebind(Node<int> *&node);
+void rebind(...);
+void point(Node<int> *node);
+void point(...);
+
+void pointerToPointer(Node<char> **node) { relink(node); }
+void referenceToPointer(Node<char> *node) { rebind(node); }
+void samePointerReference(Node<int> *node) { rebind(node); }
+void objectAsPointer(Node<char> &node) { point(node); }
+void derivedAsPointer(Node<char> *node) { point(node); }

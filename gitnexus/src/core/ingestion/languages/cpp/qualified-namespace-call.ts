@@ -556,8 +556,15 @@ export function cppIndexedFactory(
       lookup,
     )?.returnAnnotation;
   }
-  if (type?.source === 'return-annotation' && type.declaredSpelling)
-    return { type, written: type.declaredSpelling, operand: index.operand };
+  if (!type) return;
+  const { source, rawName, declaredSpelling } = type;
+  if (source === 'return-annotation')
+    return declaredSpelling && { type, written: declaredSpelling, operand: index.operand };
+  // In "auto dogs = std::make_unique<Dog[]>(3)", dogs[0] is a Dog.
+  const element =
+    source === 'constructor-inferred' &&
+    cppStandardFactoryElement(declaredSpelling ?? rawName, () => true, true);
+  if (element) return { type, written: element + '*', operand: index.operand };
 }
 
 /** The path and the arguments that the source gives this call. */

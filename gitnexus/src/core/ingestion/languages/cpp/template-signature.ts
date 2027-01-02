@@ -1,6 +1,7 @@
 /** Compare function templates whose declarations name their parameters differently. */
 import type { SymbolDefinition } from 'gitnexus-shared';
 import type { CppConstraintPayload } from './constraint-extractor.js';
+import { syntaxOffsets } from '../../utils/type-parameters.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 
 type TemplateFunction = Pick<
@@ -37,7 +38,8 @@ function valueTemplateSlots(def: TemplateFunction, tokens: readonly string[]) {
   if (start === tokens.length) return kinds;
 }
 
-const NAME = /(?<![\p{XID_Continue}#])\p{XID_Start}\p{XID_Continue}*/gu;
+// The L in L'a' is part of the literal.
+const NAME = /(?<![\p{XID_Continue}#])\p{XID_Start}\p{XID_Continue}*(?![\p{XID_Continue}'"])/gu;
 
 /** In Flags::T the name belongs to Flags, and not to the parameter T. */
 function isMemberName(text: string, start: number): boolean {
@@ -63,15 +65,24 @@ const OWN_WORDS = new Set([
 // Only the keys of these two are names of template parameters.
 const KEYED_BY_PARAMETER = new Set(['paramArgIndex', 'paramUnwraps']);
 
+/** Whether an offset is outside of every string and character literal. */
+function outsideLiterals(text: string): (offset: number) => boolean {
+  if (!/['"]/.test(text)) return () => true;
+  const code = new Set(syntaxOffsets(text));
+  return (offset) => code.has(offset);
+}
+
 /** Replace the name of each template parameter by its position. */
 function withPositions(value: unknown, names: readonly string[]): unknown {
   const positions = new Map(names.map((name, i) => [name, '#' + i]));
   const rename = (item: unknown, field = ''): unknown => {
     if (OWN_WORDS.has(field)) return item;
-    if (typeof item === 'string')
+    if (typeof item === 'string') {
+      const isCode = outsideLiterals(item);
       return item.replace(NAME, (name, start: number) =>
-        isMemberName(item, start) ? name : (positions.get(name) ?? name),
+        isCode(start) && !isMemberName(item, start) ? (positions.get(name) ?? name) : name,
       );
+    }
     // The token before a name can be the "::" in front of it.
     if (Array.isArray(item))
       return item.every((part) => typeof part === 'string')
@@ -106,7 +117,11 @@ export function cppTemplateSignature(def: TemplateFunction, types: readonly stri
       Object.keys(p).some((key) => key !== 'name' && key !== 'defaultType'),
     )
   ) {
-    const slots = def.typeParameters?.map((parameter) => ({ ...parameter, name: undefined }));
+    const slots = def.typeParameters?.map((parameter) => ({
+      ...parameter,
+      name: undefined,
+      defaultType: undefined,
+    }));
     const payload = slots ? { ...template, templateParams: undefined } : template;
     return withPositions([types, def.parameterTypeClasses, slots, payload], names);
   }

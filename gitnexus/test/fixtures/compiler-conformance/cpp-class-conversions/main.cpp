@@ -67,3 +67,11 @@ void specializedBase() { take(Box<int>{}); }
 void specializedVariable(Box<int> &box) { take(box); }
 void specializedNumber() { take(1); }
 void recursiveBase() { tag(Rank<2>{}); }
+
+template <class T> struct Wrapper {
+  operator int() const;
+};
+void count(int value);
+void count(...);
+
+void wrappedNumber(Wrapper<char> &wrapper) { count(wrapper); }
