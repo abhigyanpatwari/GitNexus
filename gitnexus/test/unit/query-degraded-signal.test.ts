@@ -1,6 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { formatCompactQuery } from '../../src/cli/compact-query.js';
-import { SYMBOL_IDENTITY_RECOVERY_SUGGESTION } from '../../src/core/lbug/query-result-integrity.js';
+import * as compactRanking from '../../src/mcp/local/compact-query-ranking.js';
+import {
+  SymbolIdentityError,
+  SYMBOL_IDENTITY_RECOVERY_SUGGESTION,
+} from '../../src/core/lbug/query-result-integrity.js';
 import { _captureLogger, type LoggerCapture } from '../../src/core/logger.js';
 
 // Mock the pool adapter (and its re-export shim) so executeParameterized is fully
@@ -83,6 +87,32 @@ const runQuery = (b: any, params: any = { query: 'x' }) =>
 
 describe('compact query: supplemental lookups', () => {
   beforeEach(() => vi.clearAllMocks());
+
+  it('preserves ordinary candidates on probe failure and sends identity failures to recovery', async () => {
+    const { backend, repoHandle } = makeBackend();
+    vi.spyOn(backend, 'selectToolRepository').mockResolvedValue(repoHandle);
+    executeParameterizedMock.mockResolvedValue([]);
+    const probe = vi.spyOn(compactRanking, 'collectCompactPromotions');
+    try {
+      const params = { search_query: 'needle' };
+      probe.mockRejectedValueOnce(new Error('graph lookup unavailable'));
+      const fallback = await backend.queryCompact(params);
+      expect(fallback.result.compactCandidates).toBeDefined();
+      expect(fallback.result.compactCandidates?.promotions).toBeUndefined();
+      expect(fallback.result.error).toBeUndefined();
+
+      probe.mockRejectedValueOnce(new SymbolIdentityError());
+      const invalid = await backend.queryCompact(params);
+      expect(invalid.result.error).toMatch(/invalid symbol identity/i);
+      expect(invalid.result).toHaveProperty(
+        'recoverySuggestion',
+        SYMBOL_IDENTITY_RECOVERY_SUGGESTION,
+      );
+      expect(invalid.result).not.toHaveProperty('compactCandidates');
+    } finally {
+      probe.mockRestore();
+    }
+  });
 
   it('keeps the branch, warning and hits when only exact lookup fails', async () => {
     const { backend, repoHandle } = makeBackend();

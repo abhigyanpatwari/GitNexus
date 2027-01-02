@@ -9,7 +9,32 @@ export interface CompactQueryHit {
   startLine?: number;
 }
 
+export interface CompactPromotions {
+  base?: string;
+  imports: string[];
+}
+
+/** Preserve declarations and the first three direct results. Only move existing pointers. */
+export function applyCompactPromotions<T extends { filePath: string }>(
+  direct: T[],
+  evidence: CompactPromotions | undefined,
+  protectedCount: number,
+): T[] {
+  const keep = Math.max(3, protectedCount);
+  if (!evidence || keep >= 5 || direct.length <= keep) return direct;
+  const tail = direct.slice(keep);
+  const byPath = new Map(tail.map((hit) => [hit.filePath, hit]));
+  const promoted = new Set<T>();
+  for (const path of [evidence.base, ...evidence.imports]) {
+    const hit = path && byPath.get(path);
+    if (hit) promoted.add(hit);
+    if (promoted.size === 5 - keep) break;
+  }
+  return [...direct.slice(0, keep), ...promoted, ...tail.filter((hit) => !promoted.has(hit))];
+}
+
 export interface CompactQueryCandidates {
+  promotions?: CompactPromotions;
   /** File-only and merged lexical rankings from the same search. */
   filePaths: string[];
   mergedFilePaths?: string[];

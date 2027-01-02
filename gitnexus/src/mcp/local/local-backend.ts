@@ -64,6 +64,7 @@ import {
 import { queryConvexDispatchMetadata } from './convex-metadata.js';
 import { isValidQueryParams } from '../../core/lbug/query-params.js';
 import { toDisplayLine } from './line-display.js';
+import { collectCompactPromotions } from './compact-query-ranking.js';
 import { shapeQueryProcessAttaches } from './query-process-attaches.js';
 import { getNodeLabel, VALID_NODE_TABLES } from '../../core/lbug/rel-pair-routing.js';
 import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug/query-batch.js';
@@ -4919,6 +4920,27 @@ export class LocalBackend {
       ? await timer.time('compact_identifiers', this.compactExactSymbols(repo, searchQuery))
       : { exactSymbols: [], exactLookupFailed: false };
 
+    let promotions: Awaited<ReturnType<typeof collectCompactPromotions>>;
+    if (
+      expand &&
+      ftsUsed &&
+      !partial &&
+      !exactLookupFailed &&
+      !repo.generationUnknown &&
+      !meta?.graphWriteCollapsed &&
+      !scopeExtractionFailureTotal(meta?.scopeExtractionFailures)
+    ) {
+      try {
+        promotions = await timer.time(
+          'compact_ranking',
+          collectCompactPromotions(repo.lbugPath, searchQuery, bm25Results),
+        );
+      } catch (error) {
+        rethrowSymbolIdentityError(error);
+        logQueryError('query:compact-ranking', error);
+      }
+    }
+
     // End-to-end wall time — deliberately a separate mark so callers can
     // compare sum(phases) vs wall to see how much Promise.all concurrency
     // saved. Must come before summary() so it's included.
@@ -5123,6 +5145,7 @@ export class LocalBackend {
       timing,
       ...(useCandidates && {
         compactCandidates: {
+          ...(promotions && { promotions }),
           filePaths: bm25SearchResult?.filePaths ?? [],
           mergedFilePaths: bm25SearchResult?.mergedFilePaths ?? [],
           symbols: merged
