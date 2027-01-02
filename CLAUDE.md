@@ -1,70 +1,28 @@
-<!-- version: 1.10.0 -->
-<!--
-  Metadata: version, last reviewed, scope, model policy, reference docs, changelog.
-  Last updated: 2026-12-31
--->
+<!-- version: 1.11.0 -->
+<!-- Last updated: 2027-01-02 -->
 
-Last reviewed: 2026-10-17
+# GitNexus for Claude Code
 
-**Project:** GitNexus · **Environment:** dev · **Maintainer:** repository maintainers (see GitHub)
+Last reviewed 2027-01-02
 
-Follow **AGENTS.md** for the canonical rules; this file adds Claude Code–specific deltas. Cursor-specific notes live only in `AGENTS.md`.
+@AGENTS.md
 
 ## Scope
 
-See the **Scope** table in [AGENTS.md](AGENTS.md) for read/write/execute/off-limits boundaries. Cursor-specific workflow notes also live only in AGENTS.md.
+Use [AGENTS.md](AGENTS.md) for repository rules, verification and handoffs. If the import is unavailable, read that file before starting. Keep shared instructions there and Claude-specific guidance here.
 
-## Temporary files and cleanup
-
-For every reproduction, test, build or benchmark, follow [the cleanup steps in AGENTS.md](AGENTS.md#temporary-files-and-cleanup). Read [the shared skill](tools/gitnexus-test-cleanup/SKILL.md) directly and use this checkout's helper inside the dev container, even if `/gitnexus-test-cleanup` resolves to a personal copy. Use `run --cleanup-on-success` for your own disposable output unless asked to keep it. Wait for workers and queues, preserve the exit code and keep failure evidence. Inventory older leftovers first and require an explicit cleanup request and a reviewed plan before removal.
-
-## Model Configuration
-
-- **Primary:** Pin per **Claude Code** / Anthropic org policy (explicit model id). Do not rely on an unversioned `latest` alias for governed workflows.
-- **Fallback:** As configured in Claude Code (organization default or user override).
-- **Notes:** The GitNexus CLI analyzer does not call an LLM.
-
-## Execution Sequence (complex tasks)
-
-Same discipline as [AGENTS.md](AGENTS.md): before large multi-step work, state which **AGENTS.md** / **GUARDRAILS.md** rules apply, current **Scope**, and planned validation commands (`npm test`, `tsc`, etc.). When pausing, summarize progress in the chat or a **local** scratch file (do not add `HANDOFF.md` to the repo), then `/clear` and resume with that summary.
-
-## Claude Code hooks
-
-Prefer **PreToolUse** hooks for hard gates (e.g. tests before `git_commit`). Adapt hook commands to `gitnexus/` npm scripts.
-
-## Context budget
-
-If always-on instructions grow, load deep conventions via conditional reads (e.g. _“When writing new code, read STANDARDS.md”_) instead of pasting long blocks here. In Cursor, prefer `.cursor/index.mdc` plus optional `.cursor/rules/*.mdc` globs (see [AGENTS.md](AGENTS.md) § Context budget).
-
-## Reference Documentation
-
-- **This repository:** [AGENTS.md](AGENTS.md) (Cursor + monorepo notes), [ARCHITECTURE.md](ARCHITECTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md), [GUARDRAILS.md](GUARDRAILS.md).
-- **Call & inheritance resolution:** See ARCHITECTURE.md § Scope-Resolution Pipeline. Shared pipeline code in `gitnexus/src/core/ingestion/` must not name languages — use `LanguageProvider` / `ScopeResolver` hooks instead (see AGENTS.md). (The legacy call-resolution DAG was removed in #942.)
-- Shared MCP, CLI, HTTP, and web Graph-RAG callers also use the provider registry. Put language-specific filename checks, parsing, and semantic rules in the owning provider or format processor. See AGENTS.md.
-- **GitNexus:** standard skills in `.claude/skills/gitnexus-*/`; MCP and indexed-repo rules live only in [AGENTS.md](AGENTS.md) (`gitnexus:start` … `gitnexus:end`). See **GitNexus rules** below.
-- **Engineering plans, execution & review:** `/gitnexus-plan <task>` (implementation-ready plans via GitNexus + statement-level PDG + source verification; Deepen mode for existing plans), `/gitnexus-work [plan]` (executes a plan as impact-checked, detect_changes-gated atomic commits), `/gitnexus-review [PR|branch|range|local]` (read-only graph-backed review), `/gitnexus-lfg <task>` (plan with depth asked up front → proceed/stop gate → work → review pipeline). Specs in `.claude/skills/gitnexus-{plan,work,review,lfg}/SKILL.md` (see AGENTS.md § Engineering planning & execution).
+- After compaction or a session change, use the checkpoint to recover the task. Verify the worktree, outstanding changes and last test results before continuing. Preserve user corrections even if an older plan or memory disagrees.
+- For runs in the dev container, follow the [checkout cleanup skill](tools/gitnexus-test-cleanup/SKILL.md) even if Claude lists a personal copy. Keep failed runs and their retry inputs.
+- Check the actual hook output. A tool call succeeding does not establish that tests ran. For reproducible Claude runs, use the explicit model ID allowed by the project and organization.
 
 ## Changelog
 
-| Date       | Version | Change                                                                                                                                                   |
-| ---------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 2026-12-31 | 1.10.0  | Apply the repository cleanup steps to every run. |
-| 2026-10-17 | 1.9.0   | Require the reviewed preview's `plan_token` when applying semantic rename (#2973). |
-| 2026-07-20 | 1.8.0   | The CI review agent runs `gitnexus-review` as a coordinated swarm — six `ci-personas/` lanes dispatched via the `Agent` tool with a bounded critic gate. |
-| 2026-07-16 | 1.7.0   | `/gitnexus-plan` asks depth up front in interactive runs; `/gitnexus-lfg` gate slimmed to proceed/stop.                                                  |
-| 2026-07-16 | 1.6.0   | Renamed `/gitnexus-pr-review` to `/gitnexus-review` and added PR, branch/range, and local-change targets.                                                |
-| 2026-07-11 | 1.5.0   | Added `/gitnexus-work` and `/gitnexus-lfg` to the engineering plans & execution pointer.                                                                 |
-| 2026-07-11 | 1.4.0   | Added `/gitnexus-plan` pointer to Reference Documentation.                                                                                               |
-| 2026-04-13 | 1.3.0   | Updated GitNexus index stats after DAG refactor.                                                                                                         |
-| 2026-03-24 | 1.2.0   | Removed duplicated gitnexus:start block and scope table; replaced with pointers to AGENTS.md.                                                            |
-| 2026-03-23 | 1.1.0   | Updated agent instructions to match AGENTS.md.                                                                                                           |
-| 2026-03-22 | 1.0.0   | Added structured header and changelog.                                                                                                                   |
+| Date | Version | Change |
+| --- | --- | --- |
+| 2027-01-02 | 1.11.0 | Import shared instructions and verify checkpoints after compaction. |
+| 2026-12-31 | 1.10.0 | Apply the repository cleanup steps to each run. |
 
----
-
-## GitNexus rules
-
-See the `<!-- gitnexus:start --> … <!-- gitnexus:end -->` block in **[AGENTS.md](AGENTS.md)** for the canonical MCP tools, impact analysis rules, and index instructions.
+Earlier entries are in Git history. Keep the generated GitNexus section below intact.
 
 <!-- gitnexus:start -->
 

@@ -125,7 +125,7 @@ The [rules and label catalog](.github/scripts/triage-labels.cjs) define the avai
 
 ## Before you open a PR
 
-- [ ] Tests pass for the packages you touched (`gitnexus` and/or `gitnexus-web`).
+- [ ] Tests pass for the packages you touched. For `gitnexus/`, also run `npm run typecheck:tests` there. For `gitnexus-shared/` changes, rebuild shared and [verify both consumers](DoD.md#44-if-gitnexus-shared-changed).
 - [ ] Run `npx tsc --noEmit` in `gitnexus/` and `npx tsc -b --noEmit` in `gitnexus-web/`. Those commands use TypeScript 7. The web app tsconfig lists `lib` `DOM`/`DOM.Iterable` and `jsx: react-jsx` so React/JSX typecheck on 7. Vite/`vitest` keep `@vitejs/plugin-react` with the automatic JSX runtime. Build `gitnexus-shared/dist` first with a parent `lib/tsc.js` (a `gitnexus` install/`npm run build` does this).
 - [ ] At the repo root, run `npm ci` and `npm run lint`. ESLint uses `jiti` to load `eslint.config.mts` and the local TypeScript rules. The ESLint parser still needs the TypeScript 5.9 compiler API.
 - [ ] Run `npm run typecheck:eslint` to check the config, rules and tests with TypeScript 7. The script selects the `@typescript/native` alias explicitly because both compilers provide `tsc`.
@@ -133,7 +133,7 @@ The [rules and label catalog](.github/scripts/triage-labels.cjs) define the avai
 - [ ] No secrets, tokens, or machine-specific paths committed.
 - [ ] Documentation updated if behavior or public CLI/MCP contract changes.
 - [ ] Every new `GITNEXUS_*` environment variable has a row in the **Environment variables** table in [README.md](README.md) — variable, default, effect, and when to tune it.
-- [ ] Pre-commit hook runs clean (`.husky/pre-commit` — formatting via lint-staged + typecheck for staged packages; tests run in CI only).
+- [ ] The [pre-commit hook](TESTING.md#pre-commit-hook) passes. It runs `lint-staged` and selected typechecks. Run the tests separately.
 
 ### Fixing a static import cycle
 
