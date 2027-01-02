@@ -84,8 +84,9 @@ export async function createGroupDir(
   }
   await fsp.mkdir(groupDir, { recursive: true });
 
+  // Quoted, because YAML reads a name such as 2024 as a number.
   const template = `version: 1
-name: ${groupName}
+name: ${JSON.stringify(groupName)}
 description: ""
 
 repos: {}
