@@ -15,7 +15,7 @@ export const shortenValue = (field: string, value: string, textLimit: number): s
   cut(value, TEXT_FIELD.test(field) ? textLimit : MAX_VALUE_LENGTH);
 
 // Keep JSON parseable and avoid introducing Markdown columns or extra rows.
-const escapePipes = (json: string) => json.replaceAll('|', '\\u007c');
+const escapePipes = (json: string) => json.replaceAll('|', String.raw`\u007c`);
 const tableText = (text: string) =>
   /[|\\\r\n]/.test(text) ? escapePipes(JSON.stringify(text)) : text;
 
@@ -31,7 +31,13 @@ function formatCell(column: string, value: unknown): Cell {
   // Bare aliases and mixed expressions like [n.filePath, n.content] do
   // not tell us that every string in the column is source text.
   const field = column.includes('.') && !column.includes(',') ? column : '';
-  if (typeof value !== 'object') {
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (
+    typeof value === 'string' ||
+    typeof value === 'bigint' ||
+    typeof value === 'symbol' ||
+    typeof value === 'function'
+  ) {
     const text = shortenValue(field, String(value), 60);
     const escaped = tableText(text);
     return text === escaped ? text : jsonCell(escaped);
@@ -39,9 +45,10 @@ function formatCell(column: string, value: unknown): Cell {
 
   const encode = (entry: unknown) =>
     escapePipes(
-      JSON.stringify(entry, (key, item) =>
-        typeof item === 'string' ? shortenValue(/^\d*$/.test(key) ? field : key, item, 200) : item,
-      ) ?? 'null',
+      JSON.stringify(entry, (key, item) => {
+        if (typeof item !== 'string') return item;
+        return shortenValue(/^\d*$/.test(key) ? field : key, item, 200);
+      }) ?? 'null',
     );
   if (!Array.isArray(value)) return jsonCell(encode(value));
 
@@ -82,9 +89,9 @@ function renderCell(cell: Cell, limit: number): string {
 
 // Short columns give their unused share to longer ones, e.g. a path beside a large list.
 function cellLimit(lengths: number[], available: number): number {
-  const sorted = lengths.sort((a, b) => a - b);
-  for (const [i, length] of sorted.entries()) {
-    const share = Math.floor(available / (sorted.length - i));
+  lengths.sort((a, b) => a - b);
+  for (const [i, length] of lengths.entries()) {
+    const share = Math.floor(available / (lengths.length - i));
     if (length >= share) return share;
     available -= length;
   }
@@ -142,7 +149,10 @@ export function formatCypherTable(results: Record<string, unknown>[], columns: s
   const separator = `|${columns.map(() => '---').join('|')}|`;
   const summary = `**${results.length} results:**\n\n`;
   const heading = `${summary}${header}\n${separator}\n`;
-  const notice = (n: number) => (n ? `\n\n_(${n} more row${n === 1 ? '' : 's'})_` : '');
+  function notice(n: number): string {
+    if (!n) return '';
+    return `\n\n_(${n} more row${n === 1 ? '' : 's'})_`;
+  }
   const budget = MAX_RESULT_LENGTH - heading.length - notice(results.length - 1).length;
   if (budget < 4 * columns.length + 1)
     return summary + 'Result columns too wide. Return fewer columns or use shorter aliases.';

@@ -1105,8 +1105,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       // If multiple matches and target doesn't look like a specific path, ask for clarification
       if (targetResults.length > 1 && !isPathQuery) {
         const ids = targetResults.map((r) => String(Array.isArray(r) ? r[0] : r.id));
+        const matches = ids.map((id, i) => `${i + 1}. ${id}`).join('\n');
         const limitNote = ids.length >= 10 ? ' There can be more than these 10.' : '';
-        return `⚠️ AMBIGUOUS TARGET: Multiple matches for "${target}" found:\n\n${ids.map((id: string, i: number) => `${i + 1}. ${id}`).join('\n')}\n\nPlease use the ID of the one you mean, e.g. impact(${JSON.stringify(ids[0])}).${limitNote}`;
+        return `⚠️ AMBIGUOUS TARGET: Multiple matches for "${target}" found:\n\n${matches}\n\nPlease use the ID of the one you mean, e.g. impact(${JSON.stringify(ids[0])}).${limitNote}`;
       }
 
       // If target contains a path, pick the File node for that path. The

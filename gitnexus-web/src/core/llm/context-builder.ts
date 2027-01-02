@@ -227,6 +227,22 @@ function formatAsHybridAscii(paths: string[], maxDepth: number): string {
   const indentation = '  ';
   const fileCountSuffix = (node: TreeNode) => ` (${node.fileCount} files)`;
 
+  function measureLevel(folders: TreeNode[], depth: number, length: number) {
+    const next: TreeNode[] = [];
+    let suffixLength = 0;
+    for (const folder of folders) {
+      for (const [name, child] of folder.children) {
+        length += depth * indentation.length + name.length + (child.isFile ? 1 : 2);
+        if (length > MAX_FOLDER_TREE_LENGTH) return null;
+        if (!child.isFile) {
+          suffixLength += fileCountSuffix(child).length;
+          next.push(child);
+        }
+      }
+    }
+    return { length, suffixLength, next };
+  }
+
   // Measure unsorted levels once. Expanding a folder can be shorter than its
   // file count, so only the length without those suffixes can rule out deeper levels.
   function deepestFittingDepth(): number {
@@ -234,20 +250,11 @@ function formatAsHybridAscii(paths: string[], maxDepth: number): string {
     let length = -1; // Each entry includes a newline except the last.
     let folders = [root];
     for (let depth = 0; depth <= limit && folders.length; depth++) {
-      const next: TreeNode[] = [];
-      let suffixLength = 0;
-      for (const folder of folders) {
-        for (const [name, child] of folder.children) {
-          length += depth * indentation.length + name.length + (child.isFile ? 1 : 2);
-          if (length > MAX_FOLDER_TREE_LENGTH) return best;
-          if (!child.isFile) {
-            suffixLength += fileCountSuffix(child).length;
-            next.push(child);
-          }
-        }
-      }
-      if (length + suffixLength <= MAX_FOLDER_TREE_LENGTH) best = depth;
-      folders = next;
+      const level = measureLevel(folders, depth, length);
+      if (!level) break;
+      length = level.length;
+      if (length + level.suffixLength <= MAX_FOLDER_TREE_LENGTH) best = depth;
+      folders = level.next;
     }
     return best;
   }
