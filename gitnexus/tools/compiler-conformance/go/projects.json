@@ -98,6 +98,7 @@
     "go-typed-package-constants": 21,
     "go-undecided-satisfaction": 0,
     "go-utf16-calls": 4,
+    "go-variadic-methods": 30,
     "go-variadic-resolution": 1,
     "go-write-access": 1
   }

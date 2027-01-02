@@ -285,7 +285,7 @@
   },
   "go-method-map-key/main.go": {
     "captureGroups": 269,
-    "digest": "f495d41e57f6f822f34d7459bbb39a4a4c763d8f0bc44a5f9eae9b752ebb2dbd"
+    "digest": "0e355f39ed7c327788f9aff0c9618dacf487869749481bfc1dd06988e1b07858"
   },
   "go-mixed-chain/cmd/main.go": {
     "captureGroups": 22,
@@ -665,7 +665,7 @@
   },
   "go-variadic-resolution/internal/logger/logger.go": {
     "captureGroups": 7,
-    "digest": "022a62af8bbd32c2a56157d5692124f5fb1d2e432336478976fdb1f118438f6d"
+    "digest": "46c86dc01c789ec1bf931ad8c82541e05446da0663a349ba1154f25cc9f12b8c"
   },
   "go-write-access/main.go": {
     "captureGroups": 21,

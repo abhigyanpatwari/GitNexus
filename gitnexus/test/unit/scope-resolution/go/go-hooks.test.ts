@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it } from 'vitest';
 import {
   buildDefIndex,
   buildQualifiedNameIndex,
@@ -28,6 +28,9 @@ import {
   goValueMethodSetContains,
 } from '../../../../src/core/ingestion/languages/go/interface-impls.js';
 import { populateGoOwners } from '../../../../src/core/ingestion/languages/go/method-owners.js';
+import { goProvider } from '../../../../src/core/ingestion/languages/go.js';
+import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
+import { narrowOverloadCandidates } from '../../../../src/core/ingestion/scope-resolution/passes/overload-narrowing.js';
 
 describe('Go arity compatibility', () => {
   const makeDef = (overrides: Partial<SymbolDefinition> = {}): SymbolDefinition => ({
@@ -72,6 +75,21 @@ describe('Go arity compatibility', () => {
       arity: 5,
     };
     expect(goArityCompatibility(def, callsite)).toBe('compatible');
+  });
+
+  it('records no maximum for a variadic function, so shared narrowing keeps it', () => {
+    const source = 'package main\n\nfunc add(name string, rest ...int) {}\n';
+    const def = extractParsedFile(goProvider, source, 'main.go')?.localDefs.find(
+      (candidate) => candidate.type === 'Function',
+    );
+    assert(def);
+    expect(def).toMatchObject({
+      requiredParameterCount: 1,
+      parameterTypes: ['string', '...int'],
+    });
+    expect(def.parameterCount).toBeUndefined();
+    expect(narrowOverloadCandidates([def], 4, ['string', 'int', 'int', 'int'])).toEqual([def]);
+    expect(narrowOverloadCandidates([def], 0, [])).toEqual([]);
   });
 
   it('non-variadic rejects extra args', () => {

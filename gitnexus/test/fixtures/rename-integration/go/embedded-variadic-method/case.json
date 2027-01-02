@@ -1,0 +1,28 @@
+{
+  "language": "go",
+  "description": "Rename a variadic method of an embedded struct; preserve the outer struct's own variadic method, which has the same name and one more required parameter.",
+  "categories": ["method-family", "embedding", "variadic", "homonyms"],
+  "target": {
+    "name": "Log",
+    "kind": "Method",
+    "file": "main.go",
+    "startLine": 4
+  },
+  "newName": "Write",
+  "expect": {
+    "status": "success",
+    "edits": 2
+  },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": { "name": "main", "kind": "Function", "file": "main.go" },
+      "to": { "name": "Log", "kind": "Method", "file": "main.go", "startLine": 4 }
+    },
+    {
+      "type": "CALLS",
+      "from": { "name": "main", "kind": "Function", "file": "main.go" },
+      "to": { "name": "Log", "kind": "Method", "file": "main.go", "startLine": 8 }
+    }
+  ]
+}

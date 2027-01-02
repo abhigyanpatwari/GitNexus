@@ -208,7 +208,7 @@ export function indexedCallArity(def: SymbolDefinition, count: number, spread: b
   if (
     spread &&
     def.parameterTypes !== undefined &&
-    (!def.parameterTypes.at(-1)?.startsWith('...') || count !== def.parameterCount)
+    (!def.parameterTypes.at(-1)?.startsWith('...') || count !== def.parameterTypes.length)
   ) {
     return 'incompatible';
   }

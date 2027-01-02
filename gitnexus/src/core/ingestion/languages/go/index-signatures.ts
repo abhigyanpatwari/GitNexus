@@ -44,7 +44,10 @@ export function differentGoSignatures(
 ): boolean {
   const a = actual.signature,
     b = required.signature;
-  if (a.parameterCount === undefined || b.parameterCount === undefined) return false;
+  // A variadic signature has no maximum count, but its parameter types are known.
+  const isKnown = (signature: GoArityMetadata) =>
+    signature.parameterCount !== undefined || signature.parameterTypes !== undefined;
+  if (!isKnown(a) || !isKnown(b)) return false;
   if (a.parameterCount !== b.parameterCount) return true;
   if (
     a.requiredParameterCount !== undefined &&
