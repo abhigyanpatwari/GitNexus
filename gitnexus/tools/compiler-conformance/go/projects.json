@@ -21,6 +21,7 @@
     "go-external-tests": 5,
     "go-field-types": 1,
     "go-for-call-expr": 4,
+    "go-generic-sibling-calls": 45,
     "go-grouped-type-decl": 3,
     "go-import-assumed-package-names": 2,
     "go-inc-dec-write-access": 0,
