@@ -1478,16 +1478,19 @@ export function emitRubyScopeCaptures(
       }
     }
 
-    // Attach call arity for call expressions
+    // Attach call arity. A call without a `call` node is a bare name, which
+    // passes no arguments.
     const callTag = (['@reference.call.free', '@reference.call.member'] as const).find(
       (t) => grouped[t] !== undefined,
     );
     if (callTag !== undefined && grouped['@reference.arity'] === undefined) {
       const callNode = nodeIfType(nodeMap[callTag], 'call');
-      if (callNode !== null) {
-        const arity = computeRubyCallArity(callNode);
-        grouped['@reference.arity'] = syntheticCapture('@reference.arity', callNode, String(arity));
-      }
+      const arity = callNode === null ? 0 : computeRubyCallArity(callNode);
+      grouped['@reference.arity'] = syntheticCapture(
+        '@reference.arity',
+        callNode ?? nodeMap[callTag]!,
+        String(arity),
+      );
     }
 
     // Explicit calls always dispatch on self, even beside a same-named

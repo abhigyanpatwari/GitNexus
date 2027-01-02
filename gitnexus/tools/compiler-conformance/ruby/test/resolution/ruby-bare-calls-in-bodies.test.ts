@@ -132,3 +132,35 @@ describe('Ruby bare calls in every statement body', () => {
     expect(calls('endless_class_method')).toEqual(['Host.build']);
   });
 });
+
+describe('Ruby bare calls and the number of arguments', () => {
+  const result = useFixture(
+    'rb-bare-call-arity',
+    {
+      'twice.rb': `class Twice
+  def go(a); end
+  def go; end
+  def plain; go; end
+  def parens; go(); end
+  def in_block(list); list.each { go }; end
+  def in_if(x); if x then go end; end
+  def one; go(1); end
+end
+`,
+    },
+    { skipGraphPhases: true },
+  );
+
+  it.each([
+    ['plain', 0],
+    ['parens', 0],
+    ['in_block', 0],
+    ['in_if', 0],
+    ['one', 1],
+  ])('%s takes the definition with %i parameters', (caller, count) => {
+    const targets = getRelationships(result(), 'CALLS')
+      .filter(({ rel }) => rel.sourceId.startsWith(`Method:twice.rb:Twice.${caller}#`))
+      .map(({ rel }) => rel.targetId);
+    expect(targets).toEqual([`Method:twice.rb:Twice.go#${count}`]);
+  });
+});
