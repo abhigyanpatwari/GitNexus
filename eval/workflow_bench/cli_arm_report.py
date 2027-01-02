@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import statistics
 from collections import Counter
 from pathlib import Path
@@ -23,15 +24,19 @@ METRICS = ("cost_usd", "duration_s", "num_turns", "cache_read_input_tokens", "ou
 _CLI_COMMAND = re.compile(r"(?:![ \t]+)*gitnexus[ \t]+([a-z_-]+)(?=$|[\s;&|()<>`])")
 # Only substitutions and escapes interrupt double-quoted text. Single
 # quotes are opaque. Keep comments separate from embedded '#' in paths.
-_SHELL_TOKEN = re.compile(r"""\\.|'[^']*+'?|\$\(|[ \t\r]+|[^\s\\'"#$`;&|()<>]++|.""", re.S)
-_QUOTED_TOKEN = re.compile(r'\\.|\$\(|[^"$`\\]++|.', re.S)
+_SHELL_TOKEN = re.compile(r"""\\.|'[^']*+'?|\$\(\(?|\(\(|<<<|<<-?|[ \t\r]+|[^\s\\'"#$`;&|()<>]++|.""", re.S)
+_HEREDOC_PART = re.compile(r"""'[^'\n]*+'|"(?:\\.|[^"\\\n]++)*+"|\\.|[^\s;&|()<>'"\\]++""")
+_QUOTED_TOKEN = re.compile(r'\\.|\$\(\(?|[^"$`\\]++|.', re.S)
 _OPENERS = {'"': '"', "(": ")", "$(": ")", "`": "`"}
 
 
 def _command_boundary(raw: str, endings: list[str]) -> bool:
     """A substitution opens a command even inside double quotes."""
-    if endings and raw == endings[-1]:
+    if endings and (raw == endings[-1] or (raw == ")" and endings[-1] == "))")):
         endings.pop()
+        return False
+    if raw in ("$((", "(("):
+        endings.extend((")", "))"))
         return False
     if endings and endings[-1] == '"' and raw not in ("$(", "`"):
         return False
@@ -41,24 +46,68 @@ def _command_boundary(raw: str, endings: list[str]) -> bool:
     return raw in (";", "&", "|", "\n")
 
 
+def _skip_heredocs(command: str, pos: int, pending: list[tuple[str, bool]]) -> int:
+    # Bash reads queued bodies in redirection order after the command line.
+    for delimiter, strip_tabs in pending:
+        while pos < len(command):
+            end = command.find("\n", pos)
+            if end < 0:
+                return len(command)
+            line = command[pos:end]
+            pos = end + 1
+            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                break
+    pending.clear()
+    return pos
+
+
+def _after_token(command: str, token: re.Match, endings: list[str], pending: list[tuple[str, bool]]) -> int:
+    if token[0] == "\n":
+        return _skip_heredocs(command, token.end(), pending)
+    # A shift inside ((...)) or $((...)) is not a redirection.
+    if token[0] not in ("<<", "<<-") or "))" in endings:
+        return token.end()
+    # Adjacent quoted and bare fragments form one delimiter (<<'E'OF).
+    start = token.end()
+    while start < len(command) and command[start] in " \t":
+        start += 1
+    end = start
+    while part := _HEREDOC_PART.match(command, end):
+        end = part.end()
+    try:
+        (delimiter,) = shlex.split(command[start:end])
+    except ValueError:
+        return token.end()
+    pending.append((delimiter, token[0] == "<<-"))
+    return end
+
+
+def _next_token(command: str, pos: int, quoted: bool, word_start: bool) -> re.Match | None:
+    if quoted:
+        return _QUOTED_TOKEN.match(command, pos)
+    if word_start and command[pos] == "#":
+        pos = command.find("\n", pos)
+        if pos < 0:
+            return None
+    return _SHELL_TOKEN.match(command, pos)
+
+
 def _shell_tokens(command: str):
     endings = []
+    pending = []
     pos = 0
     word_start = True
     while pos < len(command):
         quoted = bool(endings) and endings[-1] == '"'
-        token = (_QUOTED_TOKEN if quoted else _SHELL_TOKEN).match(command, pos)
+        token = _next_token(command, pos, quoted, word_start)
+        if token is None:
+            return
         raw = token[0]
-        if not quoted and word_start and raw == "#":
-            pos = command.find("\n", pos)
-            if pos < 0:
-                return
-            continue
         separator = _command_boundary(raw, endings)
-        word_start = separator or (not quoted and (raw.isspace() or raw in ("<", ">")))
+        word_start = separator or raw.isspace() or raw in ("<", ">")
         if separator or not raw.isspace():
             yield token, separator
-        pos = token.end()
+        pos = token.end() if quoted else _after_token(command, token, endings, pending)
 
 
 def _invocations(command: str):
