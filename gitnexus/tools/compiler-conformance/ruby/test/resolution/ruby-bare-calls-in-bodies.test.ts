@@ -2,7 +2,14 @@
  * A bare name that is a statement calls a method, in whichever body it stands,
  * unless a parameter or an earlier local has that name.
  */
-import { describe, expect, getRelationships, it, useFixture } from '../../../support/fixtures.js';
+import {
+  describe,
+  expect,
+  getNodesByLabelFull,
+  getRelationships,
+  it,
+  useFixture,
+} from '../../../support/fixtures.js';
 
 /** Test name, the parameters of the method, and its body. */
 const CALLS: [string, string, string][] = [
@@ -58,6 +65,11 @@ const IMPLICIT: [string, string, string[]][] = [
   ['it_in_lambda', '-> { it }', []],
   ['it_in_if', 'list.each { if 1 then it end }', []],
   ['numbered', 'list.each { _1 }', []],
+  ['numbered_in_class_header', 'list.each { class << (begin; _1; end); end }', []],
+  ['numbered_in_heredoc', 'list.each do; puts <<~A; end\n#{begin; _1; end}\nA', []],
+  ['it_in_nested_method', 'list.each { def inner; it; end }', []],
+  ['it_with_parentheses', 'list.each { it() }', ['it']],
+  ['it_after_a_block', 'list.each { 1 }; it', ['it']],
   ['it_beside_a_parameter', 'list.each { |x| it }', ['it']],
   ['it_beside_a_lambda_parameter', '->(x) { it }', ['it']],
   ['it_outside_a_block', 'it', ['it']],
@@ -86,10 +98,14 @@ end
 describe('Ruby bare calls in every statement body', () => {
   const result = useFixture('rb-bare-calls', { 'host.rb': SOURCE }, { skipGraphPhases: true });
 
-  const calls = (caller: string) =>
-    getRelationships(result(), 'CALLS')
+  const calls = (caller: string) => {
+    // Without this, a method that is missing from the graph would look like one without calls.
+    const methods = getNodesByLabelFull(result(), 'Method').map((node) => node.properties.name);
+    expect(methods).toContain(caller);
+    return getRelationships(result(), 'CALLS')
       .filter(({ rel }) => rel.sourceId.startsWith(`Method:host.rb:Host.${caller}#`))
       .map(({ rel }) => rel.targetId.slice('Method:host.rb:'.length).replace(/#\d+$/, ''));
+  };
 
   it.each(CALLS)('%s calls the method', (caller) => {
     expect(calls(caller)).toEqual(['Host.helper']);

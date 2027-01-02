@@ -911,7 +911,22 @@ interface RubyBareReadFrame {
   parameters: string[];
   outerSelf: RubySelfContext;
   outerCaller: SyntaxNode | null;
+  /** A block, or the body of a lambda, without declared parameters. */
+  readonly implicit: boolean;
+  outerImplicit: boolean;
 }
+
+/**
+ * The names that a block without declared parameters gives to its own values,
+ * although the grammar parses them as plain identifiers. `it` has this meaning
+ * since Ruby 3.4; before, it called a method, and Ruby 3.3 warns about that.
+ */
+const RUBY_IMPLICIT_PARAMETER = /^(?:it|_[1-9])$/;
+
+const RUBY_PARAMETER_LISTS: ReadonlySet<string> = new Set([
+  'block_parameters',
+  'lambda_parameters',
+]);
 
 const NO_RUBY_BINDINGS: RubyScopeBindings = new Map();
 
@@ -977,6 +992,10 @@ function rubyBoundReadIds(
   const visible = new Map<string, RubyVisibleBinding[]>();
   // No chain is open above the root; `program` opens the first.
   let chain = -1;
+  // Whether the nearest open scope has implicit parameters.
+  let implicit = false;
+  // Lambda bodies without implicit parameters: the lambda declares its own.
+  const declaredBodies = new Set<number>();
   const steps: RubyBareReadStep[] = [{ kind: 'visit', node: root }];
   for (let step = steps.pop(); step !== undefined; step = steps.pop()) {
     if (step.kind === 'self-open') {
@@ -1015,6 +1034,8 @@ function rubyBoundReadIds(
       else if (frame.closed) caller = null;
       frame.outerChain = chain;
       if (frame.closed) chain = frame.scope.id;
+      frame.outerImplicit = implicit;
+      implicit = frame.implicit;
       frame.names = rubyScopeBindings(frame.scope, cache, heredocs);
       const declarations = rubyDeclarationPositions.get(cache)?.get(frame.scope.id) ?? [];
       const parameters = new Set(
@@ -1064,6 +1085,7 @@ function rubyBoundReadIds(
       caller = step.frame.outerCaller;
       for (const name of step.frame.names.keys()) visible.get(name)?.pop();
       chain = step.frame.outerChain;
+      implicit = step.frame.outerImplicit;
       continue;
     }
     const node = step.node;
@@ -1077,6 +1099,7 @@ function rubyBoundReadIds(
       heredocCallers.set(node.id, caller);
     }
     if (node.type === 'identifier') {
+      if (implicit && RUBY_IMPLICIT_PARAMETER.test(node.text)) bound.add(node.id);
       const localEntries = visible.get(node.text);
       const local = localEntries?.[localEntries.length - 1];
       if (
@@ -1104,6 +1127,9 @@ function rubyBoundReadIds(
     // chain), open this scope's frame, the rest of its children, close it.
     const headers = rubyScopeHeaderNodes(node);
     const headerIds = new Set(headers.map((header) => header.id));
+    const declares = children.some((child) => RUBY_PARAMETER_LISTS.has(child.type));
+    if (declares && node.type === 'lambda')
+      for (const child of children) declaredBodies.add(child.id);
     const frame: RubyBareReadFrame = {
       scope: node,
       closed,
@@ -1112,6 +1138,8 @@ function rubyBoundReadIds(
       parameters: [],
       outerSelf: self,
       outerCaller: caller,
+      implicit: !closed && !declares && !declaredBodies.has(node.id),
+      outerImplicit: implicit,
     };
     // Receiver ownership follows the syntax scope through its headers too;
     // local-read activation still opens only after those headers are visited.
@@ -1145,21 +1173,6 @@ export function rubyBareNameIsLocalRead(
   cache: Map<number, RubyScopeBindings>,
 ): boolean {
   return rubyBoundReadIds(identifier.tree.rootNode, cache).has(identifier.id);
-}
-
-/**
- * `it` and `_1` … `_9` in a block that declares no parameters are the values
- * the block receives, although the grammar parses them as plain identifiers.
- */
-function rubyReadsImplicitParameter(identifier: SyntaxNode): boolean {
-  if (!/^(?:it|_[1-9])$/.test(identifier.text)) return false;
-  for (let node = identifier.parent; node !== null; node = node.parent) {
-    if (RUBY_CLOSED_LOCAL_SCOPES.has(node.type)) return false;
-    if (node.type !== 'block' && node.type !== 'do_block') continue;
-    const owner = node.parent?.type === 'lambda' ? node.parent : node;
-    return owner.childForFieldName('parameters') === null;
-  }
-  return false;
 }
 
 export function emitRubyScopeCaptures(
@@ -1378,11 +1391,7 @@ export function emitRubyScopeCaptures(
       nodeIfType(nodeMap['@reference.call.free'], 'body_statement', 'identifier') !== null
     ) {
       const bare = nodeIfType(nodeMap['@reference.name'], 'identifier');
-      if (
-        bare !== null &&
-        (rubyBareNameIsLocalRead(bare, bareReadBindings) || rubyReadsImplicitParameter(bare))
-      )
-        continue;
+      if (bare !== null && rubyBareNameIsLocalRead(bare, bareReadBindings)) continue;
     }
 
     // Intercept heritage calls (include/extend/prepend) — encode as
