@@ -616,7 +616,7 @@ const renderSkillMarkdown = (
   lines.push('---');
   lines.push(`name: ${skillName}`);
   lines.push(
-    `description: "Skill for the ${community.label} area of ${projectName}. ${community.symbolCount} symbols across ${files.length} files."`,
+    `description: ${JSON.stringify(`Skill for the ${community.label} area of ${projectName}. ${community.symbolCount} symbols across ${files.length} files.`)}`,
   );
   lines.push('---');
   lines.push('');
@@ -649,7 +649,7 @@ const renderSkillMarkdown = (
   for (const f of files.slice(0, 10)) {
     const symbolList = f.symbols.slice(0, 5).join(', ');
     const suffix = f.symbols.length > 5 ? ` (+${f.symbols.length - 5})` : '';
-    lines.push(`| \`${f.relativePath}\` | ${symbolList}${suffix} |`);
+    lines.push(`| ${tableCell(codeSpan(f.relativePath))} | ${tableCell(symbolList)}${suffix} |`);
   }
   lines.push('');
 
@@ -661,7 +661,7 @@ const renderSkillMarkdown = (
     lines.push('');
     for (const ep of entryPoints.slice(0, 5)) {
       const location = ep.line === undefined ? ep.filePath : `${ep.filePath}:${ep.line}`;
-      lines.push(`- **\`${ep.name}\`** (${ep.label}) \u2014 \`${location}\``);
+      lines.push(`- **${codeSpan(ep.name)}** (${ep.label}) \u2014 ${codeSpan(location)}`);
     }
     lines.push('');
   }
@@ -676,7 +676,9 @@ const renderSkillMarkdown = (
     return a.label.localeCompare(b.label);
   });
   for (const m of sortedMembers.slice(0, 20)) {
-    lines.push(`| \`${m.name}\` | ${m.label} | \`${m.filePath}\` | ${m.line ?? ''} |`);
+    lines.push(
+      `| ${tableCell(codeSpan(m.name))} | ${m.label} | ${tableCell(codeSpan(m.filePath))} | ${m.line ?? ''} |`,
+    );
   }
   lines.push('');
 
@@ -687,7 +689,9 @@ const renderSkillMarkdown = (
     lines.push('| Flow | Type | Steps |');
     lines.push('|------|------|-------|');
     for (const f of flows.slice(0, 10)) {
-      lines.push(`| \`${f.heuristicLabel}\` | ${f.processType} | ${f.stepCount} |`);
+      lines.push(
+        `| ${tableCell(codeSpan(f.heuristicLabel))} | ${f.processType} | ${f.stepCount} |`,
+      );
     }
     lines.push('');
   }
@@ -699,7 +703,7 @@ const renderSkillMarkdown = (
     lines.push('| Area | Connections |');
     lines.push('|------|-------------|');
     for (const c of connections.slice(0, 8)) {
-      lines.push(`| ${c.targetLabel} | ${c.count} calls |`);
+      lines.push(`| ${tableCell(c.targetLabel)} | ${c.count} calls |`);
     }
     lines.push('');
   }
@@ -713,9 +717,11 @@ const renderSkillMarkdown = (
         : community.label;
   lines.push('## How to Explore');
   lines.push('');
-  lines.push(`1. \`context({name: "${firstEntry}"})\` \u2014 see callers and callees`);
   lines.push(
-    `2. \`query({search_query: "${community.label.toLowerCase()}"})\` \u2014 find related execution flows`,
+    `1. ${codeSpan(`context({name: ${JSON.stringify(firstEntry)}})`)} \u2014 see callers and callees`,
+  );
+  lines.push(
+    `2. ${codeSpan(`query({search_query: ${JSON.stringify(community.label.toLowerCase())}})`)} \u2014 find related execution flows`,
   );
   lines.push('3. Read key files listed above for implementation details');
   lines.push(
@@ -729,6 +735,17 @@ const renderSkillMarkdown = (
 // ============================================================================
 // UTILITY HELPERS
 // ============================================================================
+
+/** Format text as inline code. The fence is longer than any run of backticks in the text. */
+const codeSpan = (text: string): string => {
+  const runs = text.match(/`+/g);
+  if (!runs) return `\`${text}\``;
+  const fence = '`'.repeat(Math.max(...runs.map((run) => run.length)) + 1);
+  return `${fence} ${text} ${fence}`;
+};
+
+/** Escape the pipes in a table cell. They split the cell even inside inline code. */
+const tableCell = (text: string): string => text.replaceAll('|', '\\|');
 
 /**
  * @brief Convert a community label to a kebab-case directory name
