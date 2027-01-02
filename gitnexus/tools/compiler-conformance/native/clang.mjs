@@ -32,7 +32,6 @@ function isProjectDefinition(node, source, state) {
 // once even when the header occurs in several translation units.
 function declaration(node, source, state, isTemplate) {
   const position = state.positions.get(source);
-  assert.ok(position, 'Declaration outside the project in ' + source);
   const at = source + '#' + position(node.range.begin.offset);
   const { mangledName, name } = node;
   const entry = { name, at };
@@ -90,6 +89,8 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
   const { tree: ast, diagnostics } = compilerTree(project.root, file, compiler, flags);
   const position = state.positions.get(file);
   // Declaration IDs are unique only within a single invocation of Clang.
+  // System headers can use a selected name for declarations of their own. A
+  // project call to one of them has no symbol here and fails below.
   const symbols = new Map();
   const memberDeclarations = new Map();
   const pending = [];
@@ -99,17 +100,17 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
     // Clang can repeat an instantiation by ID alone under a redeclared template.
     // Require an earlier declaration with a real location in this translation unit.
     if (isTemplate && !node.range && symbols.has(node.id)) return from;
-    if (project.names.has(node.name))
+    if (project.names.has(node.name) && state.positions.has(source))
       symbols.set(node.id, declaration(node, source, state, isTemplate));
     // A same-file out-of-line method shares its caller with the in-class
     // declaration. Follow Clang's exact redeclaration ID across overloads.
     // Delay position conversion until the body. Unrelated macro declarations
     // can have expansion locations without a direct byte offset.
-    const offset = memberDeclarations.get(node.previousDecl) ?? node.range?.begin.offset;
-    if (node.kind === 'CXXMethodDecl' && source === file) memberDeclarations.set(node.id, offset);
+    const previous = memberDeclarations.get(node.previousDecl);
+    const offset = previous?.source === source ? previous.offset : node.range?.begin.offset;
+    if (node.kind === 'CXXMethodDecl') memberDeclarations.set(node.id, { source, offset });
     if (!isProjectDefinition(node, source, state)) return from;
-    assert.equal(source, file, 'Put fixture definitions in source files');
-    return file + '#' + position(offset);
+    return source + '#' + state.positions.get(source)(offset);
   }
 
   function visit(node, from, isTemplate = false) {
@@ -122,17 +123,18 @@ function collectTranslationUnit(project, file, compiler, flags, state) {
       const site = rejectedCall(node, file, project.names, position, diagnostics);
       if (site) state.rejected.push(site);
     }
-    if (invocations.has(node.kind)) {
+    if (invocations.has(node.kind) && state.positions.has(source)) {
       const reference = callee(node);
       if (reference && project.names.has(reference.name)) {
         const { begin, end } = node.range;
+        const at = state.positions.get(source);
         pending.push({
           name: reference.name,
           id: reference.id,
-          file,
+          file: source,
           from,
-          start: position(begin.offset),
-          end: position(end.offset + end.tokLen),
+          start: at(begin.offset),
+          end: at(end.offset + end.tokLen),
         });
       }
     }

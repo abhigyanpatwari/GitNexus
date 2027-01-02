@@ -3,6 +3,8 @@ import {
   applyCppMemberLookupSideChannel,
   clearCppMemberLookupState,
   collectCppMemberLookupSideChannel,
+  cppConstantArgument,
+  cppConversionTemplateOwners,
   cppTypeNameAt,
   type CppMemberLookupSideChannel,
 } from '../../../../src/core/ingestion/languages/cpp/member-lookup.js';
@@ -23,6 +25,7 @@ import {
 } from '../../../../src/core/ingestion/languages/cpp/capture-side-channel.js';
 
 import {
+  cppArrowObject,
   cppImplicitObjectFacts,
   cppReceiverUsesArrow,
   setCppImplicitObjects,
@@ -39,6 +42,7 @@ it.each([
   { methods: { key: { cv: 'const', isConversionFunction: 'true' } }, receivers: {} },
   { methods: { key: { cv: 'none', conditionalExplicit: 'true' } }, receivers: {} },
   { methods: { key: { cv: 'none', restrictedAccess: 'true' } }, receivers: {} },
+  { methods: { key: { cv: 'none', isConstrained: 'true' } }, receivers: {} },
   { methods: { key: { cv: 'none', isStatic: 'true' } }, receivers: {} },
   { methods: { key: { cv: 'none', isProtected: 1 } }, receivers: {} },
 ])('discards malformed implicit object facts from the parse worker (%#)', (payload) => {
@@ -56,6 +60,95 @@ describe('C++ member-lookup capture side-channel', () => {
   beforeEach(() => {
     clearCppMemberLookupState();
   });
+
+  it('keeps a global forward separate from an unnamed namespace definition', () => {
+    const file = 'lexical.cpp';
+    const parsed = extractParsedFile(
+      cppProvider,
+      `template<class T = int> struct X;
+namespace { template<class U> struct X {}; }`,
+      file,
+    );
+    const classes = parsed?.localDefs.filter((def) => def.qualifiedName === 'X');
+    expect(new Set(classes?.map((def) => def.nodeId)).size).toBe(2);
+    const facts = collectCppMemberLookupSideChannel(file).typeNames;
+    const body = facts?.find((entry) => entry.name === 'X' && entry.startLine === 2);
+    expect(body?.templateArity).toBe(1);
+    expect(body?.requiredTemplateArity).toBeUndefined();
+  });
+
+  it.each([
+    ['int*', 'int*'],
+    ['int**', 'int**'],
+    ['const int*', 'const int*'],
+    ['T*', 'U*'],
+  ])('keeps %s from an earlier opening of the same unnamed namespace', (type, expected) => {
+    const file = 'reopened.cpp';
+    extractParsedFile(
+      cppProvider,
+      `namespace { template<class T, class A = ${type}> struct X; }
+namespace { template<class U, class B> struct X {}; }`,
+      file,
+    );
+    const body = collectCppMemberLookupSideChannel(file).typeNames?.find(
+      (entry) => entry.name === 'X' && entry.startLine === 2,
+    );
+    expect(body).toMatchObject({
+      requiredTemplateArity: 1,
+      parameterSlots: [{ name: 'U' }, { name: 'B', defaultType: expected }],
+    });
+  });
+
+  it('keeps unrelated worker facts when a forward default needs lexical lookup', () => {
+    const file = 'unsupported-default.cpp';
+    extractParsedFile(
+      cppProvider,
+      `struct Widget {};
+template<class T = Widget> struct Box;
+template<class U> struct Box {};
+struct Base { void read(); };
+struct Child : Base { using Base::read; friend struct Peer; };`,
+      file,
+    );
+    const facts = collectCppMemberLookupSideChannel(file);
+    const body = facts.typeNames?.find((entry) => entry.name === 'Box' && entry.startLine === 3);
+    expect(body).toMatchObject({
+      templateArity: 1,
+      requiredTemplateArity: 0,
+      parameterSlots: [
+        { name: 'U', defaultType: 'Widget', defaultPosition: { startLine: 2, startCol: 27 } },
+      ],
+    });
+    expect(facts.memberUsings).toHaveLength(1);
+    expect(facts.baseEdges).toHaveLength(1);
+    expect(facts.classFriends).toHaveLength(1);
+    clearCppMemberLookupState();
+    applyCppMemberLookupSideChannel(file, structuredClone(facts));
+    expect(collectCppMemberLookupSideChannel(file)).toEqual(facts);
+  });
+
+  it.each(['42', '-7', '0x2aU', 'true', "'x'", "L'x'", "u'x'", "U'x'", "u8'x'", 'nullptr'])(
+    'retains a non-type default of %s on the completed class',
+    (value) => {
+      const file = 'forward-value.cpp';
+      extractParsedFile(
+        cppProvider,
+        `template<auto N = ${value}, class T = int> struct Box;
+template<auto M, class U> struct Box {};`,
+        file,
+      );
+      const body = collectCppMemberLookupSideChannel(file).typeNames?.find(
+        (entry) => entry.name === 'Box' && entry.startLine === 2,
+      );
+      expect(body).toMatchObject({
+        requiredTemplateArity: 0,
+        parameterSlots: [
+          { name: 'M', defaultType: value },
+          { name: 'U', defaultType: 'int' },
+        ],
+      });
+    },
+  );
 
   it('preserves source text and offsets after a commented macro pragma', () => {
     const source = [
@@ -298,7 +391,8 @@ describe('C++ member-lookup capture side-channel', () => {
 
   it('preserves arrow syntax before an alias from a header is bound', () => {
     const file = 'pointer.cpp';
-    const source = 'void f(Ptr p, Ref r) { p->read(); r.read(); }';
+    const source =
+      'void f(Ptr p, Ref r) { const auto c = make(); p->read(); r.read(); c->read(); make()->read(); }';
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ captures');
     const payload = JSON.parse(JSON.stringify(collectCppCaptureSideChannel(file)));
@@ -306,11 +400,93 @@ describe('C++ member-lookup capture side-channel', () => {
     applyCppCaptureSideChannel({ ...parsed, captureSideChannel: payload });
     const calls = parsed.referenceSites.filter((site) => site.kind === 'call');
     expect(
-      calls.map((site) => [site.explicitReceiver?.name, cppReceiverUsesArrow(file, site)]),
+      calls
+        .filter((site) => site.callForm === 'member')
+        .map((site) => [
+          site.explicitReceiver?.name,
+          cppReceiverUsesArrow(file, site),
+          cppArrowObject(file, site),
+        ]),
     ).toEqual([
-      ['p', true],
-      ['r', false],
+      ['p', true, 'none'],
+      ['r', false, undefined],
+      ['c', true, 'const'],
+      ['make()', true, 'result'],
     ]);
+  });
+
+  it('replays the kind and slot of each factory template parameter, including a pack', () => {
+    const file = 'factory.cpp';
+    const source = `template<class T, int N = 0>
+T make();
+template<class T>
+T* build() { return nullptr; }
+template<class... Ts>
+int many();
+template<class T>
+auto deduced() { return T{}; }`;
+    const parsed = extractParsedFile(cppProvider, source, file);
+    if (!parsed) throw new Error('Missing C++ factory captures');
+    const snapshot = structuredClone(collectCppCaptureSideChannel(file));
+    clearCppMemberLookupState();
+    applyCppCaptureSideChannel({ ...parsed, captureSideChannel: snapshot });
+    expect(cppTypeNameAt(file, { startLine: 2, startCol: 0 })).toMatchObject({
+      name: 'make',
+      parameterKinds: ['type', 'value'],
+      parameterSlots: [{ name: 'T' }, { name: 'N', defaultType: '0' }],
+    });
+    expect(cppTypeNameAt(file, { startLine: 4, startCol: 0 })).toMatchObject({
+      name: 'build',
+      parameterKinds: ['type'],
+      parameterSlots: [{ name: 'T' }],
+    });
+    expect(cppTypeNameAt(file, { startLine: 6, startCol: 0 })).toMatchObject({
+      name: 'many',
+      parameterKinds: ['type'],
+      parameterSlots: [{ name: 'Ts', pack: true }],
+    });
+    expect(cppTypeNameAt(file, { startLine: 8, startCol: 0 })).toMatchObject({
+      name: 'deduced',
+      deducedReturn: 'T',
+    });
+  });
+
+  it('replays constants and conversion function templates after a worker transfer', () => {
+    const file = 'constants.cpp';
+    const source = `constexpr int one = 1;
+const long wide = 4;
+constexpr int computed = one + 1;
+enum Color { Red, Green = 5, Blue };
+struct Any { template<class T> operator T() const; };`;
+    const parsed = extractParsedFile(cppProvider, source, file);
+    if (!parsed) throw new Error('Missing C++ captures');
+    const payload = JSON.parse(JSON.stringify(collectCppCaptureSideChannel(file)));
+    clearCppMemberLookupState();
+    expect(cppConversionTemplateOwners(file)).toEqual([]);
+    applyCppCaptureSideChannel({ ...parsed, captureSideChannel: payload });
+
+    expect(cppConversionTemplateOwners(file)).toEqual(['Any']);
+    const values = ['one', 'wide', 'computed', 'Red', 'Green', 'Blue'].map((name) => {
+      const def = parsed.localDefs.find((candidate) => candidate.qualifiedName === name);
+      return def && cppConstantArgument(def)?.replace(def.nodeId, name).replace('\0', ' ');
+    });
+    const color = 'enum:constants.cpp:4:0';
+    expect(values).toEqual(['1', '4l', '?=computed', `0 ${color}`, `5 ${color}`, `6 ${color}`]);
+  });
+
+  it.each([
+    { startLine: 1 },
+    { startLine: 1, startCol: 0, value: 4 },
+    { startLine: 1, startCol: 0, member: true },
+    { startLine: 1, startCol: 0, scoped: 'yes' },
+  ])('discards a malformed constant from the parse worker (%#)', (constant) => {
+    const file = 'broken-constant.cpp';
+    const facts = { baseEdges: [], memberUsings: [], typeNames: [] };
+    applyCppMemberLookupSideChannel(file, {
+      ...facts,
+      constants: [constant],
+    } as unknown as CppMemberLookupSideChannel);
+    expect(collectCppMemberLookupSideChannel(file).constants).toBeUndefined();
   });
 
   it('replays sparse type names and invalidates positions when the file changes', () => {
@@ -361,6 +537,8 @@ describe('C++ member-lookup capture side-channel', () => {
       'struct Primary<constInt> {};',
       'template<>',
       'struct Primary<const Int> {};',
+      'template<>',
+      'struct Primary<Outer<unsigned int>::X> {};',
     ].join('\n');
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ captures');
@@ -430,6 +608,7 @@ describe('C++ member-lookup capture side-channel', () => {
     expect(cppTypeNameAt(file, at(24))?.specializationArguments).toBeUndefined();
     expect(cppTypeNameAt(file, at(42))?.specializationArguments).toBe('<constInt>');
     expect(cppTypeNameAt(file, at(44))?.specializationArguments).toBe('<const Int>');
+    expect(cppTypeNameAt(file, at(46))?.specializationArguments).toBe('<Outer<unsigned int>::X>');
     expect(cppTypeNameAt(file, at(30))?.parameterKinds).toEqual(['type']);
     expect(cppTypeNameAt(file, at(30))?.templateArity).toBeUndefined();
     expect(cppTypeNameAt(file, at(32))?.parameterKinds).toEqual(['unsigned']);
@@ -463,16 +642,22 @@ describe('C++ member-lookup capture side-channel', () => {
     [null],
     [{ name: 'X', startLine: 0, startCol: 0 }],
     [{ name: 'X', startLine: 1, startCol: 0, specialization: 'true' }],
+    [{ name: 'X', startLine: 1, startCol: 0, deducedReturn: true }],
     [{ name: 'X', startLine: 1, startCol: 0, specialization: true, specializationArguments: 2 }],
     [{ name: 'X', startLine: 1, startCol: 0, specializationArguments: '<constInt>' }],
     [{ name: 'X', startLine: 1, startCol: -1 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: '1' }],
     [{ name: 'X', startLine: 1, startCol: 0, requiredTemplateArity: 0 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, requiredTemplateArity: -1 }],
+    [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, requiredTemplateArity: 1 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 2, requiredTemplateArity: 3 }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, parameterKinds: ['bad'] }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 1, parameterKinds: [{ typeName: 1 }] }],
     [{ name: 'X', startLine: 1, startCol: 0, templateArity: 2, parameterKinds: ['value'] }],
+    [{ name: 'X', startLine: 1, startCol: 0, returnGuard: null }],
+    [{ name: 'X', startLine: 1, startCol: 0, returnGuard: { kind: 'atomic', name: 'X' } }],
+    [{ name: 'X', startLine: 1, startCol: 0, returnGuard: { kind: 'not', child: {} } }],
+    [{ name: 'X', startLine: 1, startCol: 0, returnGuard: { kind: 'and', children: [1] } }],
     [{ name: 'X', startLine: 1, startCol: 0, parameterKinds: ['type'], parameterSlots: [] }],
     [{ name: 'X', startLine: 1, startCol: 0, parameterKinds: ['type'], parameterSlots: [null] }],
     [
@@ -491,6 +676,15 @@ describe('C++ member-lookup capture side-channel', () => {
         startCol: 0,
         parameterKinds: ['type'],
         parameterSlots: [{ defaultType: false }],
+      },
+    ],
+    [
+      {
+        name: 'X',
+        startLine: 1,
+        startCol: 0,
+        parameterKinds: ['type'],
+        parameterSlots: [{ defaultType: 'T', defaultPosition: { startLine: 0, startCol: 0 } }],
       },
     ],
     [{ name: null, startLine: 1, startCol: 0 }],
@@ -544,6 +738,17 @@ describe('C++ member-lookup capture side-channel', () => {
       memberUsings: [],
     },
     { baseEdges: [], memberUsings: [{ childName: 'D', baseName: 'B', memberName: 1 }] },
+    {
+      baseEdges: [],
+      memberUsings: [
+        {
+          childName: 'D',
+          baseName: 'B',
+          memberName: 'run',
+          position: { startLine: 0, startCol: 1 },
+        },
+      ],
+    },
   ])('discards malformed worker inheritance evidence (%#)', (payload) => {
     const file = 'broken-hierarchy.cpp';
     const parsed = extractParsedFile(cppProvider, 'struct B {}; struct D : B {};', file)!;
@@ -568,6 +773,14 @@ describe('C++ member-lookup capture side-channel', () => {
     });
     clearCppMemberLookupState();
     applyCppCaptureSideChannel(copy);
+    expect(
+      copy.referenceSites
+        .filter((site) => site.kind === 'inherits' && ['Other', 'Plain'].includes(site.name))
+        .map((site) => [site.name, site.typeArguments]),
+    ).toEqual([
+      ['Other', []],
+      ['Plain', undefined],
+    ]);
     const { baseEdges } = collectCppMemberLookupSideChannel(file);
     expect(baseEdges.map((edge) => [edge.baseName, edge.templateArguments])).toEqual([
       ['Base', '<int>'],
@@ -597,6 +810,7 @@ describe('C++ member-lookup capture side-channel', () => {
           baseName: 'Base',
           baseQualifiedName: 'detail.Base',
           memberName: 'select',
+          position: { startLine: 7, startCol: 2 },
         },
       ],
     };
@@ -620,6 +834,7 @@ describe('C++ member-lookup capture side-channel', () => {
       JSON.stringify(collectCppCaptureSideChannel('main.cpp')),
     ) as CppCaptureSideChannel;
     expect(snapshot.memberLookup.memberUsings.map((using) => using.memberName)).toEqual(['run']);
+    expect(snapshot.memberLookup.memberUsings[0].position).toEqual({ startLine: 2, startCol: 2 });
     expect(snapshot.usingDeclarations).toEqual([
       {
         namespace: 'helpers',

@@ -471,7 +471,6 @@ type ReceiverBoundProviderSubset = Pick<
   | 'resolveNamespaceChains'
   | 'resolveQualifiedCallee'
   | 'resolveQualifiedTypeSpellings'
-  | 'splitQualifiedCallee'
 > &
   Partial<Pick<ScopeResolver, 'languageProvider'>>;
 
@@ -1372,32 +1371,6 @@ function emitReceiverBoundCallsInPass(
       tail,
     );
   };
-  // A qualified callee as the free-call head of a compound receiver
-  // (`rp::make().m()`, or `x` bound to `rp::make`): the definition the
-  // qualified CALL resolves to, so its declared return type can type the
-  // receiver. Asked without call-site arity, so an ambiguous answer is none.
-  const splitQualifiedCallee = provider.splitQualifiedCallee;
-  const resolveQualifiedReceiverMember = provider.resolveQualifiedReceiverMember;
-  const resolveQualifiedCallee =
-    resolveProviderQualifiedCallee ??
-    (splitQualifiedCallee === undefined || resolveQualifiedReceiverMember === undefined
-      ? undefined
-      : (
-          callee: string,
-          inScope: ScopeId,
-          position?: TypeRef['lookupPosition'],
-        ): SymbolDefinition | undefined => {
-          const parts = splitQualifiedCallee(callee, inScope, scopes, position);
-          if (parts === undefined) return undefined;
-          const def = resolveQualifiedReceiverMember(
-            parts.receiver,
-            parts.member,
-            inScope,
-            scopes,
-            parsedFiles,
-          );
-          return def === 'ambiguous' ? undefined : def;
-        });
   const stableTypeBindings =
     options.onSelectedCall === undefined && options.recordSourceBinding === undefined;
   // Case 4 reads each simple binding at its declaration position. Its lookup
@@ -1555,7 +1528,7 @@ function emitReceiverBoundCallsInPass(
     resolveThisViaEnclosingClass: provider.resolveThisViaEnclosingClass,
     qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
     matchTemplateSpecializations: provider.matchTemplateSpecializations,
-    resolveQualifiedCallee,
+    resolveQualifiedCallee: resolveProviderQualifiedCallee,
   };
   // Loop-invariant: every hook comes off the pass arguments, so the evidence for
   // `classifyReceiverOrigin` is built once here rather than per dropped site.
@@ -2725,7 +2698,10 @@ function emitReceiverBoundCallsInPass(
             ? undefined
             : options.selectedCalls?.get(selectedCallKey(parsed.filePath, producer.range));
         const returned =
-          selected == null ? undefined : index.declaredReturnTypeByCallableId.get(selected.nodeId);
+          selected == null
+            ? undefined
+            : (index.declaredReturnTypeByCallableId.get(selected.nodeId) ??
+              producer?.declaredMemberResult?.(selected, index));
         const indexOperandCheck = IndexOperandCheck.forChain(decodedChain, site.name);
         // A selected method without a return annotation may still have a proven body result.
         const foldBody = selected?.untypedReturnKind !== undefined && returned === undefined;
@@ -2738,6 +2714,8 @@ function emitReceiverBoundCallsInPass(
           index,
           options: {
             ...fileCompoundOpts,
+            // A shared namespace snapshot still needs the exact receiver position.
+            lookupPosition: site.atRange,
             receiverChain: site.receiverChain,
             subscriptSite: site,
             indexOperandPosition: site.atRange,

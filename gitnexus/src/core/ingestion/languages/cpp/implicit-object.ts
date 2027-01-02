@@ -20,10 +20,17 @@ export interface CppMethodObject extends CppImplicitObject {
   readonly isConversionFunction?: true;
   readonly conditionalExplicit?: true;
   readonly restrictedAccess?: true;
+  /** A trailing requires-clause can remove the member for some arguments. */
+  readonly isConstrained?: true;
   readonly isProtected?: true;
   /** Static members can still have an access record, but no implicit object. */
   readonly isStatic?: true;
 }
+
+/** The object before an arrow can be a wrapper with its own operator->. A "const auto"
+ * variable is const. The result of a call is const if the function says so, and so is
+ * a decltype(auto) variable, which has exactly the type of its initializer. */
+export type CppArrowObject = KnownCv | 'result' | 'exact';
 
 export type CppFieldAccess = 'restricted' | 'mutable' | 'independent';
 
@@ -32,7 +39,7 @@ export interface CppImplicitObjectFacts {
   readonly methods: Record<string, CppMethodObject>;
   readonly receivers: Record<string, CppImplicitObject>;
   /** The pointer may be hidden behind a typedef in a different file. */
-  arrows?: Record<string, true>;
+  arrows?: Record<string, CppArrowObject>;
   /** Only fields whose access or cv rules differ from a public data member. */
   fields?: Record<string, CppFieldAccess>;
   /** Non-public aliases and nested types need an access check at the use. */
@@ -45,18 +52,26 @@ export function clearCppImplicitObjects(): void {
   factsByFile.clear();
 }
 
+const CV_VALUES: readonly KnownCv[] = ['none', 'const', 'volatile', 'const volatile'];
+
+/** The cv and the category of a captured object have known values. */
+export function isCppImplicitObject(object: Partial<CppImplicitObject> | undefined): boolean {
+  return (
+    !!object &&
+    (CV_VALUES as readonly unknown[]).includes(object.cv) &&
+    [undefined, 'rvalue', 'lvalue'].includes(object.category)
+  );
+}
+
 function isObjectTable(value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   return Object.values(value).every(
     (object) =>
-      object &&
-      ['none', 'const', 'volatile', 'const volatile'].includes(object.cv) &&
-      (object.category === undefined ||
-        object.category === 'rvalue' ||
-        object.category === 'lvalue') &&
+      isCppImplicitObject(object) &&
       (object.isConversionFunction === undefined || object.isConversionFunction === true) &&
       (object.conditionalExplicit === undefined || object.conditionalExplicit === true) &&
       (object.restrictedAccess === undefined || object.restrictedAccess === true) &&
+      (object.isConstrained === undefined || object.isConstrained === true) &&
       (object.isProtected === undefined || object.isProtected === true) &&
       (object.isStatic === undefined || object.isStatic === true),
   );
@@ -73,7 +88,7 @@ function validSiteValues(sites: unknown, allowed: readonly unknown[]): boolean {
 }
 
 function validArrowSites(sites: unknown): boolean {
-  return validSiteValues(sites, [true]);
+  return validSiteValues(sites, [...CV_VALUES, 'result', 'exact'] satisfies CppArrowObject[]);
 }
 
 export function setCppImplicitObjects(file: string, facts?: CppImplicitObjectFacts): void {
@@ -101,7 +116,11 @@ export function cppImplicitObjectFacts(file: string): CppImplicitObjectFacts | u
 }
 
 export function cppReceiverUsesArrow(file: string, site: ReferenceSite): boolean {
-  return factsByFile.get(file)?.arrows?.[sourceRangeKey(site.atRange)] === true;
+  return factsByFile.get(file)?.arrows?.[sourceRangeKey(site.atRange)] !== undefined;
+}
+
+export function cppArrowObject(file: string, site: ReferenceSite): CppArrowObject | undefined {
+  return factsByFile.get(file)?.arrows?.[sourceRangeKey(site.atRange)];
 }
 
 export function cppFieldAccess(def: SymbolDefinition): CppFieldAccess | undefined {

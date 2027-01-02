@@ -1,8 +1,11 @@
-import { cppTypedefName, declaredCppMethodObject } from './cpp/captures.js';
+import { cppLayeredReturnType, cppTypedefName, declaredCppMethodObject } from './cpp/captures.js';
 import { cppReceiverQualifier } from './cpp/implicit-object.js';
 import { cppNamespaceFunctionSuffix } from './cpp/namespace-function.js';
+import { cppPointerReturns } from './cpp/query.js';
+import { isCppMemberTemplate } from './cpp/template-parameters.js';
 import {
   cppClassOwnerKey,
+  cppDeclarationOf,
   findCppFunctionDeclarator,
   resolveCppDetachedOwnerName,
   unwrapCppQualifiedNameNode,
@@ -320,11 +323,7 @@ const cppLabelOverride: NonNullable<LanguageProvider['labelOverride']> = (
   // captured as an identifier under template_declaration. There is no sibling
   // method capture to keep. A friend declaration has a different parent.
   const template = functionNode.parent;
-  if (
-    template?.type === 'template_declaration' &&
-    template.parent?.type === 'field_declaration_list'
-  )
-    return 'Method';
+  if (template && isCppMemberTemplate(template)) return 'Method';
   return isCppInsideClassOrStruct(functionNode) ? null : defaultLabel;
 };
 
@@ -466,6 +465,20 @@ export const cppProvider = defineLanguage({
     },
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: `${CPP_QUERIES}
+    ;; Each declarator owns its own parameter list, even when several
+    ;; prototypes share the declaration's type specifier.
+    (declaration declarator: ${cppPointerReturns('@name')} @definition.function)
+    (declaration
+      "," declarator: [
+        (function_declarator declarator: [(identifier) (operator_name)] @name)
+        (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))
+        (pointer_declarator declarator:
+          (reference_declarator (function_declarator declarator: (identifier) @name)))
+        (reference_declarator
+          (function_declarator declarator: [(identifier) (operator_name)] @name))
+      ] @definition.function)
+    ;; CPP_QUERIES already covers definitions with one or two stars.
+    (function_definition declarator: ${cppPointerReturns('@name', 3)}) @definition.function
     (type_definition
       type: [
         (union_specifier !name body: (field_declaration_list)) @definition.union
@@ -498,6 +511,19 @@ export const cppProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(cppFieldConfig),
   methodExtractor: createMethodExtractor({
     ...cppMethodConfig,
+    methodNodeTypes: [
+      ...cppMethodConfig.methodNodeTypes,
+      'function_declarator',
+      'pointer_declarator',
+      'reference_declarator',
+    ],
+    isStatic: (node, filePath) => cppMethodConfig.isStatic(cppDeclarationOf(node), filePath),
+    extractReturnType(node) {
+      return (
+        cppLayeredReturnType(node, findCppFunctionDeclarator(node)) ??
+        cppMethodConfig.extractReturnType(cppDeclarationOf(node))
+      );
+    },
     extractGraphIdSuffix: (node) =>
       cppNamespaceFunctionSuffix(node, cppClassExtractor.qualifyScopeName),
     // Use the class extractor's owner for the overload group too.
@@ -507,6 +533,14 @@ export const cppProvider = defineLanguage({
   resolveDetachedOwnerName: resolveCppDetachedOwnerName,
   classOwnerKey: cppClassOwnerKey,
   shouldSkipDefinitionCapture(captures, label) {
+    const prototype = captures['definition.function'];
+    if (prototype?.type === 'declaration') {
+      // Initialised variables (including lambdas) have no per-prototype match.
+      if (captures.name?.parent?.type === 'init_declarator') return false;
+      // Every later function declarator has its own parameter list.
+      const first = prototype.childForFieldName('declarator');
+      return !!first && !!captures.name && captures.name.startIndex >= first.endIndex;
+    }
     if (
       label !== 'Union' &&
       label !== 'Class' &&

@@ -25,6 +25,8 @@ export type TypeClass =
   | 'class'
   | 'pointer'
   | 'reference'
+  /** An array or a function that did not decay to a pointer. */
+  | 'undecayed'
   | 'unknown';
 
 /**

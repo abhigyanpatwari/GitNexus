@@ -41,14 +41,18 @@ export function integerLiteralValue(digits: string): bigint | undefined {
   return BigInt(/^0[0-7]+$/.test(digits) ? `0o${digits.slice(1)}` : digits);
 }
 
-// Ordinary numeric escapes in the non-negative range of every char.
-// Other characters depend on the execution encoding or signedness.
+// Model the ASCII-compatible execution character sets used by our Clang and
+// GCC checks. The index has no per-file execution charset flags. Within this
+// range 'x', L'x' and 120 agree for a fixed parameter. Keep the prefix for
+// auto: u8'x' has a type of its own since C++20. Leave larger values opaque
+// because char signedness can differ.
 export function characterId(text: string, deduced: boolean): string | undefined {
-  const escape = /^'\\(?:x([\da-fA-F]+)|([0-7]{1,3}))'$/.exec(text);
-  if (!escape) return;
-  const value = escape[1] ? Number.parseInt(escape[1], 16) : Number.parseInt(escape[2], 8);
+  const match = /^(u8|[LUu])?'(?:\\x([\da-fA-F]+)|\\([0-7]{1,3})|([^'\\\r\n]))'$/u.exec(text);
+  if (!match) return;
+  const [, prefix = '', hex, octal, plain] = match;
+  const value = plain?.codePointAt(0) ?? Number.parseInt(hex ?? octal, hex ? 16 : 8);
   if (value > 127) return;
-  return deduced ? String.raw`'\x${value.toString(16)}'` : String(value);
+  return deduced ? String.raw`${prefix}'\x${value.toString(16)}'` : String(value);
 }
 
 const UINT32_MAX = 0xffffffffn;
@@ -201,25 +205,64 @@ export function valueParameterKind(text: string | undefined): CppParameterKind {
   return kinds[width] ?? 'value';
 }
 
+// Forwarding one of these to auto must give the identity of a written literal.
+const CHARACTER_PREFIXES: Partial<Record<CppParameterKind & string, string>> = {
+  char: '',
+  wchar_t: 'L',
+  char8_t: 'u8',
+  char16_t: 'u',
+  char32_t: 'U',
+};
+
+// Widths common to the provider's LP64 and LLP64 targets. Exclude long,
+// pointers and record layouts. The normalized base alone loses integer width.
+// Types are spelled "unsigned int" and template arguments "unsigned".
+export const BYTE_WIDTHS = new Map([
+  ['bool', 1],
+  ['char', 1],
+  ['signed char', 1],
+  ['unsigned char', 1],
+  ['char8_t', 1],
+  ['short', 2],
+  ['unsigned short', 2],
+  ['char16_t', 2],
+  ['int', 4],
+  ['unsigned', 4],
+  ['unsigned int', 4],
+  ['char32_t', 4],
+  ['float', 4],
+  ['long long', 8],
+  ['unsigned long long', 8],
+  ['double', 8],
+]);
+
+/** The value of sizeof(int), or the expression itself if the target decides it. */
+export function measuredSize(id: string): string {
+  const type = /^sizeof\((.*)\)$/.exec(id)?.[1];
+  return BYTE_WIDTHS.get(type ?? '')?.toString() ?? id;
+}
+
 export function boundIntegerId(text: string, kind: (CppParameterKind & string) | undefined) {
-  const id = integerId(text, kind === 'auto');
+  let id = integerId(text, kind === 'auto');
   if (!kind || kind === 'auto' || kind === 'type') return id;
   // sizeof has type size_t. A fixed parameter converts it before forwarding
   // it to auto, even when we cannot compute the target-dependent value.
+  id = measuredSize(id);
   if (id.startsWith('sizeof(')) return id + '\0' + kind;
   if (kind === 'value' || !/^-?\d+$/.test(id)) return id;
   if (kind === 'bool') return id === '0' ? 'false' : 'true';
-  if (kind === 'char') {
-    const code = Number(id);
-    return code >= 0 && code <= 127 ? String.raw`'\x${code.toString(16)}'` : id;
-  }
-  return id + PARAMETER_SUFFIXES[kind];
+  const prefix = CHARACTER_PREFIXES[kind];
+  const code = Number(id);
+  if (prefix !== undefined && code >= 0 && code <= 127)
+    return String.raw`${prefix}'\x${code.toString(16)}'`;
+  return kind === 'char' ? id : id + PARAMETER_SUFFIXES[kind];
 }
 
 /** Equivalent literal extents denote one array type in declarations and calls. */
 export function canonicalArrayExtent(text: string): string {
   if (text === 'true') return '1';
-  if (text.startsWith("'")) return characterId(text, false) ?? text;
+  const character = characterId(text, false);
+  if (character) return character;
   if (text.startsWith('-') || text.includes('\0')) return integerId(text, false);
   const literal = splitIntegerArgument(text);
   return (literal && integerLiteralValue(literal.digits)?.toString()) ?? text;

@@ -42,7 +42,7 @@ import {
 } from '../../utils/callable-labels.js';
 import { templateConstraintsIdTag } from '../../utils/template-arguments.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
-import { definitionIdPosition } from '../utils/definition-id.js';
+import { definitionIdPosition, type DefinitionNamespaces } from '../utils/definition-id.js';
 import { cachedCallerChildren, cachedCallerLookupStart } from '../scope/name-lookup-cache.js';
 
 const isResolveDefGraphIdMemoEnabled = (): boolean => {
@@ -52,7 +52,7 @@ const isResolveDefGraphIdMemoEnabled = (): boolean => {
   return value !== '0' && value !== 'false' && value !== 'off' && value !== 'no';
 };
 
-interface GraphDefinition {
+interface GraphDefinition extends DefinitionNamespaces {
   /** Scope-resolution def id — carries the declaration position (#2699). */
   nodeId?: string;
   /** Graph position when the provider parses an embedded source buffer. */
@@ -65,8 +65,6 @@ interface GraphDefinition {
   parameterCount?: number;
   templateArguments?: readonly string[];
   templateConstraints?: unknown;
-  /** #1982 bridge-held namespace path; see `SymbolDefinition.namespacePrefix`. */
-  namespacePrefix?: string;
 }
 
 const defGraphIdMemoKey = (filePath: string, def: GraphDefinition) =>
@@ -81,7 +79,7 @@ const defGraphIdMemoKey = (filePath: string, def: GraphDefinition) =>
     def.parameterCount,
     def.parameterTypes?.length ? def.parameterTypes.join(',') : undefined,
     parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses, true),
-    def.namespacePrefix,
+    def.graphNamespacePrefix ?? def.namespacePrefix,
     def.templateArguments?.length ? def.templateArguments.join(',') : undefined,
     def.templateConstraints === undefined
       ? undefined
@@ -326,7 +324,7 @@ function memberPropertyAtPosition(
   if (def.type !== 'Variable' || !qualifiedName.includes('.')) return undefined;
   const atLine = nodeLookup.get(positionKey(filePath, 'Property', row, name));
   if (!atLine) return undefined;
-  const namespace = def.namespacePrefix;
+  const namespace = def.graphNamespacePrefix ?? def.namespacePrefix;
   const scoped = namespace
     ? nodeLookup.get(qualifiedKey(filePath, 'Property', `${namespace}.${qualifiedName}`))
     : undefined;
@@ -463,7 +461,7 @@ function resolveDefGraphIdUncached(
     // separate overloads, so leaving them dead meant a mod-scoped overload set
     // depended on whichever later key happened to catch it.
     const defType = def.type;
-    const nsPrefix = def.namespacePrefix;
+    const nsPrefix = def.graphNamespacePrefix ?? def.namespacePrefix;
     const nameForms =
       nsPrefix !== undefined && nsPrefix.length > 0 ? [`${nsPrefix}.${qn}`, qn] : [qn];
     // The label split described on `siblingCallableLabel` also kills every key
@@ -501,12 +499,19 @@ function resolveDefGraphIdUncached(
     // constraints route to their distinct graph nodes via this key.
     // Must run before the parameter-types key because both overloads
     // share the latter.
+    let sharesConstraints = false;
     if (
       (def.type === 'Function' || def.type === 'Method') &&
       def.templateConstraints !== undefined
     ) {
-      const cHit = lookupTagged(templateConstraintsIdTag(def.templateConstraints));
-      if (cHit !== undefined) return cHit;
+      const tag = templateConstraintsIdTag(def.templateConstraints);
+      const cHit = lookupTagged(tag);
+      sharesConstraints = cHit === AMBIGUOUS_POSITION;
+      const hit = sharesConstraints
+        ? lookupTagged(`${tag}#${def.parameterCount}`) ||
+          lookupTagged(`${tag}~${def.parameterTypes?.join(',')}`)
+        : cHit;
+      if (hit) return hit;
     }
     if (isOverloadableCallable(def.type)) {
       const shapeTag = parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses, true);
@@ -515,6 +520,9 @@ function resolveDefGraphIdUncached(
         if (shapeHit !== undefined) return shapeHit || undefined;
       }
     }
+    // The keys below name the first overload with these types, so they cannot
+    // tell apart overloads that share their constraints.
+    if (sharesConstraints) return undefined;
     // Overload disambiguation: when the def carries parameter types,
     // try the parameter-typed key first so same-name same-arity
     // overloads route to their distinct graph nodes. Constructors are

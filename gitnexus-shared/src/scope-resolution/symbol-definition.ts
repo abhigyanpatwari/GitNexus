@@ -68,6 +68,9 @@ export interface ParameterTypeClass {
    * On an argument, the unary call supplies a typed expression without explicit type arguments.
    * Both facts are needed to authorize deduction from this argument alone. */
   singleArgumentDeduction?: true;
+  /** On the first argument of a call, the type argument list that the call
+   * writes out. These arguments are fixed and not deduced from any argument. */
+  explicitTypeArguments?: string;
 }
 
 /**
@@ -201,6 +204,9 @@ export interface SymbolDefinition {
    *  source (for example an anonymous class). Consumers may use this only as a
    *  conservative priority hint; it does not change graph-node identity. */
   isSynthetic?: boolean;
+  /** The class is declared here without a body, as in `template <class T> class
+   *  Box;`. Another declaration of it can have the body, and so the members. */
+  isForwardDeclaration?: boolean;
   /** Provider-defined module boundary of the declaration, relative to its file unless absolute. */
   restrictedVisibility?: string;
   /** The declaration contributes a type binding without a value constructor. */

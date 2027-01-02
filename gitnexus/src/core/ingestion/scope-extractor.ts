@@ -667,7 +667,7 @@ function pass2AttachDeclarations(
     const anchor = anchorCaptureFor(match, '@declaration.');
     if (anchor === undefined) continue;
 
-    const def = buildDefFromDeclarationMatch(match, anchor, filePath);
+    const def = buildDefFromDeclarationMatch(match, anchor, filePath, firstDefByNodeId);
     if (def === undefined) continue;
 
     // ── Duplicate-declaration backfill ───────────────────────────────────────
@@ -788,6 +788,7 @@ function buildDefFromDeclarationMatch(
   match: CaptureMatch,
   anchor: { readonly name: string; readonly range: Range; readonly text: string },
   filePath: string,
+  claimed: ReadonlyMap<string, SymbolDefinition>,
 ): SymbolDefinition | undefined {
   // Anchor name pattern: `@declaration.<kind>` where <kind> maps to NodeLabel.
   const kindStr = anchor.name.slice('@declaration.'.length);
@@ -838,6 +839,7 @@ function buildDefFromDeclarationMatch(
   const isExplicit = parseBooleanCapture(match['@declaration.is-explicit']);
   const isDeleted = parseBooleanCapture(match['@declaration.is-deleted']);
   const isSynthetic = parseBooleanCapture(match['@declaration.is-synthetic']);
+  const isForwardDeclaration = match['@declaration.forward'] !== undefined;
   const restrictedVisibility =
     facts?.restrictedVisibility ?? match['@declaration.restricted-visibility']?.text;
   const typeNamespaceOnly = match['@declaration.type-namespace-only'] !== undefined;
@@ -856,7 +858,7 @@ function buildDefFromDeclarationMatch(
   const literalMemberName = match['@declaration.literal-member-name']?.text;
 
   return {
-    nodeId: makeDefId(filePath, anchor.range, type, nameCap.text),
+    nodeId: declarationId(filePath, type, anchor.range, nameCap, graphPosition, claimed),
     nameRange: nameCap.range,
     declarationRange: anchor.range,
     filePath,
@@ -885,6 +887,7 @@ function buildDefFromDeclarationMatch(
     ...(isOverloadSignature ? { isOverloadSignature: true } : {}),
     ...(isDeleted === true ? { isDeleted: true } : {}),
     ...(isSynthetic === true ? { isSynthetic: true } : {}),
+    ...(isForwardDeclaration && { isForwardDeclaration }),
     ...(restrictedVisibility !== undefined ? { restrictedVisibility } : {}),
     ...(typeNamespaceOnly ? { typeNamespaceOnly: true as const } : {}),
     ...(valueNamespaceRestrictions && { valueNamespaceRestrictions }),
@@ -937,7 +940,7 @@ function isCvLevel(x: unknown): x is NonNullable<ParameterTypeClass['cvLevels']>
 function attachNonEmptyString(
   shape: ParameterTypeClass,
   o: Record<string, unknown>,
-  key: 'typeIdentity' | 'sourceArrayType',
+  key: 'typeIdentity' | 'sourceArrayType' | 'explicitTypeArguments',
 ): boolean {
   const value = o[key];
   if (value === undefined) return true;
@@ -992,6 +995,7 @@ function attachOptionalShapeFields(shape: ParameterTypeClass, o: Record<string, 
   if (
     !attachNonEmptyString(shape, o, 'typeIdentity') ||
     !attachNonEmptyString(shape, o, 'sourceArrayType') ||
+    !attachNonEmptyString(shape, o, 'explicitTypeArguments') ||
     !attachReferenceFields(shape, o) ||
     !attachListFields(shape, o)
   ) {
@@ -1229,6 +1233,23 @@ export function selectNodeBearingDef(
   return group[0];
 }
 
+/** One declaration can introduce the same name twice, as overloads do. Twin
+ * matches share the name node, whereas a second symbol has its own position. */
+function declarationId(
+  filePath: string,
+  type: SymbolDefinition['type'],
+  range: Range,
+  name: { readonly text: string; readonly range: Range },
+  graphPosition: Range | undefined,
+  claimed: ReadonlyMap<string, SymbolDefinition>,
+): string {
+  const id = makeDefId(filePath, range, type, name.text);
+  const claimedName = claimed.get(id)?.nameRange;
+  return graphPosition && claimedName && !rangesEqual(claimedName, name.range)
+    ? makeDefId(filePath, graphPosition, type, name.text)
+    : id;
+}
+
 function makeDefId(
   filePath: string,
   range: Range,
@@ -1356,6 +1377,13 @@ function pass3CollectImports(
  *  makes an index step decline — the safe direction. */
 const MAX_DECLARED_SPELLING_LENGTH = 256;
 
+type Callee = Pick<TypeRef, 'spellsCallee'>;
+
+/** Marks a spelling that only names the called function. */
+function calleeMarker({ spellsCallee }: Callee): Callee {
+  return spellsCallee ? { spellsCallee } : {};
+}
+
 function pass4CollectTypeBindings(
   matches: readonly CaptureMatch[],
   drafts: readonly ScopeDraft[],
@@ -1461,6 +1489,7 @@ function pass4CollectTypeBindings(
             declaredSpelling,
             ...(awaited ? { awaited: true as const } : {}),
             ...(receiverRelative ? { receiverRelative: true as const } : {}),
+            ...calleeMarker(parsed),
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
             ...lookupPosition,
@@ -2595,6 +2624,7 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@declaration.literal-member-name',
   '@declaration.graph-position',
   '@declaration.is-synthetic',
+  '@declaration.forward',
   '@declaration.is-exported',
   '@declaration.var-owner',
   '@declaration.property-owner-origin',

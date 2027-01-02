@@ -1,5 +1,11 @@
 [
   {
+    "project": "cpp-alias-lookup-paths",
+    "families": ["process", "read", "make", "m"],
+    "sites": 10,
+    "edges": 10
+  },
+  {
     "project": "cpp-namespace-alias-calls",
     "families": ["process", "pick", "work", "run", "trace", "convert"],
     "sites": 26,
@@ -418,5 +424,144 @@
     "sites": 2,
     "edges": 1,
     "diagnostics": ["ambiguous"]
+  },
+  {
+    "project": "cpp-includer-headers",
+    "families": ["name", "acquire", "open", "log", "write", "emit"],
+    "sites": 8,
+    "edges": 8
+  },
+  {
+    "project": "cpp-forward-defaults",
+    "families": [
+      "push",
+      "size",
+      "make",
+      "capacity",
+      "of",
+      "put",
+      "write",
+      "parse",
+      "dump",
+      "reset",
+      "fill",
+      "spin"
+    ],
+    "sites": 29,
+    "edges": 29
+  },
+  {
+    "project": "cpp-parameter-kinds",
+    "families": ["make", "run", "enter"],
+    "sites": 22,
+    "edges": 22
+  },
+  {
+    "project": "cpp-inherited-specializations",
+    "families": ["go", "over", "only"],
+    "sites": 17,
+    "edges": 17
+  },
+  {
+    "project": "cpp-arrow-qualifiers",
+    "families": ["run"],
+    "sites": 8,
+    "edges": 8
+  },
+  {
+    "project": "cpp-trait-results",
+    "families": ["run"],
+    "sites": 11,
+    "edges": 11
+  },
+  {
+    "project": "cpp-standard-specializations",
+    "families": ["max", "lowest", "length", "compare"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "cpp-class-conversions",
+    "families": [
+      "read",
+      "move",
+      "visit",
+      "accept",
+      "store",
+      "fill",
+      "link",
+      "length",
+      "take",
+      "tag",
+      "count"
+    ],
+    "sites": 15,
+    "edges": 15
+  },
+  {
+    "project": "cpp-inherited-conversions",
+    "families": ["only", "pick", "any", "narrow", "scan", "skip"],
+    "sites": 19,
+    "edges": 19
+  },
+  {
+    "project": "cpp-size-arguments",
+    "families": ["run"],
+    "sites": 7,
+    "edges": 7
+  },
+  {
+    "project": "cpp-renamed-redeclarations",
+    "families": [
+      "read",
+      "named",
+      "written",
+      "typed",
+      "split",
+      "enabled",
+      "put",
+      "store",
+      "fill",
+      "check",
+      "kind"
+    ],
+    "sites": 15,
+    "edges": 15
+  },
+  {
+    "project": "cpp-instance-conversions",
+    "families": ["link", "read", "enter", "limit", "draw", "show", "relink", "rebind", "point"],
+    "sites": 22,
+    "edges": 22
+  },
+  {
+    "project": "cpp-nested-specializations",
+    "families": ["run"],
+    "sites": 23,
+    "edges": 23
+  },
+  {
+    "project": "cpp-class-names",
+    "families": ["log", "write"],
+    "sites": 9,
+    "edges": 9
+  },
+  {
+    "project": "cpp-arrow-declarations",
+    "families": ["run"],
+    "sites": 7,
+    "edges": 7
+  },
+  {
+    "project": "cpp-argument-scopes",
+    "families": ["run"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
+    "project": "cpp-own-traits",
+    "families": ["run", "take", "mix"],
+    "sites": 6,
+    "edges": 6
   }
 ]

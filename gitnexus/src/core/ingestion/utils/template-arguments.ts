@@ -1,5 +1,28 @@
 import type { TypeRef } from 'gitnexus-shared';
-import { syntaxOffsets, withoutTypeComments } from './type-parameters.js';
+import {
+  parameterDelimiters,
+  syntaxOffsets,
+  ungroupedOffsets,
+  withoutTypeComments,
+} from './type-parameters.js';
+
+// Spaces around punctuation are cosmetic, but joining two words can merge
+// different specializations into the same graph node. Leave literals intact.
+function compactTemplateArgument(raw: string): string {
+  const text = withoutTypeComments(raw).trim();
+  if (!/\s/u.test(text)) return text;
+  const wordGap = /(?<=[\p{ID_Continue}$])\s+(?=[\p{ID_Continue}$])/uy;
+  let result = '';
+  let start = 0;
+  for (const i of syntaxOffsets(text)) {
+    if (!/\s/u.test(text[i])) continue;
+    result += text.slice(start, i);
+    wordGap.lastIndex = i;
+    if (wordGap.test(text)) result += ' ';
+    start = i + 1;
+  }
+  return result + text.slice(start);
+}
 
 /**
  * Parse top-level generic/template arguments from a type-like string.
@@ -12,40 +35,15 @@ import { syntaxOffsets, withoutTypeComments } from './type-parameters.js';
 export function extractTemplateArguments(text: string): string[] | undefined {
   const start = text.indexOf('<');
   if (start === -1) return undefined;
-  let depth = 0;
-  let end = -1;
-  for (let i = start; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === '<') depth += 1;
-    else if (ch === '>') {
-      depth -= 1;
-      if (depth === 0) {
-        end = i;
-        break;
-      }
-      if (depth < 0) return undefined;
-    }
-  }
-  if (end === -1) return undefined;
-  const inner = text.slice(start + 1, end);
-  if (inner.trim().length === 0) return undefined;
-
   const args: string[] = [];
-  let tokenStart = 0;
-  let nested = 0;
-  for (let i = 0; i < inner.length; i += 1) {
-    const ch = inner[i];
-    if (ch === '<') nested += 1;
-    else if (ch === '>') nested -= 1;
-    else if (ch === ',' && nested === 0) {
-      const token = inner.slice(tokenStart, i).replace(/\s+/g, '');
-      if (token.length > 0) args.push(token);
-      tokenStart = i + 1;
-    }
+  let from = start + 1;
+  for (const end of parameterDelimiters(text, from)) {
+    const token = compactTemplateArgument(text.slice(from, end));
+    if (token.length > 0) args.push(token);
+    if (text[end] === '>') return args.length > 0 ? args : undefined;
+    from = end + 1;
   }
-  const last = inner.slice(tokenStart).replace(/\s+/g, '');
-  if (last.length > 0) args.push(last);
-  return args.length > 0 ? args : undefined;
+  return undefined;
 }
 
 /**
@@ -72,13 +70,27 @@ export function extractTemplateArguments(text: string): string[] | undefined {
  */
 export function typeApplicationArguments(spelling: string): string[] | undefined {
   const text = spelling.trim();
-  const inner = balancedTailList(text, text.search(OPENING_BRACKET));
+  const start = text.search(OPENING_BRACKET);
+  const inner = balancedTailList(text, start);
   if (inner === undefined) return undefined;
-  const args = splitTopLevelArguments(inner);
+  // In square-bracket applications R"..." can quote a single argument.
+  // Only angle-bracket templates admit a delimiter spanning several quotes.
+  const args = splitTopLevelArguments(inner, text[start] === '<');
   return args.length > 0 ? args : undefined;
 }
 
 const OPENING_BRACKET = /[<[]/;
+
+const closingDelimiter = new Map([
+  ['<', '>'],
+  ['[', ']'],
+  ['(', ')'],
+  ['{', '}'],
+]);
+
+function groupedComparison(ch: string, closer: string | undefined) {
+  return (ch === '<' || ch === '>') && (closer === ')' || closer === '}');
+}
 
 /**
  * The contents of the ONE balanced bracket list that opens at `start` and closes
@@ -93,25 +105,26 @@ const OPENING_BRACKET = /[<[]/;
  * this fiddly would be free to disagree about `User[][]`.
  */
 function balancedTailList(text: string, start: number): string | undefined {
-  const opener = text[start];
-  if (opener !== '<' && opener !== '[') return undefined;
+  if (!OPENING_BRACKET.test(text[start])) return undefined;
   // A STACK of expected closers rather than one counter for one family: a
   // counter scanning `Foo<Bar]>` never sees the `]`, reaches the final `>` at
   // depth zero and reports `Bar]` as a balanced argument list. Every closer must
   // now match the opener it actually closes, so a crossed pair declines — which
   // is what the contract above says and what both callers read as "unknown".
   const expected: string[] = [];
-  for (const i of syntaxOffsets(text, start)) {
+  for (const i of syntaxOffsets(text, start, text[start] === '<')) {
     const ch = text[i];
-    if (ch === '<' || ch === '[') {
-      expected.push(ch === '<' ? '>' : ']');
+    // Comparisons inside grouped expressions cannot close the surrounding list.
+    if (groupedComparison(ch, expected.at(-1))) continue;
+    const closer = closingDelimiter.get(ch);
+    if (closer) {
+      expected.push(closer);
       continue;
     }
-    if (ch !== '>' && ch !== ']') continue;
+    if (!'>])}'.includes(ch)) continue;
     if (expected.pop() !== ch) return undefined;
-    if (expected.length === 0) {
-      return i === text.length - 1 && i > start + 1 ? text.slice(start + 1, i) : undefined;
-    }
+    if (expected.length !== 0) continue;
+    return i === text.length - 1 && i > start + 1 ? text.slice(start + 1, i) : undefined;
   }
   return undefined;
 }
@@ -119,18 +132,18 @@ function balancedTailList(text: string, start: number): string | undefined {
 /** Split `string, Map<int, bool>` on the commas that are not inside a nested
  *  list or parenthesized tuple. Both bracket families and parentheses protect
  *  commas inside nested type expressions. */
-function splitTopLevelArguments(inner: string): string[] {
+function splitTopLevelArguments(inner: string, delimitedRawStrings: boolean): string[] {
   const args: string[] = [];
   let depth = 0;
   let tokenStart = 0;
   const push = (end: number): void => {
-    const token = withoutTypeComments(inner.slice(tokenStart, end)).trim();
+    const token = withoutTypeComments(inner.slice(tokenStart, end), delimitedRawStrings).trim();
     if (token.length > 0) args.push(token);
   };
-  for (const i of syntaxOffsets(inner)) {
+  for (const i of ungroupedOffsets(inner, 0, delimitedRawStrings)) {
     const ch = inner[i];
-    if (ch === '<' || ch === '[' || ch === '(' || ch === '{') depth++;
-    else if (ch === '>' || ch === ']' || ch === ')' || ch === '}') depth--;
+    if (ch === '<') depth++;
+    else if (ch === '>') depth--;
     else if (ch === ',' && depth === 0) {
       push(i);
       tokenStart = i + 1;

@@ -6,6 +6,7 @@ import {
   it,
   useFixture,
 } from '../../../support/fixtures.js';
+import { assertMarkedCalls } from '../../../support/marked-calls.js';
 
 describe('C++ calls qualified through a namespace alias', () => {
   const result = useFixture('cpp-namespace-alias-calls', {
@@ -373,3 +374,59 @@ void ambiguous_head() { wrong::work(); }
     expect(getRelationships(invalid(), 'CALLS')).toEqual([]);
   });
 });
+
+describe('C++ aliases of the global std', () => {
+  const source = `namespace lib { namespace std { void work(); } }
+using namespace lib;
+namespace api = ::std;
+void call() { api::work(); }`;
+  const own = useFixture('cpp-global-std-own', { 'main.cpp': source });
+  const standard = useFixture('cpp-global-std-header', {
+    'main.cpp': '#include <vector>\n' + source,
+  });
+  const sameName = useFixture('cpp-global-std-same-name', {
+    'other/vector': 'void unrelated();',
+    'main.cpp': '#include <vector>\n' + source,
+  });
+  const notStandard = useFixture('cpp-global-std-other-library', {
+    'main.cpp': '#include <unistd.h>\n#include <sdk/api>\n' + source,
+  });
+  const project = useFixture('cpp-global-std-project-header', {
+    'main.cpp': '#include "config.h"\n' + source,
+  });
+  const unqualified = useFixture('cpp-global-std-unqualified', {
+    'main.cpp': '#include <vector>\n' + source.replace('::std', 'std'),
+  });
+  const later = useFixture('cpp-global-std-later-header', {
+    'main.cpp': source.replace('void call()', '#include <vector>\nvoid call()'),
+  });
+
+  it.each([
+    ['no header', own],
+    ['a missing project header', project],
+    ['a header that is not part of the standard library', notStandard],
+    ['a library header after the alias', later],
+  ] as const)('finds the nominated std with %s', (_, result) => {
+    expect(getRelationships(result(), 'CALLS').map(({ target }) => target)).toEqual(['work']);
+  });
+
+  it.each([
+    ['is not indexed', standard],
+    ['only shares its name with an indexed file', sameName],
+    ['makes the name std ambiguous', unqualified],
+  ] as const)('expects a hidden global std if a library header %s', (_, result) => {
+    expect(getRelationships(result(), 'CALLS')).toEqual([]);
+  });
+});
+
+it('C++ namespace alias next to a header that is not from the standard library', () =>
+  assertMarkedCalls(
+    {
+      'main.cpp': `#include <vendor>
+namespace lib { namespace std { void run() {} } }
+using namespace lib;
+namespace api = std;
+void call() { api::run(); }`,
+    },
+    ['call -> run'],
+  ));

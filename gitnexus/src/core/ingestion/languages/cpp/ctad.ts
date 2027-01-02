@@ -14,6 +14,7 @@ import type {
   ParameterTypeClass,
   ParsedFile,
   Range,
+  ReferenceSite,
   Scope,
   ScopeId,
   SymbolDefinition,
@@ -21,10 +22,14 @@ import type {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { classifyCppParameterType } from './arity-metadata.js';
+import { cppDeducedTemplateArgument, type CppSameType } from './constraint-filter.js';
 import { normalizeCppTypeName } from './interpret.js';
+import { CPP_DECLARATOR_LAYERS } from './query.js';
 import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
 import { characterLiteralType, stringLiteralElementType } from './string-literal.js';
+import { mentionsBaseParameter } from './template-parameters.js';
 import {
   canonicalCppTypeTerm,
   isCppPatternMoreSpecialized,
@@ -32,7 +37,7 @@ import {
   unifyCppTypePattern,
   type CppTypeTerm,
 } from './template-specialization.js';
-import { isClassLike } from '../../scope-resolution/scope/walkers.js';
+import { findReceiverTypeBinding, isClassLike } from '../../scope-resolution/scope/walkers.js';
 
 type NumberLiteralClassifier = (raw: string) => ParameterTypeClass | undefined;
 
@@ -955,17 +960,19 @@ function extractDeclaratorTypeSuffix(decl: SyntaxNode, includeArrayBounds: boole
   // Strip any leaf identifier name from `pointer_declarator` / `reference_declarator` / `array_declarator`
   // while keeping `*`, `const`, `&`, `&&`, and `[N]`.
   let cur: SyntaxNode | null = decl;
+  // Prefix declarators are nested in source order. The first star owns
+  // the const in int * const *f(), even though it is the outer AST node.
   const wrappers: string[] = [];
-  let safety = 8;
+  let safety = CPP_DECLARATOR_LAYERS;
   while (cur !== null && safety-- > 0) {
     if (cur.type === 'pointer_declarator' || cur.type === 'abstract_pointer_declarator') {
-      wrappers.unshift(pointerSpelling(cur));
+      wrappers.push(pointerSpelling(cur));
       cur = cur.childForFieldName('declarator') ?? cur.namedChild(cur.namedChildCount - 1);
       continue;
     }
     if (cur.type === 'reference_declarator' || cur.type === 'abstract_reference_declarator') {
       const refTok = cur.text.trim().startsWith('&&') ? '&&' : '&';
-      wrappers.unshift(refTok);
+      wrappers.push(refTok);
       cur = cur.childForFieldName('declarator') ?? cur.namedChild(0);
       continue;
     }
@@ -1545,6 +1552,192 @@ function matchParamAgainstCtadArg(
   });
 }
 
+// A built-in arrow or subscript consumes the pointer expression, even
+// for T*&. Keep references on class results for ref-qualified members.
+function factoryExpressionSpelling(spelling: string) {
+  return spelling.lastIndexOf('*') > spelling.lastIndexOf('>')
+    ? stripReferenceSuffix(spelling)
+    : spelling;
+}
+
+// Box<T, Tag> is written in the factory's scope. Its substituted T can
+// belong to the caller even when Tag and T end up with the same spelling.
+// The T*& in Box<T*&> is a type argument and no expression.
+function factoryDefaultRef(
+  raw: string,
+  spelling: string,
+  declared: TypeRef,
+  origins: ReadonlyMap<string, TypeRef>,
+  isArgument = false,
+): TypeRef {
+  const normalized = (text: string) => normalizeCppTypeName(text, { preserveGlobal: true });
+  const original = normalized(stripReferenceSuffix(raw));
+  // The origin supplies the lookup scope, but a default such as U = T*
+  // adds indirection to the expression even when T itself is a value.
+  const declaredSpelling = isArgument ? spelling : factoryExpressionSpelling(spelling);
+  const rawName = normalized(declaredSpelling);
+  const args = typeApplicationArguments(original);
+  if (!args) return { ...(origins.get(original) ?? declared), rawName, declaredSpelling };
+  const types = typeApplicationArguments(rawName);
+  const typeArgs = args.map((arg, i) =>
+    factoryDefaultRef(arg, types?.[i] ?? arg, declared, origins, true),
+  );
+  return { ...declared, rawName, declaredSpelling, typeArgs };
+}
+
+// Bind supplied arguments at their source and defaults in the declaration
+// that provided them, which may be an earlier declaration of the factory.
+function factoryArgument(
+  supplied: string | null | undefined,
+  defaultType: string | undefined,
+  context: FactoryBindings,
+  declared: TypeRef,
+  site: ReferenceSite,
+  origin: TypeRef | undefined,
+) {
+  if (supplied === null) return;
+  const raw = supplied ?? defaultType;
+  if (!raw) return;
+  const spelling =
+    supplied ?? substituteBindingsInRawType(raw, context.names, context.bindings, 'source');
+  // As in fillTemplateArgs, cap defaults such as Pair<T, T> that double.
+  if (!spelling || spelling.length > 4096) return;
+  if (!supplied)
+    return { spelling, ref: factoryDefaultRef(raw, spelling, context.declared, context.origins) };
+  // The Dog in Box<Dog> is found where the caller writes it, too.
+  const written = {
+    ...declared,
+    declaredAtScope: origin?.declaredAtScope ?? site.inScope,
+    lookupPosition: origin ? (origin.lookupPosition ?? origin.bindingRange) : site.atRange,
+  };
+  return { spelling, ref: factoryDefaultRef(supplied, supplied, written, new Map()) };
+}
+
+export interface CppDefaultSource {
+  readonly previous: SymbolDefinition;
+  readonly scope: TypeRef['declaredAtScope'] | undefined;
+}
+
+interface FactoryBindings {
+  readonly names: ReadonlySet<string>;
+  readonly bindings: ReadonlyMap<string, CppTypeTerm>;
+  readonly origins: ReadonlyMap<string, TypeRef>;
+  readonly declared: TypeRef;
+}
+
+// Two declarations can give the same slot different names. Evaluate a
+// default in the source declaration with earlier arguments bound by position.
+function factoryDefaultContext(
+  source: CppDefaultSource | undefined,
+  parameters: NonNullable<SymbolDefinition['typeParameters']>,
+  slot: number,
+  current: FactoryBindings,
+): FactoryBindings {
+  if (!source) return current;
+  const { previous, scope } = source;
+  const bindings = new Map<string, CppTypeTerm>();
+  const origins = new Map<string, TypeRef>();
+  const names = new Set<string>();
+  for (let i = 0; i < slot; i++) {
+    const name = previous.typeParameters?.[i]?.name;
+    if (!name) continue;
+    names.add(name);
+    const local = parameters[i].name;
+    const term = current.bindings.get(local);
+    if (term) bindings.set(name, term);
+    const origin = current.origins.get(local);
+    if (origin) origins.set(name, origin);
+  }
+  const declared = {
+    ...current.declared,
+    declaredAtScope: scope ?? current.declared.declaredAtScope,
+    bindingRange: previous.declarationRange,
+    lookupPosition: previous.declarationRange,
+  };
+  return { names, bindings, origins, declared };
+}
+
+// An identifier's type was written where the identifier was declared.
+// A local alias introduced before the call can hide that spelling. For
+// repeated deductions sameDeducedType already selects a visible spelling.
+function factoryArgumentOrigin(
+  name: string,
+  producer: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes | undefined,
+) {
+  if (!scopes || !site.argumentDetails) return;
+  let slot: number | undefined;
+  for (const [i, param] of (producer.parameterTypeClasses ?? []).entries()) {
+    if (i >= site.argumentDetails.length) break;
+    if (
+      param.base !== name &&
+      !param.templateArguments?.some((arg) => mentionsBaseParameter(arg, name))
+    )
+      continue;
+    if (slot !== undefined) return;
+    slot = i;
+  }
+  const source = slot !== undefined && site.argumentDetails[slot]?.lookup;
+  if (source)
+    return findReceiverTypeBinding(site.inScope, source.name, scopes, { position: site.atRange });
+}
+
+/** Bind arguments in order. An earlier deduced parameter can be unknown
+ * and still be irrelevant to the result, as in U = Product. */
+export function cppFactoryTypeArgument(
+  producer: SymbolDefinition & {
+    readonly inheritedDefaults?: ReadonlyMap<number, CppDefaultSource>;
+  },
+  explicit: readonly string[],
+  declared: TypeRef,
+  site: ReferenceSite,
+  sameType?: CppSameType,
+  scopes?: ScopeResolutionIndexes,
+): TypeRef | undefined {
+  const parameters = producer.typeParameters;
+  if (!parameters?.length) return declared;
+  const names = new Set(parameters.map((p) => p.name));
+  // Substitute through the return declarator so T&& can collapse to U&.
+  const resultType = declared.declaredSpelling ?? declared.rawName;
+  // A concrete result such as Box<decltype(1)> needs no substitution and
+  // can be meaningful even when the term parser cannot represent it.
+  if (
+    !names.has(declared.rawName) &&
+    (!declared.rawName.includes('<') ||
+      !parameters.some(({ name }) => mentionsBaseParameter(declared.rawName, name)))
+  )
+    return declared;
+  const bindings = new Map<string, CppTypeTerm>();
+  const origins = new Map<string, TypeRef>();
+  const current = { names, bindings, origins, declared };
+  for (const [i, { name, defaultType }] of parameters.entries()) {
+    const supplied = explicit[i] ?? cppDeducedTemplateArgument(name, producer, site, sameType);
+    const context = factoryDefaultContext(
+      producer.inheritedDefaults?.get(i),
+      parameters,
+      i,
+      current,
+    );
+    const origin =
+      supplied && explicit[i] === undefined
+        ? factoryArgumentOrigin(name, producer, site, scopes)
+        : undefined;
+    const argument = factoryArgument(supplied, defaultType, context, declared, site, origin);
+    if (!argument) continue;
+    const { spelling, ref } = argument;
+    if (name === resultType) return ref;
+    const term = parseCppTypeTerm(spelling, 'source');
+    if (term) bindings.set(name, term);
+    origins.set(name, ref);
+  }
+  // A return declarator such as const T* adds layers to the caller's T,
+  // just like a dependent default. Keep that argument's lookup scope.
+  const result = substituteBindingsInRawType(resultType, names, bindings, 'source');
+  if (result === null) return;
+  if (result.length <= 4096) return factoryDefaultRef(resultType, result, declared, origins);
+}
+
 function fillTemplateArgs(
   templateParams: readonly string[],
   bindings: ReadonlyMap<string, CppTypeTerm>,
@@ -1574,12 +1767,13 @@ function fillTemplateArgs(
   return out;
 }
 
-function substituteBindingsInRawType(
+export function substituteBindingsInRawType(
   rawType: string,
   paramSet: ReadonlySet<string>,
   bindings: ReadonlyMap<string, CppTypeTerm>,
+  spelling?: 'source',
 ): string | null {
-  const term = parseCppTypeTerm(rawType);
+  const term = parseCppTypeTerm(rawType, spelling);
   if (term === null) return null;
   const sub = substituteTermBindings(term, paramSet, bindings);
   return sub === null ? null : canonicalCppTypeTerm(sub);

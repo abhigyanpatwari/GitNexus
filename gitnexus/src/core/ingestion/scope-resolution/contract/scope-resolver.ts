@@ -515,6 +515,10 @@ export interface StructuralImplementationResult {
   readonly undecided: readonly UndecidedSatisfaction[];
 }
 
+/** A qualified call may select a more specific return type than the
+ * scope's binding for the callable name. */
+export type QualifiedCallee = SymbolDefinition & { readonly returnAnnotation?: TypeRef };
+
 export interface ScopeResolver {
   /** Identity for telemetry + per-language flag check. */
   readonly language: SupportedLanguages;
@@ -2033,8 +2037,9 @@ export interface ScopeResolver {
    *
    * Return the callable the path names, or `undefined` when the text is not a
    * qualified path in this language, names nothing in the workspace, or is
-   * ambiguous. The shared side reads that callable's `return-annotation` type
-   * fact by definition identity, so a callable without one types nothing.
+   * ambiguous. The shared side reads the callable's return annotation by
+   * definition identity. A provider can supply the selected declaration's
+   * annotation when a name-keyed binding cannot represent its overloads.
    * Refusal must be cheap: the hook is asked about every name these sites fail
    * to resolve.
    *
@@ -2057,7 +2062,7 @@ export interface ScopeResolver {
      *  only part of a scope (`Scope.typeBindingTakeovers`) is placed against
      *  the call. Absent ⇒ the provider cannot place the call. */
     lookupPosition?: TypeRef['lookupPosition'],
-  ) => SymbolDefinition | undefined;
+  ) => QualifiedCallee | undefined;
 
   /**
    * Optional resolver for qualified-receiver member calls where the
@@ -2084,36 +2089,6 @@ export interface ScopeResolver {
     parsedFiles: readonly ParsedFile[],
     callsite?: Callsite,
   ) => SymbolDefinition | 'ambiguous' | undefined;
-
-  /**
-   * Split a qualified CALLEE as written (`rp::make`, `a::b::make`) into the
-   * receiver/member pair this language's qualified call captures produce for
-   * the same spelling, or `undefined` when the callee is not qualified.
-   *
-   * A factory call types a receiver in two shapes — bound
-   * (`auto x = rp::make(); x.m()`, whose binding records the callee text) and
-   * inline (`rp::make().m()`) — and both reach the compound receiver resolver
-   * as callee TEXT, while the call itself was resolved from its captured
-   * receiver and member. This hook maps the text back onto that pair so the
-   * resolver can ask `resolveQualifiedReceiverMember` for the callee's
-   * definition and read the return type that definition declares (by
-   * definition identity, never by name). Splitting is the language's job: the
-   * separator and which segment counts as the receiver are grammar facts; a
-   * provider may capture `a::b::make` as `b` / `make`. The caller scope and
-   * indexes let it reject dependent or shadowed qualifiers before splitting.
-   * The optional position keeps later local declarations from hiding the
-   * factory expression; bound receivers pass their producer lookup position.
-   *
-   * Consulted only for a free-call head whose name binds no callable, and only
-   * when `resolveQualifiedReceiverMember` is implemented too. It is asked
-   * without call-site arity, so an `'ambiguous'` answer types nothing.
-   */
-  readonly splitQualifiedCallee?: (
-    callee: string,
-    callerScope?: ScopeId,
-    scopes?: ScopeResolutionIndexes,
-    position?: TypeRef['lookupPosition'],
-  ) => { readonly receiver: string; readonly member: string } | undefined;
 
   /**
    * Every receiver spelling under which a namespace import's target is
@@ -2297,6 +2272,12 @@ export interface ScopeResolver {
     | {
         readonly name: string;
         readonly range: ReferenceSite['atRange'];
+        /** A declaration without a function scope may still have a return
+         * annotation in its owning class. Only inspect the selected method. */
+        readonly declaredMemberResult?: (
+          method: SymbolDefinition,
+          index: WorkspaceResolutionIndex,
+        ) => TypeRef | undefined;
         /** A provider with exact subscript evidence can project a selected result
          * even when the call has no base receiver for the shared chain codec. */
         readonly projectIndexedResult?: (

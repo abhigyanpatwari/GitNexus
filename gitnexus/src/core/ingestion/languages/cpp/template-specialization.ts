@@ -17,14 +17,18 @@
 import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { bindsTypeParameter } from '../../scope-resolution/scope/walkers.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { syntaxOffsets } from '../../utils/type-parameters.js';
 import {
   canonicalArrayExtent,
   characterId,
   integerId,
+  measuredSize,
   splitIntegerArgument,
   type CppParameterKind,
 } from './integer-literal.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+import type { CppTemplateFacts } from './template-parameters.js';
 
 export type CvFlag = 'const' | 'volatile';
 
@@ -83,7 +87,7 @@ const FUNDAMENTAL_ALIASES: Readonly<Record<string, string>> = {
   'unsigned long long int': 'unsigned long long',
 };
 
-const VALID_SIMPLE_NAME_RE = /^[A-Za-z_]\w*$/;
+const VALID_SIMPLE_NAME_RE = /^[_\p{XID_Start}]\p{XID_Continue}*$/u;
 
 const SQUEEZED_FUNDAMENTAL_NAMES: ReadonlySet<string> = new Set([
   'void',
@@ -109,6 +113,13 @@ const SQUEEZED_FUNDAMENTAL_NAMES: ReadonlySet<string> = new Set([
 // with whitespace removed can require recovery of a squeezed cv prefix.
 type TemplateSpelling = ReadonlySet<string> | 'source';
 
+// Only an encoding prefix may lie outside a single literal. A suffix calls
+// an operator whose result depends on the scope.
+function isStringLiteral(text: string) {
+  const prefix = /^(?:u8|[LUu])?R?(?=")/.exec(text)?.[0];
+  return Array.from(syntaxOffsets(text)).length === prefix?.length;
+}
+
 /**
  * Parse a C++ template-argument type/value spelling into a structured term.
  * Returns `null` for dependent member types (`typename T::U`), `decltype(...)`,
@@ -127,12 +138,16 @@ export function parseCppTypeTerm(
   // Keep a nested sizeof(type) comparable with a written default without
   // guessing a target ABI or evaluating a scope-dependent expression.
   if (trimmed.startsWith('sizeof')) {
-    const type = /^sizeof\s*\(([^()]*)\)$/.exec(trimmed)?.[1].trim();
-    if (type && CPP_FUNDAMENTAL_POINTEE.test(type)) {
-      const words = type.replace(/\s+/g, ' ');
+    const type = /^sizeof\s*\(([^()]*)\)$/.exec(trimmed)?.[1];
+    const words =
+      type && fundamentalSpelling(type.replaceAll(/\b(?:const|volatile)\b/g, ' ').trim());
+    if (words && CPP_FUNDAMENTAL_POINTEE.test(words)) {
       const canonical = FUNDAMENTAL_ALIASES[words] ?? words;
       return { kind: 'named', name: `sizeof(${canonical})`, qualifier: '', cv: EMPTY_CV };
     }
+    const literal = /^sizeof\s*\((.*)\)$/su.exec(trimmed)?.[1].trim();
+    if (literal && isStringLiteral(literal))
+      return { kind: 'named', name: `sizeof(${literal})`, qualifier: '', cv: EMPTY_CV };
   }
   if (
     trimmed.includes('...') ||
@@ -221,12 +236,28 @@ function peelTrailingPointer(text: string): { rest: string; cv: ReadonlySet<CvFl
   return { rest, cv: cv.size === 0 ? EMPTY_CV : cv };
 }
 
+// Normalize specifier order before looking up equivalent fundamental types.
+// Keep the two occurrences of long in long long, and signed in signed char.
+function fundamentalOrder(word: string) {
+  if (word === 'signed' || word === 'unsigned') return 0;
+  if (word === 'short' || word === 'long') return 1;
+  return 2;
+}
+
+/** "int unsigned" and "unsigned int" are one type. */
+function fundamentalSpelling(type: string) {
+  const words = type.split(/\s+/);
+  if (words.length > 1 && CPP_FUNDAMENTAL_POINTEE.test(type))
+    words.sort((a, b) => fundamentalOrder(a) - fundamentalOrder(b));
+  return words.join(' ');
+}
+
 function parseBaseTerm(text: string, knownParamNames?: TemplateSpelling): CppTypeTerm | null {
   const { core, cv: baseCv } = extractTopLevelSpecifiers(text, knownParamNames);
   if (core.length === 0) return null;
   const cv = baseCv;
 
-  const { qualifier, tail } = splitTopLevelQualifier(core);
+  const { qualifier, tail } = splitTopLevelQualifier(core, knownParamNames);
   const ltIdx = findTopLevelChar(tail, '<');
   if (ltIdx >= 0) return parseTemplateApplication(tail, ltIdx, qualifier, cv, knownParamNames);
 
@@ -234,12 +265,12 @@ function parseBaseTerm(text: string, knownParamNames?: TemplateSpelling): CppTyp
   if (literal) {
     return { kind: 'named', name: integerId(tail, true, literal), qualifier: '', cv };
   }
-  if (!qualifier && tail.startsWith("'")) {
+  if (!qualifier && /^(?:u8|[LUu])?'/.test(tail)) {
     const name = characterId(tail, true);
     return name ? { kind: 'named', name, qualifier, cv } : null;
   }
 
-  const normalizedMultiWord = tail.replace(/\s+/g, ' ').trim();
+  const normalizedMultiWord = fundamentalSpelling(tail);
   const canonical = FUNDAMENTAL_ALIASES[normalizedMultiWord] ?? normalizedMultiWord;
   if (VALID_SIMPLE_NAME_RE.test(canonical)) {
     return { kind: 'named', name: canonical, qualifier, cv };
@@ -317,8 +348,8 @@ function extractTopLevelSpecifiers(
   }
   flush(text.length);
 
-  // Recover squeezed cv prefixes/suffixes (`constT`, `constint`, `conststd::string`)
-  // emitted by `scope-extractor`'s whitespace-squeezed `templateArguments`.
+  // Older templateArguments can have squeezed cv prefixes or suffixes
+  // (`constT`, `constint`, `conststd::string`).
   let core = kept.join(' ').trim();
   if (knownParamNames !== 'source' && !core.includes(' ')) {
     core = peelSqueezedCv(core, cv, knownParamNames);
@@ -382,24 +413,30 @@ function isPlausibleSqueezedTypeCore(
   return /^[A-Z]\w*$/.test(head);
 }
 
-function splitTopLevelQualifier(text: string): { qualifier: string; tail: string } {
+function splitTopLevelQualifier(text: string, knownParamNames?: TemplateSpelling) {
+  if (!text.includes('::')) return { qualifier: '', tail: text.trim() };
   let angleDepth = 0;
-  let lastSep = -1;
+  let start = 0;
+  const parts: string[] = [];
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (ch === '<') angleDepth++;
     else if (ch === '>' && angleDepth > 0) angleDepth--;
     else if (angleDepth === 0 && ch === ':' && text[i + 1] === ':') {
-      lastSep = i;
+      // Parse each enclosing specialization before removing whitespace.
+      // Outer<unsigned int> denotes Outer<unsigned>, not Outer<unsignedint>.
+      const part = text.slice(start, i).trim();
+      const term = part.includes('<') && parseCppTypeTerm(part, knownParamNames);
+      parts.push(term ? canonicalCppTypeTerm(term) : part.replace(/\s+/g, ''));
+      start = i + 2;
       i++;
     }
   }
-  if (lastSep < 0) return { qualifier: '', tail: text.trim() };
   return {
     // The global namespace is itself a qualifier. Only a bare name
     // can bind a template parameter with the same spelling.
-    qualifier: lastSep === 0 ? '::' : text.slice(0, lastSep).replace(/\s+/g, ''),
-    tail: text.slice(lastSep + 2).trim(),
+    qualifier: start === 2 ? '::' : parts.join('::'),
+    tail: text.slice(start).trim(),
   };
 }
 
@@ -573,6 +610,49 @@ function termsEqual(a: CppTypeTerm, b: CppTypeTerm): boolean {
   }
 }
 
+/** What the declarator or the written name of a type is, without the types inside it. */
+function termHead(term: CppTypeTerm, identityOf: (name: string) => string | undefined) {
+  if (term.kind !== 'named' && term.kind !== 'app') return term.kind;
+  return identityOf(qualifierPrefix(term.qualifier) + term.name);
+}
+
+/** Whether a pattern such as T* certainly does not match an argument such as int.
+ * `identityOf` has no answer for a name that can be an alias. */
+export function excludesCppArgument(
+  pattern: CppTypeTerm,
+  argument: CppTypeTerm,
+  paramNames: ReadonlySet<string>,
+  identityOf: (name: string) => string | undefined,
+): boolean {
+  const head = termHead(argument, identityOf);
+  if (!head) return false;
+  const [cv, argumentCv] = [termTopLevelCv(pattern), termTopLevelCv(argument)];
+  if (pattern.kind === 'named' && !pattern.qualifier && paramNames.has(pattern.name))
+    return !cvSubset(cv, argumentCv);
+  const patternHead = termHead(pattern, identityOf);
+  if (!patternHead) return false;
+  if (patternHead !== head || !cvEqual(cv, argumentCv)) return true;
+  const [parts, others] = [innerTerms(pattern), innerTerms(argument)];
+  return parts.some(
+    (part, i) => others[i] && excludesCppArgument(part, others[i], paramNames, identityOf),
+  );
+}
+
+function innerTerms(term: CppTypeTerm): readonly CppTypeTerm[] {
+  switch (term.kind) {
+    case 'named':
+      return [];
+    case 'app':
+      return term.args;
+    case 'pointer':
+      return [term.pointee];
+    case 'array':
+      return [term.element];
+    default:
+      return [term.target];
+  }
+}
+
 export interface CppUnifyOptions {
   /**
    * Apply function-call `[temp.deduct.call]` top-level parameter/argument
@@ -582,6 +662,10 @@ export interface CppUnifyOptions {
    * `S<int>` does NOT match `S<const T&>` or `S<const T>`.
    */
   readonly adjustCallParam?: boolean;
+  /** Both inputs have token boundaries, including in enclosing specializations. */
+  readonly sourceSpelling?: boolean;
+  /** Select the equivalent spelling that still resolves at the call site. */
+  readonly sameBinding?: (a: CppTypeTerm, b: CppTypeTerm) => CppTypeTerm | undefined;
 }
 
 export function unifyCppTypePattern(
@@ -591,10 +675,18 @@ export function unifyCppTypePattern(
   bindings: Map<string, CppTypeTerm>,
   options?: CppUnifyOptions,
 ): boolean {
-  const pattern = parseCppTypeTerm(patternRaw, paramNames);
-  const arg = parseCppTypeTerm(argRaw);
+  const source = options?.sourceSpelling ? 'source' : undefined;
+  const pattern = parseCppTypeTerm(patternRaw, source ?? paramNames);
+  const arg = parseCppTypeTerm(argRaw, source);
   if (pattern === null || arg === null) return false;
-  return unifyTerms(pattern, arg, paramNames, bindings, options?.adjustCallParam === true);
+  return unifyTerms(
+    pattern,
+    arg,
+    paramNames,
+    bindings,
+    options?.adjustCallParam === true,
+    options?.sameBinding,
+  );
 }
 
 function unifyTerms(
@@ -603,6 +695,7 @@ function unifyTerms(
   paramNames: ReadonlySet<string>,
   bindings: Map<string, CppTypeTerm>,
   adjustCallParam: boolean,
+  sameBinding?: CppUnifyOptions['sameBinding'],
 ): boolean {
   let p = pattern;
   let a = arg;
@@ -618,7 +711,7 @@ function unifyTerms(
         // non-const `int` to `const T&` with `T = int`; if `p` is non-const `T&`
         // and `a` is `const int`, `T` deduces to `const int`.
         const deduced = stripTermTopLevelCv(a, target.cv);
-        return bindTemplateParam(target.name, deduced, bindings);
+        return bindTemplateParam(target.name, deduced, bindings, sameBinding);
       }
       // `const std::vector<T>&` -> strip outer ref + top-level cv on `P` and `A`.
       p = stripTermTopLevelCv(target, termTopLevelCv(target));
@@ -630,7 +723,7 @@ function unifyTerms(
     }
   }
 
-  return unifyTypeStructure(p, a, paramNames, bindings);
+  return unifyTypeStructure(p, a, paramNames, bindings, sameBinding);
 }
 
 function unifyArrayBounds(
@@ -652,13 +745,14 @@ function unifyTypeStructure(
   a: CppTypeTerm,
   paramNames: ReadonlySet<string>,
   bindings: Map<string, CppTypeTerm>,
+  sameBinding?: CppUnifyOptions['sameBinding'],
 ): boolean {
   // Template parameter leaf (`T`, `const T`, `volatile T`).
   if (p.kind === 'named' && p.qualifier === '' && paramNames.has(p.name)) {
     const argCv = termTopLevelCv(a);
     if (!cvSubset(p.cv, argCv)) return false;
     const deduced = stripTermTopLevelCv(a, p.cv);
-    return bindTemplateParam(p.name, deduced, bindings);
+    return bindTemplateParam(p.name, deduced, bindings, sameBinding);
   }
 
   if (p.kind !== a.kind) return false;
@@ -675,21 +769,23 @@ function unifyTypeStructure(
       return (
         a.kind === 'pointer' &&
         cvEqual(p.cv, a.cv) &&
-        unifyTypeStructure(p.pointee, a.pointee, paramNames, bindings)
+        unifyTypeStructure(p.pointee, a.pointee, paramNames, bindings, sameBinding)
       );
     case 'lvalue-ref':
       return (
-        a.kind === 'lvalue-ref' && unifyTypeStructure(p.target, a.target, paramNames, bindings)
+        a.kind === 'lvalue-ref' &&
+        unifyTypeStructure(p.target, a.target, paramNames, bindings, sameBinding)
       );
     case 'rvalue-ref':
       return (
-        a.kind === 'rvalue-ref' && unifyTypeStructure(p.target, a.target, paramNames, bindings)
+        a.kind === 'rvalue-ref' &&
+        unifyTypeStructure(p.target, a.target, paramNames, bindings, sameBinding)
       );
     case 'array':
       return (
         a.kind === 'array' &&
         unifyArrayBounds(p.bound, a.bound, paramNames, bindings) &&
-        unifyTypeStructure(p.element, a.element, paramNames, bindings)
+        unifyTypeStructure(p.element, a.element, paramNames, bindings, sameBinding)
       );
     case 'app':
       return (
@@ -698,7 +794,9 @@ function unifyTypeStructure(
         p.qualifier === a.qualifier &&
         cvEqual(p.cv, a.cv) &&
         p.args.length === a.args.length &&
-        p.args.every((sub, idx) => unifyTypeStructure(sub, a.args[idx], paramNames, bindings))
+        p.args.every((sub, idx) =>
+          unifyTypeStructure(sub, a.args[idx], paramNames, bindings, sameBinding),
+        )
       );
   }
 }
@@ -707,6 +805,7 @@ function bindTemplateParam(
   name: string,
   deduced: CppTypeTerm,
   bindings: Map<string, CppTypeTerm>,
+  sameBinding?: CppUnifyOptions['sameBinding'],
 ): boolean {
   const existing = bindings.get(name);
   // In Pair<Tag<N>, int[N]> either occurrence can be seen first.
@@ -721,8 +820,14 @@ function bindTemplateParam(
     if (existing.fromArrayBound) bindings.set(name, deduced);
     return true;
   }
-  if (existing !== undefined) return termsEqual(existing, deduced);
-  bindings.set(name, deduced);
+  if (!existing) {
+    bindings.set(name, deduced);
+    return true;
+  }
+  if (termsEqual(existing, deduced)) return true;
+  const common = sameBinding?.(existing, deduced);
+  if (!common) return false;
+  bindings.set(name, common);
   return true;
 }
 
@@ -773,14 +878,14 @@ function substituteSkolems(
   }
 }
 
-function canUnifyTermSequence(
+export function canUnifyTermSequence(
   patterns: readonly CppTypeTerm[],
   args: readonly CppTypeTerm[],
   paramNames: ReadonlySet<string>,
   adjustCallParam: boolean,
+  bindings = new Map<string, CppTypeTerm>(),
 ): boolean {
   if (patterns.length !== args.length) return false;
-  const bindings = new Map<string, CppTypeTerm>();
   for (let i = 0; i < patterns.length; i++) {
     if (!unifyTerms(patterns[i], args[i], paramNames, bindings, adjustCallParam)) {
       return false;
@@ -860,7 +965,7 @@ interface ParsedPartialSpec {
 
 export function specializationPatterns(
   rawPatterns: readonly string[],
-  paramNames?: ReadonlySet<string>,
+  paramNames?: TemplateSpelling,
 ): CppTypeTerm[] | undefined {
   const patterns: CppTypeTerm[] = [];
   for (const raw of rawPatterns) {
@@ -883,6 +988,67 @@ function specializationArguments(args: readonly string[], kinds: ParameterKinds)
     // values directly, including types without a C++ literal suffix.
     return kind && kind !== 'type' && kind !== 'auto' ? integerId(raw.trim(), false) : raw;
   });
+}
+
+/** sizeof(int) is 4 on LP64 and LLP64 targets. For auto, this 4 is a size_t and no int,
+ * so it is written as sizeof(4). */
+function withFixedSizes(terms: readonly CppTypeTerm[], kinds: ParameterKinds) {
+  return terms.map((term, i) => {
+    const kind = kinds?.[i];
+    if (!kind || kind === 'type' || term.kind !== 'named') return term;
+    const size = measuredSize(term.name);
+    if (size === term.name) return term;
+    return { ...term, name: kind === 'auto' ? `sizeof(${size})` : size };
+  });
+}
+
+const TARGET_WIDTHS = new Map([
+  ['sizeof(long)', ['4', '8']],
+  ['sizeof(wchar_t)', ['2', '4']],
+]);
+
+/** Whether the two can be equal because one is an unknown size. Any type without a
+ * listed width can have every size except zero, but always the same one. For a
+ * template<auto> parameter, 4 is an int and 4ul can have the type of a size. */
+function mayEqualSize(
+  left: CppTypeTerm,
+  right: CppTypeTerm,
+  sizes: Map<string, string>,
+  isDeduced: boolean,
+): boolean {
+  if (left.kind !== 'named' || right.kind !== 'named' || left.name === right.name) return false;
+  const isSize = (name: string) => name.startsWith('sizeof(');
+  const fixed = (name: string) => /^sizeof\((\d+)\)$/.exec(name)?.[1];
+  const isOpen = (name: string) => isSize(name) && !fixed(name);
+  const [written, other] = isOpen(left.name) ? [left.name, right.name] : [right.name, left.name];
+  if (!isOpen(written)) return false;
+  if (isOpen(other)) return true;
+  // The type of the parameter can follow the expression. An unsigned type is as large
+  // as the signed one.
+  const size = written.split('\0', 1)[0].replace('(unsigned ', '(');
+  const literal = isDeduced ? /^([1-9]\d*)u(?:ll?|z)$/ : /^([1-9]\d*)/;
+  const number = fixed(other) ?? literal.exec(other)?.[1];
+  const widths = TARGET_WIDTHS.get(size);
+  if (!number || (widths && !widths.includes(number))) return false;
+  const known = sizes.get(size) ?? number;
+  sizes.set(size, known);
+  return known === number;
+}
+
+/** Whether the pattern matches if its unknown sizes have the wanted values. */
+function mayMatchBySize(
+  patterns: readonly CppTypeTerm[],
+  wanted: readonly CppTypeTerm[],
+  kinds: ParameterKinds,
+  params: ReadonlySet<string> = new Set(),
+): boolean {
+  if (patterns.length !== wanted.length) return false;
+  const sizes = new Map<string, string>();
+  const assumed = patterns.map((term, i) =>
+    mayEqualSize(term, wanted[i], sizes, kinds?.[i] === 'auto') ? wanted[i] : term,
+  );
+  const isOpen = assumed.some((term, i) => term !== patterns[i]);
+  return isOpen && canUnifyTermSequence(assumed, wanted, params, false);
 }
 
 type SpecializationPatterns = (
@@ -922,14 +1088,15 @@ export function matchCppTemplateSpecializations(
   wantedArgs: readonly string[],
   context: { readonly scopeId: ScopeId; readonly scopes: ScopeResolutionIndexes },
   kinds?: ParameterKinds,
-  bind?: (args: readonly CppTypeTerm[]) => readonly SymbolDefinition[] | 'ambiguous',
+  bind?: (args: readonly CppTypeTerm[]) => readonly SymbolDefinition[] | 'ambiguous' | undefined,
+  facts?: (def: SymbolDefinition) => CppTemplateFacts | undefined,
 ): readonly SymbolDefinition[] | 'ambiguous' {
   if (candidates.length === 0 || wantedArgs.length === 0) return [];
 
   const parsedWanted: CppTypeTerm[] = [];
   for (const raw of specializationArguments(wantedArgs, kinds)) {
-    // Alias binding needs the written token: `constInt` may itself be an alias.
-    const parsed = parseCppTypeTerm(raw, bind ? 'source' : undefined);
+    // The lookup supplies written arguments. `constInt` can be a type name.
+    const parsed = parseCppTypeTerm(raw, 'source');
     if (parsed === null) return [];
     if (termReferencesInScopeTypeParameter(parsed, context.scopeId, context.scopes)) {
       // Dependent instantiation inside an enclosing template body (`S<T*>`):
@@ -939,11 +1106,28 @@ export function matchCppTemplateSpecializations(
     parsedWanted.push(parsed);
   }
 
-  if (bind) return bind(parsedWanted);
-  return matchCppSpecializationTerms(candidates, parsedWanted, (def, params) => {
-    if (def.templateArguments?.length !== parsedWanted.length) return;
-    return specializationPatterns(specializationArguments(def.templateArguments, kinds), params);
-  });
+  const bound = bind?.(parsedWanted);
+  if (bound) return bound;
+  const wanted = withFixedSizes(parsedWanted, kinds);
+  return matchCppSpecializationTerms(
+    candidates,
+    wanted,
+    (def, params) => {
+      // Prefer the source spelling. Guessing where to split a legacy key like
+      // `unsignedint` would also change a user-defined identifier with that spelling.
+      const written = facts?.(def)?.specializationArguments;
+      const args = written ? typeApplicationArguments(written) : def.templateArguments;
+      if (args?.length !== parsedWanted.length) return;
+      const patterns = specializationPatterns(
+        specializationArguments(args, kinds),
+        written ? 'source' : params,
+      );
+      return patterns && withFixedSizes(patterns, kinds);
+    },
+    // A lookup that sees only a specialization cannot tell whether the parameter
+    // is auto. The next one sees the primary template too.
+    { comparesSizes: !!kinds, kinds },
+  );
 }
 
 // Qualified bases already have their aliases and defaults bound. Share
@@ -951,8 +1135,15 @@ export function matchCppTemplateSpecializations(
 export function matchCppSpecializationTerms(
   candidates: readonly SymbolDefinition[],
   parsedWanted: readonly CppTypeTerm[],
-  patternsFor: SpecializationPatterns,
+  readPatterns: SpecializationPatterns,
+  { comparesSizes = true, kinds }: { comparesSizes?: boolean; kinds?: ParameterKinds } = {},
 ): readonly SymbolDefinition[] | 'ambiguous' {
+  let isOpen = false;
+  const patternsFor: SpecializationPatterns = (def, params) => {
+    const patterns = readPatterns(def, params);
+    isOpen ||= comparesSizes && !!patterns && mayMatchBySize(patterns, parsedWanted, kinds, params);
+    return patterns;
+  };
   // 1. Explicit full specializations (`template<> struct S<int*>`) take precedence.
   const { uniqueExplicit, partialCandidates } = collectSpecializations(
     candidates,
@@ -978,7 +1169,8 @@ export function matchCppSpecializationTerms(
     }
   }
 
-  return selectPartialSpecialization(matchingPartials);
+  // A specialization with that size would be a better match than any of these.
+  return isOpen ? 'ambiguous' : selectPartialSpecialization(matchingPartials);
 }
 
 function selectPartialSpecialization(

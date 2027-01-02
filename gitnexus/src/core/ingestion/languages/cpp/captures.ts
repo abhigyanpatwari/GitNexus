@@ -16,6 +16,7 @@ import {
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+import { climbAncestors } from '../../utils/ancestor-climb.js';
 import { cppTypedefOwner } from '../../class-extractors/configs/c-cpp.js';
 import { getCppParser, getCppScopeQuery } from './query.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -23,6 +24,7 @@ import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-pa
 import { stripUeMacros } from '../../cpp-ue-preprocessor.js';
 import { recoverCppMacroPragmas } from './pragma-recovery.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { splitCppInclude, splitCppUsingDecl } from './import-decomposer.js';
 import {
   classifyCppParameterDeclaration,
@@ -32,6 +34,7 @@ import {
   extractCppOperatorCastTargetType,
   findCppOperatorCast,
   normalizeCppParamType,
+  templateArgumentsFor,
 } from './arity-metadata.js';
 import { markCppAnonymousNamespaceRange, markFileLocal } from './file-local-linkage.js';
 import {
@@ -45,14 +48,21 @@ import {
   setCppHeaderCallbacks,
   type CppAdlArgInfo,
 } from './adl.js';
-import { markCppInlineNamespaceRange } from './inline-namespaces.js';
+import {
+  CPP_GLOBAL_NAMESPACE,
+  markCppInlineNamespaceRange,
+  splitCppQualifiedCallee,
+} from './inline-namespaces.js';
 import { extractCppTemplateConstraints } from './constraint-extractor.js';
 import { captureCppMemberLookupFacts } from './member-lookup.js';
+import { captureCppArrowOperators } from './arrow-operators.js';
+import { captureCppUnreadPrototypes } from './unread-prototypes.js';
 import {
   combineCppCv,
   cppMethodQualifiers,
   setCppImplicitObjects,
   type CppImplicitObject,
+  type CppArrowObject,
   type CppImplicitObjectFacts,
   type CppFieldAccess,
   type CppMethodObject,
@@ -77,6 +87,7 @@ import {
   resetCppIndexSpecializations,
 } from './index-operand.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import {
   synthesizeCallableFlowCaptures,
   type CallableCaptureSignature,
@@ -377,28 +388,71 @@ function recoverAliasComparison(
   };
 }
 
+// A template-id can appear in a type or requirement without calling the
+// method. The grammar parses the noexcept operator as a call expression.
+function unevaluatedAt(ancestor: SyntaxNode): boolean | undefined {
+  switch (ancestor.type) {
+    case 'compound_statement':
+      return false;
+    case 'decltype':
+    case 'sizeof_expression':
+    case 'noexcept':
+    case 'requires_expression':
+      return true;
+    case 'call_expression':
+      return ancestor.childForFieldName('function')?.text === 'noexcept' || undefined;
+    default:
+      return undefined;
+  }
+}
+
+/** When `run` may hold a callback, the shared callable capture reports ::run() as an
+ * ordinary call. The query has already reported it as a qualified one. */
+function repeatsGlobalCall(match: CaptureMatch): boolean {
+  const call = match['@reference.call.free']?.text;
+  return call !== undefined && /^::\s*[^\s:<(]+\s*\(/.test(call);
+}
+
+/** The qualifier of a call. In ::run() it is the global namespace, which has no node. */
+function captureCppQualifier(
+  callee: SyntaxNode,
+  terminal: SyntaxNode | null,
+  nodeMap: Record<string, SyntaxNode>,
+  grouped: Record<string, Capture>,
+): boolean {
+  const tag = '@reference.receiver';
+  const receiver = terminal?.parent?.childForFieldName('scope');
+  if (receiver) {
+    nodeMap[tag] = receiver;
+    grouped[tag] = nodeToCapture(tag, receiver);
+    return true;
+  }
+  if (!callee.text.startsWith('::')) return false;
+  grouped[tag] = syntheticCapture(tag, callee, CPP_GLOBAL_NAMESPACE);
+  return true;
+}
+
 /** Keep the written path for namespace lookup and the terminal receiver
  * for class and base lookup. Definitions keep their whole owning scope. */
 function captureCppQualifiedName(
   nodeMap: Record<string, SyntaxNode>,
   grouped: Record<string, Capture>,
+  unevaluated: Map<number, boolean>,
 ): boolean {
   const callee = nodeMap['@reference.qualified-name'];
   if (callee) {
     const terminal = unwrapCppQualifiedNameNode(callee);
     const name =
-      terminal?.type === 'template_function' ? terminal.childForFieldName('name') : terminal;
+      terminal?.type === 'template_function' || terminal?.type === 'template_method'
+        ? terminal.childForFieldName('name')
+        : terminal;
     const member = nodeMap['@reference.call.member'];
+    if (member && climbAncestors(member, unevaluated, unevaluatedAt, false)) return false;
     if (name?.type !== (member ? 'field_identifier' : 'identifier')) return false;
     nodeMap['@reference.name'] = name;
     grouped['@reference.name'] = nodeToCapture('@reference.name', name);
     // In p->Key::run() the receiver is p. Key qualifies the member.
-    if (!member) {
-      const receiver = terminal?.parent?.childForFieldName('scope');
-      if (!receiver) return false;
-      nodeMap['@reference.receiver'] = receiver;
-      grouped['@reference.receiver'] = nodeToCapture('@reference.receiver', receiver);
-    }
+    if (!member && !captureCppQualifier(callee, terminal, nodeMap, grouped)) return false;
   }
   const candidate = nodeMap['@declaration.qualified-candidate'];
   return !candidate || captureCppQualifiedDeclaration(candidate, nodeMap, grouped);
@@ -427,6 +481,21 @@ function captureCppQualifiedDeclaration(
   return true;
 }
 
+function cppScopeMatches(root: SyntaxNode, filePath: string) {
+  const matches = getCppScopeQuery().matches(root);
+  const completed = captureCppMemberLookupFacts(root, filePath);
+  captureCppUnreadPrototypes(root, filePath);
+  captureCppArrowOperators(root, filePath);
+  if (!completed.size) return matches;
+  return matches.filter(
+    ({ captures }) =>
+      !captures.some(
+        ({ name, node }) =>
+          (name === 'declaration.class' || name === 'declaration.struct') && completed.has(node.id),
+      ),
+  );
+}
+
 export function emitCppScopeCaptures(
   sourceText: string,
   filePath: string,
@@ -444,7 +513,7 @@ export function emitCppScopeCaptures(
     tree = recoverCppMacroPragmas(tree, parseText);
   }
 
-  const rawMatches = getCppScopeQuery().matches(tree.rootNode);
+  const rawMatches = cppScopeMatches(tree.rootNode, filePath);
   const out: CaptureMatch[] = [];
   const objectFacts: CppImplicitObjectFacts = { methods: {}, receivers: {} };
   resetCppUsingDeclarations(filePath);
@@ -459,6 +528,7 @@ export function emitCppScopeCaptures(
   resetCppFileLookupIndex(ctad.templates);
 
   const typedefBases = new Map<number, string>();
+  const unevaluated = new Map<number, boolean>();
 
   // #2432: per-file deadline for the loop below (see cppCaptureBudgetMs).
   // Checked every 64 matches — post-index a single iteration is microseconds,
@@ -495,7 +565,7 @@ export function emitCppScopeCaptures(
     }
     recordCppIndexDeclaration(nodeMap, filePath);
     recordCppIndexSpecialization(nodeMap['@scope.class'], filePath);
-    if (!captureCppQualifiedName(nodeMap, grouped)) continue;
+    if (!captureCppQualifiedName(nodeMap, grouped, unevaluated)) continue;
     recoverAliasComparison(nodeMap, grouped);
 
     if (Object.keys(grouped).length === 0) continue;
@@ -518,12 +588,11 @@ export function emitCppScopeCaptures(
       }
     }
 
-    const callable = nodeIfType(
-      nodeMap['@declaration.function'] ?? nodeMap['@declaration.method'],
-      'function_definition',
-    );
-    // Alias templates need the parameter names and defaults at the point
-    // of declaration, just as functions and class templates do.
+    // A prototype and its definition need the same template parameter names
+    // and defaults when the return type names one of those parameters.
+    const callable =
+      nodeMap['@declaration.function'] ??
+      nodeIfType(nodeMap['@declaration.method'], 'function_definition');
     const template = (callable ?? nodeMap['@declaration.union'] ?? nodeMap['@declaration.typedef'])
       ?.parent;
     const parameters =
@@ -575,7 +644,9 @@ export function emitCppScopeCaptures(
       if (fnNode !== null) {
         const explicit = hasExplicitSpecifier(fnNode);
         recordCppMethodObject(fnNode, explicit, grouped, objectFacts);
-        const arity = computeCppDeclarationArity(fnNode);
+        const matched = selectedFunctionDeclarator(fnNode, nodeMap['@declaration.name']);
+        Object.assign(grouped, laterDeclaratorPosition(fnNode, matched));
+        const arity = computeCppDeclarationArity(matched ?? fnNode);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
             '@declaration.parameter-count',
@@ -610,7 +681,7 @@ export function emitCppScopeCaptures(
             ),
           );
         }
-        const returnType = extractCppDeclarationReturnType(fnNode);
+        const returnType = extractCppDeclarationReturnType(fnNode, matched);
         if (returnType !== undefined) {
           grouped['@declaration.return-type'] = syntheticCapture(
             '@declaration.return-type',
@@ -703,6 +774,7 @@ export function emitCppScopeCaptures(
     const receiver = nodeMap['@reference.receiver'];
     if (memberCall && receiver) {
       recordCppMemberObject(receiver, memberCall, objectFacts);
+      if (receiver.type === 'subscript_expression') captureIndexedFactory(grouped, receiver);
       const owner = temporaryReceiverName(receiver);
       if (owner) grouped['@reference.receiver'] = nodeToCapture('@reference.receiver', owner);
     }
@@ -788,7 +860,7 @@ export function emitCppScopeCaptures(
                 cNode,
                 grouped['@reference.call.free'] !== undefined,
               )
-            : inferCppCallArgTypeClasses(cNode);
+            : inferCppCallArgTypeClasses(cNode, grouped);
         if (argTypeClasses !== undefined && argTypeClasses.length > 0) {
           grouped['@reference.parameter-type-classes'] = syntheticCapture(
             '@reference.parameter-type-classes',
@@ -860,75 +932,11 @@ export function emitCppScopeCaptures(
       }
     }
 
-    // ── Post-process @type-binding.assignment for auto declarations ──
-    // The wildcard `type: (_)` in the @type-binding.assignment query
-    // pattern matches before the more specific @type-binding.alias and
-    // @type-binding.member-access patterns. When the type is `auto`
-    // (placeholder_type_specifier), we re-inspect the AST to synthesize
-    // the correct capture tags so interpret.ts can produce the right
-    // rawTypeName for compound-receiver chain resolution.
-    if (
-      grouped['@type-binding.assignment'] !== undefined &&
-      grouped['@type-binding.type']?.text === 'auto'
-    ) {
-      const anchor = grouped['@type-binding.assignment']!;
-      // `@type-binding.assignment` is captured directly on the `declaration` node.
-      const declNode = nodeIfType(nodeMap['@type-binding.assignment'], 'declaration');
-      if (declNode !== null) {
-        const declarator = declNode.childForFieldName('declarator');
-        if (declarator?.type === 'init_declarator') {
-          const valueNode = declarator.childForFieldName('value');
-          if (valueNode !== null) {
-            if (valueNode.type === 'identifier') {
-              // auto alias = existingVar → promote to @type-binding.alias
-              grouped['@type-binding.alias'] = anchor;
-              grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', valueNode);
-              delete grouped['@type-binding.assignment'];
-            } else if (valueNode.type === 'field_expression') {
-              // auto addr = user.address → promote to @type-binding.member-access
-              const argNode = valueNode.childForFieldName('argument');
-              const fieldNode = valueNode.childForFieldName('field');
-              if (argNode !== null && fieldNode !== null) {
-                grouped['@type-binding.member-access'] = anchor;
-                grouped['@type-binding.member-access-receiver'] = nodeToCapture(
-                  '@type-binding.member-access-receiver',
-                  argNode,
-                );
-                grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', fieldNode);
-                delete grouped['@type-binding.assignment'];
-              }
-            } else if (valueNode.type === 'call_expression') {
-              const fnNode = valueNode.childForFieldName('function');
-              if (fnNode?.type === 'field_expression') {
-                // auto city = addr.getCity() → promote to @type-binding.alias
-                // with dotted rawName "addr.getCity" for compound-receiver
-                const argNode = fnNode.childForFieldName('argument');
-                const fieldNode = fnNode.childForFieldName('field');
-                if (argNode !== null && fieldNode !== null) {
-                  grouped['@type-binding.member-access'] = anchor;
-                  grouped['@type-binding.member-access-receiver'] = nodeToCapture(
-                    '@type-binding.member-access-receiver',
-                    argNode,
-                  );
-                  grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', fieldNode);
-                  delete grouped['@type-binding.assignment'];
-                }
-              } else if (fnNode !== null && isCppQualifiedCallee(fnNode)) {
-                // auto x = rp::make() / auto x = rp::C() → bind the QUALIFIED
-                // callee, as `auto x = make()` binds `make` (the constructor rule
-                // in query.ts matches only a bare identifier callee). Left alone,
-                // the match bound `x` to the literal type `auto`. The resolver
-                // types `x` from the class the spelling names, or from the
-                // return type the callee's definition declares
-                // (ScopeResolver.splitQualifiedCallee).
-                grouped['@type-binding.constructor'] = anchor;
-                grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', fnNode);
-                delete grouped['@type-binding.assignment'];
-              }
-            }
-          }
-        }
-      }
+    if (grouped['@type-binding.assignment'] && grouped['@type-binding.type']?.text === 'auto') {
+      // A declaration can contain several initializers. Start at the captured
+      // name so both the inferred type and its call range belong to this one.
+      const init = nodeMap['@type-binding.name']?.parent;
+      if (init?.type === 'init_declarator') captureCppAutoBinding(grouped, init);
     }
 
     // A prototype's return type (`D makeD();`) is a module-level fact only at
@@ -1032,10 +1040,10 @@ export function emitCppScopeCaptures(
   detectCppDependentBases(tree.rootNode, filePath);
   setCppHeaderCallbacks(filePath, fileCallbackTypes(tree.rootNode, sourceText));
   setCppImplicitObjects(filePath, objectFacts);
-  captureCppMemberLookupFacts(tree.rootNode, filePath);
   captureCppCtadFacts(ctad, filePath, lookupFullTypeSpellingForIdentifier, cppNumberLiteralClass);
 
-  out.push(...synthesizeCallableFlowCaptures(tree.rootNode, CPP_CALLABLE_CAPTURE_OPTIONS));
+  const flow = synthesizeCallableFlowCaptures(tree.rootNode, CPP_CALLABLE_CAPTURE_OPTIONS);
+  out.push(...flow.filter((match) => !repeatsGlobalCall(match)));
   attachCppUsingClaims(out, filePath);
   return out;
 }
@@ -1052,11 +1060,14 @@ function recordCppMethodObject(
       ? cppMethodConfig.extractVisibility(fnNode)
       : 'public';
   const restricted = visibility !== 'public';
+  const object = declaredCppMethodObject(fnNode);
   const method =
     captures['@declaration.method'] ??
-    (explicit === undefined || restricted ? captures['@declaration.function'] : undefined);
+    // A deleted member has no method capture.
+    (explicit === undefined || restricted || object?.isConstrained
+      ? captures['@declaration.function']
+      : undefined);
   if (method) {
-    const object = declaredCppMethodObject(fnNode);
     if (explicit === undefined || restricted) {
       objects.methods[sourceRangeKey(method.range)] = {
         cv: 'none',
@@ -1079,7 +1090,11 @@ export function declaredCppMethodObject(node: SyntaxNode): CppMethodObject | und
     ? cppFindDescendantOfType(cast, 'abstract_function_declarator')
     : findFunctionDeclarator(node);
   if (!declarator) return undefined;
-  const qualifiers = cppMethodQualifiers(declarator);
+  const isConstrained = declarator.namedChildren.some((c) => c.type === 'requires_clause');
+  const qualifiers = {
+    ...cppMethodQualifiers(declarator),
+    ...(isConstrained && { isConstrained: true as const }),
+  };
   if (cast) return { ...qualifiers, isConversionFunction: true };
   // An unqualified out-of-class definition may implement a static declaration.
   let owner = node.parent;
@@ -1143,7 +1158,10 @@ function typedefSuffix(declarator: SyntaxNode): string {
     return declarator.firstChild?.type === '&&' ? '&&' : '&';
   }
   const cv = cppMethodQualifiers(declarator).cv;
-  return cv === 'none' ? '*' : `* ${cv}`;
+  // The grammar does not know "typedef int S::*P" and leaves "S::" before the declarator.
+  const before = declarator.previousSibling;
+  const owner = before?.type === 'ERROR' && before.text.endsWith('::') ? ` ${before.text}` : '';
+  return cv === 'none' ? `${owner}*` : `${owner}* ${cv}`;
 }
 
 function unnamedTypedefTarget(
@@ -1259,14 +1277,25 @@ function recordCppMemberObject(
   facts: CppImplicitObjectFacts,
 ): void {
   const arrow = receiver.parent?.childForFieldName('operator')?.text === '->';
-  const object = inferCppMemberObject(receiver, arrow);
+  // Resolve a name once, for both the object and its declaration's cv.
+  const declarator =
+    receiver.type === 'identifier' ? lookupCppVariableDeclarator(receiver) : undefined;
+  const object = inferCppMemberObject(receiver, declarator, arrow);
   if (!object && !arrow) return;
   const key = sourceRangeKey(call.range);
   if (arrow) {
     facts.arrows ??= {};
-    facts.arrows[key] = true;
+    facts.arrows[key] = arrowObject(receiver, declarator);
   }
   if (object) facts.receivers[key] = object;
+}
+
+function arrowObject(receiver: SyntaxNode, declarator?: SyntaxNode): CppArrowObject {
+  if (receiver.type === 'call_expression') return 'result';
+  // decltype(auto) keeps the exact type of the result, and auto copies it.
+  const type = declarator?.parent?.childForFieldName('type')?.text.replaceAll(/\s/g, '');
+  if (type === 'decltype(auto)') return 'exact';
+  return (declarator && classifyAutoObject(declarator)?.cv) || 'none';
 }
 
 /** A named by-value auto variable is an lvalue. Its initializer determines
@@ -1287,11 +1316,14 @@ function classifyAutoObject(init: SyntaxNode): CppImplicitObject | undefined {
   return { category: 'lvalue', cv };
 }
 
-function inferCppMemberObject(receiver: SyntaxNode, arrow: boolean): CppImplicitObject | undefined {
-  // Resolve a name once. A placeholder can describe the receiver even when
-  // the initializer's type is still unknown at capture time.
+function inferCppMemberObject(
+  receiver: SyntaxNode,
+  declarator: SyntaxNode | undefined,
+  arrow: boolean,
+): CppImplicitObject | undefined {
+  // A placeholder can describe the receiver even when the initializer's
+  // type is still unknown at capture time.
   const named = receiver.type === 'identifier';
-  const declarator = named ? lookupCppVariableDeclarator(receiver) : undefined;
   const type = named ? typeClassForDeclarator(declarator) : inferCppExpressionTypeClass(receiver);
   if (type.cv === 'unknown')
     return !arrow && declarator ? classifyAutoObject(declarator) : undefined;
@@ -1306,15 +1338,65 @@ function inferCppMemberObject(receiver: SyntaxNode, arrow: boolean): CppImplicit
   return type.pointerDepth === 0 && category ? { cv: type.cv, category } : undefined;
 }
 
-/**
- * A `qualified_identifier` callee naming a plain function or class — `rp::make`,
- * `a::b::make`, `rp::C` — as opposed to a template call (`std::make_shared<T>`,
- * typed by its own rule in query.ts), an operator or a destructor.
- */
+function captureCppAutoBinding(grouped: Record<string, Capture>, init: SyntaxNode) {
+  const value = init.childForFieldName('value');
+  if (!value) return;
+  const call = value.type === 'call_expression';
+  const rhs = call ? value.childForFieldName('function') : value;
+  if (!rhs) return;
+
+  if (rhs.type === 'field_expression') {
+    // Both obj.field and obj.method() use the receiver's member lookup.
+    const receiver = rhs.childForFieldName('argument');
+    const field = rhs.childForFieldName('field');
+    if (!receiver || !field) return;
+    grouped['@type-binding.member-access'] = grouped['@type-binding.assignment'];
+    grouped['@type-binding.member-access-receiver'] = nodeToCapture(
+      '@type-binding.member-access-receiver',
+      receiver,
+    );
+    grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', field);
+  } else if (call && isCppQualifiedCallee(rhs)) {
+    // Keep the whole qualified callee for lookup by call site. A user
+    // factory can return a type unrelated to its template arguments.
+    grouped['@type-binding.constructor'] = nodeToCapture('@type-binding.constructor', init);
+    grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', rhs);
+  } else if (!call && rhs.type === 'identifier') {
+    grouped['@type-binding.alias'] = grouped['@type-binding.assignment'];
+    grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', rhs);
+  } else {
+    return;
+  }
+  delete grouped['@type-binding.assignment'];
+}
+
+// The generic receiver walk stops at a namespace-qualified free function.
+// Keep the call and its index together so lookup can use the selected return.
+function captureIndexedFactory(grouped: Record<string, Capture>, receiver: SyntaxNode) {
+  const call = receiver.childForFieldName('argument');
+  if (call?.type !== 'call_expression') return;
+  const fn = call.childForFieldName('function');
+  if (!fn || !isCppQualifiedCallee(fn)) return;
+  const parts = splitCppQualifiedCallee(fn.text);
+  const operand = cppIndexOperand(receiver, cppNumberLiteralClass, inferCppLiteralType);
+  if (!parts || !operand) return;
+  const chain = encodeReceiverChain(parts.receiver, [
+    { kind: 'call', name: parts.member.split('<', 1)[0].trim() },
+    { kind: 'index', operand },
+  ]);
+  if (chain)
+    grouped['@reference.receiver-chain'] = syntheticCapture(
+      '@reference.receiver-chain',
+      receiver,
+      chain,
+    );
+}
+
+/** A qualified function, function template or class used in an initializer. */
 function isCppQualifiedCallee(node: SyntaxNode): boolean {
-  return (
-    node.type === 'qualified_identifier' && unwrapCppQualifiedNameNode(node)?.type === 'identifier'
-  );
+  if (node.type !== 'qualified_identifier') return false;
+  const terminal = unwrapCppQualifiedNameNode(node);
+  return terminal?.type === 'identifier' || terminal?.type === 'template_function';
 }
 
 /** Nodes a namespace-scope declaration may sit inside without leaving namespace
@@ -1483,17 +1565,41 @@ function cppFindDescendantOfType(root: SyntaxNode, type: string): SyntaxNode | n
   return null;
 }
 
-function extractCppDeclarationReturnType(fnNode: SyntaxNode): string | undefined {
+// A prototype can contain several declarators. Start at the selected
+// function, then recover every star up to its own declaration.
+export function cppLayeredReturnType(node: SyntaxNode, fn: SyntaxNode | null): string | undefined {
+  let outer = fn?.parent?.parent;
+  if (outer?.type !== 'pointer_declarator') return;
+  while (outer.parent?.type === 'pointer_declarator') outer = outer.parent;
+  const owner = node.type === 'pointer_declarator' ? node.parent : node;
+  if (!owner || outer.parent?.id !== owner.id) return;
+  const type = owner.childForFieldName('type');
+  if (type) return formatMemberOrParamSpelling(owner, type, outer);
+}
+
+export function extractCppDeclarationReturnType(
+  fnNode: SyntaxNode,
+  funcDeclarator = findFunctionDeclarator(fnNode),
+): string | undefined {
   const opCast = findCppOperatorCast(fnNode);
   if (opCast !== null) return extractCppOperatorCastTargetType(opCast);
   const typeNode = fnNode.childForFieldName('type');
   if (typeNode === null) return undefined;
-  const funcDeclarator = findFunctionDeclarator(fnNode);
   if (funcDeclarator !== null && isCppUnsupportedReturnTypeDeclarator(funcDeclarator)) {
     return undefined;
   }
   const typeText = typeNode.text.trim();
-  if (typeText !== 'auto') return typeText.length > 0 ? typeText : undefined;
+  if (typeText !== 'auto') {
+    // In "S plain(), *later()" the declaration's first declarator belongs
+    // to plain. Recover the layers around the selected function only.
+    let outer = funcDeclarator;
+    while (
+      outer?.parent?.type === 'pointer_declarator' ||
+      outer?.parent?.type === 'reference_declarator'
+    )
+      outer = outer.parent;
+    return formatMemberOrParamSpelling(fnNode, typeNode, outer) || undefined;
+  }
   if (funcDeclarator === null) return typeText;
   for (let i = 0; i < funcDeclarator.namedChildCount; i++) {
     const child = funcDeclarator.namedChild(i);
@@ -1512,12 +1618,8 @@ function isCppUnsupportedReturnTypeDeclarator(funcDeclarator: SyntaxNode): boole
 /**
  * Walk every C++ class/struct base clause and emit `@reference.inherits`
  * captures for each base so scope resolution can resolve them into EXTENDS
- * edges. Lookup names are normalized to bare class names (`Base<T>` → `Base`,
- * `outer::v1::Base<T>` → `Base`) to match the V1 simple-name
- * `findClassBindingInScope` contract. This intentionally preserves the
- * existing scope-chain tradeoff: qualified namespace context is discarded
- * here instead of introducing a C++-only name-resolution lane in shared
- * ingestion infrastructure.
+ * edges. Keep the simple lookup name alongside any written qualifier.
+ * An explicit empty argument list requests defaults, unlike a bare name.
  */
 function emitCppInheritanceCaptures(root: SyntaxNode, out: CaptureMatch[], filePath: string): void {
   const stack: SyntaxNode[] = [root];
@@ -1538,10 +1640,20 @@ function emitCppInheritanceCaptures(root: SyntaxNode, out: CaptureMatch[], fileP
           // qualified node instead of the first-inserted same-tail one (#1982). The
           // bare `@reference.name` stays the V1 simple-name contract; the qualifier
           // is an additive sidecar resolution tries first (see resolveInheritanceBaseInScope).
-          const qualifiedBaseName = extractQualifiedBaseName(base.node);
+          const qualifiedBaseName = extractQualifiedBaseName(base.node, true);
+          const args = findTemplateTypeNode(base.node)?.childForFieldName('arguments');
           out.push({
             '@reference.inherits': nodeToCapture('@reference.inherits', base.node),
             '@reference.name': syntheticCapture('@reference.name', base.node, baseName),
+            ...(args && /^<\s*>$/.test(withoutTypeComments(args.text))
+              ? {
+                  '@reference.type-arguments': syntheticCapture(
+                    '@reference.type-arguments',
+                    args,
+                    '',
+                  ),
+                }
+              : {}),
             ...(qualifiedBaseName.length > 0 && qualifiedBaseName !== baseName
               ? {
                   '@reference.qualified-name': syntheticCapture(
@@ -1787,12 +1899,13 @@ function extractBaseLookupName(baseNode: SyntaxNode): string {
  * resolution can pick the matching same-tail nested base via the full-path
  * QualifiedNameIndex instead of the first-inserted same-tail sibling.
  */
-function extractQualifiedBaseName(baseNode: SyntaxNode): string {
+function extractQualifiedBaseName(baseNode: SyntaxNode, keepScopeArguments = false): string {
   if (baseNode.type === 'template_type') {
     const nameNode = baseNode.childForFieldName('name');
-    return nameNode !== null ? extractQualifiedBaseName(nameNode) : '';
+    return nameNode !== null ? extractQualifiedBaseName(nameNode, keepScopeArguments) : '';
   }
-  if (baseNode.type === 'qualified_identifier') return qualifiedBasePath(baseNode);
+  if (baseNode.type === 'qualified_identifier')
+    return qualifiedBasePath(baseNode, keepScopeArguments);
   if (
     baseNode.type === 'namespace_identifier' ||
     baseNode.type === 'type_identifier' ||
@@ -1803,12 +1916,16 @@ function extractQualifiedBaseName(baseNode: SyntaxNode): string {
   return '';
 }
 
-function qualifiedBasePath(baseNode: SyntaxNode): string {
+/** The arguments in O<int>::I can select a specialization of O. */
+function qualifiedBasePath(baseNode: SyntaxNode, keepScopeArguments: boolean): string {
   if (!baseNode.text.includes('<')) return baseNode.text;
   const scope = baseNode.childForFieldName('scope');
   const name = baseNode.childForFieldName('name');
-  const left = scope && extractQualifiedBaseName(scope);
-  const right = name && extractQualifiedBaseName(name);
+  const left =
+    keepScopeArguments && scope?.type === 'template_type'
+      ? withoutTypeComments(scope.text)
+      : scope && extractQualifiedBaseName(scope, keepScopeArguments);
+  const right = name && extractQualifiedBaseName(name, keepScopeArguments);
   if (!right) return left ?? '';
   if (left) return left + '::' + right;
   return !scope && baseNode.firstChild?.type === '::' ? '::' + right : right;
@@ -1847,6 +1964,26 @@ function findEnclosingTemplateDeclaration(fnNode: SyntaxNode): SyntaxNode | null
     cur = cur.parent;
   }
   return null;
+}
+
+// A declaration can contain several functions. Follow the captured name
+// to its own declarator before falling back to the declaration's first one.
+function selectedFunctionDeclarator(node: SyntaxNode, name?: SyntaxNode) {
+  if (node.type !== 'declaration' && node.type !== 'field_declaration') return;
+  const fn = name?.parent;
+  return fn?.type === 'function_declarator' ? fn : undefined;
+}
+
+// The graph anchors the first prototype to its declaration and each later
+// one to its own declarator. Member prototypes all stay on their declaration.
+function laterDeclaratorPosition(declaration: SyntaxNode, fn: SyntaxNode | undefined) {
+  if (!fn || declaration.type !== 'declaration') return;
+  let outer = fn;
+  while (outer.parent && outer.parent.id !== declaration.id) outer = outer.parent;
+  if (outer.id === declaration.childForFieldName('declarator')?.id) return;
+  return {
+    '@declaration.graph-position': nodeToCapture('@declaration.graph-position', outer),
+  };
 }
 
 /**
@@ -1920,7 +2057,35 @@ function inferCppCallArgTypes(node: SyntaxNode): string[] | undefined {
   return types.length > 0 ? types : undefined;
 }
 
-function inferCppCallArgTypeClasses(node: SyntaxNode): ParameterTypeClass[] | undefined {
+// A block-local alias can hide a type used at a variable declaration.
+// Even one argument can contain a fixed template slot such as Pair<T, I>.
+// An enclosing argument, as in Box<I>::In, can name a local alias or constant.
+function captureArgumentLookups(
+  args: SyntaxNode,
+  callee: SyntaxNode | null,
+  shapes: readonly ParameterTypeClass[],
+  match: Record<string, Capture>,
+) {
+  if (args.namedChildCount === 0) return;
+  if (
+    callee?.type !== 'qualified_identifier' &&
+    callee?.type !== 'field_expression' &&
+    !shapes.some((shape) => (shape.typeIdentity ?? shape.base).includes('>::'))
+  )
+    return;
+  const values = args.namedChildren;
+  if (!values.some((value) => value.type === 'identifier')) return;
+  const details = values.map((value) =>
+    value.type === 'identifier' ? { lookup: { kind: 'value', name: value.text } } : {},
+  );
+  const tag = '@reference.argument-details';
+  match[tag] = syntheticCapture(tag, args, JSON.stringify(details));
+}
+
+function inferCppCallArgTypeClasses(
+  node: SyntaxNode,
+  match: Record<string, Capture>,
+): ParameterTypeClass[] | undefined {
   const argList = node.childForFieldName('arguments');
   if (argList === null) return undefined;
 
@@ -1939,13 +2104,26 @@ function inferCppCallArgTypeClasses(node: SyntaxNode): ParameterTypeClass[] | un
     const shape = inferCppExpressionTypeClass(child);
     classes.push(
       implicitUnary &&
-        (child.type === 'identifier' || child.type === 'number_literal') &&
+        (child.type === 'identifier' ||
+          child.type === 'number_literal' ||
+          child.type === 'compound_literal_expression' ||
+          child.type === 'call_expression') &&
         shape.valueCategory
         ? { ...shape, singleArgumentDeduction: true }
         : shape,
     );
   }
+  captureArgumentLookups(argList, callee, classes, match);
+  recordExplicitArguments(callee, classes);
   return classes.length > 0 ? classes : undefined;
+}
+
+// In f<int>(1.5) the constraints of f apply to int. A qualified or member
+// call keeps its arguments in the written name.
+function recordExplicitArguments(callee: SyntaxNode | null, classes: ParameterTypeClass[]) {
+  if (callee?.type !== 'template_function' || !classes.length) return;
+  const explicitTypeArguments = callee.childForFieldName('arguments')?.text;
+  if (explicitTypeArguments) classes[0] = { ...classes[0], explicitTypeArguments };
 }
 
 function inferCppBinaryOperatorArgTypes(
@@ -2105,7 +2283,10 @@ function inferCppExpressionTypeClass(node: SyntaxNode): ParameterTypeClass {
   if (tempType !== '') {
     const shape = valueTypeClass(tempType, temporaryValueCategory(node));
     if (isValueInitializedInteger(node)) shape.maybeNullPointerConstant = true;
-    return shape;
+    // Keep the same template arguments for Wrap<Cat>{} as for a named Wrap<Cat>.
+    const field = node.type === 'compound_literal_expression' ? 'type' : 'function';
+    const written = node.childForFieldName(field)?.text;
+    return written?.includes('<') ? { ...shape, ...templateArgumentsFor(written) } : shape;
   }
   return unknownTypeClass('unknown');
 }
@@ -2818,7 +2999,7 @@ function visibleClassSpelling(node: SyntaxNode, qualifiedName: string): string |
  * Tree-sitter-cpp exposes the `inline` keyword as an anonymous child
  * node — we scan direct children for that keyword.
  */
-function isInlineNamespace(nsNode: SyntaxNode): boolean {
+export function isInlineNamespace(nsNode: SyntaxNode): boolean {
   for (let i = 0; i < nsNode.childCount; i++) {
     const c = nsNode.child(i);
     if (c === null) continue;

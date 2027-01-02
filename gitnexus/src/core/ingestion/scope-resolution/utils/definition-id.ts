@@ -1,3 +1,10 @@
+/** Structural name used to find the graph node can include segments
+ * that the provider treats as transparent during qualified lookup. */
+export interface DefinitionNamespaces {
+  namespacePrefix?: string;
+  graphNamespacePrefix?: string;
+}
+
 export interface DefinitionIdPosition {
   readonly line: number;
   readonly column: number;

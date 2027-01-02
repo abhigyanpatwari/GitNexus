@@ -6,7 +6,7 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { describe, it, expect, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
 import Parser from 'tree-sitter';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../../src/core/tree-sitter/parser-loader.js';
@@ -14,15 +14,25 @@ import { createMethodExtractor } from '../../../../src/core/ingestion/method-ext
 import { cppMethodConfig } from '../../../../src/core/ingestion/method-extractors/configs/c-cpp.js';
 import {
   canonicalArrayExtent,
+  characterId,
   integerId,
   splitIntegerArgument,
   splitIntegerLiteral,
 } from '../../../../src/core/ingestion/languages/cpp/integer-literal.js';
 import { emitCppScopeCaptures } from '../../../../src/core/ingestion/languages/cpp/captures.js';
+import { cppFactoryTypeArgument } from '../../../../src/core/ingestion/languages/cpp/ctad.js';
+import {
+  CPP_VALUE_ARGUMENT_PREFIX,
+  cppStandardFactoryElement,
+} from '../../../../src/core/ingestion/languages/cpp/interpret.js';
+import { mentionsBaseParameter } from '../../../../src/core/ingestion/languages/cpp/template-parameters.js';
 import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { cppIndexDeclarations } from '../../../../src/core/ingestion/languages/cpp/index-declarations.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
-import { cppTypedefOwner } from '../../../../src/core/ingestion/class-extractors/configs/c-cpp.js';
+import {
+  cppEnclosingTypeSegment,
+  cppTypedefOwner,
+} from '../../../../src/core/ingestion/class-extractors/configs/c-cpp.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import {
   clearFileLocalNames,
@@ -45,6 +55,154 @@ function allMatches(src: string, predicate: (tags: string[]) => boolean, filePat
 }
 
 // ── Scopes ──────────────────────────────────────────────────────────────────
+
+describe('C++ template parameter tokens', () => {
+  it('skips subscripts in generic lambda template parameters before a trailing return', () => {
+    for (const prefix of [
+      '[]<int N = arr[0]>()',
+      '[]<int N = arr[0]>(auto)',
+      '[]<class U = Box<decltype(arr[0])>>()',
+      '1 > []<int N = arr[i[0]]>()',
+      '[]<int N = (arr[0] > 0)> [[nodiscard]] ()',
+    ]) {
+      const arg = `decltype(${prefix} -> T { return {}; })`;
+      expect(mentionsBaseParameter(arg, 'T'), arg).toBe(true);
+    }
+    for (const expr of ['values<Box<int>>[i]->T', 'a > b[i]->T', 'p[i]()->T', 'x < y[i]->T']) {
+      expect(mentionsBaseParameter(`decltype(${expr})`, 'T'), expr).toBe(false);
+    }
+  });
+
+  it('finds trailing lambda return types across attributes, comparisons and shifts', () => {
+    for (const prefix of [
+      '[] [[nodiscard]] ()',
+      '[] () [[deprecated("test")]]',
+      '1 > []()',
+      '0 not_eq []()',
+      'mask and_eq []()',
+      'mask or_eq []()',
+      'mask xor_eq []()',
+      '2 >> []()',
+      'n > [value = 2]()',
+    ]) {
+      const argument = `decltype(${prefix} -> T { return {}; }())`;
+      expect(mentionsBaseParameter(argument, 'T'), argument).toBe(true);
+    }
+    for (const expr of ['values<Target>[i]()->T', 'values<Box<Target>>[i]->T', 'p[i[j]]->T']) {
+      expect(mentionsBaseParameter(`decltype(${expr})`, 'T'), expr).toBe(false);
+    }
+  });
+
+  it('separates a lambda body after a comparison from braces in a later operand', () => {
+    const member = 'values<Box<int>>[i]->T';
+    for (const rest of [' + X{}', ' * X{}', ' && X{}', ' and X{}', ' == X{}', ' < X{}', ' > X{}']) {
+      expect(mentionsBaseParameter(`decltype(${member}${rest})`, 'T'), rest).toBe(false);
+    }
+    expect(mentionsBaseParameter(`decltype(ok ? ${member} : X{})`, 'T')).toBe(false);
+    for (const type of ['T', 'T* const', 'const T&', 'Box<T, (1 + 2)>', 'T requires (N > 1)']) {
+      const argument = `decltype(1 > []() -> ${type} { return {}; }())`;
+      expect(mentionsBaseParameter(argument, 'T'), type).toBe(true);
+    }
+  });
+
+  it('recognizes a lambda after a unary operator without treating subscripts as captures', () => {
+    for (const op of ['+', '-', '!', '~', '*', '&', 'not ', 'compl ', 'sizeof ']) {
+      const argument = `decltype(${op}[]() -> T { return {}; }())`;
+      expect(mentionsBaseParameter(argument, 'T'), argument).toBe(true);
+    }
+    expect(mentionsBaseParameter('decltype(++[]() -> T& { return n; }())', 'T')).toBe(true);
+    expect(mentionsBaseParameter('decltype(ok and []() -> T { return {}; }())', 'T')).toBe(true);
+    for (const expr of ['+items[0]()->T', '(*items)[0]->T', 'items<Target>[0]()->T', 'p++[0]->T']) {
+      expect(mentionsBaseParameter(`decltype(${expr})`, 'T'), expr).toBe(false);
+    }
+  });
+
+  it('separates trailing return types from arrow member names', () => {
+    for (const lambda of [
+      '[]() -> T { return {}; }',
+      '[value = 1](int) mutable noexcept -> T { return {}; }',
+      '[]<class U>(U) /* result */ -> T { return {}; }',
+      '[]() -> T* { return nullptr; }',
+      'arr[([]() -> T { return {}; }())]',
+    ]) {
+      expect(mentionsBaseParameter(`decltype(${lambda})`, 'T'), lambda).toBe(true);
+    }
+    for (const expr of [
+      '[]() -> q::T { return {}; }',
+      'p -> T',
+      'get()->T',
+      'items[0]->T',
+      'items[0]()->T',
+      'arr[items[0]()->T]',
+      '[]() { return get()->T; }',
+      '[]() { return p; }()->T',
+    ]) {
+      expect(mentionsBaseParameter(`decltype(${expr})`, 'T'), expr).toBe(false);
+    }
+  });
+
+  it('keeps Unicode identifier continuations attached to value keywords', () => {
+    for (const word of ['true', 'false', 'nullptr', 'sizeof', 'alignof', 'noexcept']) {
+      expect(CPP_VALUE_ARGUMENT_PREFIX.test(word), word).toBe(true);
+      expect(CPP_VALUE_ARGUMENT_PREFIX.test(word + '(x)'), word).toBe(true);
+      for (const suffix of ['É', 'Ω', '\u0301', '𐐀']) {
+        expect(CPP_VALUE_ARGUMENT_PREFIX.test(word + suffix), word + suffix).toBe(false);
+      }
+    }
+  });
+
+  it('matches whole Unicode identifiers, including non-ASCII parameter names', () => {
+    for (const argument of ['éT', 'Tβ', 'T\u0301', '𐐀T', '1_éT', 'U"word"_éT']) {
+      expect(mentionsBaseParameter(argument, 'T'), argument).toBe(false);
+    }
+    expect(mentionsBaseParameter('Box<τύπος*>', 'τύπος')).toBe(true);
+    expect(mentionsBaseParameter('Box<q::τύπος>', 'τύπος')).toBe(false);
+    expect(mentionsBaseParameter('Box<τύπος>', 'τύ')).toBe(false);
+  });
+
+  it('distinguishes qualified names and literals from actual uses', () => {
+    for (const [argument, name] of [
+      ['q::template T<int>', 'T'],
+      ['q:: /* qualifier */ template T<int>', 'T'],
+      ['p->template T<int>()', 'T'],
+      ['sizeof(p->T)', 'T'],
+      ['v.template T<int>()', 'T'],
+      ["L'x'", 'L'],
+      ["u8'x'", 'u8'],
+      ["U'x'", 'U'],
+      ["u'x'", 'u'],
+      ['sizeof(u8"Cat")', 'u8'],
+      ['sizeof(R"(Cat)")', 'R'],
+      ['sizeof(R"(a" T)")', 'T'],
+      ['sizeof(u8R"tag(text" T ) hello)tag")', 'T'],
+      ['sizeof(LR"q(" // T)q")', 'T'],
+      ['sizeof(R"q(" /* T)q")', 'T'],
+      ["'x'_suffix", '_suffix'],
+      ['1.e3', 'e3'],
+      ['1.f', 'f'],
+      ['0xA.p2', 'p2'],
+      ["1'024u", 'u'],
+    ]) {
+      expect(mentionsBaseParameter(argument, name), argument).toBe(false);
+      expect(mentionsBaseParameter(`Pair<${argument}, ${name}>`, name), argument).toBe(true);
+    }
+    expect(mentionsBaseParameter('q::template Box<T>', 'T')).toBe(true);
+    expect(mentionsBaseParameter('p->template get<T>()', 'T')).toBe(true);
+    expect(mentionsBaseParameter('sizeof(R"(a" T)") + sizeof(T)', 'T')).toBe(true);
+    expect(mentionsBaseParameter('/* R"( */ T /* )" */', 'T')).toBe(true);
+    expect(mentionsBaseParameter('sizeof(R"tag(" T)tag" R"(T)")', 'T')).toBe(false);
+  });
+});
+
+describe('C++ enclosing type names', () => {
+  it('keeps a member access apart from a scope separator', () => {
+    const name = (text: string) => cppEnclosingTypeSegment(text, undefined, true);
+    expect(name('Box<::X::value>')).toBe(name('Box<X::value>'));
+    expect(name('Box<X.value>')).toBe(name('Box<X . value>'));
+    expect(name('Box<X.value>')).not.toBe(name('Box<X::value>'));
+    expect(name('Box<Ts...>')).toBe('Box<Ts...>');
+  });
+});
 
 describe('C++ integer literal suffixes', () => {
   it('parses separated template arguments and preserves invalid or negative array bounds', () => {
@@ -69,6 +227,24 @@ describe('C++ integer literal suffixes', () => {
     expect(canonicalArrayExtent('-4')).toBe('-4');
     expect(canonicalArrayExtent('+0x4')).toBe('4');
     expect(canonicalArrayExtent('true')).toBe('1');
+  });
+
+  it.each(["'x'", "L'x'", "u8'x'", "u'x'", "U'x'", String.raw`L'\x78'`])(
+    'gives the array bound %s the value 120',
+    (bound) => {
+      expect(canonicalArrayExtent(bound)).toBe('120');
+    },
+  );
+
+  it.each([
+    ["'!'", '33'],
+    ["' '", '32'],
+    ["','", '44'],
+  ])('normalizes %s as a character', (text, value) => {
+    expect(characterId(text, false)).toBe(value);
+    expect(characterId(text, true)).toBe(
+      characterId(String.raw`'\x${Number(value).toString(16)}'`, true),
+    );
   });
 
   it('applies unary minus after selecting the size literal type', () => {
@@ -721,6 +897,46 @@ describe('emitCppScopeCaptures — references', () => {
   });
 });
 
+describe('emitCppScopeCaptures — explicit member template arguments', () => {
+  const memberCalls = (src: string) =>
+    allMatches(src, (tags) => tags.includes('@reference.call.member')).map(
+      (match) => match['@reference.name'].text,
+    );
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['a chain that is called', 'void f(B b) { b.add<A>().get<int>(); }', ['add', 'get']],
+    ['an operand of decltype', 'void f(B b) { decltype(b.add<A>().get<int>()) x; }', []],
+    ['an operand of noexcept', 'void f(B b) { bool x = noexcept(b.add<A>().get<int>()); }', []],
+    [
+      'an operand next to a call',
+      'void f(B b) { use(sizeof(b.add<A>()), b.get<int>()); }',
+      ['get'],
+    ],
+    [
+      'a lambda body inside an operand',
+      'void f(B b) { bool x = noexcept(b.add<A>([&] { b.get<int>(); })); }',
+      ['get'],
+    ],
+  ])('handles %s', (_, src, expected) => {
+    expect(memberCalls(src).sort()).toEqual(expected);
+  });
+
+  it('climbs the ancestors of a long chain once, not once per call', () => {
+    const { SyntaxNode } = Parser as unknown as { SyntaxNode: { prototype: Parser.SyntaxNode } };
+    const parent = vi.spyOn(SyntaxNode.prototype, 'parent', 'get');
+    const lookups = (length: number) => {
+      parent.mockClear();
+      expect(memberCalls(`void f(B b) { b${'.add<A>()'.repeat(length)}; }`)).toHaveLength(length);
+      return parent.mock.calls.length;
+    };
+    expect(lookups(80)).toBeLessThan(lookups(40) * 2.5);
+  });
+});
+
 // ── Type bindings ───────────────────────────────────────────────────────────
 
 describe('emitCppScopeCaptures — type bindings', () => {
@@ -1058,6 +1274,108 @@ describe('C++ pointer parameter — declared spelling', () => {
   });
 });
 
+describe('C++ factory template arguments', () => {
+  it.each(['constWidget', 'volatileItem', 'constÉ', 'βconst', 'volatileΩ', 'const Widget'])(
+    'retains the source spelling of %s in a dependent result',
+    (spelling) => {
+      const file = extractParsedFile(
+        cppProvider,
+        `template<class T> Box<T> make();
+void f() { make<${spelling}>(); }`,
+        'spelling.cpp',
+      );
+      const make = file?.localDefs.find((d) => d.qualifiedName === 'make');
+      const site = file?.referenceSites.find((s) => s.name === 'make');
+      if (!file || !make || !site) throw new Error('Missing factory declaration or call');
+      const result = cppFactoryTypeArgument(
+        make,
+        [spelling],
+        { rawName: 'Box<T>', declaredAtScope: file.moduleScope, source: 'return-annotation' },
+        site,
+      );
+      expect(result).toMatchObject({
+        rawName: `Box<${spelling}>`,
+        typeArgs: [{ rawName: spelling === 'const Widget' ? 'Widget' : spelling }],
+      });
+    },
+  );
+
+  it('preserves the declaration of a template result without dependent arguments', () => {
+    const file = extractParsedFile(
+      cppProvider,
+      `template<class> struct Box {};
+template<class T> Box<decltype(1)> make(T);
+void f() { make(1); }`,
+      'returns.cpp',
+    );
+    const make = file?.localDefs.find((d) => d.qualifiedName === 'make');
+    const site = file?.referenceSites.find((s) => s.name === 'make');
+    if (!file || !make || !site) throw new Error('Missing factory declaration or call');
+    const result = (rawName: string) => ({
+      rawName,
+      declaredAtScope: file.moduleScope,
+      source: 'return-annotation' as const,
+    });
+    for (const spelling of ['Box<decltype(1)>', 'Box<decltype(q::T)>', 'Box<decltype("T")>']) {
+      const declared = result(spelling);
+      expect(cppFactoryTypeArgument(make, [], declared, site)).toBe(declared);
+    }
+    expect(cppFactoryTypeArgument(make, [], result('Box<decltype(T{})>'), site)).toBeUndefined();
+  });
+
+  it.each(['T*', 'T*&', 'T*&&'])('keeps the origin of %s across defaults', (type) => {
+    const file = extractParsedFile(
+      cppProvider,
+      `struct Widget {};
+template<class> struct Box {};
+template<class T, class U = ${type}, class V = U, class W = Box<T*>> V make();
+void f() { make<Widget>(); }`,
+      'defaults.cpp',
+    );
+    const make = file?.localDefs.find((d) => d.qualifiedName === 'make');
+    const site = file?.referenceSites.find((s) => s.name === 'make');
+    if (!file || !make || !site) throw new Error('Missing factory declaration or call');
+    const argument = (rawName: string) =>
+      cppFactoryTypeArgument(
+        make,
+        ['Widget'],
+        { rawName, declaredAtScope: file.moduleScope, source: 'return-annotation' },
+        site,
+      );
+    const pointer = {
+      rawName: 'Widget',
+      declaredSpelling: 'Widget*',
+      declaredAtScope: site.inScope,
+      lookupPosition: site.atRange,
+    };
+    expect(argument('U')).toMatchObject(pointer);
+    expect(argument('V')).toMatchObject(pointer);
+    expect(argument('W')).toMatchObject({
+      rawName: 'Box<Widget*>',
+      declaredAtScope: file.moduleScope,
+      typeArgs: [pointer],
+    });
+  });
+
+  it('accepts grouped expressions only inside a complete factory argument list', () => {
+    const element = (args: string) =>
+      cppStandardFactoryElement('std::make_shared' + args, () => true);
+    expect(element('<Box<(2 > 1)>>')).toBe('Box<(2 > 1)>');
+    expect(element('<Box<(2 << 1), int>, Other>')).toBe('Box<(2 << 1), int>');
+    for (const args of [
+      '<>',
+      '<,Dog>',
+      '<Dog,>',
+      '<Dog,,Cat>',
+      '<Dog>tail',
+      '<Box<(2 > 1)>',
+      '<Box<(2 > 1]>>',
+    ]) {
+      expect(element(args), args).toBeUndefined();
+    }
+  });
+});
+
 /**
  * Which name a declaration binds, and to what type — for the shapes where the
  * written declaration names no type directly (`auto`) or names it in a way only
@@ -1081,8 +1399,10 @@ describe('C++ deduced and prototype type bindings', () => {
     ['void f() { auto x = make(); }', 'x', 'make'],
     ['void f() { auto x = rp::make(); }', 'x', 'rp::make'],
     ['void f() { auto x = a::b::make(); }', 'x', 'a::b::make'],
-    // A template factory keeps its dedicated rule (the template argument).
+    // Standard wrappers expose the element. Other factories need return type lookup.
     ['void f() { auto x = std::make_shared<Dog>(); }', 'x', 'Dog'],
+    ['void f() { auto x = ::std::make_optional<pets::Dog>(); }', 'x', 'pets::Dog'],
+    ['void f() { auto x = app::make_optional<Dog>(); }', 'x', 'app::make_optional<Dog>'],
     // A prototype records its return type at namespace scope, through an
     // include guard, and never in a function body (the most vexing parse).
     ['D makeD();', 'makeD', 'D'],
@@ -1479,11 +1799,41 @@ describe('C++ argument value categories and multi-level qualifiers (#4418)', () 
       )
       .map((m) => JSON.parse(m['@reference.parameter-type-classes']?.text ?? '[]'));
 
+  it('captures only the terminal template arguments of a qualified type', () => {
+    const classes = argClasses(
+      `void probe() {
+        Outer<int>::Wrap<Cat> v;
+        target(v, Outer<int>::Wrap<Cat>{}, Outer<int>::Plain{}, Wrap<q::Cat>{}, Outer<double>::Plain{});
+      }`,
+      'target',
+    );
+    expect(
+      classes[0].map((type: { templateArguments?: string[] }) => type.templateArguments),
+    ).toEqual([['Cat'], ['Cat'], undefined, ['q::Cat'], undefined]);
+    expect(classes[0]).toMatchObject([
+      { base: 'Outer<int>::Wrap' },
+      { base: 'Outer<int>::Wrap' },
+      { typeIdentity: 'Outer<int>::Plain' },
+      { base: 'Wrap' },
+      { typeIdentity: 'Outer<double>::Plain' },
+    ]);
+  });
+
   it('preserves the distinction between ordinary unary calls and explicit template arguments', () => {
     const classes = argClasses('void probe(int x) { forward(x); forward<long>(x); }', 'forward');
     expect(classes[0]).toMatchObject([{ base: 'int', singleArgumentDeduction: true }]);
     expect(classes[1]).toHaveLength(1);
     expect(classes[1][0]).not.toHaveProperty('singleArgumentDeduction');
+  });
+
+  it('accepts a constructed temporary for deduction, but not a bare initializer list', () => {
+    const classes = argClasses(
+      'struct W {}; void probe() { forward(W{}); forward(W()); forward({}); }',
+      'forward',
+    );
+    expect(classes[0]).toMatchObject([{ base: 'W', singleArgumentDeduction: true }]);
+    expect(classes[1]).toMatchObject([{ base: 'W', singleArgumentDeduction: true }]);
+    expect(classes[2][0]).not.toHaveProperty('singleArgumentDeduction');
   });
 
   it('uses the outer declaration in a default argument before a later parameter', () => {

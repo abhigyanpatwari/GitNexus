@@ -1,10 +1,11 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   cppAnonymousNamespaceSegment,
+  cppEnclosingTypeSegment,
+  cppHasGlobalLookup,
   isCppAnonymousNamespace,
 } from '../../class-extractors/configs/c-cpp.js';
 import { stripTemplateArguments } from '../../utils/template-arguments.js';
-import { normalizeQualifiedName } from '../../utils/qualified-name.js';
 import { cppTemplateParameterName } from './template-parameters.js';
 import { syntaxOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 
@@ -133,6 +134,7 @@ function splitCppScopeText(raw: string): string[] {
 
 /** Find the inner `function_declarator` of a C/C++ function declaration/definition. */
 export function findCppFunctionDeclarator(node: SyntaxNode): SyntaxNode | null {
+  if (node.type === 'function_declarator') return node;
   let declarator =
     node.childForFieldName?.('declarator') ?? firstChildOfType(node, CPP_TOP_DECLARATOR_TYPES);
   while (declarator && CPP_WRAPPER_DECLARATOR_TYPES.has(declarator.type)) {
@@ -141,6 +143,13 @@ export function findCppFunctionDeclarator(node: SyntaxNode): SyntaxNode | null {
       firstChildOfType(declarator, CPP_NESTED_DECLARATOR_TYPES);
   }
   return declarator?.type === 'function_declarator' ? declarator : null;
+}
+
+/** The declaration whose specifiers apply to a separately captured declarator. */
+export function cppDeclarationOf(node: SyntaxNode): SyntaxNode {
+  return node.type.endsWith('_declarator') && node.parent?.type === 'declaration'
+    ? node.parent
+    : node;
 }
 
 /** Locate the `qualified_identifier` on an out-of-line function/operator declarator. */
@@ -247,15 +256,17 @@ function repeatedScopeCount(enclosing: readonly string[], qualifier: readonly st
 
 /**
  * Join owner segments the way the in-class path names them: enclosing scopes
- * go through the same `normalizeQualifiedName` (`Outer<int, bool>` ->
+ * go through the same `cppEnclosingTypeSegment` (`Outer<int, bool>` ->
  * `Outer<int,bool>`, `Box<N::T>` -> `Box<N.T>`), and the owning class keeps
  * its own spelling (`Pair<int, bool>`). Otherwise `void Outer<int, bool>::Inner::m() {}`
  * and the `m` declared in `Inner` get two owners and become two nodes.
  */
-function joinOwnerSegments(segments: readonly string[]): string {
+function joinOwnerSegments(segments: readonly string[], globalLookup: boolean): string {
   const last = segments.length - 1;
   return segments
-    .map((segment, i) => (i < last ? normalizeQualifiedName(segment) : segment))
+    .map((segment, i) =>
+      i < last ? cppEnclosingTypeSegment(segment, undefined, i === 0 && globalLookup) : segment,
+    )
     .join('.');
 }
 
@@ -267,7 +278,9 @@ function joinOwnerSegments(segments: readonly string[]): string {
  */
 export function resolveCppDetachedOwnerName(node: SyntaxNode): string | undefined {
   const segments = detachedSegments(node);
-  return segments && joinOwnerSegments(segments);
+  if (!segments) return;
+  const first = segments[0];
+  return joinOwnerSegments(segments, first.includes('::') && cppHasGlobalLookup(node, first));
 }
 
 function detachedSegments(node: SyntaxNode): string[] | undefined {

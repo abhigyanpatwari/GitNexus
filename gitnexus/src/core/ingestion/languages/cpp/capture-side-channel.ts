@@ -11,6 +11,8 @@
  *   - `capturedByFile`                         (member-lookup.ts)
  *   - `factsByFile` via `cppImplicitObjectFacts` (implicit-object.ts)
  *   - `declarationsByFile`                     (using-bindings.ts)
+ *   - `prototypesByFile` / `filesByName`        (unread-prototypes.ts)
+ *   - `operatorsByFile`                        (arrow-operators.ts)
  *
  * On the worker path those maps are filled in the WORKER process and lost
  * across the worker→main MessageChannel (and the disk-backed parsedfile-store),
@@ -63,6 +65,16 @@ import {
   collectCppCtadSideChannel,
   type CppCtadSideChannel,
 } from './ctad.js';
+import {
+  cppArrowOperatorFacts,
+  setCppArrowOperators,
+  type CppArrowOperators,
+} from './arrow-operators.js';
+import {
+  type CppUnreadPrototype,
+  cppUnreadPrototypes,
+  setCppUnreadPrototypes,
+} from './unread-prototypes.js';
 
 /**
  * Plain JSON-serializable composite of every C++ capture-time side-channel
@@ -89,6 +101,8 @@ export interface CppCaptureSideChannel {
   readonly indexDeclarations?: readonly CppIndexDeclaration[];
   readonly indexSpecializations?: readonly CppIndexSpecialization[];
   readonly ctad?: CppCtadSideChannel;
+  readonly unreadPrototypes?: readonly CppUnreadPrototype[];
+  readonly arrowOperators?: CppArrowOperators;
 }
 
 /**
@@ -107,6 +121,8 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
   const indexDeclarations = cppIndexDeclarations(filePath);
   const indexSpecializations = cppIndexSpecializations(filePath);
   const ctad = collectCppCtadSideChannel(filePath);
+  const unreadPrototypes = cppUnreadPrototypes(filePath);
+  const arrowOperators = cppArrowOperatorFacts(filePath);
   const hasCtad =
     ctad.sites.length > 0 || ctad.classShapes.length > 0 || ctad.deductionGuides.length > 0;
 
@@ -123,8 +139,11 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     memberLookup.memberUsings.length === 0 &&
     !memberLookup.typeNames?.length &&
     !memberLookup.classFriends?.length &&
+    !memberLookup.constants?.length &&
     usingDeclarations.length + indexSpecializations.length + indexDeclarations.length === 0 &&
     implicitObjects === undefined &&
+    unreadPrototypes.length === 0 &&
+    arrowOperators === undefined &&
     !hasCtad;
   if (isEmpty) return undefined;
 
@@ -140,6 +159,8 @@ export function collectCppCaptureSideChannel(filePath: string): CppCaptureSideCh
     ...(indexDeclarations.length ? { indexDeclarations } : {}),
     ...(indexSpecializations.length ? { indexSpecializations } : {}),
     ...(hasCtad ? { ctad } : {}),
+    ...(unreadPrototypes.length ? { unreadPrototypes } : {}),
+    ...(arrowOperators ? { arrowOperators } : {}),
   };
 }
 
@@ -166,4 +187,6 @@ export function applyCppCaptureSideChannel(parsed: ParsedFile): void {
   if (data.twoPhase !== undefined) applyCppTwoPhaseSideChannel(parsed.filePath, data.twoPhase);
   applyCppMemberLookupSideChannel(parsed.filePath, data.memberLookup);
   applyCppCtadSideChannel(parsed.filePath, data.ctad);
+  setCppUnreadPrototypes(parsed.filePath, data.unreadPrototypes);
+  setCppArrowOperators(parsed.filePath, data.arrowOperators);
 }

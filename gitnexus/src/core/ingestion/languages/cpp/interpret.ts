@@ -1,4 +1,9 @@
-import { ungroupedOffsets } from '../../utils/type-parameters.js';
+import {
+  parameterDelimiters,
+  syntaxOffsets,
+  ungroupedOffsets,
+  withoutTypeComments,
+} from '../../utils/type-parameters.js';
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
 
 /**
@@ -37,10 +42,83 @@ export function interpretCppImport(captures: CaptureMatch): ParsedImport | null 
 }
 
 /** Placeholder type specifiers: the declared type is deduced, never named. */
-const CPP_PLACEHOLDER_TYPES: ReadonlySet<string> = new Set(['auto', 'decltype(auto)']);
+export const CPP_PLACEHOLDER_TYPES: ReadonlySet<string> = new Set(['auto', 'decltype(auto)']);
 
 export const CPP_STANDARD_INDEX_CONTAINER =
   /^(?:::\s*)?std\s*::\s*(vector|deque|array|span|map|unordered_map|tuple)\s*</;
+
+// Keep the entire qualifier, including any leading ::, for namespace lookup.
+const STANDARD_FACTORY =
+  /^([^<]+)::\s*((?:make_)?optional|shared_ptr|unique_ptr|(?:make_shared|make_unique|allocate_shared)(?:_for_overwrite)?)\s*</;
+
+// Use the same spelling for detection, namespace lookup and argument parsing.
+// Comments may contain angle brackets of their own.
+export function cppStandardFactory(spelling: string) {
+  if (!spelling.includes('<')) return;
+  const text = withoutTypeComments(spelling);
+  const match = STANDARD_FACTORY.exec(text);
+  if (match) return { namespace: match[1].replace(/\s/g, ''), name: match[2], text };
+}
+
+/** The class of the object that a standard factory or constructor returns. */
+export function cppStandardWrapper(
+  factory: NonNullable<ReturnType<typeof cppStandardFactory>>,
+  element: string,
+) {
+  const made = /^(?:make|allocate)_([a-z]+)/.exec(factory.name)?.[1];
+  if (!made) return factory.text.trimEnd();
+  const wrapper = made === 'optional' ? made : `${made}_ptr`;
+  return `${factory.namespace}::${wrapper}<${element}>`;
+}
+
+// The delimiter scanner skips grouped expressions such as (2 > 1).
+// It counts group depth, so also reject mismatched brackets in broken code.
+function matchingGroups(text: string) {
+  const stack: string[] = [];
+  for (const i of syntaxOffsets(text)) {
+    const ch = text[i];
+    if (ch === '(') stack.push(')');
+    else if (ch === '[') stack.push(']');
+    else if (ch === '{') stack.push('}');
+    else if ((ch === ')' || ch === ']' || ch === '}') && stack.pop() !== ch) return false;
+  }
+  return stack.length === 0;
+}
+
+/** The class that "->" reaches, or that a subscript reaches if the factory makes an array. */
+export function cppStandardFactoryElement(
+  spelling: string,
+  isStandard: (name: string) => boolean,
+  isIndexed = false,
+) {
+  const factory = cppStandardFactory(spelling);
+  if (!factory || !isStandard(factory.namespace)) return;
+  const text = factory.text.trimEnd();
+  let start = text.indexOf('<') + 1;
+  let element: string | undefined;
+  for (const end of parameterDelimiters(text, start)) {
+    const argument = text.slice(start, end).trim();
+    if (!argument || !matchingGroups(argument)) return;
+    element ??= argument;
+    if (text[end] === '>') {
+      if (end !== text.length - 1 || element.endsWith(']') !== isIndexed) return;
+      const object = isIndexed ? element.slice(0, element.lastIndexOf('[')).trimEnd() : element;
+      return /[*&\]]$/.test(object) ? undefined : object;
+    }
+    start = end + 1;
+  }
+}
+
+// Extraction can expose a provisional element type. The qualified call
+// spelling survives for finalization, where namespace bindings are visible.
+function cppBindingTypeName(type: string, source: TypeRef['source']) {
+  if (source !== 'constructor-inferred') return normalizeCppTypeName(type);
+  const element = cppStandardFactoryElement(type, (ns) => ns === 'std' || ns === '::std');
+  if (element) return normalizeCppTypeName(element, { preserveGlobal: true });
+  // Without its "::", ::make would be looked up in the enclosing namespaces first.
+  const preserveGlobal = type.startsWith('::') && cppQualifiedTail(type) === type.slice(2).trim();
+  return normalizeCppTypeName(type, { preserveGlobal });
+}
 
 function cppFieldSpelling(type: string, effectiveType: string): string | undefined {
   if (type === effectiveType) return undefined;
@@ -145,14 +223,17 @@ export function interpretCppTypeBinding(captures: CaptureMatch): ParsedTypeBindi
     captures['@type-binding.declared-spelling']?.text ??
     cppPointerSpelling(captures, effectiveType, name) ??
     cppFieldSpelling(type, effectiveType);
-  return declaredSpelling === undefined
-    ? { boundName: name, rawTypeName: normalizeCppTypeName(effectiveType), source }
-    : {
-        boundName: name,
-        rawTypeName: normalizeCppTypeName(effectiveType),
-        declaredSpelling,
-        source,
-      };
+  const rawTypeName = cppBindingTypeName(effectiveType, source);
+  const spelling =
+    declaredSpelling === undefined ? calleeSpelling(effectiveType, source) : { declaredSpelling };
+  return { boundName: name, rawTypeName, source, ...spelling };
+}
+
+/** The extractor keeps "::app::make" for a lookup from the global namespace.
+ * A standard factory keeps its spelling, which names the wrapper. */
+function calleeSpelling(type: string, source: TypeRef['source']) {
+  if (source !== 'constructor-inferred' || cppStandardFactory(type)) return;
+  return { spellsCallee: true as const };
 }
 
 /**
@@ -196,6 +277,10 @@ const CPP_WHOLE_DECLARATION_ANCHORS = [
 
 export const CPP_FUNDAMENTAL_POINTEE =
   /^(?:(?:signed|unsigned|short|long|char|wchar_t|char8_t|char16_t|char32_t|int|bool|float|double|void)(?:\s+|$))+$/;
+
+/** Unambiguous value expressions in a template argument list. */
+export const CPP_VALUE_ARGUMENT_PREFIX =
+  /^(?:[\d(+\-&!~*.[]|(?:u8|[LUu])?R?['"]|(?:true|false|nullptr|sizeof|alignof|noexcept)(?!\p{XID_Continue}))/u;
 
 const squeezeWhitespace = (text: string): string => text.replace(/\s+/g, '');
 
@@ -251,8 +336,10 @@ function cppPointerSpelling(
  *  hook strips exactly the same set before deciding whether a spelling is a
  *  pointer, and a silently diverging copy there would make the two disagree
  *  about what `const T*` is. */
+// A Unicode identifier can contain a complete specifier next to a
+// non-ASCII letter, as in constÉ or βconst.
 const CPP_SPECIFIER_RE =
-  /\b(const|volatile|restrict|static|extern|inline|mutable|constexpr|consteval)\b/g;
+  /(?<!\p{XID_Continue})(?:const|volatile|restrict|static|extern|inline|mutable|constexpr|consteval)(?!\p{XID_Continue})/gu;
 
 /** Remove C++ declaration specifiers from `text` and trim the result. */
 export function stripCppSpecifiers(text: string): string {
@@ -268,21 +355,20 @@ export function stripCppSpecifiers(text: string): string {
  * specialization-specific class defs first; non-template behavior is preserved
  * by base-name fallback in resolveClassBindingForName.
  */
-export function normalizeCppTypeName(text: string): string {
+export function normalizeCppTypeName(
+  text: string,
+  options?: { readonly preserveGlobal?: boolean },
+): string {
   if (!text.includes('<')) {
     let t = stripCppSpecifiers(text);
-    // Strip pointer stars
-    while (t.endsWith('*')) t = t.slice(0, -1).trim();
+    // References can bind pointers, e.g. T*& and T* const&&.
+    while (t.endsWith('*') || t.endsWith('&')) t = t.slice(0, -1).trim();
     while (t.startsWith('*')) t = t.slice(1).trim();
-    // Strip reference markers
-    while (t.endsWith('&')) t = t.slice(0, -1).trim();
     // Strip array brackets
     t = stripArrayBounds(t).trim();
     // Strip struct/union/enum/class prefixes
     t = t.replace(/^(struct|union|enum|class)\s+/, '');
-    // Strip leading :: (global namespace qualifier)
-    t = t.replace(/^::/, '');
-    return t;
+    return options?.preserveGlobal ? t : t.replace(/^::/, '');
   }
 
   const cleaned = cleanTemplateSpelling(text);
@@ -291,8 +377,15 @@ export function normalizeCppTypeName(text: string): string {
   while (t.endsWith('*') || t.endsWith('&')) t = t.slice(0, -1).trim();
   while (t.startsWith('*')) t = t.slice(1).trim();
   t = t.replace(/^(struct|union|enum|class)\s+/, '');
-  t = t.replace(/^::/, '').trim();
-  return t;
+  return options?.preserveGlobal ? t : t.replace(/^::/, '').trim();
+}
+
+/** Pointers, references and cv-qualifiers leave a type's members unchanged.
+ * An array does not have the members of its element. */
+export function stripCppTypeDecoration(type: string): string | undefined {
+  if (type.trimEnd().endsWith(']')) return;
+  const name = normalizeCppTypeName(type, { preserveGlobal: true });
+  return name === type ? undefined : name;
 }
 
 function cleanTemplateSpelling(text: string): string | undefined {

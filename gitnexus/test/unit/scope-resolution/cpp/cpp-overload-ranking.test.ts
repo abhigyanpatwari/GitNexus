@@ -3,6 +3,10 @@ import { parse } from '@babel/parser';
 import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 import type { ParameterTypeClass, SymbolDefinition } from 'gitnexus-shared';
 import { classifyCppParameterType } from '../../../../src/core/ingestion/languages/cpp/arity-metadata.js';
+import {
+  conflictingTemplateArguments,
+  cppDeducedTemplateArgument,
+} from '../../../../src/core/ingestion/languages/cpp/constraint-filter.js';
 import { cppInlineNamespaceNames } from '../../../../src/core/ingestion/languages/cpp/adl.js';
 import {
   clearCppInlineNamespaces,
@@ -90,6 +94,36 @@ const mkDef = (
 
 afterEach(() => {
   clearCppUserDefinedConversions();
+});
+
+it.each([
+  ['unsigned', 'unsigned int', false],
+  ['long', 'int long', false],
+  ['short int', 'signed short', false],
+  ['long double', 'double long', false],
+  ['char signed', 'signed char', false],
+  ['signed char', 'char', true],
+  ['unsigned long', 'long', true],
+  ['long', 'long long', true],
+  ['long double', 'double', true],
+] as const)('checks fixed template slots %s and %s', (fixed, supplied, conflict) => {
+  const file = extractParsedFile(
+    cppProvider,
+    `template<class T> void take(Pair<T, ${fixed}>);`,
+    'fixed.cpp',
+  );
+  const take = file?.localDefs.find((def) => def.qualifiedName === 'take');
+  if (!take) throw new Error('Missing template declaration');
+  const pair = (first: string, second: string) => ({
+    ...value('Pair'),
+    templateArguments: [first, second],
+  });
+  expect(
+    conflictingTemplateArguments(
+      { ...take, parameterTypeClasses: [pair('T', fixed)] },
+      { arity: 1, argumentTypeClasses: [pair('int', supplied)] },
+    ),
+  ).toBe(conflict);
 });
 
 it('declares the exported callable type and its comparator', () => {
@@ -785,14 +819,44 @@ describe('C++ qualification conversion through pointer levels ([conv.qual], g++ 
     expect(cls('int const * volatile *').cvLevels).toEqual(['const', 'volatile']);
     expect(cls('const int* const* const').cvLevels).toEqual(['const', 'const']);
     expect(cls('int* const* volatile* const').cvLevels).toEqual(['none', 'const', 'volatile']);
+    expect(cls('int**&').cvLevels).toEqual(['none', 'none']);
+    expect(cls('const int* volatile* const&&')).toMatchObject({
+      cvLevels: ['const', 'volatile'],
+      referenceKind: 'rvalue-ref',
+      pointerCv: 'const',
+    });
     // `cv` is unchanged, so `int* const*` and `const int**` still share it.
     expect(cls('int* const*').cv).toBe('const');
     expect(cls('const int**').cv).toBe('const');
   });
 
-  it('leaves the levels out for shapes that are not a plain pointer chain', () => {
+  it('deduces a nested argument through a reference to a multi-level pointer', () => {
+    const written = 'Wrap<Wrap<T>>**&';
+    const file = extractParsedFile(
+      cppProvider,
+      `template<class T> T make(${written});`,
+      'deduction.cpp',
+    );
+    const make = file?.localDefs.find((d) => d.qualifiedName === 'make');
+    if (!make) throw new Error('Missing make declaration');
+    const param = classifyCppParameterType(written);
+    expect(param).toEqual(make.parameterTypeClasses?.[0]);
+    const deduce = (type: string) =>
+      cppDeducedTemplateArgument(
+        'T',
+        { ...make, parameterTypeClasses: [param] },
+        {
+          arity: 1,
+          argumentTypeClasses: [{ ...classifyCppParameterType(type), valueCategory: 'lvalue' }],
+        },
+      );
+    expect(deduce('Wrap<Wrap<Widget>>**')).toBe('Widget');
+    expect(deduce('const Wrap<Wrap<Widget>>**')).toBeNull();
+    expect(deduce('Wrap<Wrap<Widget>>*')).toBeNull();
+  });
+
+  it('leaves the levels out for shapes without a multi-level pointer chain', () => {
     expect(cls('int*').cvLevels).toBeUndefined();
-    expect(cls('int**&').cvLevels).toBeUndefined();
     expect(cls('int** a[]').cvLevels).toBeUndefined();
     expect(cls('int (**cb)(int)').cvLevels).toBeUndefined();
     expect(cls('std::map<int*, int*> *').cvLevels).toBeUndefined();
@@ -939,6 +1003,7 @@ describe('C++ reference binding by value category (g++ -std=c++20)', () => {
 
   it.each([
     ['template<class T> int f(T&&);', true],
+    ['template<class T> T f(T&&);', true],
     ['template<class T> int f(T&&, T&&);', false],
     ['template<class T, class U> int f(T&&);', false],
     ['template<class T> requires false int f(T&&);', false],
@@ -950,6 +1015,26 @@ describe('C++ reference binding by value category (g++ -std=c++20)', () => {
       ?.parameterTypeClasses?.[0];
     expect(parameter?.forwardingReference).toBe(true);
     expect(Boolean(parameter?.singleArgumentDeduction)).toBe(supported);
+  });
+
+  it('keeps the reference and cv of a forwarded lvalue but not of a temporary', () => {
+    const file = extractParsedFile(cppProvider, 'template<class T> T make(T&&);', 'deduction.cpp');
+    const make = file?.localDefs.find((d) => d.qualifiedName === 'make');
+    if (!make) throw new Error('Missing make declaration');
+    const deduce = (
+      shape: ParameterTypeClass,
+      valueCategory?: ParameterTypeClass['valueCategory'],
+    ) =>
+      cppDeducedTemplateArgument('T', make, {
+        argumentTypes: [shape.base],
+        argumentTypeClasses: [{ ...shape, valueCategory }],
+      });
+    expect(deduce(value('Widget'), 'lvalue')).toBe('Widget&');
+    expect(deduce(constValue('Widget'), 'lvalue')).toBe('const Widget&');
+    expect(deduce(pointer('Widget'), 'lvalue')).toBe('Widget*&');
+    expect(deduce(lvalueRef('Widget'), 'lvalue')).toBe('Widget&');
+    expect(deduce(value('Widget'), 'rvalue')).toBe('Widget');
+    expect(deduce(value('Widget'))).toBeNull();
   });
 
   it('does not guess when the category is unknown', () => {

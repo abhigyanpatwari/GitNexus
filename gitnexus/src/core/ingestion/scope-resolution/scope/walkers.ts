@@ -53,7 +53,7 @@ import {
   stripTemplateArguments,
 } from '../../utils/template-arguments.js';
 import { parameterDelimiters } from '../../utils/type-parameters.js';
-import { definitionIdPosition } from '../utils/definition-id.js';
+import { definitionIdPosition, type DefinitionNamespaces } from '../utils/definition-id.js';
 import { cachedNameClaim, cachedNameLookupStart } from './name-lookup-cache.js';
 
 const EMPTY_BINDINGS: readonly BindingRef[] = Object.freeze([]);
@@ -767,30 +767,17 @@ export function findAllClassBindingsInScope(
   options?: NameLookupOptions,
 ): readonly SymbolDefinition[] {
   const lookup = { purpose: 'type' as const, ...options };
-  const lexical = lexicalClassBindingsInScope(startScope, name, scopes, lookup);
+  const lexical = withoutReplaced(
+    lexicalClassBindingsInScope(startScope, name, scopes, lookup),
+    startScope,
+    scopes,
+  );
+  // The chain wins outright when it binds the name: an inner binding shadows
+  // anything the qualified-name index would contribute.
   if (lexical.length > 0) return lexical;
   const claim = lookupNameClaim(startScope, name, scopes, lookup);
   if (hasExplicitNameClaim(claim, name)) return [];
-  return classBindingsVisibleFrom(lexical, name, scopes);
-}
-
-/**
- * {@link findAllClassBindingsInScope} for a caller that already holds the
- * scope-chain half (see {@link lexicalClassBindingsInScope}), so the chain is
- * walked once rather than once per question asked about the same name.
- *
- * The chain wins outright when it binds the name: an inner binding shadows
- * anything the qualified-name index would contribute.
- */
-function classBindingsVisibleFrom(
-  lexical: readonly SymbolDefinition[],
-  name: string,
-  scopes: ScopeResolutionIndexes,
-): readonly SymbolDefinition[] {
-  if (lexical.length > 0) return lexical;
-  const byNodeId = new Map<string, SymbolDefinition>();
-  for (const def of classDefsByQualifiedName(name, scopes)) byNodeId.set(def.nodeId, def);
-  return [...byNodeId.values()];
+  return classDefsByQualifiedName(name, scopes);
 }
 
 /**
@@ -1068,7 +1055,7 @@ export function qualifiedNameFallbackIds(
   fromScope: ScopeId,
   scopes: ScopeResolutionIndexes,
 ): readonly string[] {
-  const ids = scopes.qualifiedNames.get(name);
+  const { ids } = definitionsByName(name, scopes);
   const files = scopes.nameFallbackFiles;
   if (files === undefined || ids.length === 0) return ids;
   const caller = scopes.scopeTree.getScope(fromScope)?.filePath;
@@ -1113,15 +1100,16 @@ export function findClassBindingInScope(
     );
   }
 
-  const claim = lookupMatchingNameClaim(
-    startScope,
-    receiverName,
-    scopes,
-    (def) => isClassLike(def.type),
-    { purpose: 'type', ...lookup },
-  );
-  const local = claim.bindings.find((binding) => isClassLike(binding.def.type))?.def;
-  if (local !== undefined) return local;
+  const accepts = (def: SymbolDefinition) =>
+    isClassLike(def.type) && !replacementOf(def, startScope, scopes);
+  const claim = lookupMatchingNameClaim(startScope, receiverName, scopes, accepts, {
+    purpose: 'type',
+    ...lookup,
+  });
+  const locals = claim.bindings.filter((binding) => accepts(binding.def));
+  // A specialization beside a primary without a body has the members.
+  const local = locals.find((binding) => !binding.def.isForwardDeclaration) ?? locals[0];
+  if (local !== undefined) return local.def;
   if (claim.status !== 'absent') return undefined;
   const rootName = receiverName.split(/[.:]/, 1)[0]!;
   if (rootName !== receiverName) {
@@ -1309,38 +1297,115 @@ function carriesOwnTemplateArguments(def: SymbolDefinition): boolean {
   return def.templateArguments !== undefined && def.templateArguments.length > 0;
 }
 
-const classDefsByName = new WeakMap<
+/** The definitions of one name. A class with a body replaces the forward
+ *  declarations of that name, and only the last list still has them. */
+interface NamedDefinitions {
+  readonly ids: readonly string[];
+  readonly classes: readonly SymbolDefinition[];
+  /** Also the forward declarations of these classes. They can have defaults
+   *  for the template parameters that the body does not repeat. */
+  readonly declared: readonly SymbolDefinition[];
+}
+
+const definitionsByNames = new WeakMap<
   ScopeResolutionIndexes['qualifiedNames'],
-  Map<string, readonly SymbolDefinition[]>
+  Map<string, NamedDefinitions>
 >();
 const NO_DEFS: readonly SymbolDefinition[] = [];
+const NO_DEFINITIONS: NamedDefinitions = { ids: [], classes: NO_DEFS, declared: NO_DEFS };
+
+/** Thousands of fields and methods can share one name, and each access to such
+ *  a member asks here. The index never changes, so scan each name once. */
+function definitionsByName(name: string, scopes: ScopeResolutionIndexes): NamedDefinitions {
+  const ids = scopes.qualifiedNames.get(name);
+  if (ids.length === 0) return NO_DEFINITIONS;
+  let byName = definitionsByNames.get(scopes.qualifiedNames);
+  if (byName === undefined) {
+    byName = new Map();
+    definitionsByNames.set(scopes.qualifiedNames, byName);
+  }
+  let found = byName.get(name);
+  if (found === undefined) {
+    found = collectDefinitions(ids, scopes);
+    byName.set(name, found);
+  }
+  return found;
+}
+
+function collectDefinitions(
+  ids: readonly string[],
+  scopes: ScopeResolutionIndexes,
+): NamedDefinitions {
+  const classes = ids.flatMap((id) => {
+    const def = scopes.defs.get(id);
+    return def !== undefined && isClassLike(def.type) ? [def] : [];
+  });
+  const defined = classes.filter((def) => !def.isForwardDeclaration);
+  if (defined.length === 0 || defined.length === classes.length)
+    return { ids, classes, declared: classes };
+  // A lookup by this name alone wants a class with a body, also if another
+  // namespace only declares one. A::X finds its declaration in the scope of A.
+  return {
+    ids: ids.filter((id) => !scopes.defs.get(id)?.isForwardDeclaration),
+    classes: defined,
+    declared: classes.filter((def) => !def.isForwardDeclaration || sharesNamespace(def, defined)),
+  };
+}
+
+/** A macro can hide a namespace from the parser, and an inline namespace may be
+ *  left out. So only two different paths prove that the classes differ. */
+function sharesNamespace(def: SymbolDefinition, others: readonly SymbolDefinition[]): boolean {
+  const own = def.namespacePrefix ?? '';
+  return others.some(
+    ({ namespacePrefix: other = '' }) => isInNamespace(own, other) || isInNamespace(other, own),
+  );
+}
+
+function isInNamespace(path: string, namespace: string): boolean {
+  return namespace === '' || path === namespace || path.startsWith(namespace + '.');
+}
+
+/** What a caller uses in place of a forward declaration: the body of the same
+ *  class, or a class in another namespace. Code in the namespace of the forward
+ *  declaration can only mean that class, even if nothing defines it. */
+function replacementOf(
+  def: SymbolDefinition,
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): 'body' | 'other' | undefined {
+  if (!def.isForwardDeclaration || def.qualifiedName === undefined) return undefined;
+  const { classes } = definitionsByName(def.qualifiedName, scopes);
+  if (classes.includes(def)) return undefined;
+  if (sharesNamespace(def, classes)) return 'body';
+  const namespace = def.namespacePrefix ?? '';
+  let scope = scopes.scopeTree.getScope(caller);
+  // A module scope can also own what its namespaces declare.
+  while (scope && scope.kind !== 'Module') {
+    if (scope.ownedDefs.some((own) => isInNamespace(own.namespacePrefix ?? '', namespace)))
+      return undefined;
+    scope = scope.parent === null ? undefined : scopes.scopeTree.getScope(scope.parent);
+  }
+  return 'other';
+}
+
+function withoutReplaced(
+  classes: readonly SymbolDefinition[],
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): readonly SymbolDefinition[] {
+  return classes.some((def) => def.isForwardDeclaration)
+    ? classes.filter((def) => !replacementOf(def, caller, scopes))
+    : classes;
+}
 
 /** Class-like defs registered in the workspace-wide qualified-name index under
  *  `name`. Workspace-WIDE: no scope filtering, so a caller must treat this as
- *  the weaker source and prefer lexically visible candidates.
- *
- *  Thousands of fields and methods can share one name, and each access to such
- *  a member asks here. The index never changes, so scan each name once. */
+ *  the weaker source and prefer lexically visible candidates. */
 function classDefsByQualifiedName(
   name: string,
   scopes: ScopeResolutionIndexes,
 ): readonly SymbolDefinition[] {
-  const ids = scopes.qualifiedNames.get(name);
-  if (ids.length === 0) return NO_DEFS;
-  let byName = classDefsByName.get(scopes.qualifiedNames);
-  if (byName === undefined) {
-    byName = new Map();
-    classDefsByName.set(scopes.qualifiedNames, byName);
-  }
-  let found = byName.get(name);
-  if (found === undefined) {
-    found = ids.flatMap((id) => {
-      const def = scopes.defs.get(id);
-      return def !== undefined && isClassLike(def.type) ? [def] : [];
-    });
-    byName.set(name, found);
-  }
-  return found;
+  return definitionsByName(name, scopes).classes;
 }
 
 function extractRawTemplateArguments(rawClassName: string): readonly string[] | undefined {
@@ -1400,7 +1465,9 @@ function lexicalClassBindingsInScope(
   scopes: ScopeResolutionIndexes,
   options?: NameLookupOptions,
 ): readonly SymbolDefinition[] {
-  return findAllBindingsInScope(startScope, name, scopes, (def) => isClassLike(def.type), {
+  const accepts = (def: SymbolDefinition) =>
+    isClassLike(def.type) && replacementOf(def, startScope, scopes) !== 'other';
+  return findAllBindingsInScope(startScope, name, scopes, accepts, {
     purpose: 'type',
     ...options,
   });
@@ -1626,7 +1693,7 @@ export function resolveClassBindingForName(
     // the walk reached first. Candidates the scope chain actually offers are
     // ranked ahead of it, exactly as every other lookup in this file does.
     let matches = selectMatchingTemplateSpecializations(
-      classBindingsVisibleFrom(lexical, baseName, scopes),
+      lexical,
       rawWantedArgs,
       scopeId,
       scopes,
@@ -1636,7 +1703,7 @@ export function resolveClassBindingForName(
     // scope chain. A lexical tie must stay ambiguous.
     if (matches !== 'ambiguous' && matches.length === 0) {
       matches = selectMatchingTemplateSpecializations(
-        classDefsByQualifiedName(baseName, scopes),
+        definitionsByName(baseName, scopes).declared,
         rawWantedArgs,
         scopeId,
         scopes,
@@ -1655,7 +1722,7 @@ export function resolveClassBindingForName(
   // argument match can reach is never bypassed by the argument-blind
   // qualified route.
   return (
-    resolveErasedBaseName(scopeId, baseName, scopes, lexical) ??
+    resolveErasedBaseName(scopeId, baseName, scopes, withoutReplaced(lexical, scopeId, scopes)) ??
     qualifiedSpellingFallback(scopeId, rawClassName, scopes, lookup)
   );
 }
@@ -1754,6 +1821,10 @@ function qualifiedClassKeys(
   return keys;
 }
 
+function structuralNamespace(def: DefinitionNamespaces) {
+  return def.graphNamespacePrefix ?? def.namespacePrefix;
+}
+
 function qualifiedClassCandidatesInNamespace(
   startScope: ScopeId,
   rawQualifiedName: string,
@@ -1771,10 +1842,21 @@ function qualifiedClassCandidatesInNamespace(
     if (defs.length > 0) return defs;
   }
 
-  return classesWithNamespacePrefix(normParts, scopes, isRootAnchored);
+  return classesWithNamespacePrefix(startScope, normParts, scopes, isRootAnchored);
 }
 
+type NamespaceVisibility = (
+  scopes: ScopeResolutionIndexes,
+  from: Scope,
+  def: SymbolDefinition,
+) => boolean;
+
+// Only declarations with a transparent namespace segment need the provider's
+// visibility rule. The callback reads the current lookup's indexes.
+const transparentNamespaceVisibility = new WeakMap<DefinitionNamespaces, NamespaceVisibility>();
+
 function classesWithNamespacePrefix(
+  startScope: ScopeId,
   normParts: readonly string[],
   scopes: ScopeResolutionIndexes,
   isRootAnchored: boolean,
@@ -1785,10 +1867,49 @@ function classesWithNamespacePrefix(
   // A leading :: requires the whole namespace. Only a relative qualifier can
   // omit outer segments, including when choosing a template specialization.
   return classDefsByQualifiedName(tail, scopes).filter(
-    (def) =>
-      def.namespacePrefix === qualifier ||
-      (!isRootAnchored && def.namespacePrefix?.endsWith(`.${qualifier}`)),
+    (def: SymbolDefinition & DefinitionNamespaces) => {
+      if (
+        def.namespacePrefix !== qualifier &&
+        (isRootAnchored || !def.namespacePrefix?.endsWith(`.${qualifier}`))
+      )
+        return false;
+      return isTransparentlyVisible(startScope, def, scopes, tail);
+    },
   );
+}
+
+/** Whether a scope can see a declaration without naming its transparent namespaces. */
+function isTransparentlyVisible(
+  startScope: ScopeId,
+  def: SymbolDefinition & DefinitionNamespaces,
+  scopes: ScopeResolutionIndexes,
+  tail: string,
+): boolean {
+  if (!def.graphNamespacePrefix) return true;
+  const visible = transparentNamespaceVisibility.get(def);
+  if (!visible) return isClassFileImportGrounded(startScope, def, scopes, tail);
+  const from = scopes.scopeTree.getScope(startScope);
+  return from !== undefined && visible(scopes, from, def);
+}
+
+/** The only candidate in the namespace of the deriving class. That class can also name
+ * one from a transparent namespace inside its own. */
+function candidateInSameNamespace(
+  startScope: ScopeId,
+  candidates: readonly SymbolDefinition[],
+  child: SymbolDefinition & DefinitionNamespaces,
+  scopes: ScopeResolutionIndexes,
+  tail: string,
+): SymbolDefinition | undefined {
+  const namespace = structuralNamespace(child) ?? '';
+  const exact = candidates.filter((def) => (structuralNamespace(def) ?? '') === namespace);
+  if (exact.length) return exact.length === 1 ? exact[0] : undefined;
+  const visible = candidates.filter(
+    (def: SymbolDefinition & DefinitionNamespaces) =>
+      (def.namespacePrefix ?? '') === (child.namespacePrefix ?? '') &&
+      isTransparentlyVisible(startScope, def, scopes, tail),
+  );
+  return visible.length === 1 ? visible[0] : undefined;
 }
 
 /**
@@ -1958,10 +2079,10 @@ export function resolveQualifiedInheritanceBase(
 
     // #1993: break ties only when a single candidate shares the deriving
     // class's namespace. A genuine tie must stop the search at this key.
-    const childPrefix = enclosingClassDef?.namespacePrefix;
-    if (!childPrefix) return undefined;
-    const local = candidates.filter((candidate) => candidate.namespacePrefix === childPrefix);
-    return local.length === 1 ? local[0] : undefined;
+    const tail = normParts.at(-1);
+    return enclosingClassDef && tail
+      ? candidateInSameNamespace(startScope, candidates, enclosingClassDef, scopes, tail)
+      : undefined;
   }
 
   // Qualifier-vs-sidecar fallback (#2046). Languages whose class `qualifiedName`
@@ -1970,7 +2091,7 @@ export function resolveQualifiedInheritanceBase(
   // same-tail collision by matching the explicit qualifier (`B`) against each
   // candidate's `namespacePrefix` sidecar. Commit only on a unique match — a
   // still-ambiguous qualifier refuses (never guesses a wrong EXTENDS/CALLS edge).
-  const matches = classesWithNamespacePrefix(normParts, scopes, isRootAnchored);
+  const matches = classesWithNamespacePrefix(startScope, normParts, scopes, isRootAnchored);
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -2515,18 +2636,11 @@ export function populateClassOwnedMembers(parsed: ParsedFile): void {
 }
 
 /**
- * Tag every def declared inside one or more `Namespace` scopes with its
- * enclosing-namespace path (`NS`, `Outer.Inner`) on a sidecar `namespacePrefix`
- * field — WITHOUT touching `qualifiedName`.
- *
- * Some scope-extractors qualify a nested type by its enclosing CLASS chain
- * (`A.Inner`) but drop the enclosing NAMESPACE, while the structure phase keys
- * the graph node by the full path (`NS.A.Inner`). `resolveDefGraphId` reads this
- * tag to retry the node lookup with the namespace-prefixed key before the
- * simple-name fallback, so same-tail nested bases don't collapse across sibling
- * namespace members (#1982). `qualifiedName` is deliberately left unchanged, so
- * the `qualifiedName`-keyed resolution index and existing namespace resolution
- * (brace-init, UDC ranking, two-phase lookup) are untouched.
+ * Keep the visible namespace path on `namespacePrefix`, leaving it absent
+ * for global lookup. When the provider omits transparent segments, store
+ * the complete structural path separately on `graphNamespacePrefix`.
+ * `resolveDefGraphId` uses that path to distinguish nested owners with
+ * the same visible name. Neither field changes `qualifiedName` (#1982).
  *
  * Language-agnostic: it acts only on `Namespace`-kind scopes (a namespace-free
  * language is a no-op) and is opt-in per provider (call after `populateOwners`).
@@ -2540,6 +2654,10 @@ export function tagNamespacePrefixes(
     readonly qualifiedNamesCarryNamespace?: boolean;
     /** A provider can identify a scope that declares several path segments at once. */
     readonly namespaceName?: (scope: ParsedFile['scopes'][number]) => string | undefined;
+    /** Omit transparent segments for lookup while preserving the full graph path. */
+    readonly lookupPrefix?: (graphPrefix: string) => string;
+    /** Whether a scope can see a declaration reached through an omitted segment. */
+    readonly transparentNamespaceVisible?: NamespaceVisibility;
   } = {},
 ): void {
   // Whether a def's `qualifiedName` may ALREADY encode its enclosing namespace.
@@ -2561,6 +2679,16 @@ export function tagNamespacePrefixes(
       const name = scope.ownedDefs.find((d) => d.type === 'Namespace')?.qualifiedName;
       return name?.slice(name.lastIndexOf('.') + 1);
     });
+
+  const tag = (def: DefinitionNamespaces, prefix: string) => {
+    const lookup = options.lookupPrefix?.(prefix) ?? prefix;
+    if (lookup !== prefix) {
+      def.graphNamespacePrefix = prefix;
+      if (options.transparentNamespaceVisible)
+        transparentNamespaceVisibility.set(def, options.transparentNamespaceVisible);
+    }
+    if (lookup) def.namespacePrefix = lookup;
+  };
 
   // Enclosing-namespace prefix for a scope: the dotted path of each ancestor
   // Namespace scope's name, outermost-first (`['Outer','Inner'] → 'Outer.Inner'`).
@@ -2587,7 +2715,7 @@ export function tagNamespacePrefixes(
       const q = def.qualifiedName;
       if (q === undefined || q.length === 0) continue;
       if (alreadyQualified && (q === prefix || q.startsWith(`${prefix}.`))) continue;
-      def.namespacePrefix = prefix;
+      tag(def, prefix);
     }
   }
 
@@ -2610,7 +2738,7 @@ export function tagNamespacePrefixes(
       if (q === undefined || q.length === 0) continue;
       if (alreadyQualified && (q === fullPrefix || q.startsWith(`${fullPrefix}.`))) continue;
       if (def.namespacePrefix !== undefined) continue;
-      def.namespacePrefix = fullPrefix;
+      tag(def, fullPrefix);
     }
   }
 }

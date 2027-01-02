@@ -31,6 +31,9 @@ namespace handle = real;
 void alias_inline() { handle::make().m(); }
 void alias_bound() { auto x = handle::make(); x.m(); }
 }
+void block_inline() { namespace handle = real; handle::make().m(); }
+void block_bound() { namespace handle = real; auto x = handle::make(); x.m(); }
+void explicit_global() { namespace handle = real; ::handle::make().m(); }
 void actual_namespace() { handle::make().m(); }
 `,
     );
@@ -59,15 +62,18 @@ void actual_namespace() { handle::make().m(); }
   it.each(['bound', 'inlined'])('%s keeps the free function return type', (caller) => {
     expect(owners(caller)).toEqual(['FreeProduct']);
   });
-  it.each(['alias_inline', 'alias_bound'])(
-    '%s cannot borrow a shadowed namespace factory',
+  it.each(['alias_inline', 'alias_bound', 'block_inline', 'block_bound'])(
+    '%s uses the visible alias and never borrows the hidden namespace factory',
     (caller) => {
-      expect(owners(caller)).toEqual([]);
+      expect(owners(caller)).toEqual(['AliasProduct']);
     },
   );
-  it('keeps a real namespace factory with the same spelling', () => {
-    expect(owners('actual_namespace')).toEqual(['WrongProduct']);
-  });
+  it.each(['actual_namespace', 'explicit_global'])(
+    '%s uses the global namespace factory',
+    (caller) => {
+      expect(owners(caller)).toEqual(['WrongProduct']);
+    },
+  );
 });
 
 describe('C++ out-of-class method definition vs free function collision (#4562)', () => {

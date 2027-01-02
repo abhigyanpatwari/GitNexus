@@ -53,7 +53,7 @@ import type {
 import { importEdgeFiles } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
-import type { ScopeResolver } from '../contract/scope-resolver.js';
+import type { QualifiedCallee, ScopeResolver } from '../contract/scope-resolver.js';
 import { definitionIdPosition } from '../utils/definition-id.js';
 import {
   followedStep,
@@ -394,7 +394,16 @@ export type QualifiedCalleeResolver = (
   inScope: ScopeId,
   lookupPosition?: TypeRef['lookupPosition'],
   argumentsText?: string,
-) => SymbolDefinition | undefined;
+) => QualifiedCallee | undefined;
+
+/** Both an inline call and a stored result use the provider's selection. */
+export function qualifiedProducerTypeRef(
+  callee: QualifiedCallee | undefined,
+  scopes: ScopeResolutionIndexes,
+): TypeRef | undefined {
+  if (callee === undefined) return undefined;
+  return callee.returnAnnotation ?? producerTypeRef(callee.nodeId, scopes);
+}
 
 /** Bind the provider's qualified-callee hook to this pass's indexes, or
  *  `undefined` when the language has none. Reuse the pipeline's file-path set
@@ -423,10 +432,10 @@ export function bindQualifiedCalleeResolver(
 }
 
 /**
- * A callee only the provider can read (`rp::make`, #3498): the return
- * annotation of the callable it resolves to, read by definition identity like
- * the producer lookup in {@link followChainPostFinalize}. `undefined` when the
- * provider resolves nothing or the callable declares no return type.
+ * For a qualified call, {@link qualifiedProducerTypeRef} prefers the provider's
+ * return annotation and otherwise looks it up by definition identity. Return
+ * `undefined` if the provider resolves no callee or neither path supplies a
+ * return annotation.
  */
 export function qualifiedCalleeReturnType(
   calleeText: string,
@@ -437,8 +446,7 @@ export function qualifiedCalleeReturnType(
   lookupPosition?: TypeRef['lookupPosition'],
 ): TypeRef | undefined {
   const callee = resolveCallee?.(calleeText, inScope, lookupPosition, argumentsText);
-  if (callee === undefined) return undefined;
-  const returned = producerTypeRef(callee.nodeId, scopes);
+  const returned = qualifiedProducerTypeRef(callee, scopes);
   return returned?.source === 'return-annotation' ? returned : undefined;
 }
 

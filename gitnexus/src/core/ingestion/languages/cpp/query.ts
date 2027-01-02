@@ -1,6 +1,20 @@
 import Parser from 'tree-sitter';
 import CPP from 'tree-sitter-cpp';
 
+export const CPP_DECLARATOR_LAYERS = 8;
+
+// Match an identifier under a function declarator at every supported
+// pointer depth. A pointer variable or function pointer has a different leaf.
+export function cppPointerReturns(name: '@name' | '@declaration.name', start = 2) {
+  let pattern = `(function_declarator declarator: (identifier) ${name})`;
+  const alternatives: string[] = [];
+  for (let depth = 1; depth <= CPP_DECLARATOR_LAYERS; depth++) {
+    pattern = `(pointer_declarator declarator: ${pattern})`;
+    if (depth >= start) alternatives.push(pattern);
+  }
+  return `[${alternatives.join('\n')}]`;
+}
+
 const CPP_SCOPE_QUERY = `
 ;; ─── Scopes ──────────────────────────────────────────────────────────
 (translation_unit) @scope.module
@@ -102,6 +116,20 @@ const CPP_SCOPE_QUERY = `
       (template_argument_list) @declaration.template-arguments)
     body: (field_declaration_list)) @declaration.struct)
 
+;; A primary template declared without a body still supplies the parameters
+;; and defaults of its specializations. Class lookups prefer a definition.
+(template_declaration
+  parameters: (template_parameter_list) @declaration.type-parameters
+  (class_specifier
+    name: (type_identifier) @declaration.name
+    !body) @declaration.class @declaration.forward)
+
+(template_declaration
+  parameters: (template_parameter_list) @declaration.type-parameters
+  (struct_specifier
+    name: (type_identifier) @declaration.name
+    !body) @declaration.struct @declaration.forward)
+
 ;; ─── Declarations — enum ─────────────────────────────────────────────
 (enum_specifier
   name: (type_identifier) @declaration.name) @declaration.enum
@@ -136,12 +164,13 @@ const CPP_SCOPE_QUERY = `
     (function_declarator
       declarator: (identifier) @declaration.name))) @declaration.function
 
-;; Reference to a pointer: User*& slot() { ... }
+;; Pointer or reference to a pointer: User** data(), User*& slot()
 (function_definition
   declarator: (pointer_declarator
     declarator: (reference_declarator
-      (function_declarator
-        declarator: (identifier) @declaration.name)))) @declaration.function
+      (function_declarator declarator: (identifier) @declaration.name)))) @declaration.function
+(function_definition
+  declarator: ${cppPointerReturns('@declaration.name')}) @declaration.function
 
 ;; Unwrap return-type declarators in the provider. An ordinary function with
 ;; a bare name has its own query above and needs no detached-owner lookup.
@@ -273,8 +302,12 @@ const CPP_SCOPE_QUERY = `
 (declaration
   declarator: (pointer_declarator
     declarator: (reference_declarator
-      (function_declarator
-        declarator: (identifier) @declaration.name)))) @declaration.function
+      (function_declarator declarator: (identifier) @declaration.name)))) @declaration.function
+
+;; Match the graph's outer pointer column even when two namespaces share
+;; a line. Keep the whole declaration for type and parameter extraction.
+(declaration
+  declarator: ${cppPointerReturns('@declaration.name')} @declaration.graph-position) @declaration.function
 
 ;; Free operator prototype with reference return.
 (declaration
@@ -545,22 +578,8 @@ const CPP_SCOPE_QUERY = `
     value: (new_expression
       type: (type_identifier) @type-binding.type))) @type-binding.constructor
 
-;; ─── Type bindings — auto + qualified template factory (std::make_shared<Dog>()) ─
-;; AST: declaration(1 > placeholder_type_specifier(2)2 > init_declarator(3 >
-;;   identifier(4)4 > call_expression(5 > qualified_identifier(6 >
-;;   template_function(7 > template_argument_list(8 > type_descriptor(9 >
-;;   type_identifier(10)10 )9 )8 )7 )6 )5 )3 )1
-(declaration
-  type: (placeholder_type_specifier)
-  declarator: (init_declarator
-    declarator: (identifier) @type-binding.name
-    value: (call_expression
-      function: (qualified_identifier
-        name: (template_function
-          arguments: (template_argument_list
-            (type_descriptor
-              type: (type_identifier) @type-binding.type))))))) @type-binding.constructor
-
+;; Qualified factories use the assignment capture. The provider distinguishes
+;; standard wrapper constructors from calls returning a different type.
 ;; ─── Type bindings — auto + bare template factory (make_shared<Dog>()) ───────
 ;; Same but without qualified_identifier wrapper — one fewer nesting level
 (declaration
@@ -819,6 +838,12 @@ const CPP_SCOPE_QUERY = `
   function: (qualified_identifier
     name: [(qualified_identifier) (template_function)]) @reference.qualified-name) @reference.call.qualified
 
+;; ::make() names a function of the global namespace.
+(call_expression
+  function: (qualified_identifier
+    !scope
+    name: (identifier)) @reference.qualified-name) @reference.call.qualified
+
 ;; ─── References — member calls (obj.method() / ptr->method()) ───────
 (call_expression
   function: (field_expression
@@ -826,6 +851,8 @@ const CPP_SCOPE_QUERY = `
     field: [
       (field_identifier) @reference.name
       (qualified_identifier) @reference.qualified-name
+      (template_method) @reference.qualified-name
+      (dependent_name (template_method) @reference.qualified-name)
     ])) @reference.call.member
 
 ;; Conservative operator-call support (#1636): model a + b as a

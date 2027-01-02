@@ -2,19 +2,24 @@ import type { ParsedFile, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import {
   findClassBindingInScope,
   findEnclosingClassDef,
+  isClassLike,
 } from '../../scope-resolution/scope/walkers.js';
+import type { DefinitionNamespaces } from '../../scope-resolution/utils/definition-id.js';
+import { cppEnclosingTypeSegment } from '../../class-extractors/configs/c-cpp.js';
 import { SupportedLanguages } from 'gitnexus-shared';
 import {
   populateClassOwnedMembers,
   tagNamespacePrefixes,
 } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 import { extractElementTypeFromString } from '../../type-extractors/shared.js';
 import { cppProvider } from '../c-cpp.js';
 import { cppArityCompatibility } from './arity.js';
 import { CPP_NARROWING_HOOKS } from './overload-hooks.js';
 import { cppMergeBindings } from './merge-bindings.js';
 import { resolveCppImportTarget } from './import-target.js';
+import { cppHeaderVisibleBefore } from './include-closure.js';
 import { cIncludeLookupFromConfig } from '../c/import-target.js';
 import {
   CPP_HEADER_EXTENSIONS,
@@ -45,24 +50,39 @@ import {
   collapseCppRedeclarations,
   findCallableBindingsAndAdlBlocker,
   populateCppIncludedOverloads,
+  comparePositions,
 } from './callable-bindings.js';
 import { applyCppCaptureSideChannel } from './capture-side-channel.js';
+import { clearCppInlineNamespaces, populateCppInlineNamespaceScopes } from './inline-namespaces.js';
 import {
-  clearCppInlineNamespaces,
-  populateCppInlineNamespaceScopes,
-  splitCppQualifiedCallee,
-} from './inline-namespaces.js';
-import { resolveCppQualifiedNamespaceMember } from './qualified-namespace-call.js';
+  clearCppQualifiedProducers,
+  cppIndexedFactory,
+  cppQualifiedResultAt,
+  cppReceiverCallSite,
+  cppUnqualifiedFactoryResult,
+  populateCppQualifiedProducers,
+  explicitMemberArguments,
+  resolveCppQualifiedCallee,
+  resolveCppQualifiedNamespaceMember,
+} from './qualified-namespace-call.js';
 import { populateCppRangeBindings } from './range-bindings.js';
 import {
   cppAliasFieldOwner,
   cppAliasReceiverOwner,
   cppAliasSpecializationMatcher,
+  cppCompletedTemplate,
+  cppArgumentCategory,
   cppNamespaceAliasCall,
+  cppReturnTypeAlias,
+  cppTemplateReturnIdentity,
+  cppExplicitSignatures,
+  cppSameFactoryArgument,
+  cppQualifiedClassMembers,
   cppQualifiedMemberOwner,
   cppUniqueUsingBase,
   cppAccessCaller,
   populateCppTypeAliasScopes,
+  refineCppAliasBases,
   resolveCppAliasReceivers,
 } from './type-aliases.js';
 import { preferCppConstraint } from './constraint-order.js';
@@ -74,8 +94,10 @@ import {
   buildCppMemberLookupMro,
   clearCppMemberLookupState,
   cppCanAccessQualifiedMember,
+  cppTemplateFacts,
   cppTypeNameAt,
   resolveCppReceiverMember,
+  sameCppParameterType,
 } from './member-lookup.js';
 
 import {
@@ -84,18 +106,22 @@ import {
   incompatibleCppKey,
   registerCppIndexSpecializations,
 } from './index-operand.js';
-import { stripCppSpecifiers } from './interpret.js';
+import { stripCppSpecifiers, stripCppTypeDecoration } from './interpret.js';
 import { shadowsCppIndexContainer } from './index-declarations.js';
 import { perFileSet } from '../../utils/per-file-set.js';
 import {
   clearCppUsingDeclarations,
+  cppNamespaceAliasNames,
   populateCppIncludedUsingClaims,
   cppNamespaceName,
   populateCppUsingBindings,
   cppQualifiedTypeLookupSpelling,
 } from './using-bindings.js';
-import { clearCppCtadState, populateCppCtadBindings } from './ctad.js';
+import { clearCppCtadState, cppFactoryTypeArgument, populateCppCtadBindings } from './ctad.js';
+import { clearCppArrowOperators } from './arrow-operators.js';
+import { clearCppUnreadPrototypes } from './unread-prototypes.js';
 import { matchCppTemplateSpecializations } from './template-specialization.js';
+import { isCppTemplateParameterName } from './workspace-types.js';
 
 /** A pointee worth binding: a bare identifier, not `T**`, `T[]`, `A::B` or a
  *  template spelling. Hoisted — a literal here would mint a fresh RegExp on
@@ -129,6 +155,57 @@ const augmentedFilePathsFor = perFileSet((allFilePaths: ReadonlySet<string>) =>
   }),
 );
 
+const qualifiedLookup = {
+  namespaceAlias: cppNamespaceAliasCall,
+  typeNameAt: cppTypeNameAt,
+  factoryTypeArgument: cppFactoryTypeArgument,
+  sameFactoryArgument: cppSameFactoryArgument,
+  argumentCategory: cppArgumentCategory,
+  explicitSignatures: cppExplicitSignatures,
+  classMembers: cppQualifiedClassMembers,
+};
+
+function isDeclaredGlobally(def: SymbolDefinition) {
+  const { namespacePrefix, graphNamespacePrefix }: DefinitionNamespaces = def;
+  return (
+    !def.typeParameters?.length &&
+    !def.qualifiedName?.includes('.') &&
+    !namespacePrefix &&
+    !graphNamespacePrefix
+  );
+}
+
+// The injected name of a specialization is still Outer. Only its nested
+// types need the arguments in their path, so that Outer<int>.X and
+// Outer<long>.X map to different base nodes during inheritance resolution.
+function qualifySpecializedNestedTypes(parsed: ParsedFile) {
+  const owners = new Map<string, string>();
+  const renamed = new Map<string, { readonly from: string; readonly to: string }>();
+  const qualify = (def: SymbolDefinition, qualifiedName: string) => {
+    if (def.nodeId === def.ownerId) {
+      // A member template has a second definition with the same name. The injected
+      // name has one more segment and stays as it is.
+      const name = renamed.get(def.nodeId);
+      if (name?.from === qualifiedName) def.qualifiedName = name.to;
+      return;
+    }
+    const parent = def.ownerId && owners.get(def.ownerId);
+    if (!parent && !def.templateArguments?.length) return;
+    const prefix = parent ? parent + '.' : '';
+    let name = qualifiedName;
+    if (parent) {
+      name = qualifiedName.slice(qualifiedName.lastIndexOf('.') + 1);
+      def.qualifiedName = prefix + name;
+      renamed.set(def.nodeId, { from: qualifiedName, to: def.qualifiedName });
+    }
+    if (def.templateArguments?.length)
+      name = cppEnclosingTypeSegment(name, def.templateArguments, isDeclaredGlobally(def));
+    owners.set(def.nodeId, prefix + name);
+  };
+  for (const def of parsed.localDefs)
+    if (isClassLike(def.type) && def.qualifiedName) qualify(def, def.qualifiedName);
+}
+
 /**
  * C++ `ScopeResolver` registered in `SCOPE_RESOLVERS` and consumed by
  * the generic `runScopeResolution` orchestrator (RFC #909 Ring 3).
@@ -155,10 +232,13 @@ export const cppScopeResolver: ScopeResolver = {
     clearCppDependentBases();
     clearCppAdlState();
     clearCppInlineNamespaces();
+    clearCppQualifiedProducers();
     clearCppUserDefinedConversions();
     clearCppMemberLookupState();
     clearCppUsingDeclarations();
     clearCppCtadState();
+    clearCppUnreadPrototypes();
+    clearCppArrowOperators();
     return loadCFamilyResolutionConfig(repoPath, CPP_HEADER_EXTENSIONS);
   },
 
@@ -199,10 +279,26 @@ export const cppScopeResolver: ScopeResolver = {
       ? cppTypeNameAt(primary.filePath, primary.declarationRange)?.parameterKinds
       : undefined;
     const bind = primary && cppAliasSpecializationMatcher(primary, candidates, wanted, context);
-    return matchCppTemplateSpecializations(candidates, wanted, context, kinds, bind);
+    const matched = matchCppTemplateSpecializations(
+      candidates,
+      wanted,
+      context,
+      kinds,
+      bind,
+      cppTemplateFacts,
+    );
+    if (matched === 'ambiguous' || matched.length) return matched;
+    // An argument such as std::int32_t can still mean a visible specialization.
+    const isSpecialized = candidates.some((def) => def.templateArguments);
+    if (isSpecialized && !wanted.some(isCppTemplateParameterName)) return matched;
+    // Result<T> with a dependent T names the primary, which can have a separate
+    // forward declaration. Only its body has the members.
+    const body = cppCompletedTemplate(candidates, context.scopes);
+    return body ? [body] : matched;
   },
 
-  buildMro: buildCppMemberLookupMro,
+  buildMro: (graph, files, nodeLookup) =>
+    buildCppMemberLookupMro(graph, files, nodeLookup, cppNamespaceAliasNames(files)),
 
   // Worker-boundary restore (see `ScopeResolver.applyCaptureSideChannel`).
   // `emitCppScopeCaptures` records per-file ADL call-site arg shapes
@@ -228,7 +324,26 @@ export const cppScopeResolver: ScopeResolver = {
     // resolveDefGraphId can map them to the namespace-qualified structure-phase
     // node (`NS.A.Inner`) instead of collapsing same-tail nested bases via the
     // simpleKey fallback. Does NOT change qualifiedName (resolution unaffected).
-    tagNamespacePrefixes(parsed, { namespaceName: cppNamespaceName });
+    tagNamespacePrefixes(parsed, {
+      namespaceName: (scope) => cppNamespaceName(scope, 'graph'),
+      transparentNamespaceVisible: (scopes, { filePath, range }, def) =>
+        filePath === def.filePath
+          ? !def.declarationRange ||
+            comparePositions(def.declarationRange, {
+              startLine: range.endLine,
+              startCol: range.endCol,
+            }) <= 0
+          : cppHeaderVisibleBefore(scopes, filePath, range.endLine, def.filePath),
+      lookupPrefix: (prefix) =>
+        prefix.includes('@anon')
+          ? prefix
+              .split('.')
+              .filter((part) => !part.startsWith('@anon'))
+              .join('.')
+          : prefix,
+    });
+    // The enclosing namespace decides how to spell a global qualifier.
+    qualifySpecializedNestedTypes(parsed);
     // Resolve inline- and anonymous-namespace ranges (recorded at capture
     // time) to ScopeIds BEFORE `populateCppNonGloballyVisible` runs, so
     // both exemptions see the populated Sets.
@@ -248,8 +363,15 @@ export const cppScopeResolver: ScopeResolver = {
     populateCppUserDefinedConversions(parsed);
   },
 
-  refineImportedReferences: refineCppImportedCallbacks,
-  resolveDependentReferences: resolveCppAliasReceivers,
+  refineImportedReferences: (files, scopes) => {
+    const replacements = refineCppImportedCallbacks(files, scopes);
+    refineCppAliasBases(files, scopes, replacements);
+    return replacements;
+  },
+  resolveDependentReferences: (files, scopes) =>
+    resolveCppAliasReceivers(files, scopes, (site) =>
+      cppUnqualifiedFactoryResult(site, scopes, qualifiedLookup),
+    ),
 
   populateWorkspaceReferences: (parsedFiles, context) => {
     // All owners are known. Refine relative base names before the shared
@@ -291,8 +413,12 @@ export const cppScopeResolver: ScopeResolver = {
     }
     populateCppUsingBindings(parsedFiles, indexes);
     populateCppTypeAliasScopes(parsedFiles, indexes);
+    populateCppQualifiedProducers(parsedFiles, indexes);
     populateCppCtadBindings(parsedFiles, indexes);
-    populateCppIncludedOverloads(indexes);
+    populateCppIncludedOverloads(indexes, {
+      returnIdentity: cppTemplateReturnIdentity,
+      sameParameterType: sameCppParameterType,
+    });
   },
 
   // Simple `isSuperReceiver` returns false for C++. Real super
@@ -345,13 +471,15 @@ export const cppScopeResolver: ScopeResolver = {
     return mro.includes(lhsDef.nodeId);
   },
 
+  // A callable's declared result keeps its `*` or `&`, as in `Box<int>* make()`.
+  stripTypePreservingDecoration: stripCppTypeDecoration,
+
   // Subscript route only — C++ collection views are method calls.
   //
   // Two container spellings reach a subscript. A POINTER is one of them: `p[i]`
   // on a `User*` is pointer arithmetic yielding a `User`, so the trailing `*` is
-  // peeled here rather than by `stripTypePreservingDecoration` (C++ declares
-  // none) — and peeling it at a bare class lookup instead would be wrong, since
-  // that is the route by which `p->m()` must keep seeing `User`'s own members.
+  // peeled here. `stripTypePreservingDecoration` instead serves `p->m()`, which
+  // must keep seeing `User`'s own members without consuming a subscript.
   // The other is a template container (`std::vector<User>`), left to the shared
   // extractor.
   //
@@ -396,24 +524,60 @@ export const cppScopeResolver: ScopeResolver = {
   // candidate's namespace, refuse on a tie — rather than by its tail, which
   // binds the nearer same-named class the qualifier was written to exclude.
   resolveQualifiedTypeSpellings: true,
-  qualifiedTypeLookupSpelling: cppQualifiedTypeLookupSpelling,
-  resolveReceiverChainOwner: cppAliasFieldOwner,
+  qualifiedTypeLookupSpelling: (ref, scopes) => {
+    const alias = cppReturnTypeAlias(ref, scopes);
+    // A rejected alias must stop lookup. Only an absent alias can fall back.
+    if (alias === null) return null;
+    return alias ?? cppQualifiedTypeLookupSpelling(ref, scopes);
+  },
+  receiverCallSite: cppReceiverCallSite,
+  resolveReceiverChainOwner: (site, scopes) => {
+    const indexed = cppIndexedFactory(site, scopes, qualifiedLookup);
+    if (!indexed) return cppAliasFieldOwner(site, scopes);
+    const { type, written, operand } = indexed;
+    const def = cppAliasReceiverOwner(type, scopes, site, true);
+    if (!def) return;
+    // Owner lookup proved a single pointer, possibly hidden by an alias.
+    const declaredSpelling = written.endsWith('*')
+      ? written.slice(0, -1).trimEnd()
+      : (def.qualifiedName ?? type.rawName);
+    if (incompatibleCppKey(declaredSpelling + '*', indexAccessRoute(operand, site, scopes, type)))
+      return;
+    return { def, declaredSpelling };
+  },
   selectReceiverTypeOwner: (receiver, site, scopes) =>
     cppAliasReceiverOwner(receiver, scopes, site),
   resolveReceiverMember: (owner, name, site, scopes, model) => {
+    const result = cppQualifiedResultAt(site, scopes);
+    // For make()->go(), this is the class that the arrow reaches, which
+    // can differ from the returned wrapper.
+    const reached = result && cppAliasReceiverOwner(result, scopes, site);
+    if (reached === null) return { kind: 'inapplicable', candidateIds: [] };
+    if (reached) owner = reached;
+    const args = explicitMemberArguments(site, name);
+    if (args === null) return { kind: 'unknown', candidateIds: [] };
+    if (args) site = args.site;
     const explicit = site.rawQualifiedName && site.callForm === 'member' && site.name === name;
     const access = explicit ? cppAccessCaller(site.inScope, scopes) : undefined;
     const qualified = access ? cppQualifiedMemberOwner(owner, site, scopes, access) : undefined;
     if (explicit && !qualified) return { kind: 'unknown', candidateIds: [] };
     const base = qualified?.target ?? owner;
     const member = resolveCppReceiverMember(
-      base,
+      qualified ?? { target: owner },
       name,
       site,
       scopes,
       model,
-      cppUniqueUsingBase,
-      CPP_NARROWING_HOOKS,
+      {
+        uniqueUsingBase: cppUniqueUsingBase,
+        narrowing: CPP_NARROWING_HOOKS,
+        supplied: args?.supplied,
+        explicitSignatures: (methods) =>
+          args && cppExplicitSignatures(methods, args.supplied, site, scopes),
+        sameType: (a, b) => cppSameFactoryArgument(a, b, site, scopes),
+        categoryOf: (spelling, declaredBy) =>
+          cppArgumentCategory(spelling, site, scopes, declaredBy),
+      },
     );
     if (!member && qualified) return { kind: 'unknown', candidateIds: [] };
     if (member?.kind !== 'resolved' || (!qualified && !member.foundIn)) return member;
@@ -510,27 +674,10 @@ export const cppScopeResolver: ScopeResolver = {
       scopes,
       callsite,
       callerScope,
-      cppNamespaceAliasCall,
+      qualifiedLookup,
     ),
-  // `auto x = rp::make(); x.m()` / `rp::make().m()`: map the callee text back
-  // onto the receiver/member pair the call capture used, so the hook above
-  // answers the factory's definition the way it answered the call.
-  splitQualifiedCallee: (callee, callerScope, scopes, position) => {
-    // Factory return types do not follow namespace aliases yet. Decline instead
-    // of treating an alias as an unrelated namespace with the same name.
-    if (
-      callerScope !== undefined &&
-      cppQualifiedTypeLookupSpelling(
-        {
-          rawName: callee,
-          declaredAtScope: callerScope,
-          source: 'assignment-inferred',
-          lookupPosition: position,
-        },
-        scopes,
-      ) !== undefined
-    )
-      return undefined;
-    return splitCppQualifiedCallee(callee, callerScope, scopes, position);
-  },
+  // Follow the same producer for handle::make().m() and auto x = handle::make().
+  // Resolve the latter before its initializer is tried as a qualified class.
+  resolveQualifiedCallee: (callee, caller, scopes, _workspace, _files, _args, position) =>
+    resolveCppQualifiedCallee(callee, caller, scopes, position, qualifiedLookup),
 };

@@ -87,6 +87,84 @@ describe('ambiguous parameter shapes without a source position', () => {
   );
 });
 
+describe('overloads that share their constraints', () => {
+  const file = 'overloads.cpp';
+  const templateConstraints = [{ kind: 'trait', name: 'is_integral_v', args: ['T'] }];
+  const lookup = (names: readonly string[]) => {
+    const graph = createKnowledgeGraph();
+    for (const [index, suffix] of names.entries())
+      graph.addNode({
+        id: `Function:${file}:choose#1~${suffix}`,
+        label: 'Function',
+        properties: {
+          filePath: file,
+          name: 'choose',
+          startLine: index,
+          parameterTypes: [suffix],
+          templateConstraints,
+        },
+      });
+    return buildGraphNodeLookup(graph);
+  };
+  const def = {
+    type: 'Function',
+    qualifiedName: 'choose',
+    parameterCount: 1,
+    templateConstraints,
+  } as const;
+
+  it('does not take the first one for a definition without a position', () => {
+    expect(resolveDefGraphId(file, def, lookup(['T', 'U']))).toBeUndefined();
+  });
+
+  it('tells them apart by their parameter types', () => {
+    for (const type of ['T', 'U'])
+      expect(resolveDefGraphId(file, { ...def, parameterTypes: [type] }, lookup(['T', 'U']))).toBe(
+        `Function:${file}:choose#1~${type}`,
+      );
+  });
+
+  it('tells them apart by their parameter count', () => {
+    const graph = createKnowledgeGraph();
+    for (const parameterCount of [1, 0])
+      graph.addNode({
+        id: `Function:${file}:choose#${parameterCount}`,
+        label: 'Function',
+        properties: { filePath: file, name: 'choose', parameterCount, templateConstraints },
+      });
+    const nodes = buildGraphNodeLookup(graph);
+    for (const parameterCount of [0, 1])
+      expect(resolveDefGraphId(file, { ...def, parameterCount }, nodes)).toBe(
+        `Function:${file}:choose#${parameterCount}`,
+      );
+  });
+
+  it('does not match unknown parameter counts', () => {
+    const graph = createKnowledgeGraph();
+    for (const [parameterCount, type] of [
+      [undefined, 'T'],
+      [1, 'U'],
+    ] as const)
+      graph.addNode({
+        id: `Function:${file}:choose#1~${type}`,
+        label: 'Function',
+        properties: {
+          filePath: file,
+          name: 'choose',
+          parameterCount,
+          parameterTypes: [type],
+          templateConstraints,
+        },
+      });
+    const unknown = { ...def, parameterCount: undefined };
+    expect(resolveDefGraphId(file, unknown, buildGraphNodeLookup(graph))).toBeUndefined();
+  });
+
+  it('still finds the only overload with the constraints', () => {
+    expect(resolveDefGraphId(file, def, lookup(['T']))).toBe(`Function:${file}:choose#1~T`);
+  });
+});
+
 interface Candidate {
   id: string;
   label?: NodeLabel;
@@ -330,6 +408,24 @@ describe('resolveDefGraphId memo', () => {
     expect(resolveDefGraphId(filePath, { ...def, parameterTypeClasses: [rvalue] }, lookup)).toBe(
       'rvalue-overload',
     );
+  });
+
+  it('rechecks structural namespace changes that leave the lookup name unchanged', () => {
+    const def = {
+      type: 'Class' as const,
+      qualifiedName: 'Item',
+      namespacePrefix: 'outer',
+      graphNamespacePrefix: 'outer.first',
+    };
+    const lookup = new Map([
+      [qualifiedKey(FILE, 'Class', 'outer.Item'), 'outer'],
+      [qualifiedKey(FILE, 'Class', 'outer.first.Item'), 'first'],
+      [qualifiedKey(FILE, 'Class', 'outer.second.Item'), 'second'],
+    ]);
+
+    expect(resolveDefGraphId(FILE, def, lookup)).toBe('first');
+    def.graphNamespacePrefix = 'outer.second';
+    expect(resolveDefGraphId(FILE, def, lookup)).toBe('second');
   });
 
   it('rechecks the file and overload when a definition is reused', () => {

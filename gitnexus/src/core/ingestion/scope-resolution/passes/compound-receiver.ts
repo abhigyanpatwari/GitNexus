@@ -54,6 +54,8 @@ import {
   namespaceCallReturnType,
   producerTypeRef,
   qualifiedCalleeReturnType,
+  qualifiedProducerTypeRef,
+  type QualifiedCalleeResolver,
 } from './imported-return-types.js';
 import type { ClassBindingLookup, DecorationStripper } from '../scope/walkers.js';
 import {
@@ -279,17 +281,9 @@ interface ResolveCompoundReceiverOptions {
    *  return type (`rp::C`) that binds nothing is resolved through the precise
    *  qualified route. Absent ⇒ both lookups are exactly as before. */
   readonly qualifiedTypeSpellings?: boolean;
-  /** The definition a QUALIFIED callee (`rp::make`) names, through
-   *  `ScopeResolver.splitQualifiedCallee` + `resolveQualifiedReceiverMember`
-   *  — the same answer the qualified call itself got. Consulted for a
-   *  free-call head whose name binds no callable; absent ⇒ such a head types
-   *  nothing, exactly as before. */
-  readonly resolveQualifiedCallee?: (
-    callee: string,
-    inScope: ScopeId,
-    position?: TypeRef['lookupPosition'],
-    argumentsText?: string,
-  ) => SymbolDefinition | undefined;
+  /** Resolve a free-call head with no callable binding using the provider's
+   *  `resolveQualifiedCallee` hook. Absent ⇒ such a call stays untyped. */
+  readonly resolveQualifiedCallee?: QualifiedCalleeResolver;
   /** `ScopeResolver.qualifiedTypeLookupSpelling`, tried before `rawName` by
    *  declared and returned receiver types (member, head and fold lookups).
    *  Absent ⇒ `rawName` alone, exactly as before. */
@@ -2197,8 +2191,7 @@ export function resolveCompoundReceiverClass(
           options.lookupPosition,
           workingText.slice(openIdx + 1, -1),
         );
-        const retType =
-          qualifiedDef === undefined ? undefined : producerTypeRef(qualifiedDef.nodeId, scopes);
+        const retType = qualifiedProducerTypeRef(qualifiedDef, scopes);
         const viaReturn =
           retType === undefined ? undefined : classOfReturnType(retType, scopes, options);
         if (viaReturn !== undefined) return viaReturn;

@@ -1,4 +1,5 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { parameterDelimiters, ungroupedOffsets } from '../../utils/type-parameters.js';
 import type { ParameterTypeClass } from 'gitnexus-shared';
 import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -278,6 +279,20 @@ function classifyGroupedParameter(source: string): ParameterTypeClass {
   return unknownTypeClass('unknown');
 }
 
+// Strip only the outer declarator. Template arguments keep their own cv and pointers.
+function parameterBaseSpelling(rawType: string) {
+  const stripIndirection = (spelling: string) =>
+    spelling.replace(/\b(const|volatile|restrict)\b|[&*]/g, ' ');
+  const open = rawType.indexOf('<');
+  const close = rawType.lastIndexOf('>');
+  if (open < 0 || close <= open) return stripIndirection(rawType);
+  return (
+    stripIndirection(rawType.slice(0, open)) +
+    rawType.slice(open, close + 1) +
+    stripIndirection(rawType.slice(close + 1))
+  );
+}
+
 export function classifyCppParameterType(
   rawType: string,
   declaratorText?: string,
@@ -293,19 +308,13 @@ export function classifyCppParameterType(
   const lastStar = outerType.lastIndexOf('*');
   const outerPointer = lastStar < 0 ? '' : outerType.slice(lastStar + 1);
   const reference = /&&?/.exec(outerPointer)?.[0];
+  // Use the declared layers for **& and **&& too. The last pointer's
+  // qualifiers belong to the referenced object, outside the pointee levels.
+  if (reference && pointerDepth > 1) return classifyGroupedParameter(source);
   const referenceKind = reference === '&&' ? 'rvalue-ref' : 'lvalue-ref';
   const pointerCv = cvLevelOf(outerPointer);
   const base = normalizeCppParamType(rawType);
-  const stripIndirection = (spelling: string) =>
-    spelling.replace(/\b(const|volatile|restrict)\b|[&*]/g, ' ');
-  const open = rawType.indexOf('<');
-  const close = rawType.lastIndexOf('>');
-  const bareType =
-    open >= 0 && close > open
-      ? stripIndirection(rawType.slice(0, open)) +
-        rawType.slice(open, close + 1) +
-        stripIndirection(rawType.slice(close + 1))
-      : stripIndirection(rawType);
+  const bareType = parameterBaseSpelling(rawType);
   const typeIdentity = scalarIdentity(bareType, base);
 
   return {
@@ -319,8 +328,8 @@ export function classifyCppParameterType(
     ...(reference !== undefined && pointerCv !== 'none' && pointerDepth === 1
       ? { cvLevels: [cvLevelOf(outerType.slice(0, lastStar))] }
       : {}),
+    ...templateArgumentsFor(bareType.includes('<') ? bareType : source),
     ...(typeIdentity !== undefined ? { typeIdentity } : {}),
-    ...templateArgumentsFor(source),
   };
 }
 
@@ -341,6 +350,19 @@ function declaredCv(node: SyntaxNode): CvLevel {
     if (child?.type === 'type_qualifier') qualifiers += ` ${child.text}`;
   }
   return qualifiers === '' ? 'none' : cvLevelOf(qualifiers);
+}
+
+/** [dcl.constexpr] A constexpr variable is const, and so are the elements of an array.
+ * For a pointer that is the const of the pointer itself, which has its own layer. A
+ * constexpr function says nothing about its result. */
+function objectCv(declaration: SyntaxNode, layers: readonly DeclaratorLayer[]): CvLevel {
+  const cv = declaredCv(declaration);
+  const isConstexpr = declaration.namedChildren.some(
+    (child) => child?.type === 'type_qualifier' && child.text === 'constexpr',
+  );
+  const isArray = (layer: DeclaratorLayer) =>
+    layer.kind === 'array' || (layer.kind === 'pointer' && layer.adjustedArray !== undefined);
+  return isConstexpr && layers.every(isArray) ? cvLevelOf(`const ${cv}`) : cv;
 }
 
 export function typeSpelling(rawType: string): string {
@@ -650,8 +672,8 @@ export function classifyCppDeclaredType(
   if (type === null) return unknownTypeClass('unknown');
   const rawType = type.text;
   const base = normalizeCppParamType(rawType);
-  const baseCv = declaredCv(declaration);
   const layers = declaratorLayers(declarator);
+  const baseCv = objectCv(declaration, layers);
   const sourceArrayType = sourceArrayTypeOf(declaration, rawType, baseCv, layers);
   const { pointeeKind, typeIdentity, levels, referenceKind } = summarizeLayers(
     rawType,
@@ -668,8 +690,8 @@ export function classifyCppDeclaredType(
     ...pointerFields(levels, referenceKind),
     ...(pointeeKind !== undefined ? { pointeeKind } : {}),
     ...(sourceArrayType !== undefined ? { sourceArrayType } : {}),
-    ...(typeIdentity !== undefined ? { typeIdentity } : {}),
     ...templateArgumentsFor(rawType),
+    ...(typeIdentity !== undefined ? { typeIdentity } : {}),
   };
 }
 
@@ -698,7 +720,7 @@ export function classifyCppParameterDeclaration(
 }
 
 /** The sole plain type parameter supplies the entire signature's deduction.
- * Constraints, dependent return types, and other template parameters need more evidence. */
+ * Returning that same parameter adds no lookup, unlike typename T::member. */
 function simpleForwardingTemplate(param: SyntaxNode): boolean {
   const args = param.parent;
   const fn = args?.parent;
@@ -707,8 +729,11 @@ function simpleForwardingTemplate(param: SyntaxNode): boolean {
   if (args?.namedChildCount !== 1 || template?.type !== 'template_declaration') return false;
   const parameters = template.childForFieldName('parameters')?.namedChildren;
   if (parameters?.length !== 1 || parameters[0].type !== 'type_parameter_declaration') return false;
+  const result = declaration?.childForFieldName('type');
   return (
-    declaration?.childForFieldName('type')?.type === 'primitive_type' &&
+    (result?.type === 'primitive_type' ||
+      (result?.type === 'type_identifier' &&
+        result.text === param.childForFieldName('type')?.text)) &&
     fn?.childForFieldName('declarator')?.type === 'identifier' &&
     fn.namedChildren.every(
       (child) => child.type === 'identifier' || child.type === 'parameter_list',
@@ -750,77 +775,86 @@ function unknownTypeClass(base: string): ParameterTypeClass {
   };
 }
 
-function templateArgumentsFor(rawType: string): Pick<ParameterTypeClass, 'templateArguments'> {
-  const args = parseTopLevelTemplateArguments(rawType);
-  return args === undefined ? {} : { templateArguments: args };
-}
-
-function parseTopLevelTemplateArguments(rawType: string): string[] | undefined {
-  const start = rawType.indexOf('<');
-  if (start < 0) return undefined;
-
-  const args: string[] = [];
+// Only the final component owns the argument list. A scope separator in
+// Wrap<q::Cat> belongs to the argument, unlike the one in Outer<int>::Wrap.
+function terminalTemplateOpen(rawType: string): number {
+  const first = rawType.indexOf('<');
+  if (first < 0 || !rawType.includes('::', first)) return first;
+  let start = -1;
   let depth = 0;
-  let argStart = start + 1;
-  for (let i = start + 1; i < rawType.length; i++) {
-    const ch = rawType[i];
-    if (ch === '<') {
+  for (const i of ungroupedOffsets(rawType, first)) {
+    if (rawType[i] === '<') {
+      if (depth === 0) start = i;
       depth++;
-    } else if (ch === '>') {
-      if (depth === 0) {
-        const finalArg = rawType.slice(argStart, i).trim();
-        if (finalArg.length > 0) args.push(normalizeCppTemplateArgType(finalArg));
-        return args.length > 0 ? args : undefined;
-      }
-      depth--;
-    } else if (ch === ',' && depth === 0) {
-      const arg = rawType.slice(argStart, i).trim();
-      if (arg.length > 0) args.push(normalizeCppTemplateArgType(arg));
-      argStart = i + 1;
-    }
+    } else if (rawType[i] === '>') depth--;
+    else if (depth === 0 && rawType.startsWith('::', i)) start = -1;
   }
-
-  return undefined;
+  return start;
 }
+
+export function templateArgumentsFor(
+  rawType: string,
+): Partial<Pick<ParameterTypeClass, 'templateArguments' | 'base' | 'typeIdentity'>> {
+  const start = terminalTemplateOpen(rawType);
+  if (start < 0 || (start !== rawType.indexOf('<') && /^<\s*>/.test(rawType.slice(start)))) {
+    // Outer<int>::Plain and Outer<int>::Inner<> have no written terminal
+    // arguments to deduce. Both still depend on the enclosing specialization.
+    return rawType.includes('<') ? { typeIdentity: normalizeCppTemplateArgType(rawType) } : {};
+  }
+  const templateArguments = parseTopLevelTemplateArguments(rawType, start);
+  if (!templateArguments) return {};
+  // Keep the specialized qualifier in the container name. The final arguments
+  // participate in deduction, so Wrap<T> can still match Wrap<Cat>.
+  return start === rawType.indexOf('<')
+    ? { templateArguments }
+    : { base: normalizeCppTemplateArgType(rawType.slice(0, start)), templateArguments };
+}
+
+function parseTopLevelTemplateArguments(rawType: string, start: number) {
+  const args: string[] = [];
+  let argStart = start + 1;
+  for (const i of parameterDelimiters(rawType, argStart)) {
+    const arg = rawType.slice(argStart, i).trim();
+    if (arg.length > 0) args.push(normalizeCppTemplateArgType(arg));
+    if (rawType[i] === '>') return args.length ? args : undefined;
+    argStart = i + 1;
+  }
+}
+
+// Pointer and array layers recurse too, even without a nested template.
+export const MAX_CPP_TEMPLATE_ARG_LENGTH = 512;
 
 /** Template deduction must retain which pointer level owns each qualifier. */
 export function normalizeCppTemplateArgType(raw: string): string {
   const trimmed = raw.trim();
-  // Pointer and array layers recurse too, even without a nested template.
-  if (trimmed.length > 512) return trimmed;
-  const term = parseCppTypeTerm(trimmed);
+  if (trimmed.length > MAX_CPP_TEMPLATE_ARG_LENGTH) return trimmed;
+  // Declared types and argument shapes retain token boundaries, even in
+  // enclosing specializations such as Outer<constUser>::Wrap<int>.
+  const term = parseCppTypeTerm(trimmed, 'source');
   return term ? canonicalCppTypeTerm(term) : trimmed;
 }
 
-function findFuncDeclarator(node: SyntaxNode): SyntaxNode | null {
-  let decl = node.childForFieldName('declarator');
-  if (decl === null) {
-    for (let i = 0; i < node.childCount; i++) {
-      const c = node.child(i);
-      if (c?.type === 'function_declarator') return c;
-    }
-    return null;
-  }
+export function findFuncDeclarator(node: SyntaxNode): SyntaxNode | null {
+  if (node.type === 'function_declarator') return node;
+  let parent = node;
+  let decl = parent.childForFieldName('declarator');
   // Unwrap declarator wrappers. Deleted free functions are represented as
   // `init_declarator(function_declarator, delete_expression)` by
   // tree-sitter-cpp 0.23.
   while (
-    decl.type === 'pointer_declarator' ||
-    decl.type === 'reference_declarator' ||
-    decl.type === 'init_declarator'
+    decl?.type === 'pointer_declarator' ||
+    decl?.type === 'reference_declarator' ||
+    decl?.type === 'init_declarator'
   ) {
-    const next = decl.childForFieldName('declarator');
-    if (next === null) {
-      // reference_declarator may not use field name
-      for (let i = 0; i < decl.childCount; i++) {
-        const c = decl.child(i);
-        if (c?.type === 'function_declarator') return c;
-      }
-      break;
-    }
-    decl = next;
+    parent = decl;
+    decl = parent.childForFieldName('declarator');
   }
-  if (decl.type === 'function_declarator') return decl;
+  if (decl) return decl.type === 'function_declarator' ? decl : null;
+  // Both a declaration and a reference wrapper can omit the field name.
+  for (let i = 0; i < parent.childCount; i++) {
+    const child = parent.child(i);
+    if (child?.type === 'function_declarator') return child;
+  }
   return null;
 }
 

@@ -25,16 +25,33 @@ import type { ParameterTypeClass } from 'gitnexus-shared';
 import type { ConversionRankFn } from '../../scope-resolution/passes/overload-narrowing.js';
 import { normalizeCppParamType } from './arity-metadata.js';
 import {
+  cppNestedConversionType,
+  hasIndexedCppNestedClass,
+  sameCppConversionClass,
+  takesEveryCppInstance,
+  withoutCppClassAlias,
+} from './member-lookup.js';
+import {
   arrayReferenceBindingRank,
   compareCppConversions,
   cppStandardConversionRank,
   isArithmeticType,
+  isOpenStandardConversion,
+  isSameConversionType,
+  standardStringViewRank,
+  withoutEnumKind,
 } from './standard-conversions.js';
 import {
   cppUserDefinedConversionOrder,
   cppUserDefinedConversionRank,
   hasUniqueCppConversionClass,
+  isAmbiguousCppConversionClass,
+  isInvalidCppConversion,
+  isOpenUserDefinedConversion,
+  mayHaveOtherCppConversion,
 } from './user-defined-conversions.js';
+import { cppTemplateTokens } from './template-parameters.js';
+import { isCppTemplateParameterName } from './workspace-types.js';
 
 export const CPP_BRACED_INIT_TYPE_PREFIX = 'braced-init:';
 export const CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES = [CPP_BRACED_INIT_TYPE_PREFIX] as const;
@@ -66,8 +83,33 @@ interface BracedInitArgType {
  *          integral promotion, 2 (+cv) for standard conversion,
  *          4 for user-defined conversion, 5 for ellipsis, Infinity for mismatch.
  */
-export const cppConversionRank: ConversionRankFn & { compare: typeof compareCppConversions } =
-  Object.assign(rankConversion, { compare: compareConversions, rejects: knownMismatch });
+export const cppConversionRank: ConversionRankFn & {
+  compare: typeof compareCppConversions;
+  mayConvert: typeof mayConvertClass;
+} = Object.assign(
+  (argType: string, paramType: string, arg?: ParameterTypeClass, param?: ParameterTypeClass) => {
+    const argument = arg && withoutCppClassAlias(arg);
+    const parameter = param && withoutCppClassAlias(param);
+    return rankConversion(
+      argument === arg ? argType : argument.base,
+      parameter === param ? paramType : parameter.base,
+      argument,
+      parameter,
+    );
+  },
+  {
+    compare: (left: number, right: number, ...shapes: (ParameterTypeClass | undefined)[]) =>
+      compareConversions(
+        left,
+        right,
+        ...shapes.map((shape) => shape && withoutCppClassAlias(shape)),
+      ),
+    rejects: (argument: ParameterTypeClass, parameter: ParameterTypeClass) =>
+      knownMismatch(withoutCppClassAlias(argument), withoutCppClassAlias(parameter)),
+    mayConvert: (argument: ParameterTypeClass, parameter: ParameterTypeClass) =>
+      mayConvertClass(withoutCppClassAlias(argument), withoutCppClassAlias(parameter)),
+  },
+);
 
 function knownConversionType(type: ParameterTypeClass): boolean {
   if (type.indirection === 'unknown') return false;
@@ -79,17 +121,29 @@ function knownConversionType(type: ParameterTypeClass): boolean {
     type.base === 'void' ||
     type.base.startsWith('enum:') ||
     type.pointeeKind === 'function' ||
-    hasUniqueCppConversionClass(type.base)
+    hasUniqueCppConversionClass(type.base) ||
+    hasIndexedCppNestedClass(cppNestedConversionType(type.typeIdentity ?? type.base, type))
   );
 }
 
 function knownMismatch(argument: ParameterTypeClass, parameter: ParameterTypeClass): boolean {
   const arrayRank = arrayReferenceBindingRank(argument, parameter);
   if (arrayRank !== undefined) return arrayRank === Infinity;
+  if (!knownConversionType(argument) || !knownConversionType(parameter)) return false;
+  const rank = rankConversion(argument.base, parameter.base, argument, parameter);
+  const fails = Number.isNaN(rank)
+    ? isInvalidCppConversion(argument, parameter)
+    : rank === Infinity;
+  return fails && !mayHaveOtherCppConversion(argument.base, parameter.base, knownConversionType);
+}
+
+/** Ptr<Derived> can convert to Ptr<Base> through a template constructor, and a
+ * class outside the index can have any constructor. */
+function mayConvertClass(argument: ParameterTypeClass, parameter: ParameterTypeClass): boolean {
   return (
-    knownConversionType(argument) &&
-    knownConversionType(parameter) &&
-    rankConversion(argument.base, parameter.base, argument, parameter) === Infinity
+    !knownConversionType(argument) ||
+    !knownConversionType(parameter) ||
+    mayHaveOtherCppConversion(argument.base, parameter.base, knownConversionType)
   );
 }
 
@@ -98,8 +152,71 @@ function isUserDefinedRank(rank: number): boolean {
   return rank >= 4 && rank < 5;
 }
 
-/** Even an ambiguous or deleted user-defined sequence ranks below a standard conversion. */
+/** Box<T> takes every Box, but f(Box<Alias>) next to it can be the better overload. */
+function takesEveryInstance(
+  argument: ParameterTypeClass,
+  param: ParameterTypeClass,
+  other: ParameterTypeClass,
+): boolean {
+  return (
+    !isAmbiguousCppConversionClass(param.base) &&
+    !sameCppConversionClass(param.base, other.base) &&
+    takesEveryCppInstance(param, argument)
+  );
+}
+
+function isOpenConversion(
+  rank: number,
+  argument: ParameterTypeClass,
+  param: ParameterTypeClass,
+  other: ParameterTypeClass,
+): boolean {
+  if (rank < 4)
+    return isOpenStandardConversion(argument, param) && !takesEveryInstance(argument, param, other);
+  return isUserDefinedRank(rank) && isOpenUserDefinedConversion(argument, param, other);
+}
+
+/** Box<T> takes the type of the argument if T can be deduced. */
+function deducesArguments({ templateArguments }: ParameterTypeClass): boolean {
+  // The T in ext::T is a member of ext.
+  const tokens = templateArguments?.flatMap((argument) => [...cppTemplateTokens(argument)]);
+  return !!tokens?.some(([name, bindable]) => bindable && isCppTemplateParameterName(name));
+}
+
+/** The order of an open conversion relative to a proven one. Positive if it is worse.
+ * The name A can stand for a class A and for n::A. An argument that is proven to be of
+ * one overload's type cannot also have the type of the other one. That reasoning needs
+ * two classes, because a single class can have an alias that names it twice. */
+function openOrder(order: number, provenRank: number, open: ParameterTypeClass): number {
+  if (order > 0) return 1;
+  const isOther = order === 0 || isAmbiguousCppConversionClass(open.base);
+  if (provenRank < 1 && isOther) return deducesArguments(open) ? 0 : 1;
+  return Number.NaN;
+}
+
+/** A conversion that assumes the same class is either as good as it looks or not
+ * viable at all. It loses against a better proven one, and against an identity,
+ * because two overloads cannot both take the type of the argument. If f(Box<A>) and
+ * f(Box<B>&) do so on a target where A is B, the call does not compile there. */
 function compareConversions(
+  leftRank: number,
+  rightRank: number,
+  argument?: ParameterTypeClass,
+  left?: ParameterTypeClass,
+  right?: ParameterTypeClass,
+): number {
+  const order = conversionOrder(leftRank, rightRank, argument, left, right);
+  if (!argument || !left || !right) return order;
+  const openLeft = isOpenConversion(leftRank, argument, left, right);
+  const openRight = isOpenConversion(rightRank, argument, right, left);
+  if (openLeft && openRight) return isSameConversionType(left, right) ? order : Number.NaN;
+  if (openLeft) return openOrder(order, rightRank, left);
+  if (openRight) return 0 - openOrder(0 - order, leftRank, right);
+  return order;
+}
+
+/** Even an ambiguous or deleted user-defined sequence ranks below a standard conversion. */
+function conversionOrder(
   leftRank: number,
   rightRank: number,
   argument?: ParameterTypeClass,
@@ -117,6 +234,8 @@ function compareConversions(
     const order = cppUserDefinedConversionOrder(argument, left, right);
     if (order !== undefined) return order;
   }
+  // Equivalent specializations can have different spellings. Once the
+  // conversion sequences tie, the other arguments must decide the call.
   return compareCppConversions(leftRank, rightRank, argument, left, right);
 }
 
@@ -150,7 +269,20 @@ function rankConversion(
   const to = qualifiedConversionName(paramType, paramTypeClass);
   const standard = cppStandardConversionRank(from, to, argTypeClass, paramTypeClass);
   if (standard !== Infinity) return standard;
-  return cppUserDefinedConversionRank(from, to, argTypeClass, paramTypeClass);
+  return Math.min(
+    standardStringViewRank(from, to, argTypeClass, paramTypeClass),
+    cppUserDefinedConversionRank(
+      templateName(from, argTypeClass),
+      to,
+      argTypeClass,
+      paramTypeClass,
+    ),
+  );
+}
+
+/** The conversions of Box<int> are listed under Box. */
+function templateName(type: string, shape?: ParameterTypeClass): string {
+  return shape && type.startsWith(shape.base + '<') ? shape.base : type;
 }
 
 function forwardingReferenceRank(
@@ -181,7 +313,11 @@ function forwardingReferenceRank(
 }
 
 function qualifiedConversionName(name: string, shape?: ParameterTypeClass): string {
-  return shape?.base.endsWith('::' + name) ? shape.base : name;
+  // Compare the enclosing specialization even when the string path lost it.
+  // The terminal arguments can still contain slots to be deduced.
+  if (shape?.base.includes('>::')) return shape.base;
+  const written = withoutEnumKind(shape?.base ?? name);
+  return written.endsWith('::' + name) ? written : name;
 }
 
 function parseBracedInitArgType(argType: string): BracedInitArgType | undefined {

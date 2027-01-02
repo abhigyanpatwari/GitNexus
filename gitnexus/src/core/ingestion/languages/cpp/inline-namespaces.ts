@@ -29,10 +29,10 @@
  * declaration transparently.
  */
 
-import type { ParsedFile, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
-import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
+import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
+import { ungroupedOffsets, withoutTypeComments } from '../../utils/type-parameters.js';
 import { isSemanticModelValidatorEnabled } from '../../utils/env.js';
 import { cppHeaderVisibleBefore } from './include-closure.js';
 
@@ -161,7 +161,7 @@ export function isCppInlineNamespaceScope(scopeId: ScopeId): boolean {
  * `(receiver, member)`. Real inline nesting is 1–2 deep (`std::__1`,
  * `std::__cxx11`), so that walk is 2–3 nodes.
  */
-interface QualifiedNsMemberIndex {
+export interface QualifiedNsMemberIndex {
   /**
    * Namespace simple name → the scopes declaring it, in the order the legacy
    * linear scan visited them (file-major, then `parsed.scopes` declaration
@@ -202,6 +202,9 @@ interface MutableNsNode extends QualifiedNsNode {
 }
 
 type NsScope = ParsedFile['scopes'][number];
+
+/** The receiver of ::make(). */
+export const CPP_GLOBAL_NAMESPACE = '::';
 
 /**
  * Dev/test-only mutation tripwire on the arrays this module shares across call
@@ -275,7 +278,8 @@ function buildQualifiedNsMemberIndex(parsedFiles: readonly ParsedFile[]): Qualif
     const nodesByScope = new Map<ScopeId, MutableNsNode>();
     const namespaces: [NsScope, MutableNsNode][] = [];
     for (const sc of parsed.scopes) {
-      if (sc.kind !== 'Namespace') continue;
+      const isGlobal = sc.kind === 'Module';
+      if (sc.kind !== 'Namespace' && !isGlobal) continue;
       const node: MutableNsNode = {
         scope: sc,
         ownMembers: bucketOwnMembers(sc),
@@ -293,9 +297,10 @@ function buildQualifiedNsMemberIndex(parsedFiles: readonly ParsedFile[]): Qualif
       if (sc.parent !== null && inlineNamespaceScopeIds.has(sc.id)) {
         nodesByScope.get(sc.parent)?.inlineChildren.push(node);
       }
-      const nsDef = findNamespaceDefInScope(sc);
-      if (nsDef === undefined) continue;
-      const nsName = simpleNameOf(nsDef);
+      const isGlobal = sc.kind === 'Module';
+      const nsDef = isGlobal ? undefined : findNamespaceDefInScope(sc);
+      if (nsDef === undefined && !isGlobal) continue;
+      const nsName = nsDef ? simpleNameOf(nsDef) : '';
       let roots = rootsByReceiver.get(nsName);
       if (roots === undefined) {
         roots = [];
@@ -427,7 +432,7 @@ function gatherQualifiedNsMember(
  *  sibling's dev-gated `validateAdlSeqCoverage` guard: this index has no `?? 0`
  *  defaulting read to silently collide on, so there is nothing for such a guard
  *  to catch. */
-function qualifiedNsMemberIndex(parsedFiles: readonly ParsedFile[]): QualifiedNsMemberIndex {
+export function qualifiedNsMemberIndex(parsedFiles: readonly ParsedFile[]): QualifiedNsMemberIndex {
   const memo = qualifiedNsIndexByPass.get(parsedFiles);
   if (memo !== undefined && memo.epoch === inlineNamespaceEpoch) return memo.index;
   const index = buildQualifiedNsMemberIndex(parsedFiles);
@@ -503,11 +508,10 @@ function namespaceLookupPath(
 export function qualifiedDeclarations(
   receiverName: string,
   memberName: string,
-  parsedFiles: readonly ParsedFile[],
+  index: QualifiedNsMemberIndex,
   scopes: ScopeResolutionIndexes,
   callerScope?: ScopeId,
 ) {
-  const index = qualifiedNsMemberIndex(parsedFiles);
   const qualifier = receiverName
     .replace(/^::/, '')
     .split('::')
@@ -529,44 +533,38 @@ export function qualifiedDeclarations(
 }
 
 /**
- * `ScopeResolver.splitQualifiedCallee` for C++: the receiver/member pair the
+ * Split a C++ callee into the receiver/member pair the
  * qualified-call captures produce for a callee spelling, so
  * `resolveCppQualifiedNamespaceMember` answers it exactly as it answers
  * the call. The full written qualifier is retained
  * (`a::b::make()` → `a::b` / `make`) so another outer namespace cannot supply
  * the result type. Separators inside template
  * arguments are not split points (`ns::Box<a::B>::make` → `ns::Box<a::B>` / `make`,
- * which names no namespace and resolves nothing). Unqualified → `undefined`.
+ * which names no namespace and resolves nothing). The receiver of `::make()` is `::`.
+ * Unqualified → `undefined`.
  */
 export function splitCppQualifiedCallee(
   callee: string,
-  callerScope?: ScopeId,
-  scopes?: ScopeResolutionIndexes,
-  position?: TypeRef['lookupPosition'],
 ): { readonly receiver: string; readonly member: string } | undefined {
-  if (callerScope !== undefined && scopes !== undefined && !/^\s*::/.test(callee)) {
-    const root = callee.trim().split('::')[0]?.trim();
-    if (root !== undefined) {
-      if (isCppNamespaceQualifierShadowed(root, callerScope, scopes, position)) return undefined;
-    }
-  }
+  // A comment can separate the name from its explicit arguments, or
+  // contain a misleading separator. Both call and result use this split.
+  callee = withoutTypeComments(callee);
+  // A comparison in make<(2 > 1), ns::Item> cannot close the list.
   const separators: number[] = [];
   let angleDepth = 0;
-  for (let i = 0; i < callee.length; i++) {
+  for (const i of ungroupedOffsets(callee)) {
     const ch = callee[i];
     if (ch === '<') angleDepth++;
-    else if (ch === '>') {
-      if (angleDepth > 0) angleDepth--;
-    } else if (angleDepth === 0 && ch === ':' && callee[i + 1] === ':') {
+    else if (ch === '>') angleDepth = Math.max(0, angleDepth - 1);
+    else if (angleDepth === 0 && ch === ':' && callee[i + 1] === ':') {
       separators.push(i);
-      i++;
     }
   }
   const last = separators[separators.length - 1];
   if (last === undefined) return undefined;
-  const receiver = callee.slice(0, last).trim();
+  const receiver = callee.slice(0, last).trim() || CPP_GLOBAL_NAMESPACE;
   const member = callee.slice(last + 2).trim();
-  return receiver.length > 0 && member.length > 0 ? { receiver, member } : undefined;
+  return member ? { receiver, member } : undefined;
 }
 
 function findNamespaceDefInScope(scope: {

@@ -2,7 +2,12 @@ import type { ParameterTypeClass } from 'gitnexus-shared';
 import {
   cppBaseConversionRank,
   cppMayDeriveFrom,
+  cppNestedConversionType,
+  derivesFromCppInstance,
+  isOpenCppConversion,
+  isOpenCppSpelling,
   sameCppConversionClass,
+  sameCppTemplateInstance,
 } from './member-lookup.js';
 import { cvConversionCost, isCppPointerTypeClass, typeSpelling } from './arity-metadata.js';
 import { canonicalArrayExtent } from './integer-literal.js';
@@ -190,6 +195,19 @@ function arrayBoundRank(source: string, target: string): number {
   return target === unknownOuterBound ? 0 : Infinity;
 }
 
+function withoutPointers(type: string): string {
+  let end = type.length;
+  while (/[\s*]/.test(type.charAt(end - 1))) end--;
+  return type.slice(0, end);
+}
+
+/** Whether both elements are one class, or equal pointers to it, with one name per scope. */
+function isSameElementClass(source: string, target: string): boolean {
+  const [from, to] = [source, target].map(withoutPointers);
+  if (source.slice(from.length) !== target.slice(to.length)) return false;
+  return sameCppConversionClass(from, to) && !isOpenCppSpelling(from, to);
+}
+
 /** Direct array binding preserves inner extents and can add cv to the element. */
 export function arrayReferenceBindingRank(arg?: Shape, param?: Shape): number | undefined {
   const literalRank = stringArrayReferenceRank(arg, param);
@@ -201,7 +219,7 @@ export function arrayReferenceBindingRank(arg?: Shape, param?: Shape): number | 
   const target = namedArrayParts(param.typeIdentity);
   if (!source || !target) return Number.NaN;
   if (!cvIncludes(target.cv, source.cv)) return Infinity;
-  if (source.type !== target.type) {
+  if (source.type !== target.type && !isSameElementClass(source.type, target.type)) {
     if (isArithmeticType(source.type) && isArithmeticType(target.type)) return Infinity;
     // A reference cannot add cv below an unqualified pointer element.
     if (source.type.endsWith('*') && target.type.endsWith('*') && !target.cv.includes('const'))
@@ -239,6 +257,12 @@ function decayFunctionLvalue(arg?: Shape, param?: Shape): Shape | undefined {
   return arg;
 }
 
+/** Only Derived* converts to Base*. Two pointers to pointers are unrelated. */
+function mayBindBasePointer(arg: Shape, param: Shape): boolean {
+  const isPlain = (shape: Shape) => shape.pointerDepth === 1 && !shape.pointeeKind;
+  return isPlain(arg) && isPlain(param) && acceptsTemporary(param);
+}
+
 function pointerToPointerRank(from: string, to: string, arg: Shape, param: Shape): number {
   if (
     from === to &&
@@ -248,12 +272,8 @@ function pointerToPointerRank(from: string, to: string, arg: Shape, param: Shape
     return sameTypeBindingRank(arg, param);
   }
   if (
-    arg.pointerDepth === 1 &&
-    param.pointerDepth === 1 &&
-    !arg.pointeeKind &&
-    !param.pointeeKind &&
+    mayBindBasePointer(arg, param) &&
     cppMayDeriveFrom(from, to) &&
-    acceptsTemporary(param) &&
     Number.isFinite(sameTypeBindingRank(arg, param))
   )
     return cppBaseConversionRank(from, to);
@@ -324,6 +344,55 @@ function arithmeticConversionRank(from: string, to: string, arg?: Shape): number
   return from === 'float' && to === 'double' ? 1 : 2;
 }
 
+/** An argument is captured as "enum:n::Color" or "enum:unscoped:n::Color". */
+export function withoutEnumKind(type: string): string {
+  // Ranking asks this for every pair of types, and few of them are enums.
+  return type.startsWith('enum:') ? type.replace(/^enum:(?:unscoped:)?/, '') : type;
+}
+
+function conversionType(type: string, shape?: Shape): string {
+  const name = shape?.typeIdentity ?? typeSpelling(withoutEnumKind(type));
+  return cppNestedConversionType(name, shape);
+}
+
+/** Whether the rank assumes that two template instances are equal without proof. */
+export function isOpenStandardConversion(arg: Shape, param: Shape): boolean {
+  const sameInstance = sameCppTemplateInstance(arg, param);
+  if (sameInstance === undefined) return true;
+  const isDerived = !sameInstance && derivesFromCppInstance(arg, param);
+  if (isDerived !== false) return isDerived === undefined;
+  const target = conversionType(param.base, param);
+  const from = conversionType(arg.base, arg);
+  return target.includes('>::')
+    ? isOpenCppConversion(from, target)
+    : isOpenCppSpelling(from, target);
+}
+
+/** std::string has one conversion function, and it returns std::string_view. */
+export function standardStringViewRank(
+  argType: string,
+  paramType: string,
+  arg?: Shape,
+  param?: Shape,
+): number {
+  if (isCppPointerTypeClass(arg) || isCppPointerTypeClass(param)) return Infinity;
+  const from = conversionType(argType, arg);
+  const isString = /^std::(?:w|u8|u16|u32)?string$/.test(from);
+  const isView = conversionType(paramType, param) === from + '_view';
+  // The conversion function is const, so a volatile string cannot call it.
+  const converts = isString && isView && !arg?.cv.includes('volatile');
+  return converts && acceptsTemporary(param) ? 4 : Infinity;
+}
+
+/** From Box<int> to Box<char>, which can be its base. The bare names are equal. */
+function otherInstanceRank(arg: Shape, param: Shape): number {
+  const isPointer = isCppPointerTypeClass(arg);
+  if (isPointer !== isCppPointerTypeClass(param)) return Infinity;
+  if (isPointer && !mayBindBasePointer(arg, param)) return Infinity;
+  if (derivesFromCppInstance(arg, param) === false) return Infinity;
+  return Math.max(sameTypeBindingRank(arg, param), 2);
+}
+
 /** Only conversions established by the argument and parameter sidecars participate. */
 export function cppStandardConversionRank(
   argType: string,
@@ -335,9 +404,16 @@ export function cppStandardConversionRank(
   const arrayRank = arrayReferenceBindingRank(arg, param);
   if (arrayRank !== undefined) return arrayRank;
   arg = decayFunctionLvalue(arg, param);
-  const from = arg?.typeIdentity ?? typeSpelling(argType);
-  const target = param?.typeIdentity ?? typeSpelling(paramType);
-  const to = sameCppConversionClass(from, target) ? from : target;
+  const from = conversionType(argType, arg);
+  const target = conversionType(paramType, param);
+  const isInstance = arg?.templateArguments && param?.templateArguments && !from.includes('>::');
+  const sameInstance = isInstance && sameCppTemplateInstance(arg, param);
+  const isSameName = sameCppConversionClass(from, target);
+  // A variable spells its type as Box<int>, and a temporary as Box.
+  if (isInstance && sameInstance === false && sameCppConversionClass(arg.base, param.base))
+    return otherInstanceRank(arg, param);
+  const isSame = isInstance && sameInstance !== false;
+  const to = isSame || isSameName ? from : target;
   if (isCppPointerTypeClass(arg) || isCppPointerTypeClass(param)) {
     return pointerConversionRank(argType, from, to, arg, param);
   }
@@ -347,6 +423,14 @@ export function cppStandardConversionRank(
   }
   if (!acceptsTemporary(param)) return Infinity;
   return arithmeticConversionRank(from, to, arg);
+}
+
+/** Two parameters can spell one type with different qualifiers. */
+export function isSameConversionType(left: Shape, right: Shape): boolean {
+  const type = conversionType(left.base, left);
+  if (type !== conversionType(right.base, right)) return false;
+  const isInstance = left.templateArguments && right.templateArguments && !type.includes('>::');
+  return !isInstance || sameCppTemplateInstance(left, right) === true;
 }
 
 /** The order of two pointer parameters whose cv sets cross, when they do. */

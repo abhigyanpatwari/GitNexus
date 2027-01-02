@@ -13,7 +13,10 @@ import {
   stepHeritageInstantiation,
   type HeritageInstantiationStep,
 } from '../../../src/core/ingestion/scope-resolution/utils/generic-instantiation.js';
-import { typeApplicationArguments } from '../../../src/core/ingestion/utils/template-arguments.js';
+import {
+  extractTemplateArguments,
+  typeApplicationArguments,
+} from '../../../src/core/ingestion/utils/template-arguments.js';
 import { csharpScopeResolver } from '../../../src/core/ingestion/languages/csharp/scope-resolver.js';
 
 /** A step with everything unresolvable and no parameters — the pessimistic
@@ -300,7 +303,50 @@ describe('heritageTypeArgumentsKey', () => {
   });
 });
 
+describe('extractTemplateArguments', () => {
+  it.each(["'1'", "'!'", "'🦀'", String.raw`'\n'`])('separates a lifetime from %s', (char) => {
+    const spelling = `Foo<'a, ${char}>`;
+    expect(extractTemplateArguments(spelling)).toEqual(["'a", char]);
+    expect(typeApplicationArguments(spelling)).toEqual(["'a", char]);
+  });
+
+  it('keeps a multicharacter literal whole next to an operator', () => {
+    expect(typeApplicationArguments("Box<'a,'+'1', int>")).toEqual(["'a,'+'1'", 'int']);
+    expect(typeApplicationArguments("Foo<'a, '1' /* x */, T>")).toEqual(["'a", "'1'", 'T']);
+  });
+
+  it.each(['=', '==', '!=', '+='])('closes the list after the name operator%s', (operator) => {
+    expect(extractTemplateArguments(`Box<&S::operator${operator}>`)).toEqual([
+      '&S::operator' + operator,
+    ]);
+  });
+
+  it('keeps word boundaries when compacting nested arguments for graph identity', () => {
+    expect(
+      extractTemplateArguments('Map< Pair < A, B >, Outer<Key\n Code>, Outer<KeyCode> >'),
+    ).toEqual(['Pair<A,B>', 'Outer<Key Code>', 'Outer<KeyCode>']);
+    expect(extractTemplateArguments('List< É /* gap */ 𐐀, V  W  X >')).toEqual(['É 𐐀', 'V W X']);
+  });
+
+  it('preserves quoted content and keeps grouped argument expressions intact', () => {
+    expect(extractTemplateArguments('Box<"a  b, c>", (2 > 1), U *>')).toEqual([
+      '"a  b, c>"',
+      '(2>1)',
+      'U*',
+    ]);
+  });
+});
+
 describe('typeApplicationArguments', () => {
+  it('keeps grouped comparisons inside a single argument', () => {
+    expect(typeApplicationArguments('make<(2 > 1), (x < y), Box<int>>')).toEqual([
+      '(2 > 1)',
+      '(x < y)',
+      'Box<int>',
+    ]);
+    expect(typeApplicationArguments('make<(1 > 0}>')).toBeUndefined();
+  });
+
   it('retains the arguments between lifetimes separated by a line comment', () => {
     expect(typeApplicationArguments("Base<'a, T, // comment\n'b, U, 'c>")).toEqual([
       "'a",
@@ -325,6 +371,19 @@ describe('typeApplicationArguments', () => {
 
   it('reads bracket arguments (Go embedding, Python bases)', () => {
     expect(typeApplicationArguments('Base[User]')).toEqual(['User']);
+  });
+
+  it('recognises a delimited raw string only in an angle-bracket application', () => {
+    expect(typeApplicationArguments('Literal[R"(foo", "bar)"]')).toEqual(['R"(foo"', '"bar)"']);
+    expect(typeApplicationArguments('Base[R"(foo", int, "bar)"]')).toEqual([
+      'R"(foo"',
+      'int',
+      '"bar)"',
+    ]);
+    expect(typeApplicationArguments('Box<R"(foo", "bar)", int>')).toEqual([
+      'R"(foo", "bar)"',
+      'int',
+    ]);
   });
 
   it('splits only at top level', () => {

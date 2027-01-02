@@ -21,6 +21,7 @@ import {
   createIncludeClosure,
 } from './include-closure.js';
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
+import { CPP_STANDARD_HEADERS } from './standard-headers.js';
 
 /** Namespace lookup facts, deliberately distinct from preprocessor file imports. */
 export interface CppUsingDeclaration {
@@ -182,20 +183,35 @@ function validUsingDeclaration(declaration: CppUsingDeclaration): boolean {
   );
 }
 
-function usingDeclarations(parsed: ParsedFile): readonly CppUsingDeclaration[] {
+export function usingDeclarations(parsed: ParsedFile): readonly CppUsingDeclaration[] {
   const raw = (parsed.captureSideChannel as { usingDeclarations?: unknown } | undefined)
     ?.usingDeclarations;
   if (raw === undefined) return collectCppUsingDeclarations(parsed.filePath);
   return Array.isArray(raw) && raw.every(validUsingDeclaration) ? raw : [];
 }
 
+/** The names in declarations such as "namespace fs = std::filesystem". */
+export function cppNamespaceAliasNames(files: readonly ParsedFile[]): ReadonlySet<string> {
+  return new Set(
+    files.flatMap((file) => usingDeclarations(file).flatMap(({ alias }) => alias ?? [])),
+  );
+}
+
 // Unnamed namespaces contribute a real step to the enclosing scope walk.
 export const CPP_UNNAMED_NAMESPACE = '<unnamed>';
 
 /** A nested namespace specifier contributes several segments in one scope. */
-export function cppNamespaceName(scope: Scope): string | undefined {
+export function cppNamespaceName(
+  scope: Scope,
+  purpose: 'lookup' | 'graph' = 'lookup',
+): string | undefined {
   const name = scope.ownedDefs.find((def) => def.type === 'Namespace')?.qualifiedName;
-  return name?.slice(name.lastIndexOf('.') + 1) ?? cppTypeNameAt(scope.filePath, scope.range)?.name;
+  if (name) return name.slice(name.lastIndexOf('.') + 1);
+  // Graph IDs distinguish unnamed blocks by ordinal. C++ lookup sees all
+  // reopenings in the same enclosing namespace as a single scope.
+  const segment = cppTypeNameAt(scope.filePath, scope.range)?.name;
+  if (purpose === 'lookup' && segment?.startsWith('@anon')) return;
+  return segment;
 }
 
 function namespaceSegment(scope: Scope): string | undefined {
@@ -239,8 +255,41 @@ function linkNamespaceChildren(nodes: ReadonlyMap<ScopeId, NamespaceNode>): void
   }
 }
 
+type Located = Pick<Scope, 'filePath' | 'range'>;
+type IncludesOf = (file: ParsedFile) => Iterable<HeaderEvent>;
+
+/** The first include of each file that reads a standard header which is not
+ * indexed. Any other missing header does not show that ::std exists. A quoted
+ * "vector" is the standard one if the project has no such file. */
+function missingLibraryHeaders(
+  parsedFiles: readonly ParsedFile[],
+  includesOf: IncludesOf,
+): Located[] {
+  return parsedFiles.flatMap((file) => {
+    const library = file.parsedImports.filter(
+      (include) => include.kind === 'wildcard' && CPP_STANDARD_HEADERS.has(include.targetRaw ?? ''),
+    );
+    if (!library.length) return [];
+    const found = new Set(Array.from(includesOf(file), ({ range }) => range.startLine));
+    const range = library.find(({ atRange }) => atRange && !found.has(atRange.startLine))?.atRange;
+    return range ? [{ filePath: file.filePath, range }] : [];
+  });
+}
+
+/** The includes of a file that resolve to an indexed header. */
+function resolvedIncludes(indexes: ScopeResolutionIndexes): IncludesOf {
+  return function* ({ moduleScope }) {
+    for (const edge of indexes.imports.edgesAt(moduleScope) ?? []) {
+      if (edge.targetFile && edge.linkStatus !== 'unresolved' && edge.atRange) {
+        yield { header: edge.targetFile, range: edge.atRange };
+      }
+    }
+  };
+}
+
 function createNamespaceLookup(
   parsedFiles: readonly ParsedFile[],
+  includesOf: IncludesOf,
   getScope: (id: ScopeId) => Scope | undefined,
 ) {
   const paths = new Map<ScopeId, string>();
@@ -278,10 +327,14 @@ function createNamespaceLookup(
     }
   }
   linkNamespaceChildren(nodes);
-  return { namespacePath, namespaces, inlinePaths };
+  const libraryHeaders = missingLibraryHeaders(parsedFiles, includesOf);
+  return { namespacePath, namespaces, inlinePaths, libraryHeaders };
 }
 
 type Nominations = Map<string, { target: string; block?: Scope }[]>;
+// Only an absent name (undefined) permits lookup in an outer scope. A
+// visible alias with an unindexed or ambiguous destination hides it (null).
+type AliasLookup = (path: string) => string | null | undefined;
 
 /** Resolve each part of an alias or using-directive where it is declared. Only the
  * first unqualified name can move up to an enclosing scope. A failed
@@ -289,9 +342,14 @@ type Nominations = Map<string, { target: string; block?: Scope }[]>;
 function aliasDestination(
   parts: readonly string[],
   owner: Scope,
-  { namespacePath, namespaces, inlinePaths }: ReturnType<typeof createNamespaceLookup>,
-  visible: (scope: Scope) => boolean,
-  alias: (path: string) => string | undefined,
+  {
+    namespacePath,
+    namespaces,
+    inlinePaths,
+    libraryHeaders,
+  }: ReturnType<typeof createNamespaceLookup>,
+  visible: (at: Located) => boolean,
+  alias: AliasLookup,
   directives: Nominations,
   absolute: boolean,
 ) {
@@ -330,6 +388,15 @@ function aliasDestination(
       }
     }
   };
+  const directTarget = (name: string) => {
+    const bound = alias(name);
+    if (bound === null || bound === 'std') return bound;
+    const target = bound ?? name;
+    if (opened(target)) return target;
+    // An unindexed library header still declares ::std. A using-directive can
+    // make plain std ambiguous, but ::std finds this declaration first.
+    if (name === 'std' && libraryHeaders.some(visible)) return name;
+  };
   const lookup = (path: string, part: string, unqualified: boolean) => {
     const pending = new Set([path]);
     if (unqualified) deferred.get(path)?.forEach((target) => pending.add(target));
@@ -338,10 +405,9 @@ function aliasDestination(
       const direct = inlineGroup(scope);
       let found = false;
       for (const current of direct) {
-        const name = child(current, part);
-        const target = alias(name) ?? name;
-        if (!opened(target)) continue;
-        if (selected !== undefined && selected !== target) return null;
+        const target = directTarget(child(current, part));
+        if (target === undefined) continue;
+        if (target === null || (selected !== undefined && selected !== target)) return null;
         selected = target;
         found = true;
       }
@@ -357,18 +423,22 @@ function aliasDestination(
     parent = parent.slice(0, Math.max(0, parent.lastIndexOf('.')));
     path = lookup(parent, parts[0], true);
   }
+  // System headers may be unindexed. Only fall back after looking through
+  // visible declarations and using-directives, preserving ambiguous results.
+  if (path === undefined && parts[0] === 'std') path = 'std';
   for (let i = 1; path && i < parts.length; i++) path = lookup(path, parts[i], false);
   return path ?? undefined;
 }
 
 function usingTarget(
-  declaration: CppUsingDeclaration,
+  declaration: CppUsingDeclaration | undefined,
   owner: Scope,
   lookup: ReturnType<typeof createNamespaceLookup>,
-  visible: (scope: Scope) => boolean,
-  alias: (path: string) => string | undefined,
+  visible: (at: Located) => boolean,
+  alias: AliasLookup,
   directives?: Nominations,
 ) {
+  if (!declaration) return;
   const { namespacePath, namespaces } = lookup;
   const spelling = declaration.namespace.trim();
   const parts = spelling
@@ -390,14 +460,19 @@ function usingTarget(
     let path = parent;
     for (const part of parts) {
       const name = path ? path + '.' + part : part;
-      path = alias(name) ?? name;
+      const bound = alias(name);
+      if (bound === null) return null;
+      path = bound ?? name;
     }
     if (namespaces.get(path)?.some(({ scope }) => visible(scope))) return path;
   };
   while (true) {
     const unnamed = prefix ? prefix + '.' + CPP_UNNAMED_NAMESPACE : CPP_UNNAMED_NAMESPACE;
-    const target = opened(prefix) ?? opened(unnamed);
-    if (target !== undefined) return target;
+    // An unresolved alias (null) still hides the next scope.
+    for (const parent of [prefix, unnamed]) {
+      const target = opened(parent);
+      if (target !== undefined) return target ?? undefined;
+    }
     if (prefix === '') return;
     prefix = prefix.slice(0, Math.max(0, prefix.lastIndexOf('.')));
   }
@@ -466,7 +541,7 @@ function resolveUsingMembers(
   const { filePath } = owner;
   const files = cppIncludeClosure(indexes)(filePath);
   // Named usings import a snapshot. Directives can see later extensions.
-  const visible = (scope: Scope) => {
+  const visible = (scope: Located) => {
     if (scope.filePath === filePath) return true;
     if (!declaration.name) return files.has(scope.filePath);
     return cppHeaderVisibleBefore(indexes, filePath, declaration.range.startLine, scope.filePath);
@@ -585,11 +660,12 @@ function includeContext(
   const scopes = new Map(
     parsedFiles.flatMap((parsed) => parsed.scopes.map((scope) => [scope.id, scope] as const)),
   );
-  const namespaceLookup = createNamespaceLookup(parsedFiles, (id) => scopes.get(id));
+  const includesOf: IncludesOf = ({ filePath }) => includes.get(filePath) ?? [];
+  const namespaceLookup = createNamespaceLookup(parsedFiles, includesOf, (id) => scopes.get(id));
   const order = orderedAliasDeclarations(
     parsedFiles,
     namespaceLookup.namespacePath,
-    ({ filePath }) => includes.get(filePath) ?? [],
+    includesOf,
     namedByFile,
   );
   return { ...order, namespaceLookup, imports: baseImports(namespaceLookup) };
@@ -603,7 +679,7 @@ function includedUsingClaims(
 ) {
   const added: NameClaim[] = [];
   const seen = new Set<string>();
-  const prior = new Map<string, string>();
+  const prior = new Map<string, string | null>();
   const alias = (path: string) => prior.get(path);
   for (const { site, at, visible, directives } of includedAliasSites(
     file,
@@ -613,7 +689,7 @@ function includedUsingClaims(
   )) {
     const { owner, declaration, qualifiedName } = site;
     const target = usingTarget(declaration, owner, namespaceLookup, visible, alias, directives);
-    if (qualifiedName && target) prior.set(qualifiedName, target);
+    if (qualifiedName) prior.set(qualifiedName, target ?? null);
     const name = declaration.name;
     if (!name) continue;
     const resolved = membersOfTarget(target, declaration, owner.filePath, visible, namespaceLookup);
@@ -708,7 +784,7 @@ export function populateCppIncludedUsingClaims(
 }
 
 interface NamespaceAliasTarget {
-  readonly target: string;
+  readonly target: string | null;
   readonly availableFrom?: Pick<Range, 'startLine' | 'startCol'>;
 }
 const namespaceAliases = new WeakMap<
@@ -786,7 +862,7 @@ function visibleNamespaceAlias(
   indexes: ScopeResolutionIndexes,
   position?: Pick<Range, 'startLine' | 'startCol'>,
   blocksOnly = false,
-): string | undefined {
+): string | null | undefined {
   if (!namespaceAliases.has(indexes)) return;
   let id: ScopeId | null = inScope;
   const seen = new Set<ScopeId>();
@@ -829,6 +905,7 @@ function aliasContext(
   // Only block aliases need lexical expansion. Let usingTarget search
   // namespace paths from inside out, including previous openings.
   const alias = visibleNamespaceAlias(head, owner, indexes, declaration.range, true);
+  if (alias === null) return;
   return !alias ? declaration : { ...declaration, namespace: `::${[alias, ...rest].join('::')}` };
 }
 
@@ -865,8 +942,8 @@ export function cppQualifiedTypeLookupSpelling(
     indexes,
     ref.lookupPosition ?? ref.bindingRange,
   );
-  const expanded =
-    alias === undefined ? undefined : `${alias}::${ref.rawName.slice(separator + 2)}`;
+  if (alias === null) return null;
+  const expanded = alias?.concat('::', ref.rawName.slice(separator + 2));
   const spelling = expanded ?? ref.rawName;
   const last = spelling.lastIndexOf('::');
   const qualifier = spelling.slice(0, last).replace(/::/g, '.');
@@ -1069,13 +1146,13 @@ function* includedAliasSites(
   root: string,
   events: ReadonlyMap<string, readonly AliasEvent[]>,
   lookup: ReturnType<typeof createNamespaceLookup>,
-  alias: (path: string) => string | undefined,
+  alias: AliasLookup,
   indexes?: ScopeResolutionIndexes,
   resolved?: Map<CppUsingDeclaration, string | undefined>,
 ) {
   const bounds = new Map<string, Range | undefined>();
   const directives: Nominations = new Map();
-  const visible = (scope: Scope) => {
+  const visible = (scope: Located) => {
     const bound = bounds.get(scope.filePath);
     return bound ? compare(scope.range, bound) <= 0 : bounds.has(scope.filePath);
   };
@@ -1134,13 +1211,7 @@ function indexNamespaceAliases(
   const { events, consumers, parents } = orderedAliasDeclarations(
     parsedFiles,
     namespaceLookup.namespacePath,
-    function* ({ moduleScope }) {
-      for (const edge of indexes.imports.edgesAt(moduleScope) ?? []) {
-        if (edge.targetFile && edge.linkStatus !== 'unresolved' && edge.atRange) {
-          yield { header: edge.targetFile, range: edge.atRange };
-        }
-      }
-    },
+    resolvedIncludes(indexes),
   );
   if (!consumers.size) return resolved;
   const imported: ImportedFunction[] = [];
@@ -1174,8 +1245,8 @@ function indexNamespaceAliases(
     aliases.set(scope, bucket);
   };
   const includeAlias = (site: AliasSite, module: Scope, at: Range | undefined, target?: string) => {
-    if (target && site.name) {
-      const binding = { target, availableFrom: at ? end(at) : site.range };
+    if (site.name) {
+      const binding = { target: target ?? null, availableFrom: at ? end(at) : site.range };
       // A block alias belongs only to its lexical scope. Reopenings of a
       // namespace have distinct scope IDs but share its qualified name.
       if (!at && site.owner.id !== module.id) installAlias(site.owner.id, site.name, binding);
@@ -1187,7 +1258,7 @@ function indexNamespaceAliases(
   };
   const resolveIncludedAliases = (module: Scope, header: boolean) => {
     // Resolve chains against just the preceding declarations in this translation unit.
-    const prior = new Map<string, string>();
+    const prior = new Map<string, string | null>();
     const lookup = (path: string) => prior.get(path);
     for (const { site, at, visible, directives } of includedAliasSites(
       module.filePath,
@@ -1208,7 +1279,7 @@ function indexNamespaceAliases(
         if (!header) rememberImportedFunctions(site, target, module.filePath, at, visible);
         continue;
       }
-      if (target && site.qualifiedName) prior.set(site.qualifiedName, target);
+      if (site.qualifiedName) prior.set(site.qualifiedName, target ?? null);
       includeAlias(site, module, at, target);
     }
   };
@@ -1241,7 +1312,7 @@ export function populateCppUsingBindings(
   }
   classScopeIds.set(indexes, classes);
   if (!parsedFiles.some((parsed) => usingDeclarations(parsed).length > 0)) return;
-  const namespaceLookup = createNamespaceLookup(parsedFiles, (id) =>
+  const namespaceLookup = createNamespaceLookup(parsedFiles, resolvedIncludes(indexes), (id) =>
     indexes.scopeTree.getScope(id),
   );
   const { namespacePath } = namespaceLookup;

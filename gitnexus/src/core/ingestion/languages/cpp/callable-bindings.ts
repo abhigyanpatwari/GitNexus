@@ -10,7 +10,6 @@ import type {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupBindingsAt, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
-import type { CppConstraintPayload } from './constraint-extractor.js';
 import {
   cppCallableNamespace,
   cppUnqualifiedFunctionVisible,
@@ -19,49 +18,74 @@ import {
 } from './file-local-linkage.js';
 import { enclosingNamespaces } from './inline-namespaces.js';
 import { cppHeaderVisibleBefore } from './include-closure.js';
+import {
+  comparableReturnTypes,
+  possiblySameReturnType,
+  type CppReturnType,
+} from './return-type-terms.js';
+import {
+  joinQualifiedSpellings,
+  unqualifiedSignature,
+  type SameParameterType,
+} from './qualified-spellings.js';
+import { cppTemplateSignature } from './template-signature.js';
+import type { cppTemplateReturnIdentity } from './type-aliases.js';
+
+function includedOverloads(
+  name: string,
+  bindings: readonly BindingRef[],
+  indexes: ScopeResolutionIndexes,
+) {
+  const additions: BindingRef[] = [];
+  const seen = new Set(bindings.map((binding) => binding.def.nodeId));
+  for (const binding of bindings) {
+    const edge = binding.via;
+    if (
+      edge?.kind !== 'wildcard-expanded' ||
+      edge.targetModuleScope === undefined ||
+      binding.def.type !== 'Function'
+    )
+      continue;
+    const target = indexes.scopeTree.getScope(edge.targetModuleScope);
+    for (const candidate of target?.bindings.get(edge.targetExportedName ?? name) ?? []) {
+      const def = candidate.def;
+      if (
+        def.type !== 'Function' ||
+        def.ownerId !== undefined ||
+        def.qualifiedName !== binding.def.qualifiedName ||
+        seen.has(def.nodeId)
+      )
+        continue;
+      seen.add(def.nodeId);
+      additions.push({
+        ...binding,
+        def,
+        via: { ...edge, targetDefId: def.nodeId },
+        ...(edge.atRange === undefined
+          ? {}
+          : {
+              declarationRange: edge.atRange,
+              availableFrom: {
+                startLine: edge.atRange.endLine,
+                startCol: edge.atRange.endCol,
+              },
+            }),
+      });
+    }
+  }
+  return additions;
+}
 
 /** A literal include exposes every overload declared in the header's module scope. */
-export function populateCppIncludedOverloads(indexes: ScopeResolutionIndexes): void {
+export function populateCppIncludedOverloads(
+  indexes: ScopeResolutionIndexes,
+  comparison?: Pick<CallableFacts, 'returnIdentity' | 'sameParameterType'>,
+): void {
+  if (comparison) callableDefinitionScopes.set(indexes.scopeTree, { ...comparison });
   const augmentations = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
   for (const [scopeId, names] of indexes.bindings) {
     for (const [name, bindings] of names) {
-      const additions: BindingRef[] = [];
-      const seen = new Set(bindings.map((binding) => binding.def.nodeId));
-      for (const binding of bindings) {
-        const edge = binding.via;
-        if (
-          edge?.kind !== 'wildcard-expanded' ||
-          edge.targetModuleScope === undefined ||
-          binding.def.type !== 'Function'
-        )
-          continue;
-        const target = indexes.scopeTree.getScope(edge.targetModuleScope);
-        for (const candidate of target?.bindings.get(edge.targetExportedName ?? name) ?? []) {
-          const def = candidate.def;
-          if (
-            def.type !== 'Function' ||
-            def.ownerId !== undefined ||
-            def.qualifiedName !== binding.def.qualifiedName ||
-            seen.has(def.nodeId)
-          )
-            continue;
-          seen.add(def.nodeId);
-          additions.push({
-            ...binding,
-            def,
-            via: { ...edge, targetDefId: def.nodeId },
-            ...(edge.atRange === undefined
-              ? {}
-              : {
-                  declarationRange: edge.atRange,
-                  availableFrom: {
-                    startLine: edge.atRange.endLine,
-                    startCol: edge.atRange.endCol,
-                  },
-                }),
-          });
-        }
-      }
+      const additions = includedOverloads(name, bindings, indexes);
       if (additions.length === 0) continue;
       let augmented = augmentations.get(scopeId);
       if (augmented === undefined) {
@@ -121,12 +145,15 @@ function includedNamespaceFunctions(
  *
  * One pass, one stop — no divergence between callable collection and blocker
  * detection.
+ *
+ * `keepRedeclarations` returns every declaration, for a caller that still has
+ * to read the template defaults of each prototype.
  */
 export function findCallableBindingsAndAdlBlocker(
   startScope: ScopeId,
   name: string,
   scopes: ScopeResolutionIndexes,
-  options?: NameLookupOptions,
+  options?: NameLookupOptions & { readonly keepRedeclarations?: true },
 ): {
   callables: readonly SymbolDefinition[];
   nonCallableFound: boolean;
@@ -170,11 +197,13 @@ export function findCallableBindingsAndAdlBlocker(
   addClaimedConstructors(claim, name, scopes, callables);
   const caller = claim.scope ?? scopes.scopeTree.getScope(startScope);
   return {
-    callables: collapseCppRedeclarations(
-      [...callables.values()],
-      scopes,
-      caller && { filePath: caller.filePath, position: options?.position },
-    ),
+    callables: options?.keepRedeclarations
+      ? [...callables.values()]
+      : collapseCppRedeclarations(
+          [...callables.values()],
+          scopes,
+          caller && { filePath: caller.filePath, position: options?.position },
+        ),
     nonCallableFound:
       claim.status === 'blocked' || claim.bindings.some((binding) => !isCallable(binding)),
     // Imported functions introduced by using declarations do not suppress ADL.
@@ -210,14 +239,21 @@ function addClaimedConstructors(
   }
 }
 
-const callableDefinitionScopes = new WeakMap<
-  ScopeResolutionIndexes['scopeTree'],
-  {
+interface CallableFacts {
+  readonly returnIdentity?: typeof cppTemplateReturnIdentity;
+  readonly sameParameterType?: SameParameterType;
+  definitions?: {
     readonly files: ReadonlySet<string>;
     readonly anchors: ReadonlySet<string>;
     readonly unnamed: ReadonlyMap<string, readonly string[]>;
-  }
->();
+    /** Every call to a function compares all its declarations. */
+    readonly signatures: WeakMap<SymbolDefinition, string | SymbolDefinition>;
+    /** The signatures without namespaces. */
+    readonly unqualified: Map<string, string>;
+  };
+}
+
+const callableDefinitionScopes = new WeakMap<ScopeResolutionIndexes['scopeTree'], CallableFacts>();
 
 // A prototype belongs to its block, while a body owns its definition.
 // Both names bind in the same namespace across unnamed reopenings.
@@ -235,8 +271,8 @@ function collectUnnamedFunctions(
 }
 
 function callableDefinitionIndex(scopes: ScopeResolutionIndexes) {
-  let definitions = callableDefinitionScopes.get(scopes.scopeTree);
-  if (definitions === undefined) {
+  const facts = callableDefinitionScopes.get(scopes.scopeTree) ?? {};
+  if (facts.definitions === undefined) {
     const files = new Set<string>();
     const anchors = new Set<string>();
     const unnamed = new Map<string, readonly string[]>();
@@ -248,41 +284,21 @@ function callableDefinitionIndex(scopes: ScopeResolutionIndexes) {
         collectUnnamedFunctions(scope, scopes, unnamed);
       }
     }
-    definitions = { files, anchors, unnamed };
-    callableDefinitionScopes.set(scopes.scopeTree, definitions);
+    facts.definitions = {
+      files,
+      anchors,
+      unnamed,
+      signatures: new WeakMap(),
+      unqualified: new Map(),
+    };
+    callableDefinitionScopes.set(scopes.scopeTree, facts);
   }
-  return definitions;
-}
-
-/** Parameter names can differ between a template prototype and its body.
- * Only rebind direct type slots. Keep richer substitution evidence intact. */
-function callableParameters(def: SymbolDefinition, types: readonly string[]) {
-  const template = def.templateConstraints as CppConstraintPayload | undefined;
-  if (
-    !template?.templateParams?.length ||
-    template.parameterListTokens ||
-    template.expr?.kind !== 'unknown' ||
-    template.paramUnwraps ||
-    template.emptyPackNeedsSelection !== undefined ||
-    template.deducedPackSource !== undefined ||
-    def.typeParameters?.some((p) => Object.keys(p).length !== 1)
-  )
-    return [types, def.parameterTypeClasses, def.typeParameters, template];
-  const slots = new Map(template.templateParams.map((name, i) => [name, i]));
-  const canonical = (token: string) => slots.get(token) ?? token;
-  return [
-    types.map(canonical),
-    def.parameterTypeClasses?.map((shape) => ({ ...shape, base: canonical(shape.base) })),
-    template.templateParams.length,
-    template.expr,
-    template.constraintOrder,
-    template.trailingClause?.tokens.map(canonical),
-  ];
+  return facts.definitions;
 }
 
 /** Top-level parameter cv is already absent. Pointee cv, namespace,
  * internal linkage and associated constraints still distinguish candidates. */
-function callableRedeclarationSignature(
+function callableSignature(
   def: SymbolDefinition,
   scopes: ScopeResolutionIndexes,
 ): string | undefined {
@@ -303,8 +319,125 @@ function callableRedeclarationSignature(
     local ? def.filePath : null,
     unnamed ?? def.namespacePrefix ?? '',
     def.qualifiedName,
-    callableParameters(def, types),
+    cppTemplateSignature(def, types),
   ]);
+}
+
+interface ReturnGroup {
+  readonly result: CppReturnType;
+  readonly defs: SymbolDefinition[];
+}
+
+// Templates can have the same parameters and differ in their return type. One
+// function can also spell its type in several ways, or use a name that only its
+// header knows. Separate the group only if two of the types certainly differ.
+function returnGroups(group: readonly SymbolDefinition[], scopes: ScopeResolutionIndexes) {
+  const returnIdentity = callableDefinitionScopes.get(scopes.scopeTree)?.returnIdentity;
+  if (group.length < 2 || !returnIdentity) return;
+  const types = group.map((def) => returnIdentity(def, scopes) ?? { text: { type: '', open: '' } });
+  const byType = new Map<string, ReturnGroup>();
+  for (const [i, result] of comparableReturnTypes(types).entries()) {
+    const key = JSON.stringify([result.type, result.open]);
+    const same = byType.get(key);
+    if (same) same.defs.push(group[i]);
+    else byType.set(key, { result, defs: [group[i]] });
+  }
+  const groups = [...byType.values()];
+  return new Set(groups.map(({ result }) => result.open)).size < groups.length ? groups : undefined;
+}
+
+interface RedeclarationGroup {
+  readonly own: readonly SymbolDefinition[];
+  /** Declarations that return an unknown alias, which can name the same type. */
+  readonly possible: readonly SymbolDefinition[];
+  /** The groups it can belong to, if they differ from each other. */
+  readonly alternatives: readonly (readonly SymbolDefinition[])[];
+}
+
+// Never combine two types that certainly differ, also if a third can be either.
+function withPossibleRedeclarations(groups: readonly ReturnGroup[]): RedeclarationGroup[] {
+  return groups.map((group) => {
+    const related = groups.filter(
+      (other) => other !== group && possiblySameReturnType(group.result, other.result),
+    );
+    const members: ReturnGroup[] = [];
+    for (const other of related)
+      if (members.every((m) => possiblySameReturnType(m.result, other.result))) members.push(other);
+    return {
+      own: group.defs,
+      possible: members.flatMap((m) => m.defs),
+      alternatives: members.length < related.length ? related.map((m) => m.defs) : [],
+    };
+  });
+}
+
+function redeclarationGroups(
+  defs: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+): RedeclarationGroup[] {
+  return joinedSpellings(sharedCallableSignatures(defs, scopes), scopes).flatMap((group) => {
+    const separate = returnGroups(group, scopes);
+    return separate
+      ? withPossibleRedeclarations(separate)
+      : [{ own: group, possible: [], alternatives: [] }];
+  });
+}
+
+/** Group the declarations of each callable. A declaration whose return type is
+ * only partly known is in every group that it can belong to. */
+export function groupCppRedeclarations(
+  defs: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+): (readonly SymbolDefinition[])[] {
+  return redeclarationGroups(defs, scopes).map(({ own, possible }) => [...own, ...possible]);
+}
+
+function sharedCallableSignatures(
+  defs: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+) {
+  const { signatures } = callableDefinitionIndex(scopes);
+  const groups = new Map<string | SymbolDefinition, SymbolDefinition[]>();
+  for (const def of defs) {
+    const key = signatures.get(def) ?? callableSignature(def, scopes) ?? def;
+    signatures.set(def, key);
+    const group = groups.get(key);
+    if (group) group.push(def);
+    else groups.set(key, [def]);
+  }
+  return [...groups.values()];
+}
+
+function joinedSpellings(
+  groups: readonly (readonly SymbolDefinition[])[],
+  scopes: ScopeResolutionIndexes,
+) {
+  const { sameParameterType } = callableDefinitionScopes.get(scopes.scopeTree) ?? {};
+  if (groups.length < 2 || !sameParameterType) return groups;
+  const { signatures, unqualified } = callableDefinitionIndex(scopes);
+  const keyOf = (def: SymbolDefinition) => {
+    const signature = signatures.get(def);
+    if (typeof signature !== 'string') return;
+    const key = unqualified.get(signature) ?? unqualifiedSignature(signature);
+    unqualified.set(signature, key);
+    return key;
+  };
+  return joinQualifiedSpellings(groups, keyOf, sameParameterType, (def) => hasBody(def, scopes));
+}
+
+/** The declarations with the signature of the first one that also share its graph ID.
+ * The ID includes a return type only if it certainly differs from another one. */
+export function cppDeclarationsOfNode(
+  defs: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+): readonly SymbolDefinition[] {
+  const [group] = sharedCallableSignatures(defs, scopes);
+  const separate = returnGroups(group, scopes);
+  const own = separate?.[0];
+  if (!own) return group;
+  const isNamed = ({ result }: ReturnGroup) =>
+    separate.some((g) => g.result !== result && g.result.open === result.open);
+  return isNamed(own) ? own.defs : separate.filter((g) => !isNamed(g)).flatMap((g) => g.defs);
 }
 
 /** Accumulate defaults from visible declarations without mutating shared definitions. */
@@ -328,7 +461,7 @@ interface LookupSite {
   readonly position?: SourcePosition;
 }
 
-function comparePositions(a: SourcePosition, b: SourcePosition) {
+export function comparePositions(a: SourcePosition, b: SourcePosition) {
   return a.startLine - b.startLine || a.startCol - b.startCol;
 }
 
@@ -381,6 +514,32 @@ function declarationsAndIncludes(
   return events.sort((a, b) => comparePositions(b.at, a.at));
 }
 
+export function hasBody(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  const anchor = definitionIdPosition(def.nodeId, def.filePath);
+  const key = anchor && `${def.filePath}\0${anchor.line}\0${anchor.column}`;
+  return !!key && callableDefinitionIndex(scopes).anchors.has(key);
+}
+
+// An uncertain redeclaration can supply defaults, or the only body. It never
+// replaces a body or a prototype whose return type is known. It is an overload
+// of its own if each function that it can belong to already has a body, or if it is
+// the only one that the caller can see.
+function likelyRedeclarations(
+  { own, possible, alternatives }: RedeclarationGroup,
+  scopes: ScopeResolutionIndexes,
+  isVisible: (defs: readonly SymbolDefinition[]) => boolean,
+): readonly SymbolDefinition[] {
+  const defined = (defs: readonly SymbolDefinition[]) => defs.some((def) => hasBody(def, scopes));
+  if (alternatives.length && !(defined(own) && alternatives.every(defined))) {
+    const isOnlyOne = ![own, ...alternatives].some(defined) && !alternatives.some(isVisible);
+    return isOnlyOne && isVisible(own) ? own : [];
+  }
+  if (!possible.length) return own;
+  const bodies = possible.filter((def) => hasBody(def, scopes));
+  if (defined(own)) return [...own, ...possible.filter((def) => !bodies.includes(def))];
+  return bodies.length === 1 ? [...own, ...possible] : own;
+}
+
 function mergeRedeclarations(
   group: readonly SymbolDefinition[],
   scopes: ScopeResolutionIndexes,
@@ -390,9 +549,9 @@ function mergeRedeclarations(
   const index = callableDefinitionIndex(scopes);
   let definition: SymbolDefinition | undefined;
   for (const def of group) {
-    const anchor = definitionIdPosition(def.nodeId, def.filePath);
-    if (!anchor || !index.files.has(def.filePath)) return group;
-    if (!index.anchors.has(`${def.filePath}\0${anchor.line}\0${anchor.column}`)) continue;
+    if (!definitionIdPosition(def.nodeId, def.filePath) || !index.files.has(def.filePath))
+      return group;
+    if (!hasBody(def, scopes)) continue;
     // Multiple bodies are distinct evidence. Never choose one by visit order.
     if (definition) return group;
     definition = def;
@@ -417,15 +576,16 @@ export function collapseCppRedeclarations(
   visible?: (def: SymbolDefinition) => boolean,
 ): SymbolDefinition[] {
   if (defs.length < 2) return visible ? defs.filter(visible) : [...defs];
-  const groups = new Map<string | SymbolDefinition, SymbolDefinition[]>();
-  for (const def of defs) {
-    const key = callableRedeclarationSignature(def, scopes) ?? def;
-    const group = groups.get(key);
-    if (group) group.push(def);
-    else groups.set(key, [def]);
-  }
-  if (groups.size === defs.length) return visible ? defs.filter(visible) : [...defs];
-  return [...groups.values()].flatMap((group) => {
+  const isVisible = (group: readonly SymbolDefinition[]) => {
+    if (visible) return group.some(visible);
+    return !caller || visiblePrototypes(group, scopes, caller).length > 0;
+  };
+  const groups = redeclarationGroups(defs, scopes)
+    .map((group) => likelyRedeclarations(group, scopes, isVisible))
+    .filter((group) => group.length > 0);
+  if (groups.length === defs.length && groups.every((group) => group.length === 1))
+    return visible ? defs.filter(visible) : [...defs];
+  const callables = groups.flatMap((group) => {
     if (visible && !group.some(visible)) return [];
     // A visible prototype can link to a unique implementation in another file.
     const merged = mergeRedeclarations(group, scopes, caller);
@@ -435,4 +595,6 @@ export function collapseCppRedeclarations(
     const local = group.filter(visible);
     return local.length === group.length ? merged : mergeRedeclarations(local, scopes, caller);
   });
+  // One body can complete several groups.
+  return [...new Map(callables.map((def) => [def.nodeId, def])).values()];
 }
