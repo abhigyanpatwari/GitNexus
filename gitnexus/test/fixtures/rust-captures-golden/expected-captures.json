@@ -413,7 +413,7 @@
   },
   "rust-generic-impl-same-method-name/lib.rs": {
     "captureGroups": 21,
-    "digest": "78f5220c347504f9230c2c6b435c791c91b27de016db91ab5a5223140315d2ce"
+    "digest": "a2a49baffbcfae0ed4c8fc5ea50ff8309ff7a709950086572ae3403ee1357047"
   },
   "rust-grouped-imports/src/helpers/mod.rs": {
     "captureGroups": 16,
@@ -613,7 +613,7 @@
   },
   "rust-nested-tail-collision-generic/lib.rs": {
     "captureGroups": 33,
-    "digest": "84dbb36c20848e16b7affcf66e698931a940ee29e11f39fa7ddc861cb9964537"
+    "digest": "b115b4edc0b594bb2464a0bc5d3fa1425ce7f6830e47adc59ad3c7b70f0da171"
   },
   "rust-nested-tail-collision/lib.rs": {
     "captureGroups": 19,

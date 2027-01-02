@@ -41,6 +41,7 @@ import {
 } from './visibility.js';
 import { rustModuleDeclarations, type RustModuleDeclaration } from './cargo-module-files.js';
 import { collectRustNameClaims } from './lexical-bindings.js';
+import { rustImplTraitType, rustScopeTypeParameters } from './trait-bounds.js';
 import {
   rustBoundAt,
   rustLocalInitializer,
@@ -613,6 +614,8 @@ export function emitRustScopeCaptures(
     const scopeTag = Object.keys(nodeMap).find((tag) => tag.startsWith('@scope.'));
     if (scopeTag !== undefined) {
       const scopeNode = nodeMap[scopeTag];
+      const typeParameters = rustScopeTypeParameters(scopeNode);
+      if (typeParameters) grouped['@scope.type-parameters'] = typeParameters;
       const claims = nameClaims.get(scopeNode.id);
       if (claims !== undefined) {
         grouped['@scope.name-claims'] = syntheticCapture(
@@ -730,6 +733,8 @@ export function emitRustScopeCaptures(
     // `fresh.validate()` resolved by accident. #2714 stopped that walk for
     // named receivers and the gap became a lost edge (#2699 follow-up).
     const tbTypeNode = nodeMap['@type-binding.type'];
+    const implTrait = nodeMap['@type-binding.parameter'] && rustImplTraitType(tbTypeNode!);
+    if (implTrait) grouped['@type-binding.type'] = implTrait;
     if (grouped['@type-binding.type']?.text === 'Self' && tbTypeNode !== undefined) {
       const implNode = findEnclosingImpl(tbTypeNode);
       const implTypeNode = implNode?.childForFieldName('type') ?? null;

@@ -1516,6 +1516,8 @@ function lexicalTypeOwner(
 ): SymbolDefinition | undefined {
   if (name === 'Self') return enclosingSelfType(inScope, scopes);
   for (const key of rustIdentVariants(name)) {
+    // The owner of `T::new()` is the type chosen for `T`, never the trait that bounds it.
+    if (bindsTypeParameter(inScope, key, scopes)) return undefined;
     const owner = findClassBindingInScope(inScope, key, scopes, undefined, {
       purpose: 'type',
       uniqueQualifiedNameFallback: false,
@@ -1523,7 +1525,7 @@ function lexicalTypeOwner(
     if (owner !== undefined) return owner;
     const { bindings } = lookupNameClaim(inScope, key, scopes, { purpose: 'type' });
     const alias = bindings.find(({ def }) => def.type === 'TypeAlias');
-    if (alias && !bindsTypeParameter(inScope, key, scopes)) return alias.def;
+    if (alias) return alias.def;
   }
   return undefined;
 }
