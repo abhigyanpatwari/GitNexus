@@ -14,7 +14,7 @@ import type { WorkspaceResolutionIndex } from '../../scope-resolution/workspace-
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { resolveRustQualifiedCallee } from './qualified-call.js';
 import { isRustTryName, rustTryName } from './try-receivers.js';
-import { RustValueTypes } from './value-types.js';
+import { RustValueTypes, type RustVariant, type WrittenType } from './value-types.js';
 import { getRustParser } from './query.js';
 import { stripDynBound } from './interpret.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -1046,6 +1046,103 @@ function processIdentityMethodBindings(parsed: ParsedFile): void {
   }
 }
 
+const PATTERN_OWNERS = ['let_declaration', 'if_expression', 'while_expression', 'match_expression'];
+const VARIANT = /^(?:(?:(?:std|core)::)?(?:option::|result::)?(?:Option|Result)::)?(Some|Ok|Err)$/u;
+
+/**
+ * Types the names that `Some(u)`, `Ok(u)` and `Err(e)` take out of a value:
+ * `if let`, `while let`, `let .. else` and the arms of a `match`. The names exist in
+ * the block the pattern guards, so that is the only scope that gets the type.
+ */
+function bindVariantPatterns(
+  node: SyntaxNode,
+  scopeRanges: ReadonlyMap<string, Scope>,
+  moduleScope: Scope,
+  valueTypes: RustValueTypes,
+): void {
+  const around = (): Scope => lexicalScopeForNode(node, scopeRanges) ?? moduleScope;
+  if (node.type === 'let_declaration') {
+    const pattern = node.childForFieldName('pattern');
+    const value = node.childForFieldName('value');
+    if (pattern?.type !== 'tuple_struct_pattern' || !value || node.childForFieldName('type'))
+      return;
+    const scope = around();
+    bindVariant(pattern, valueTypes.typeOf(value, scope.id), scope, rangeOfNode(node), valueTypes);
+    return;
+  }
+  if (node.type === 'match_expression') {
+    const arms = (node.childForFieldName('body')?.namedChildren ?? []).flatMap((arm) => {
+      const guarded = arm.type === 'match_arm' ? arm.childForFieldName('pattern') : null;
+      const pattern = guarded?.namedChildren.find((child) => !child.type.endsWith('comment'));
+      const scope = scopeRanges.get(nodeRangeKey(arm));
+      return guarded && pattern?.type === 'tuple_struct_pattern' && scope
+        ? [{ guarded, pattern, scope }]
+        : [];
+    });
+    const value = arms.length > 0 ? node.childForFieldName('value') : null;
+    const type = value ? valueTypes.typeOf(value, around().id) : undefined;
+    for (const { guarded, pattern, scope } of arms)
+      bindVariant(pattern, type, scope, rangeOfNode(guarded), valueTypes);
+    return;
+  }
+  const condition = node.childForFieldName('condition');
+  const body = node.childForFieldName('consequence') ?? node.childForFieldName('body');
+  const scope = body && scopeRanges.get(nodeRangeKey(body));
+  if (!condition || !scope) return;
+  const earlier = new Set<string>();
+  for (const part of condition.type === 'let_chain' ? condition.namedChildren : [condition]) {
+    const pattern = part.type === 'let_condition' ? part.childForFieldName('pattern') : null;
+    const value = pattern && part.childForFieldName('value');
+    if (!pattern || !value) continue;
+    // A name from an earlier part of the chain is not in the scope around the `if`.
+    const reads = earlier.size > 0 ? value.descendantsOfType('identifier') : [];
+    if (pattern.type === 'tuple_struct_pattern' && !reads.some(({ text }) => earlier.has(text)))
+      bindVariant(
+        pattern,
+        valueTypes.typeOf(value, around().id),
+        scope,
+        rangeOfNode(pattern),
+        valueTypes,
+      );
+    for (const { text } of pattern.descendantsOfType('identifier')) earlier.add(text);
+  }
+}
+
+function bindVariant(
+  pattern: SyntaxNode,
+  type: WrittenType | undefined,
+  scope: Scope,
+  declaration: Range,
+  valueTypes: RustValueTypes,
+): void {
+  let bound: SyntaxNode | undefined = pattern;
+  while (bound && type) {
+    const parts: SyntaxNode[] = bound.namedChildren.filter((c) => !c.type.endsWith('comment'));
+    switch (bound.type) {
+      case 'tuple_struct_pattern': {
+        const variant = VARIANT.exec(parts[0].text.replace(/\s+/gu, ''))?.[1];
+        if (!variant || parts.length !== 2) return;
+        type = valueTypes.unwrap(type, variant as RustVariant);
+        bound = parts[1];
+        break;
+      }
+      case 'mut_pattern':
+      case 'ref_pattern':
+      case 'reference_pattern':
+        bound = parts.at(-1);
+        break;
+      case 'identifier': {
+        // `Some(LIMIT)` compares with a constant and binds nothing.
+        const ref = /^\p{Lu}/u.test(bound.text) ? undefined : valueTypes.typeRef(type, scope.id);
+        if (ref) bindDeclared(scope, bound.text, ref, declaration);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+}
+
 function processPendingAssignments(
   root: SyntaxNode,
   parsed: ParsedFile,
@@ -1059,7 +1156,10 @@ function processPendingAssignments(
   valueTypes: RustValueTypes | undefined,
 ): void {
   for (let pass = 0; pass < 3; pass++) {
-    for (const letNode of root.descendantsOfType('let_declaration')) {
+    // In source order, so that a value is typed before the code that reads it.
+    for (const letNode of root.descendantsOfType(PATTERN_OWNERS)) {
+      if (valueTypes) bindVariantPatterns(letNode, scopeRanges, moduleScope, valueTypes);
+      if (letNode.type !== 'let_declaration') continue;
       const patternNode = letNode.childForFieldName('pattern');
       if (patternNode === null) continue;
       const varName = extractVarName(patternNode);
