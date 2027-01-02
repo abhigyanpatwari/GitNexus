@@ -307,8 +307,8 @@ async function getReposResource(backend: LocalBackend): Promise<string> {
 
   const lines: string[] = ['repos:'];
   for (const repo of repos) {
-    lines.push(`  - name: "${repo.name}"`);
-    lines.push(`    path: "${repo.path}"`);
+    lines.push(`  - name: ${JSON.stringify(repo.name)}`);
+    lines.push(`    path: ${JSON.stringify(repo.path)}`);
     lines.push(`    indexed: "${repo.indexedAt}"`);
     lines.push(`    commit: "${repo.lastCommit?.slice(0, 7) || 'unknown'}"`);
     if (repo.stats) {
@@ -324,7 +324,7 @@ async function getReposResource(backend: LocalBackend): Promise<string> {
       '# Multiple repos indexed. Read-only tools may omit repo when an MCP default is configured or GitNexus process.cwd() is inside one listed path without crossing an unindexed nested Git checkout.',
     );
     lines.push('# Otherwise—and for mutating tools without an MCP default—pass repo explicitly:');
-    lines.push(`# query({search_query: "auth", repo: "${repos[0].name}"})`);
+    lines.push(`# query({search_query: "auth", repo: ${JSON.stringify(repos[0].name)}})`);
   }
 
   return lines.join('\n');
@@ -336,11 +336,10 @@ async function getReposResource(backend: LocalBackend): Promise<string> {
 async function getContextResource(backend: LocalBackend, repoName?: string): Promise<string> {
   // Resolve repo
   const repo = await backend.resolveRepo(repoName);
-  const repoId = repo.name.toLowerCase();
-  const context = backend.getContext(repoId) || backend.getContext();
+  const context = backend.getContext(repo.id) || backend.getContext();
 
   if (!context) {
-    return 'error: No codebase loaded. Run: gitnexus analyze';
+    return 'error: "No codebase loaded. Run: gitnexus analyze"';
   }
 
   // Read fresh metadata from disk on every context resource read to avoid showing
@@ -358,11 +357,11 @@ async function getContextResource(backend: LocalBackend, repoName?: string): Pro
     ? checkStaleness(repoPath, lastCommit)
     : { isStale: false, commitsBehind: 0 };
 
-  const lines: string[] = [`project: ${context.projectName}`];
+  const lines: string[] = [`project: ${JSON.stringify(context.projectName)}`];
 
   if (staleness.isStale && staleness.hint) {
     lines.push('');
-    lines.push(`staleness: "${staleness.hint}"`);
+    lines.push(`staleness: ${JSON.stringify(staleness.hint)}`);
   }
 
   // A JSON object is also a valid YAML flow mapping. Keeping the versioned
@@ -423,21 +422,23 @@ async function getContextResource(backend: LocalBackend, repoName?: string): Pro
   );
   lines.push('  - detect_changes: Git-diff impact analysis (what do your changes affect)');
   lines.push(
-    '  - rename: Semantic rename; previews by default (dry_run omitted/true), dry_run: false with the preview plan_token applies its exact reviewed edits in the selected project',
+    '  - rename: "Semantic rename; previews by default (dry_run omitted/true), dry_run: false with the preview plan_token applies its exact reviewed edits in the selected project"',
   );
   lines.push('  - cypher: Raw graph queries');
   lines.push('  - list_repos: Discover all indexed repositories');
   lines.push('');
+  // What opened this checkout opens it again. Its name can also be the path of another one.
+  const uriName = encodeURIComponent(repoName ?? repo.repoPath);
   lines.push(
     're_index: Run `npx gitnexus analyze --index-only` in terminal if data is stale ' +
       '(drop --index-only to also refresh AGENTS.md/CLAUDE.md and skills)',
     '',
     'resources_available:',
     '  - gitnexus://repos: All indexed repositories',
-    `  - gitnexus://repo/${context.projectName}/clusters: Top 20 modules with at least five symbols`,
-    `  - gitnexus://repo/${context.projectName}/processes: Top 20 execution flows`,
-    `  - gitnexus://repo/${context.projectName}/cluster/{name}: Module details`,
-    `  - gitnexus://repo/${context.projectName}/process/{name}: Process trace by name or ID`,
+    `  - gitnexus://repo/${uriName}/clusters: Top 20 modules with at least five symbols`,
+    `  - gitnexus://repo/${uriName}/processes: Top 20 execution flows`,
+    `  - gitnexus://repo/${uriName}/cluster/{name}: Module details`,
+    `  - gitnexus://repo/${uriName}/process/{name}: Process trace by name or ID`,
     '  - gitnexus://group/{name}/contracts: Group contract registry (optional ?type=&repo=&unmatchedOnly=)',
     '  - gitnexus://group/{name}/status: Group index / contract staleness — separates a repo absent ' +
       'from the registry (missing, not unresolvable) from one whose entry could not be read ' +
@@ -558,13 +559,14 @@ relationships:
   - IMPLEMENTS: Interface implementation
   - HAS_METHOD: Class/Struct/Interface owns a Method; also a Function acting as a pre-ES6 constructor (prototype assignment)
   - HAS_PROPERTY: Class/Struct/Interface owns a Property (field)
-  - ACCESSES: Function/Method reads or writes a Property (reason: 'read' or 'write')
+  - ACCESSES: "Function/Method reads or writes a Property (reason: 'read' or 'write')"
   - METHOD_OVERRIDES: Method overrides another Method (MRO)
   - METHOD_IMPLEMENTS: ConcreteMethod implements InterfaceMethod (matched by name + parameterTypes)
   - MEMBER_OF: Symbol belongs to community
   - STEP_IN_PROCESS: Symbol is step N in process
 
-pdg_layers: "Recorded ONLY when indexed with 'gitnexus analyze --pdg'. Intra-procedural, basic-block granular; both endpoints are BasicBlock nodes. Prefer the pdg_query tool over raw Cypher."
+pdg_layers:
+  - note: "Recorded ONLY when indexed with 'gitnexus analyze --pdg'. Intra-procedural, basic-block granular; both endpoints are BasicBlock nodes. Prefer the pdg_query tool over raw Cypher."
   - BasicBlock: "Basic-block node. Columns: id, filePath, startLine, endLine, text. id = 'BasicBlock:<filePath>:<fnStartLine>:<fnStartCol>:<blockIndex>'."
   - CFG: "Control-flow edge BasicBlock->BasicBlock. Edge kind (seq/cond-true/cond-false/loop-back/...) is in reason."
   - CDG: "Control-DEPENDENCE edge BasicBlock->BasicBlock — the source predicate gates the target's execution. Branch sense 'T'|'F' in reason. Query via pdg_query mode:'controls'."
@@ -607,14 +609,14 @@ async function getClusterDetailResource(
     const result = await backend.queryClusterDetail(name, repoName);
 
     if (result.error) {
-      return `error: ${result.error}`;
+      return `error: ${JSON.stringify(result.error)}`;
     }
 
     const cluster = result.cluster;
     const members = result.members || [];
 
     const lines: string[] = [
-      `module: "${cluster.heuristicLabel || cluster.label || cluster.id}"`,
+      `module: ${JSON.stringify(cluster.heuristicLabel || cluster.label || cluster.id)}`,
       `symbols: ${cluster.symbolCount || members.length}`,
     ];
 
@@ -626,9 +628,9 @@ async function getClusterDetailResource(
       lines.push('');
       lines.push('members:');
       for (const member of members.slice(0, 20)) {
-        lines.push(`  - name: ${member.name}`);
+        lines.push(`  - name: ${JSON.stringify(member.name)}`);
         lines.push(`    type: ${member.type}`);
-        lines.push(`    file: ${member.filePath}`);
+        lines.push(`    file: ${JSON.stringify(member.filePath)}`);
       }
       if (members.length > 20) {
         lines.push(
@@ -639,7 +641,7 @@ async function getClusterDetailResource(
 
     return lines.join('\n');
   } catch (err: any) {
-    return `error: ${err.message}`;
+    return `error: ${JSON.stringify(err.message)}`;
   }
 }
 
@@ -655,7 +657,7 @@ async function getProcessDetailResource(
     const result = await backend.queryProcessDetail(name, repoName);
 
     if (result.error) {
-      return `error: ${result.error}`;
+      return `error: ${JSON.stringify(result.error)}`;
     }
 
     const proc = result.process;
@@ -694,7 +696,7 @@ async function getProcessDetailResource(
 
     return lines.join('\n');
   } catch (err: any) {
-    return `error: ${err.message}`;
+    return `error: ${JSON.stringify(err.message)}`;
   }
 }
 
@@ -713,6 +715,8 @@ async function getSetupResource(backend: LocalBackend): Promise<string> {
 
   for (const repo of repos) {
     const stats = repo.stats || {};
+    // A name such as `org/app` can also be the path of another checkout.
+    const uriName = encodeURIComponent(repo.path);
     const lines = [
       `# GitNexus MCP — ${repo.name}`,
       '',
@@ -732,10 +736,10 @@ async function getSetupResource(backend: LocalBackend): Promise<string> {
       '',
       '## Resources',
       '',
-      `- \`gitnexus://repo/${repo.name}/context\` — Stats, staleness check`,
-      `- \`gitnexus://repo/${repo.name}/clusters\` — All functional areas`,
-      `- \`gitnexus://repo/${repo.name}/processes\` — All execution flows`,
-      `- \`gitnexus://repo/${repo.name}/schema\` — Graph schema for Cypher`,
+      `- \`gitnexus://repo/${uriName}/context\` — Stats, staleness check`,
+      `- \`gitnexus://repo/${uriName}/clusters\` — All functional areas`,
+      `- \`gitnexus://repo/${uriName}/processes\` — All execution flows`,
+      `- \`gitnexus://repo/${uriName}/schema\` — Graph schema for Cypher`,
     ];
     sections.push(lines.join('\n'));
   }

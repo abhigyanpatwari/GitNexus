@@ -1019,14 +1019,23 @@ function assertDeclarationCollisions(
         .flat()
         .find((binding) => family.has(binding.def.nodeId) && binding.origin === 'local');
       if (!selected) continue;
-      for (const [name, bindings] of scope.bindings) {
-        if (canonical(name, selected.def) !== canonical(context.newName, selected.def)) continue;
-        if (bindings.some((binding) => !family.has(binding.def.nodeId))) {
-          throw new RenameFailure(
-            'name_collision',
-            'The proposed name already belongs to another declaration in this scope.',
-          );
-        }
+      const isProposed = (name: string) =>
+        canonical(name, selected.def) === canonical(context.newName, selected.def);
+      // A destructured name can have no definition of its own, only a claim on the scope.
+      const claimed =
+        scope.lookupPolicy?.nameClaimsComplete === true &&
+        scope.nameClaims?.some((claim) => claim.purpose !== 'type' && isProposed(claim.name));
+      if (
+        claimed ||
+        [...scope.bindings].some(
+          ([name, bindings]) =>
+            isProposed(name) && bindings.some((binding) => !family.has(binding.def.nodeId)),
+        )
+      ) {
+        throw new RenameFailure(
+          'name_collision',
+          'The proposed name already belongs to another declaration in this scope.',
+        );
       }
     }
   }
@@ -1070,17 +1079,28 @@ function matchDefinitions(
     const position = declarationPosition(def);
     const source = files.get(def.filePath);
     if (!position || !source) continue;
-    const offset = relocate(
-      edits.get(def.filePath) ?? NO_EDITS,
-      offsetOf(source, position.line, position.column),
-    );
+    const fileEdits = edits.get(def.filePath) ?? NO_EDITS;
+    const offset = relocate(fileEdits, offsetOf(source, position.line, position.column));
     const atPosition = candidates.get(`${def.filePath}:${def.type}:${offset}`);
-    // Synthetic accessors share their property's range but remain distinct
-    // declarations. Their signatures survive renaming and distinguish them.
+    const updatedSource = updated.get(def.filePath);
+    const nameOffset =
+      def.nameRange &&
+      relocate(fileEdits, offsetOf(source, def.nameRange.startLine, def.nameRange.startCol));
+    // Names declared together (`let a, b`, Go struct fields) share one range, so
+    // their own positions distinguish them. Synthetic accessors share their
+    // property's range and name too. Their signatures survive renaming.
     const group =
       atPosition && atPosition.length > 1
         ? atPosition.filter(
             (candidate) =>
+              nameOffset ===
+                (updatedSource &&
+                  candidate.nameRange &&
+                  offsetOf(
+                    updatedSource,
+                    candidate.nameRange.startLine,
+                    candidate.nameRange.startCol,
+                  )) &&
               candidate.parameterCount === def.parameterCount &&
               candidate.requiredParameterCount === def.requiredParameterCount &&
               JSON.stringify(candidate.parameterTypes) === JSON.stringify(def.parameterTypes),

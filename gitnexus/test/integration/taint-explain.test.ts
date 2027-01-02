@@ -26,7 +26,7 @@ import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { listRegisteredRepos, loadMeta } from '../../src/storage/repo-manager.js';
 import { withTestLbugDB } from '../helpers/test-indexed-db.js';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
-import { decodeTaintPath } from '../../src/core/ingestion/taint/path-codec.js';
+import { decodeTaintPath, encodeTaintPath } from '../../src/core/ingestion/taint/path-codec.js';
 
 vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/storage/repo-manager.js')>();
@@ -208,6 +208,16 @@ withTestLbugDB(
         const result = await backend.callTool('explain', { target: 'nonexistentTaintFn999' });
         expect(result).toHaveProperty('error');
         expect(result.error).toMatch(/not found/i);
+      });
+
+      it('a file path rooted in the checkout finds the indexed file', async () => {
+        const byName = await backend.callTool('explain', { target: 'vuln.ts' });
+        expect(await backend.callTool('explain', { target: './vuln.ts' })).toEqual(byName);
+      });
+
+      it('an unknown file target is an error, not a result without findings', async () => {
+        const result = await backend.callTool('explain', { target: 'src/no-such-file.ts' });
+        expect(result).toEqual({ error: "File or symbol 'src/no-such-file.ts' not found" });
       });
 
       it('a dotted symbol name resolves as a symbol, not a silent file miss', async () => {
@@ -774,6 +784,150 @@ withTestLbugDB(
           indexedAt: new Date().toISOString(),
           lastCommit: 'aw0001',
           stats: { files: 1, nodes: 5, communities: 0, processes: 0 },
+        },
+      ]);
+      const backend = new LocalBackend();
+      await backend.init();
+      (handle as any)._backend = backend;
+    },
+  },
+);
+
+// ─── Block 5: a symbol UID as the target ─────────────────────────────
+
+const LOAD_A = 'Function:src/a/load.ts:load';
+const LOAD_B = 'Function:src/b/load.ts:load';
+// The path of the second file ends with the path of the first.
+const RUN = 'Function:src/three.js:run';
+const RUN_PKG = 'Function:packages/pkg/src/three.js:runPkg';
+// A name without an extension that is recognized as a whole.
+const BUILD = 'Function:Rakefile:build';
+
+withTestLbugDB(
+  'taint-explain-uid',
+  (handle) => {
+    describe('explain with a symbol UID', () => {
+      let backend: LocalBackend;
+      beforeAll(() => {
+        backend = (handle as typeof handle & { _backend: LocalBackend })._backend;
+      });
+
+      it('returns only the findings of that symbol when two share the name', async () => {
+        const ambiguous = await backend.callTool('explain', { target: 'load' });
+        expect(ambiguous.status).toBe('ambiguous');
+        expect(ambiguous.candidates.map((c: { uid: string }) => c.uid)).toEqual([LOAD_A, LOAD_B]);
+
+        for (const [uid, file, sink] of [
+          [LOAD_A, 'src/a/load.ts', 'sinkA'],
+          [LOAD_B, 'src/b/load.ts', 'sinkB'],
+        ]) {
+          const result = await backend.callTool('explain', { target: uid });
+          expect(result.anchor).toEqual({ file, symbol: 'load', startLine: 1, endLine: 3 });
+          expect(result.totalFindings).toBe(1);
+          expect(result.findings[0].sink.function).toBe(sink);
+          expect(result.findings[0].hops).toEqual([
+            { function: 'load', line: 1 },
+            { function: sink, line: 11 },
+          ]);
+        }
+      });
+
+      it('takes an absolute path and a file UID for that file only', async () => {
+        const sinks = async (target: string) => {
+          const result = await backend.callTool('explain', { target });
+          return result.findings.map((f: { sink: { function: string } }) => f.sink.function);
+        };
+        expect(await sinks('/uid/repo/src/three.js')).toEqual(['sinkC']);
+        expect(await sinks('File:src/three.js')).toEqual(['sinkC']);
+        expect(await sinks('src/three.js')).toEqual(['sinkC', 'sinkD']);
+        // The folder vendor/three.js matches too, but a file comes first.
+        expect(await sinks('three.js')).toEqual(['sinkC', 'sinkD']);
+      });
+
+      it('reports an absolute path and a file UID that are only the end of an indexed path', async () => {
+        for (const target of ['/uid/repo/pkg/src/three.js', 'File:pkg/src/three.js']) {
+          const result = await backend.callTool('explain', { target });
+          expect(result).toEqual({ error: `File or symbol '${target}' not found` });
+        }
+      });
+
+      it('returns the cross-function findings of a file by its UID and by its path', async () => {
+        const byPath = await backend.callTool('explain', { target: 'src/a/load.ts' });
+        expect(byPath.totalFindings).toBe(1);
+        expect(await backend.callTool('explain', { target: 'File:src/a/load.ts' })).toEqual(byPath);
+      });
+
+      it('takes a file without an extension by its path and by its UID', async () => {
+        const byPath = await backend.callTool('explain', { target: '/uid/repo/Rakefile' });
+        expect(byPath.totalFindings).toBe(1);
+        for (const target of ['Rakefile', 'File:Rakefile']) {
+          expect(await backend.callTool('explain', { target }), target).toEqual(byPath);
+        }
+      });
+
+      it('reports a folder as an error, not as a result without findings', async () => {
+        for (const target of ['a', 'src/a', '/uid/repo/src/a', 'vendor/three.js', 'Folder:src/a']) {
+          const result = await backend.callTool('explain', { target });
+          expect(result).toEqual({
+            error: `'${target}' is a folder. Pass a file path or a symbol.`,
+          });
+        }
+      });
+    });
+  },
+  {
+    poolAdapter: true,
+    afterSetup: async (handle) => {
+      const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+      const fn = (id: string, name: string, filePath: string, startLine: number) =>
+        adapter.executePrepared(
+          `CREATE (:Function {id: $id, name: $name, filePath: $filePath, startLine: $startLine, endLine: $endLine})`,
+          { id, name, filePath, startLine, endLine: startLine + 2 },
+        );
+      for (const [uid, file, sink] of [
+        [LOAD_A, 'src/a/load.ts', 'sinkA'],
+        [LOAD_B, 'src/b/load.ts', 'sinkB'],
+        [RUN, 'src/three.js', 'sinkC'],
+        [RUN_PKG, 'packages/pkg/src/three.js', 'sinkD'],
+        [BUILD, 'Rakefile', 'sinkE'],
+      ]) {
+        const name = uid.slice(uid.lastIndexOf(':') + 1);
+        await fn(uid, name, file, 0);
+        await fn(`Function:${file}:${sink}`, sink, file, 10);
+        await adapter.executePrepared(
+          `MATCH (a:Function {id: $src}), (b:Function {id: $dst})
+           CREATE (a)-[:CodeRelation {type: 'TAINT_PATH', confidence: 0.6, reason: $reason, step: 0}]->(b)`,
+          {
+            src: uid,
+            dst: `Function:${file}:${sink}`,
+            reason: encodeTaintPath(
+              [
+                { name, line: 0 },
+                { name: sink, line: 10 },
+              ],
+              { kind: 'command-injection' },
+            ).reason,
+          },
+        );
+      }
+      await adapter.executePrepared(
+        `CREATE (:File {id: 'File:Rakefile', name: 'Rakefile', filePath: 'Rakefile'})`,
+        {},
+      );
+      for (const folder of ['src/a', 'vendor/three.js']) {
+        await adapter.executePrepared(
+          `CREATE (:Folder {id: $id, name: $name, filePath: $filePath})`,
+          { id: `Folder:${folder}`, name: path.posix.basename(folder), filePath: folder },
+        );
+      }
+      vi.mocked(listRegisteredRepos).mockResolvedValue([
+        {
+          name: 'uid-repo',
+          path: '/uid/repo',
+          storagePath: handle.tmpHandle.dbPath,
+          indexedAt: new Date().toISOString(),
+          lastCommit: 'uid0001',
+          stats: { files: 5, nodes: 13, communities: 0, processes: 0 },
         },
       ]);
       const backend = new LocalBackend();

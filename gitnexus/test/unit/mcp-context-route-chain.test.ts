@@ -120,6 +120,11 @@ function isNameLookup(params: any): boolean {
   return params?.symName === HANDLER.name;
 }
 
+/** Keeps as many rows as the LIMIT of the query allows, as the database does. */
+function applyLimit<T>(query: string, rows: T[]): T[] {
+  return rows.slice(0, Number(query.match(/LIMIT (\d+)/)?.[1]));
+}
+
 /**
  * `async` matters: the real executeParameterized returns a promise, and
  * callers chain `.catch()` on it directly (see trace-bfs.test.ts).
@@ -274,6 +279,36 @@ describe('context/query route + chain enrichment', () => {
     ]);
   });
 
+  it.each([
+    ['upstream', 50, undefined],
+    ['upstream', 51, ['chain']],
+    ['downstream', 50, undefined],
+    ['downstream', 51, ['chain']],
+  ] as const)(
+    'context({chain_depth:1}) with a %s layer of %i symbols reports cut sections %j',
+    async (direction, count, sections) => {
+      const twins = Array.from({ length: count }, (_, i) => ({ ...PEER, uid: `${PEER.uid}#${i}` }));
+      const pattern = direction === 'upstream' ? 'MATCH (caller)' : '->(target)';
+      const chainQueries: string[] = [];
+      vi.mocked(executeParameterized).mockImplementation(async (_db, query, params) => {
+        if (isUidLookup(params)) return [HANDLER];
+        if (!params.frontier) return [];
+        chainQueries.push(query);
+        return query.includes(pattern) ? applyLimit(query, twins) : [];
+      });
+
+      const result = await backend.callTool('context', { uid: HANDLER.id, chain_depth: 1 });
+
+      expect(result.chain[0][direction]).toHaveLength(50);
+      expect(result.chain[0].truncated).toBe(sections && true);
+      expect(result.truncated).toBe(sections && true);
+      expect(result.truncated_sections).toEqual(sections);
+      // Symbols of one name and file need the ID to keep their order at the cut.
+      expect(chainQueries).toHaveLength(2);
+      for (const query of chainQueries) expect(query).toMatch(/\.name ASC, uid\s+LIMIT/);
+    },
+  );
+
   it('query process includes route/method/routes and is_entry_point when enrichment rows exist', async () => {
     (backend as any).bm25Search = vi.fn().mockResolvedValue({
       results: [
@@ -321,6 +356,29 @@ describe('context/query route + chain enrichment', () => {
     const entry = result.process_symbols.find((s: { id: string }) => s.id === HANDLER.id);
     expect(entry).toBeDefined();
     expect(entry.is_entry_point).toBe(true);
+  });
+
+  it('query({chain_depth:1}) marks a cut layer of a process chain', async () => {
+    (backend as any).bm25Search = vi.fn().mockResolvedValue({
+      results: [{ ...HANDLER, nodeId: HANDLER.id }],
+      ftsUsed: true,
+    });
+    (backend as any).semanticSearch = vi.fn().mockResolvedValue([]);
+    const graph = mockGraph({
+      processRows: [{ nodeId: HANDLER.id, pid: 'Process:login', entryPointId: HANDLER.id }],
+    });
+    const callers = Array.from({ length: 51 }, (_, i) => ({ ...CALLER, uid: `${CALLER.uid}${i}` }));
+    vi.mocked(executeParameterized).mockImplementation(async (db, query, params) =>
+      params.frontier && query.includes('MATCH (caller)')
+        ? applyLimit(query, callers)
+        : graph(db, query, params),
+    );
+
+    const result = await backend.callTool('query', { search_query: 'login', chain_depth: 1 });
+
+    const [layer] = result.processes[0].chain;
+    expect(layer.upstream).toHaveLength(50);
+    expect(layer.truncated).toBe(true);
   });
 
   it('query({chain_depth:1}) attaches per-process chain from the entry symbol', async () => {
