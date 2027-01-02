@@ -89,7 +89,7 @@ function select(
 
 // Only an unqualified name can be shadowed by a local class or an import.
 // Preserve unknown qualifications so a foreign String cannot match kotlin.String.
-function extensionOwner(receiver: TypeRef, scopes: ScopeResolutionIndexes) {
+export function kotlinTypeOwner(receiver: TypeRef, scopes: ScopeResolutionIndexes) {
   const name = kotlinQualifiedTypeLookupSpelling(receiver) ?? receiver.rawName;
   const definition = classifier(name, receiver.declaredAtScope, scopes);
   return { definition, key: definition?.nodeId ?? standardName(name) ?? name };
@@ -479,7 +479,7 @@ function groupExtensions(
   for (const def of candidates) {
     const receiver = extensionReceiver(def, scopes);
     if (!receiver) continue;
-    const { key: owner } = extensionOwner(receiver, scopes);
+    const { key: owner } = kotlinTypeOwner(receiver, scopes);
     if (owner === 'Any') {
       general.push(def);
       continue;
@@ -615,7 +615,7 @@ export const resolveKotlinExternalMember: NonNullable<
       });
   const type = literal ?? binding?.rawName;
   if (!type || !EXTENSION_RECEIVERS.has(type)) return;
-  if (binding && extensionOwner(binding, scopes).key !== type) return;
+  if (binding && kotlinTypeOwner(binding, scopes).key !== type) return;
   const nullableOnly =
     binding?.declaredSpelling?.endsWith('?') && !isKotlinSafeCall(file, site.atRange);
   const result = builtInExtension(type, site, scopes, nullableOnly, binding);
@@ -653,7 +653,7 @@ function kotlinIndexArgument(site: ReferenceSite, scopes: ScopeResolutionIndexes
       position: site.atRange,
     });
     if (!binding) return;
-    const { key: type } = extensionOwner(binding, scopes);
+    const { key: type } = kotlinTypeOwner(binding, scopes);
     return type === 'Int' ? 'kotlin.Int' : type;
   }
   if (key?.kind !== 'literal') return;
@@ -887,7 +887,7 @@ function implicitClassMember(
   const lookup: ImplicitLookup = (owner, exclude = isKotlinStaticOnly) =>
     owner &&
     soleCandidate(resolveKotlinMember(owner, site.name, site, scopes, model, exclude), scopes);
-  const { definition: owner } = extensionOwner(receiver, scopes);
+  const { definition: owner } = kotlinTypeOwner(receiver, scopes);
   const member = scope.ownedDefs.some(isKotlinMemberExtension)
     ? memberExtensionCall(owner, parent, receiver, lookup)
     : lookup(owner);
@@ -947,7 +947,7 @@ export function resolveKotlinExtensionCall(
   if (parent?.kind === 'Class' && !classHasVisibleExtension(site, scopes))
     return implicitClassMember(scope, parent, receiver, site, scopes, model);
   if (parent?.kind !== 'Class' && parent?.kind !== 'Module') return;
-  const { definition: owner, key } = extensionOwner(receiver, scopes);
+  const { definition: owner, key } = kotlinTypeOwner(receiver, scopes);
   const nullableOnly = receiver.declaredSpelling?.endsWith('?') === true;
   if (owner && nullableOnly)
     return selectExtension(owner, site.name, site, scopes, true, isKotlinStaticOnly);
