@@ -65,6 +65,10 @@ describe('ElixirWorkspaceExtractor', () => {
     ['{:plug, "~> 1.0"}, {:auth, "~> 1.0"}', 1],
     ['# {:auth, github: "acme/auth"}', 0],
     ['{:auth_client, "~> 1.0"}', 0],
+    ['{:auth, @auth_version}', 1],
+    ['{:auth, false}', 0],
+    ['{:auth, :enabled}', 0],
+    ['{:auth, 10}', 0],
   ])('reads the dependency %j', async (dependency, links) => {
     await writeFile('auth/mix.exs', 'defmodule Auth.MixProject do\n  [app: :auth]\nend\n');
     await writeFile(

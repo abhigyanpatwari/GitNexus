@@ -52,7 +52,10 @@ async function parseMixExs(
 
   // {:dep_name, "~> 1.0"}, {:dep_name, github: "org/repo"}, {:dep_name, "~> 1.0", only: :dev}, ...
   // The caller only keeps names of other repositories in the group, so the options do not matter.
-  const depMatches = stripCommentLines(content).matchAll(/\{\s*:(\w+)\s*,/g);
+  // `{:name, false}` or `{:name, :value}` is a setting, not a dependency.
+  const depMatches = stripCommentLines(content).matchAll(
+    /\{\s*:(\w+)\s*,(?!\s*(?:(?:true|false|nil)\b|[:\d]))/g,
+  );
   for (const m of depMatches) {
     deps.push(m[1]);
   }
