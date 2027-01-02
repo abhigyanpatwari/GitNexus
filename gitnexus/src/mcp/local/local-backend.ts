@@ -11409,6 +11409,7 @@ export class LocalBackend {
       };
       if (typeof params.uid === 'string') contextArgs.uid = params.uid;
       if (typeof params.file_path === 'string') contextArgs.file_path = params.file_path;
+      if (typeof params.kind === 'string') contextArgs.kind = params.kind;
       if (params.include_content !== undefined)
         contextArgs.include_content = params.include_content;
       if (params.chain_depth !== undefined) contextArgs.chain_depth = params.chain_depth;

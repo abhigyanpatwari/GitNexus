@@ -119,6 +119,7 @@ export interface GroupToolPort {
       name?: string;
       uid?: string;
       file_path?: string;
+      kind?: string;
       include_content?: boolean;
       chain_depth?: number;
     },
@@ -690,6 +691,7 @@ export class GroupService {
     const target = typeof params.target === 'string' ? params.target.trim() : '';
     const uid = typeof params.uid === 'string' ? params.uid.trim() : undefined;
     const file_path = typeof params.file_path === 'string' ? params.file_path : undefined;
+    const kind = typeof params.kind === 'string' ? params.kind : undefined;
     const include_content = Boolean(params.include_content);
     if (
       params.service !== undefined &&
@@ -750,6 +752,7 @@ export class GroupService {
               name: target || undefined,
               uid,
               file_path,
+              kind,
               include_content,
               chain_depth,
             });

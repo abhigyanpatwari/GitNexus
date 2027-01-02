@@ -183,6 +183,19 @@ repos:
     );
   });
 
+  it('forwards the selectors of a shared symbol name to groupContext', async () => {
+    const backend = new LocalBackend();
+    await backend.callTool('context', {
+      repo: '@g1',
+      name: 'total',
+      file_path: 'src/bill.ts',
+      kind: 'Method',
+    });
+    expect(groupSpyContext).toHaveBeenCalledWith(
+      expect.objectContaining({ target: 'total', file_path: 'src/bill.ts', kind: 'Method' }),
+    );
+  });
+
   it('returns error for unknown group name', async () => {
     const backend = new LocalBackend();
     const out = await backend.callTool('query', { repo: '@no-such-group', query: 'x' });
