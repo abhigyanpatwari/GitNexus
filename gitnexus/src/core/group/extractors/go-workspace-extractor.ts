@@ -72,6 +72,8 @@ async function parseGoMod(
   return { modulePath, requires: [...new Set(requires)] };
 }
 
+const BUILD_CONSTRAINT_RE = /^\/\/(?:go:build|\s*\+build)\s+(.*?)\s*$/m;
+
 /**
  * The name of the package in a folder. It can differ from the last part of the import path:
  * `github.com/org/lib/v2` is usually `lib`, and `github.com/org/go-models` can be `models`.
@@ -83,19 +85,26 @@ async function readPackageName(dir: string): Promise<string | null> {
   } catch {
     return null;
   }
+  let constrained: string | null = null;
   for (const name of names) {
-    if (!name.endsWith('.go') || name.endsWith('_test.go')) continue;
+    // The Go tool skips these files, and the files of a package named `documentation`
+    if (!name.endsWith('.go') || name.endsWith('_test.go') || /^[._]/.test(name)) continue;
+    let content: string;
     try {
-      const packageName = inferGoPackageName(await fs.readFile(path.join(dir, name), 'utf-8'));
-      // A file that is left out of the build can have another package, mostly `main`
-      if (packageName && packageName !== 'main' && packageName !== 'documentation') {
-        return packageName;
-      }
+      content = await fs.readFile(path.join(dir, name), 'utf-8');
     } catch {
       continue;
     }
+    const packageName = inferGoPackageName(content);
+    if (!packageName || packageName === 'main' || packageName === 'documentation') continue;
+    const constraint = BUILD_CONSTRAINT_RE.exec(
+      content.slice(0, content.search(/^package\s/m)),
+    )?.[1];
+    if (constraint === undefined) return packageName;
+    // A generator or a `tools.go` can have its own package name, so other files are better
+    if (constraint !== 'ignore') constrained ??= packageName;
   }
-  return null;
+  return constrained;
 }
 
 /** `knownModules` maps the path of each module to the folder of its repository. */
@@ -116,12 +125,11 @@ async function scanGoImports(
       continue;
     }
 
-    const importPaths = extractImportPaths(content);
-    for (const importPath of importPaths) {
+    for (const { importPath, alias } of extractImports(content)) {
       const matchedModule = findMatchingModule(importPath, knownModules);
       if (!matchedModule) continue;
 
-      let packageName = packageNames.get(importPath);
+      let packageName = alias ?? packageNames.get(importPath);
       if (packageName === undefined) {
         const packageDir = path.join(
           knownModules.get(matchedModule) ?? '',
@@ -141,16 +149,20 @@ async function scanGoImports(
   return results;
 }
 
-function extractImportPaths(content: string): string[] {
-  const paths: string[] = [];
+interface GoImport {
+  importPath: string;
+  /** The name in front of the path, for example `cfg` in `import cfg "org/config"`. */
+  alias: string | undefined;
+}
 
-  // Single: import "path"
-  const singleImports = content.matchAll(/^import\s+"([^"]+)"/gm);
-  for (const m of singleImports) paths.push(m[1]);
+function extractImports(content: string): GoImport[] {
+  const imports: GoImport[] = [];
+  const spec = String.raw`(?:([\p{L}_.][\p{L}\p{Nd}_]*)\s+)?"([^"]+)"`;
 
-  // Single aliased: import alias "path"
-  const aliasedImports = content.matchAll(/^import\s+\w+\s+"([^"]+)"/gm);
-  for (const m of aliasedImports) paths.push(m[1]);
+  // Single: import "path" or import alias "path"
+  for (const m of content.matchAll(new RegExp(`^import\\s+${spec}`, 'gmu'))) {
+    imports.push({ alias: m[1], importPath: m[2] });
+  }
 
   // Block: import ( ... )
   const blockImports = content.matchAll(/^import\s*\(\s*\n([\s\S]*?)\)/gm);
@@ -159,12 +171,13 @@ function extractImportPaths(content: string): string[] {
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('//')) continue;
-      const pathMatch = trimmed.match(/"([^"]+)"/);
-      if (pathMatch) paths.push(pathMatch[1]);
+      const match = trimmed.match(new RegExp(spec, 'u'));
+      if (match) imports.push({ alias: match[1], importPath: match[2] });
     }
   }
 
-  return [...new Set(paths)];
+  // `import _ "path"` and `import . "path"` give no name to search for
+  return imports.filter(({ alias }) => alias !== '_' && alias !== '.');
 }
 
 /** The module an import belongs to: `org/lib/v2`, not `org/lib`, for `org/lib/v2/types`. */
@@ -180,8 +193,11 @@ function findMatchingModule(importPath: string, knownModules: Map<string, string
 function extractUsedTypes(content: string, pkgName: string): string[] {
   if (!pkgName) return [];
 
-  // Match pkg.TypeName where TypeName is PascalCase (exported)
-  const typeRegex = new RegExp(`\\b${escapeRegex(pkgName)}\\.([A-Z][A-Za-z0-9]*)`, 'g');
+  // Match pkg.TypeName where TypeName is exported. `\b` only knows ASCII letters.
+  const typeRegex = new RegExp(
+    `(?<![\\p{L}\\p{Nd}_])${escapeRegex(pkgName)}\\.(\\p{Lu}[\\p{L}\\p{Nd}_]*)`,
+    'gu',
+  );
   const types = new Set<string>();
   let match;
   while ((match = typeRegex.exec(content)) !== null) {

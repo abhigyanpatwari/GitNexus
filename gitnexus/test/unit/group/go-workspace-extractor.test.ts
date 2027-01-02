@@ -123,12 +123,18 @@ describe('GoWorkspaceExtractor', () => {
       '/*\npackage old\n*/\npackage models',
     ],
     ['a version after a dot', 'gopkg.in/yaml.v3', '', 'yaml', 'package yaml'],
+    ['a package name in Chinese', 'org/model', '', '模型', 'package 模型'],
+    ['files for one system only', 'org/lib/v2', '', 'lib', '//go:build linux\n\npackage lib'],
   ])('finds the types of a module with %s', async (_, modulePath, folder, name, clause) => {
     await writeFile('lib/go.mod', `module ${modulePath}\n`);
     await writeFile(`lib${folder}/config.go`, `${clause}\n\ntype Config struct {}\n`);
-    // Neither of these files is a part of the package
+    // None of these files is a part of the package
     await writeFile(`lib${folder}/a_test.go`, 'package lib_test\n');
-    await writeFile(`lib${folder}/a_gen.go`, '//go:build ignore\n\npackage main\n');
+    await writeFile(`lib${folder}/a_gen.go`, '//go:build ignore\n\npackage gen\n');
+    await writeFile(`lib${folder}/a_old.go`, '// +build ignore\n\npackage old\n');
+    await writeFile(`lib${folder}/a_cmd.go`, 'package main\n');
+    await writeFile(`lib${folder}/a_doc.go`, 'package documentation\n');
+    await writeFile(`lib${folder}/_a.go`, 'package draft\n');
     await writeFile('app/go.mod', `module org/app\n\nrequire ${modulePath} v2.0.0\n`);
     await writeFile(
       'app/main.go',
@@ -154,6 +160,10 @@ describe('GoWorkspaceExtractor', () => {
     );
     await writeFile('app/old.go', 'package main\n\nimport "org/lib"\n\nvar a lib.Old\n');
     await writeFile('app/new.go', 'package main\n\nimport "org/lib/v2"\n\nvar b lib.New\n');
+    await writeFile(
+      'app/both.go',
+      'package main\n\nimport (\n\t"org/lib"\n\tv2 "org/lib/v2"\n\t_ "org/lib/v2"\n)\n\nvar c lib.Shared\nvar d v2.Option\n',
+    );
 
     const result = await extractGoWorkspaceLinks(
       { v1: 'v1', v2: 'v2', app: 'app' },
@@ -162,7 +172,9 @@ describe('GoWorkspaceExtractor', () => {
 
     expect(result.links.map((link) => `${link.from} ${link.contract}`).sort()).toEqual([
       'v1 org/lib::Old',
+      'v1 org/lib::Shared',
       'v2 org/lib/v2::New',
+      'v2 org/lib/v2::Option',
     ]);
   });
 
@@ -216,7 +228,22 @@ describe('GoWorkspaceExtractor', () => {
     expect(result.links[0].contract).toBe('github.com/org/lib::Config');
   });
 
-  it('does not produce links for aliased imports (V1 false-negative limitation)', async () => {
+  it('prefers files without a build constraint for the package name', async () => {
+    await writeFile('lib/go.mod', 'module org/lib/v2\n');
+    await writeFile('lib/a_tools.go', '//go:build tools\n\npackage tools\n');
+    await writeFile('lib/lib.go', 'package lib\n\ntype Config struct {}\n');
+    await writeFile('app/go.mod', 'module org/app\n\nrequire org/lib/v2 v2.0.0\n');
+    await writeFile('app/a.go', 'package main\n\nimport "org/lib/v2"\n\nvar c lib.Config\n');
+
+    const result = await extractGoWorkspaceLinks(
+      { lib: 'lib', app: 'app' },
+      new Map(['lib', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
+    );
+
+    expect(result.links.map((link) => link.contract)).toEqual(['org/lib/v2::Config']);
+  });
+
+  it('finds types through the name of the import', async () => {
     await writeFile('shared/go.mod', 'module github.com/org/shared\n\ngo 1.21\n');
     await writeFile('shared/config.go', 'package shared\n\ntype Config struct {}\n');
 
@@ -237,7 +264,7 @@ describe('GoWorkspaceExtractor', () => {
 
     const result = await extractGoWorkspaceLinks(repos, repoPaths);
 
-    expect(result.links).toHaveLength(0);
+    expect(result.links.map((link) => link.contract)).toEqual(['github.com/org/shared::Config']);
   });
 
   it('skips repos without go.mod', async () => {
