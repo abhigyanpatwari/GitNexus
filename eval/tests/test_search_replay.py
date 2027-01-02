@@ -179,3 +179,104 @@ def test_invalid_archive_exits_without_a_report(monkeypatch, capsys):
         main()
     assert exc.value.code == 2
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("metadata", "header"),
+    [
+        ({"indexedBranch": "feature"}, "Indexed branch: feature\n"),
+        ({"indexedBranch": "a\tb"}, 'Indexed branch: "a\\tb"\n'),
+        ({"graph_integrity": {"status": "unverified", "note": "Check references"}}, "Check references\n"),
+        (
+            {
+                "indexedBranch": "feature",
+                "warning": "Warning",
+                "graph_integrity": {"status": "unverified", "note": "Check references"},
+                "staleness": {"status": "behind"},
+            },
+            "Indexed branch: feature\nWarning\nCheck references\nbehind\n",
+        ),
+        ({"graph_integrity": {"status": "verified", "note": "Not displayed"}}, ""),
+    ],
+)
+def test_replay_validates_cli_headers_without_ranking_them(metadata, header):
+    data = archive()
+    data["files"].extend(["Indexed", "Check", "Warning", "behind"])
+    case = data["cases"][0]
+    data["cases"] = [case]
+    case.update(stock=json.dumps({**json.loads(case["stock"]), **metadata}), compact=header + "f.py:11\n")
+    report = score_search_replay(data)
+    assert report["ranks"]["first"]["compact"] == 1
+    assert report["totals"]["compact"]["stdout_bytes"] == len(case["compact"].encode())
+
+    if header:
+        for reply in ("f.py:11\n", "different\n" + header + "f.py:11\n", header):
+            case["compact"] = reply
+            with pytest.raises(ValueError):
+                score_search_replay(data)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [{"indexedBranch": 42}, {"graph_integrity": "unverified"}, {"graph_integrity": {"status": "unverified", "note": 7}}],
+)
+def test_replay_rejects_invalid_header_metadata(metadata):
+    data = archive()
+    case = data["cases"][0]
+    case["stock"] = json.dumps({**json.loads(case["stock"]), **metadata})
+    with pytest.raises(ValueError):
+        score_search_replay(data)
+
+
+def test_branch_header_does_not_hide_a_partial_result():
+    data = archive()
+    data["files"].append("Partial")
+    case = data["cases"][0]
+    case["stock"] = json.dumps({**json.loads(case["stock"]), "indexedBranch": "main"})
+    case["compact"] = "Indexed branch: main\nPartial results\nf.py:11\n"
+    with pytest.raises(ValueError):
+        score_search_replay(data)
+
+
+@pytest.mark.parametrize("extra_files", [[], ["Indexed"]])
+@pytest.mark.parametrize(("body", "rank"), [("f.py:11", 1), ("No file pointers found.", None)])
+def test_branch_is_reported_only_by_the_compact_backend(extra_files, body, rank):
+    data = archive()
+    data["files"].extend(extra_files)
+    case = data["cases"][0]
+    data["cases"] = [case]
+    stock = json.loads(case["stock"])
+    stock["staleness"] = {"status": "behind"}
+    case.update(stock=json.dumps(stock), compact=f"Indexed branch: release\nbehind\n{body}\n")
+    report = score_search_replay(data)
+    assert report["ranks"]["first"]["compact"] == rank
+    assert report["totals"]["compact"]["stdout_bytes"] == len(case["compact"].encode())
+
+
+@pytest.mark.parametrize("body", ["", "Partial results\nf.py:11\n", "Indexed branch: second\nf.py:11\n"])
+def test_compact_only_branch_requires_a_complete_reply(body):
+    data = archive()
+    data["files"].extend(["Indexed", "Partial"])
+    data["cases"][0]["compact"] = "Indexed branch: release\n" + body
+    with pytest.raises(ValueError):
+        score_search_replay(data)
+
+
+def test_branch_like_file_location_is_not_discarded():
+    data = archive()
+    path = "Indexed branch: release"
+    data["files"].append(path)
+    case = data["cases"][0]
+    case["compact"] = f"{path}:2 name\nf.py:11\n"
+    assert score_search_replay(data)["ranks"]["first"]["compact"] == 2
+
+
+def test_compact_only_branch_does_not_rank_an_indexed_file():
+    data = archive()
+    data["files"].append("Indexed")
+    data["cases"][0]["compact"] = "Indexed branch: release\nf.py:11\n"
+    assert score_search_replay(data)["ranks"]["first"]["compact"] == 1
+
+    data["files"].append("Indexed branch: release")
+    with pytest.raises(ValueError, match="ambiguous"):
+        score_search_replay(data)

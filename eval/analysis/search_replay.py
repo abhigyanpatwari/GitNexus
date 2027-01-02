@@ -37,14 +37,16 @@ def _display_path(path: str) -> str:
     return re.sub(r"[\x7f-\x9f\u2028\u2029]", lambda m: f"\\u{ord(m[0]):04x}", path)
 
 
-def _pointer_lines(stdout: str, stock: dict) -> list[str]:
-    lines = stdout.splitlines()
-    if not lines or lines[0] == "Partial results":
-        raise ValueError("expected a complete compact reply")
-    # Only the paired response can distinguish diagnostics from file names.
+def _stock_notices(stock: dict) -> list[str]:
     notices = []
     if stock.get("warning"):
         notices.append(stock["warning"])
+    integrity = stock.get("graph_integrity")
+    if integrity is not None:
+        if not isinstance(integrity, dict):
+            raise ValueError("invalid stock graph integrity")
+        if integrity.get("status") == "unverified" and integrity.get("note"):
+            notices.append(integrity["note"])
     stale = stock.get("staleness")
     if stale is not None:
         if not isinstance(stale, dict) or not isinstance(stale.get("status"), str):
@@ -53,12 +55,42 @@ def _pointer_lines(stdout: str, stock: dict) -> list[str]:
             notices.append(stale.get("hint") or stale["status"])
     if not all(isinstance(note, str) for note in notices):
         raise ValueError("invalid stock notice")
-    if lines[: len(notices)] != [_display_path(note) for note in notices] or len(lines) <= len(notices):
+    return [_display_path(note) for note in notices]
+
+
+# queryCompact reports the branch even when the stock backend omits it.
+# A Git ref cannot contain a space or colon; don't consume a file location.
+_BRANCH_HEADER = re.compile(r"Indexed branch: [^ :\x00-\x1f\x7f]+")
+
+
+def _pointer_lines(stdout: str, stock: dict) -> list[str]:
+    lines = stdout.splitlines()
+    branch = stock.get("indexedBranch")
+    unpaired_header = []
+    if branch is not None:
+        if not isinstance(branch, str) or not branch or lines[:1] != [f"Indexed branch: {_display_path(branch)}"]:
+            raise ValueError("invalid or mismatched stock branch")
+        lines = lines[1:]
+    elif lines and _BRANCH_HEADER.fullmatch(lines[0]):
+        # Keep this line for the snapshot ambiguity check in _compact_paths.
+        unpaired_header = lines[:1]
+        lines = lines[1:]
+    if not lines or lines[0] == "Partial results":
+        raise ValueError("expected a complete compact reply")
+    notices = _stock_notices(stock)
+    if lines[: len(notices)] != notices or len(lines) <= len(notices):
         raise ValueError("mismatched or incomplete compact reply")
-    return lines[len(notices) :]
+    pointers = lines[len(notices) :]
+    if any(_BRANCH_HEADER.fullmatch(line) for line in pointers):
+        raise ValueError("misplaced compact branch header")
+    return unpaired_header + pointers
 
 
 def _compact_paths(lines: list[str], files: dict[str, list[str]]) -> list[str]:
+    if lines and _BRANCH_HEADER.fullmatch(lines[0]):
+        if lines[0] in files:
+            raise ValueError("ambiguous compact branch header")
+        lines = lines[1:]
     paths = []
     for line in lines:
         # A file name can itself contain spaces or ":123". Never silently
