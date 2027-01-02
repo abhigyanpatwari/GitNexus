@@ -23,7 +23,6 @@ try {
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
 import type { ExtractedContract, RepoHandle } from '../types.js';
 import { readSafe } from './fs-utils.js';
-import { includeSearchPaths } from '../matching.js';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import { getMaxFileSizeBytes } from '../../ingestion/utils/max-file-size.js';
 import {
@@ -300,16 +299,22 @@ function getLanguageForFile(filePath: string): Parser.Language | null {
 
 interface LocalIncludes {
   files: ReadonlySet<string>;
-  search: ReadonlySet<string>;
+  search: (fromFile: string) => readonly string[];
 }
 
-function isLocalInclude(cleaned: string, directory: string, local: LocalIncludes): boolean {
+function isLocalInclude(
+  cleaned: string,
+  directories: readonly string[],
+  files: ReadonlySet<string>,
+): boolean {
   const candidates = [cleaned];
   if (!/\.[a-zA-Z0-9]+$/.test(cleaned)) {
     for (const ext of HEADER_EXTENSIONS) candidates.push(cleaned + ext);
   }
   return candidates.some(
-    (name) => local.search.has(name) || local.files.has(path.posix.join(directory, name)),
+    (name) =>
+      files.has(name) ||
+      directories.some((directory) => files.has(path.posix.join(directory, name))),
   );
 }
 
@@ -360,7 +365,10 @@ function appendIncludeContracts(
   local: LocalIncludes,
 ): void {
   const normalizedRel = rel.replaceAll('\\', '/');
-  const directory = path.posix.dirname(normalizedRel).toLowerCase();
+  const directories = [
+    path.posix.dirname(normalizedRel).toLowerCase(),
+    ...local.search(normalizedRel).map(normalizeIncludePath),
+  ];
   for (const cleaned of rawIncludes) {
     // Filter: skip known system headers and system path prefixes
     if (isSystemHeader(cleaned)) continue;
@@ -387,7 +395,7 @@ function appendIncludeContracts(
 
     // A matching suffix under an unrelated directory does not establish reachability.
     const normalized = normalizeIncludePath(cleaned);
-    if (isLocalInclude(normalized, directory, local)) continue;
+    if (isLocalInclude(normalized, directories, local.files)) continue;
 
     // Unresolved: emit as consumer contract
     contracts.push({
@@ -432,8 +440,6 @@ export class IncludeExtractor implements ContractExtractor {
     //    that group impact cannot fan out to.
     //    (PR #1156 Codex follow-up: discovery aligned with ingestion.)
     const allFiles = await this.discoverIndexableFiles(repoPath);
-    const files = allFiles.map(normalizeIncludePath);
-    const local = { files: new Set(files), search: new Set(files.flatMap(includeSearchPaths)) };
 
     // 2. Provider: register all header files
     const providers = await this.extractProviders(dbExecutor, repoPath, allFiles);
@@ -443,6 +449,12 @@ export class IncludeExtractor implements ContractExtractor {
     const sourceFiles = allFiles.filter((f) =>
       SOURCE_EXTENSIONS.has(path.extname(f).toLowerCase()),
     );
+    if (!sourceFiles.length) return this.dedupe(providers);
+    const { createQuotedIncludePaths } = await import('../../ingestion/languages/index.js');
+    const local = {
+      files: new Set(allFiles.map(normalizeIncludePath)),
+      search: createQuotedIncludePaths(repoPath),
+    };
     const consumers = await this.extractConsumers(repoPath, sourceFiles, local);
 
     return this.dedupe([...providers, ...consumers]);

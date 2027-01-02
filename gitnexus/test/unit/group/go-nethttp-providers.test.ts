@@ -17,6 +17,7 @@ import { GO_HTTP_PLUGIN } from '../../../src/core/group/extractors/http-patterns
 import { HttpRouteExtractor } from '../../../src/core/group/extractors/http-route-extractor.js';
 import { findLinkedContracts, runExactMatch } from '../../../src/core/group/matching.js';
 import type { RepoHandle, StoredContract } from '../../../src/core/group/types.js';
+import { ParseTimeoutError } from '../../../src/core/tree-sitter/safe-parse.js';
 
 const parser = new Parser();
 
@@ -509,6 +510,47 @@ func routes() {
     const { matched } = runExactMatch(all);
     return matched.map((link) => link.to.symbolRef.name).sort();
   }
+
+  it.each([
+    ['declarations', 'import "net/http"\nvar skipped func(*http.ServeMux) = registerHead'],
+    ['aliases', 'var skipped = registerHead'],
+    ['calls', 'func skipped() { _ = registerHead }'],
+  ])('retains sibling ServeMux bindings when parsing %s times out', async (_, body) => {
+    const files: Record<string, string> = {
+      'main.go': `package main
+import "net/http"
+func main() {
+  m := http.NewServeMux()
+  m.HandleFunc("GET /items", list)
+  registerHead(m)
+}`,
+      'head.go': `package main
+import "net/http"
+func registerHead(m *http.ServeMux) { m.HandleFunc("HEAD /items", status) }`,
+      'slow.go': 'package main\n' + body,
+    };
+    let timeouts = 0;
+    const context = await GO_HTTP_PLUGIN.prepareRepo?.({
+      repoPath: tmpDir,
+      files: Object.keys(files),
+      readFile: (file) => files[file],
+      parser,
+      parseSource(p, source) {
+        if (source === files['slow.go']) {
+          timeouts++;
+          throw new ParseTimeoutError(1, 'slow.go');
+        }
+        return p.parse(source);
+      },
+    });
+    const ids = ['main.go', 'head.go'].flatMap((file) =>
+      GO_HTTP_PLUGIN.scan(parser.parse(files[file]), context, file).map((route) => route.routerId),
+    );
+    expect(timeouts).toBe(1);
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).toBeDefined();
+    expect(ids[1]).toBe(ids[0]);
+  });
 
   it.each([
     ['cmd/a/head.go', ['status']],

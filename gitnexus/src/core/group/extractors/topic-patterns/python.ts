@@ -29,12 +29,13 @@ function importBinding(statement: SyntaxNode, local: string) {
   return undefined;
 }
 
-function shadowsFactory(fn: SyntaxNode, local: string) {
-  return fn.childForFieldName('parameters')?.namedChildren.some((param) => {
+function shadowsFactory(fn: SyntaxNode, use: SyntaxNode) {
+  if (!inFunctionBody(fn, use)) return;
+  return fn.childForFieldName('parameters')?.namedChildren.find((param) => {
     const name =
       param.childForFieldName('name') ??
       (param.type === 'identifier' ? param : param.firstNamedChild);
-    return name?.text === local;
+    return name?.text === use.text;
   });
 }
 
@@ -108,10 +109,7 @@ function* subscriptionBindings<T>(
 }
 
 function subscriptionShadowed(scope: SyntaxNode, name: SyntaxNode) {
-  return (
-    subscriptionLoop(scope, name) ||
-    (inFunctionBody(scope, name) && shadowsFactory(scope, name.text))
-  );
+  return subscriptionLoop(scope, name) || shadowsFactory(scope, name) !== undefined;
 }
 
 function* subscriptionTarget(name: SyntaxNode) {
@@ -133,17 +131,19 @@ function* subscriptionTarget(name: SyntaxNode) {
 
 function subscriptionFactory(value: SyntaxNode | null) {
   if (value?.type !== 'call') return false;
-  const fn = value.childForFieldName('function');
+  return subscriptionType(value.childForFieldName('function'));
+}
+
+function subscriptionType(fn: SyntaxNode | null | undefined) {
   const name = fn?.childForFieldName('object') ?? fn;
   if (name?.type !== 'identifier') return false;
   const member = fn?.childForFieldName('attribute')?.text;
   for (const target of subscriptionTarget(name)) {
     const qualified = member ? `${target}.${member}` : target;
-    if (
-      ['Consumer', 'KafkaConsumer', 'confluent_kafka.Consumer', 'kafka.KafkaConsumer'].includes(
-        qualified,
-      )
-    )
+    // Preserve bare Consumer() in partial files. For an annotation the
+    // generic name Consumer needs a matching Confluent import.
+    if (qualified === 'Consumer' && fn?.parent?.type === 'call') return true;
+    if (['KafkaConsumer', 'confluent_kafka.Consumer', 'kafka.KafkaConsumer'].includes(qualified))
       return true;
   }
   return false;
@@ -168,19 +168,25 @@ function subscriptionLoop(loop: SyntaxNode, receiver: SyntaxNode) {
   );
 }
 
-function subscriptionAssignment(statement: SyntaxNode, receiver: SyntaxNode) {
+function subscriptionAssignment(
+  statement: SyntaxNode,
+  receiver: SyntaxNode,
+  aliases: Map<number, SyntaxNode>,
+) {
   const assignments = subscriptionBindings(statement, receiver, (prev) => {
     if (subscriptionLoop(prev, receiver)) return false;
     if (prev.type === 'import_statement' || prev.type === 'import_from_statement')
       return importBinding(prev, receiver.text) === undefined ? undefined : false;
     if (prev.type !== 'expression_statement') return;
     const assignment = prev.firstNamedChild;
-    if (
-      assignment?.type !== 'assignment' ||
-      !targetBinds(assignment.childForFieldName('left'), receiver.text)
-    )
-      return;
-    return subscriptionFactory(assignment.childForFieldName('right'));
+    if (assignment?.type !== 'assignment') return;
+    const target = assignment.childForFieldName('left');
+    if (!targetBinds(target, receiver.text)) return;
+    if (target?.text !== receiver.text) return false; // Unpacking binds elements, not the client.
+    const value = assignment.childForFieldName('right');
+    // An alias captures the object at assignment, before later rebindings.
+    if (value?.type === 'identifier' || value?.type === 'attribute') aliases.set(value.id, value);
+    return subscriptionFactory(value);
   });
   let assigned: boolean | undefined;
   for (const kafka of assignments) {
@@ -190,20 +196,34 @@ function subscriptionAssignment(statement: SyntaxNode, receiver: SyntaxNode) {
   return assigned;
 }
 
-function kafkaReceiver(receiver: SyntaxNode) {
+function subscriptionReceiver(receiver: SyntaxNode, aliases: Map<number, SyntaxNode>) {
   if (receiver.type === 'call') return subscriptionFactory(receiver);
   // Follow enclosing functions and the module, but never borrow a consumer
   // through a local parameter, loop variable, or sibling branch.
   for (let cursor: SyntaxNode | null = receiver; cursor; cursor = cursor.parent) {
-    if (subscriptionShadowed(cursor, receiver)) return false;
+    if (subscriptionLoop(cursor, receiver)) return false;
+    const parameter = shadowsFactory(cursor, receiver);
+    if (parameter) return subscriptionType(parameter.childForFieldName('type')?.firstNamedChild);
     if (cursor.parent?.type !== 'module' && cursor.parent?.type !== 'block') continue;
-    const assigned = subscriptionAssignment(cursor, receiver);
+    const assigned = subscriptionAssignment(cursor, receiver, aliases);
     if (assigned !== undefined) return assigned;
   }
-  // Preserve the conventional receiver when the constructor lives elsewhere.
-  return (
-    receiver.text === 'consumer' || receiver.childForFieldName('attribute')?.text === 'consumer'
-  );
+  return undefined;
+}
+
+function kafkaReceiver(receiver: SyntaxNode) {
+  // Map iteration follows each alias once. Only an original receiver may
+  // use the conventional name when its constructor lives elsewhere.
+  const aliases = new Map([[receiver.id, receiver]]);
+  for (const source of aliases.values()) {
+    const known = subscriptionReceiver(source, aliases);
+    if (known) return true;
+    if (known === undefined && source.id === receiver.id)
+      return (
+        receiver.text === 'consumer' || receiver.childForFieldName('attribute')?.text === 'consumer'
+      );
+  }
+  return false;
 }
 
 export function decodePythonTopic(decode: TopicMeta['decode']): TopicMeta['decode'] {

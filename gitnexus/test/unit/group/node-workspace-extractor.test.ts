@@ -634,26 +634,29 @@ describe('NodeWorkspaceExtractor', () => {
     },
   );
 
-  it('resolves only the corresponding source for unbuilt package exports', async () => {
-    const links = await contractsFor(
-      `import Local from '@myorg/shared';
+  it.each(['dist', 'build', 'out', 'output'])(
+    'resolves only the corresponding source for unbuilt %s package exports',
+    async (dir) => {
+      const links = await contractsFor(
+        `import Local from '@myorg/shared';
        import Nested from '@myorg/shared/ui/tabs';
        import Missing from '@myorg/shared/missing';`,
-      {
-        'src/index.ts': 'export default class Button {}',
-        'src/ui/tabs.tsx': 'export default class Tabs {}',
-        'src/missing.ts': 'export default class Unrelated {}',
-      },
-      {
-        exports: {
-          '.': './dist/index.js',
-          './ui/*': './dist/ui/*.js',
-          './missing': './dist/other.js',
+        {
+          'src/index.ts': 'export default class Button {}',
+          'src/ui/tabs.tsx': 'export default class Tabs {}',
+          'src/missing.ts': 'export default class Unrelated {}',
         },
-      },
-    );
-    expect(links).toEqual(['@myorg/shared::Button', '@myorg/shared::Tabs']);
-  });
+        {
+          exports: {
+            '.': `./${dir}/index.js`,
+            './ui/*': `./${dir}/ui/*.js`,
+            './missing': `./${dir}/other.js`,
+          },
+        },
+      );
+      expect(links).toEqual(['@myorg/shared::Button', '@myorg/shared::Tabs']);
+    },
+  );
 
   it('falls through unmatched nested conditions and stops at an explicit exclusion', async () => {
     const links = await contractsFor(
@@ -847,6 +850,18 @@ describe('NodeWorkspaceExtractor', () => {
     ["for (require of mocks) {} const Service = require('@myorg/shared');", false],
     ["{ let require; require = stub; } const Service = require('@myorg/shared');", true],
     ["function load(require) { require = stub; } const Service = require('@myorg/shared');", true],
+    ["function useMock() { require = stub; } const Service = require('@myorg/shared');", true],
+    [
+      "const mock = () => { require = stub; }; function load() { const X = require('@myorg/shared'); }",
+      true,
+    ],
+    ["function load() { require = stub; const X = require('@myorg/shared'); }", false],
+    [
+      "function load() { require = stub; return () => { const X = require('@myorg/shared'); }; }",
+      false,
+    ],
+    ["(() => { require = stub; })(); const X = require('@myorg/shared');", false],
+    ["namespace Outer { namespace require {} const X = require('@myorg/shared'); }", false],
     ["const Service = require('@myorg/shared'); { require = stub; }", true],
     ["function load(require) {} const X = require('@myorg/shared');", true],
     ["function load(x = (() => { const X = require('@myorg/shared'); })()) { var require; }", true],

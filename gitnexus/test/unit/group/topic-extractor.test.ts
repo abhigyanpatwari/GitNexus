@@ -840,6 +840,75 @@ for reader in others:
       ]);
     });
 
+    it('follows Python Kafka aliases at assignment time, including instance attributes', async () => {
+      writeFile(
+        'app/reader.py',
+        `from kafka import KafkaConsumer
+reader = KafkaConsumer()
+client = reader
+saved = client
+reader = Events()
+client.subscribe(['orders'])
+client = Events()
+client.subscribe(['rebound'])
+saved.subscribe(['saved'])
+first, second = saved
+first.subscribe(['unpacked'])
+unknown = consumer
+unknown.subscribe(['unproven'])
+class Handler:
+    def listen(self):
+        reader = KafkaConsumer()
+        self.consumer = reader
+        self.consumer.subscribe(['instance'])
+        self.consumer = Events()
+        self.consumer.subscribe(['other'])
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::instance',
+        'topic::orders',
+        'topic::saved',
+      ]);
+    });
+
+    it('requires Kafka type evidence for Python subscriber parameters', async () => {
+      writeFile(
+        'app/reader.py',
+        `from __future__ import annotations
+from kafka import KafkaConsumer
+from confluent_kafka import Consumer as Client
+import kafka as k
+def listen(reader: KafkaConsumer):
+    reader.subscribe(['orders'])
+    reader = Events()
+    reader.subscribe(['rebound'])
+def handle(reader: Client = None):
+    copy = reader
+    copy.subscribe(['alias'])
+def qualified(reader: k.KafkaConsumer):
+    reader.subscribe(['qualified'])
+def other(consumer: Events):
+    consumer.subscribe(['other'])
+def untyped(consumer):
+    consumer.subscribe(['untyped'])
+def unknown(reader: Consumer):
+    reader.subscribe(['unknown'])
+listen(KafkaConsumer())
+from events import KafkaConsumer
+def unrelated(reader: KafkaConsumer):
+    reader.subscribe(['unrelated'])
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::alias',
+        'topic::orders',
+        'topic::qualified',
+      ]);
+    });
+
     it('tracks named Python Kafka consumers and rejects unrelated subscribers', async () => {
       writeFile(
         'app/reader.py',
@@ -1122,6 +1191,29 @@ func run(w *Worker, n Named, own *Local) {
       ]);
     });
 
+    it('lets function fields shadow promoted Kafka methods without hiding explicit calls', async () => {
+      writeFile(
+        'worker.go',
+        `package app
+import "github.com/IBM/sarama"
+import "github.com/confluentinc/confluent-kafka-go/v2/kafka"
+type Worker struct {
+  sarama.ConsumerGroup
+  *kafka.Consumer
+  Consume func(ctx any, names []string, handler any) error
+  SubscribeTopics func(names []string, callback any) error
+}
+func run(w *Worker) {
+  w.Consume(ctx, []string{"shadowed"}, handler)
+  w.SubscribeTopics([]string{"local"}, nil)
+  w.ConsumerGroup.Consume(ctx, []string{"orders"}, handler)
+  w.Consumer.SubscribeTopics([]string{"events"}, nil)
+}`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual(['topic::events', 'topic::orders']);
+    });
+
     it('checks Kafka fields on instantiated Go receiver types against the declaring struct', async () => {
       writeFile(
         'worker.go',
@@ -1184,6 +1276,65 @@ func (w *Worker) Run() {
         'topic::field.linux',
         'topic::global.darwin',
         'topic::global.linux',
+      ]);
+    });
+
+    it('applies Kafka method overrides only to compatible Go builds', async () => {
+      for (const platform of ['linux', 'windows']) {
+        writeFile(
+          `worker_${platform}.go`,
+          `package app
+import "github.com/IBM/sarama"
+type Worker struct{ sarama.ConsumerGroup }
+func (w *Worker) Run() { w.Consume(ctx, []string{"${platform}"}, handler) }`,
+        );
+      }
+      writeFile(
+        'override_windows.go',
+        'package app\nfunc (*Worker) Consume(ctx any, topics []string, handler any) {}',
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId)).toEqual(['topic::linux']);
+    });
+
+    it('uses Go fields and globals agreed on by the applicable build variants', async () => {
+      for (const platform of ['linux', 'windows']) {
+        const other = platform === 'linux' ? 'queue.ConsumerGroup' : 'Local';
+        writeFile(
+          `types_${platform}.go`,
+          `package app
+import queue "github.com/IBM/sarama"
+type Worker struct{ group queue.ConsumerGroup; optional ${other} }
+var client queue.ConsumerGroup
+var alternate ${other}`,
+        );
+      }
+      writeFile(
+        'run.go',
+        `package app
+func run(w *Worker) {
+  w.group.Consume(ctx, []string{"field"}, handler)
+  client.Consume(ctx, []string{"global"}, handler)
+  w.optional.Consume(ctx, []string{"conflicting-field"}, handler)
+  alternate.Consume(ctx, []string{"conflicting-global"}, handler)
+}`,
+      );
+      writeFile(
+        'premium.go',
+        `//go:build linux
+
+package app
+func retry(w *Worker) {
+  w.optional.Consume(ctx, []string{"linux-field"}, handler)
+  alternate.Consume(ctx, []string{"linux-global"}, handler)
+}`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::field',
+        'topic::global',
+        'topic::linux-field',
+        'topic::linux-global',
       ]);
     });
 

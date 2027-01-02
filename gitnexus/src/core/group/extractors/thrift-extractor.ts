@@ -204,9 +204,7 @@ async function indexThriftPaths(repoPath: string) {
       // A linked directory could hide a matching IDL. For a regular file
       // only the link's own name can shadow a candidate. Never read its contents here.
       if (entry.isSymbolicLink()) {
-        const link = path.join(root, file);
-        const target = path.resolve(path.dirname(link), await fs.readlink(link));
-        if (!(await fs.lstat(target)).isFile()) return;
+        if (!(await fs.stat(path.join(root, file))).isFile()) return;
       } else if (!entry.isFile()) continue;
       const key = entry.name.toLowerCase();
       if (!key.endsWith('.thrift')) continue;

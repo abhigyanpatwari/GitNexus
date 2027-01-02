@@ -287,6 +287,31 @@ int main() { return 0; }`,
       },
     );
 
+    it.each(['-Idemo', '-iquotedemo'])('resolves a local include with %s', async (flag) => {
+      writeFile('compile_flags.txt', flag + '\n');
+      writeFile('demo/ext/api.h', '#pragma once');
+      writeFile('src/main.cpp', '#include "ext/api.h"');
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.map((c) => c.contractId)).toEqual(['include::demo/ext/api.h']);
+    });
+
+    it('does not share configured include roots across translation units', async () => {
+      writeFile('demo/ext/api.h', '#pragma once');
+      writeFile('src/main.cpp', '#include "ext/api.h"');
+      writeFile('src/other.cpp', '#include "ext/api.h"');
+      writeFile(
+        'compile_commands.json',
+        JSON.stringify([
+          { directory: tmpDir, file: 'src/main.cpp', command: 'c++ -Idemo -c src/main.cpp' },
+          { directory: tmpDir, file: 'src/other.cpp', command: 'c++ -Iunused -c src/other.cpp' },
+        ]),
+      );
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(
+        contracts.filter((c) => c.role === 'consumer').map((c) => c.symbolRef.filePath),
+      ).toEqual(['src/other.cpp']);
+    });
+
     it('scans .cu files for includes and resolves local .cuh headers', async () => {
       writeFile('include/kernel.cuh', '#pragma once\nvoid launchKernel();');
       writeFile(

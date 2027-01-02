@@ -2,12 +2,17 @@ import type { SyntaxNode, Tree } from 'tree-sitter';
 import { inSeries } from '../../../../lib/utils.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { stringLiteral } from '../../route-extractors/go-shared.js';
+import {
+  goBuildConstraintsMayOverlap,
+  goFileBuildConstraint,
+  type GoBuildConstraint,
+} from './build-constraints.js';
 import { goPackageDir, inferGoPackageName } from './package-clause.js';
 import { getGoParser } from './query.js';
 import { GoRouteBindings } from './route-bindings.js';
 
 type KafkaClient = 'sarama' | 'confluent';
-type KafkaFields = { named: Map<string, KafkaClient>; embedded: Set<KafkaClient> };
+type KafkaFields = { named: Map<string, KafkaClient | null>; embedded: Set<KafkaClient> };
 type KafkaReceiver = { client: KafkaClient } | { struct: string };
 type TopicCaptures = Readonly<Record<string, SyntaxNode>>;
 
@@ -86,58 +91,85 @@ function receiverEvidence(
   return target.type === 'type_identifier' ? { struct: name } : null;
 }
 
+type TopicVariant<T> = { build: GoBuildConstraint; value: T };
+
+function addTopicFact<T>(facts: Map<string, T[]>, name: string, value: T) {
+  const variants = facts.get(name) ?? [];
+  variants.push(value);
+  facts.set(name, variants);
+}
+
 function newTopicDeclarations() {
   return {
-    fields: new Map<string, KafkaFields | null>(),
-    methods: new Set<string>(),
-    globals: new Map<string, KafkaReceiver | null>(),
+    fields: new Map<string, TopicVariant<KafkaFields>[]>(),
+    methods: new Map<string, GoBuildConstraint[]>(),
+    globals: new Map<string, TopicVariant<KafkaReceiver | null>[]>(),
   };
 }
 
 type TopicDeclarations = ReturnType<typeof newTopicDeclarations>;
 
-function collectKafkaFields(spec: SyntaxNode, imports: KafkaImports, facts: TopicDeclarations) {
+function collectKafkaField(field: SyntaxNode, fields: KafkaFields, imports: KafkaImports) {
+  const target = unwrappedType(field.childForFieldName('type'));
+  if (!target) return;
+  const client = imports.types.get(receiverName(target) ?? '');
+  const names = field.childrenForFieldName('name');
+  if (client && !names.length) {
+    fields.named.set((target.childForFieldName('name') ?? target).text, client);
+    fields.embedded.add(client);
+  }
+  for (const id of names) {
+    // A named field shadows a promoted method even when the field is a function.
+    if (client || id.text === 'Consume' || id.text === 'SubscribeTopics') {
+      fields.named.set(id.text, client ?? null);
+    }
+  }
+}
+
+function collectKafkaFields(
+  spec: SyntaxNode,
+  imports: KafkaImports,
+  facts: TopicDeclarations,
+  build: GoBuildConstraint,
+) {
   const name = spec.childForFieldName('name');
   const type = spec.childForFieldName('type');
   if (!name || type?.type !== 'struct_type' || type.hasError) return;
   const fields: KafkaFields = { named: new Map(), embedded: new Set() };
   for (const field of type.firstNamedChild?.namedChildren ?? []) {
-    const target = unwrappedType(field.childForFieldName('type'));
-    if (!target) continue;
-    const client = imports.types.get(receiverName(target) ?? '');
-    if (!client) continue;
-    const names = field.childrenForFieldName('name');
-    if (!names.length) {
-      fields.named.set((target.childForFieldName('name') ?? target).text, client);
-      fields.embedded.add(client);
-    }
-    for (const id of names) fields.named.set(id.text, client);
+    collectKafkaField(field, fields, imports);
   }
-  facts.fields.set(name.text, facts.fields.has(name.text) ? null : fields);
+  addTopicFact(facts.fields, name.text, { build, value: fields });
 }
 
-function collectKafkaMethod(node: SyntaxNode, facts: TopicDeclarations) {
+function collectKafkaMethod(node: SyntaxNode, facts: TopicDeclarations, build: GoBuildConstraint) {
   const name = node.childForFieldName('name')?.text;
   if (name !== 'Consume' && name !== 'SubscribeTopics') return;
   const receiver = node
     .childForFieldName('receiver')
     ?.namedChildren.find((child) => child.type === 'parameter_declaration');
   const owner = unwrappedType(receiver?.childForFieldName('type') ?? null);
-  if (owner) facts.methods.add(owner.text + '.' + name);
+  if (owner) addTopicFact(facts.methods, owner.text + '.' + name, build);
 }
 
-function collectKafkaGlobals(spec: SyntaxNode, imports: KafkaImports, facts: TopicDeclarations) {
+function collectKafkaGlobals(
+  spec: SyntaxNode,
+  imports: KafkaImports,
+  facts: TopicDeclarations,
+  build: GoBuildConstraint,
+) {
   const values = spec.childForFieldName('value')?.namedChildren;
   for (const [index, name] of spec.childrenForFieldName('name').entries()) {
     const node = spec.childForFieldName('type') ?? values?.[index] ?? null;
     const evidence = receiverEvidence(node, imports);
-    facts.globals.set(name.text, facts.globals.has(name.text) ? null : evidence);
+    addTopicFact(facts.globals, name.text, { build, value: evidence });
   }
 }
 
 function collectTopicDeclarations(
   root: SyntaxNode,
   facts: TopicDeclarations,
+  build: GoBuildConstraint,
   imports = kafkaImports(root),
 ) {
   const pending = [...root.namedChildren];
@@ -149,33 +181,49 @@ function collectTopicDeclarations(
         pending.push(...node.namedChildren);
         break;
       case 'type_spec':
-        collectKafkaFields(node, imports, facts);
+        collectKafkaFields(node, imports, facts, build);
         break;
       case 'method_declaration':
-        collectKafkaMethod(node, facts);
+        collectKafkaMethod(node, facts, build);
         break;
       case 'var_spec':
-        collectKafkaGlobals(node, imports, facts);
+        collectKafkaGlobals(node, imports, facts, build);
         break;
     }
   }
 }
 
-function goTopicContext(root: SyntaxNode, shared?: TopicDeclarations) {
+function goTopicContext(
+  root: SyntaxNode,
+  shared: TopicDeclarations | undefined,
+  build: GoBuildConstraint,
+) {
   const imports = kafkaImports(root);
   const local = newTopicDeclarations();
-  collectTopicDeclarations(root, local, imports);
+  collectTopicDeclarations(root, local, build, imports);
+  // Test only referenced names, once per sibling constraint in this file.
+  const eligibility = new Map<GoBuildConstraint, boolean>();
+  const compatible = (other: GoBuildConstraint) => {
+    const result = eligibility.get(other) ?? goBuildConstraintsMayOverlap(build, other);
+    eligibility.set(other, result);
+    return result;
+  };
+  const eligible = (variant: TopicVariant<unknown>) => compatible(variant.build);
   // A declaration in this file applies whenever this file builds. Siblings
   // can have a conflicting declaration for another platform.
   return {
     imports,
     bindings: new GoRouteBindings(root),
-    hasMethod: (method: string) => local.methods.has(method) || shared?.methods.has(method),
-    fields: (name: string) =>
-      local.fields.has(name) ? local.fields.get(name) : shared?.fields.get(name),
+    hasMethod: (method: string) =>
+      local.methods.has(method) || shared?.methods.get(method)?.some(compatible),
+    fields: (name: string) => local.fields.get(name) ?? shared?.fields.get(name)?.filter(eligible),
     global: (name: string) =>
-      local.globals.has(name) ? local.globals.get(name) : shared?.globals.get(name),
+      local.globals.get(name) ?? shared?.globals.get(name)?.filter(eligible),
   };
+}
+
+function allAgree<T>(variants: TopicVariant<T>[] | undefined, matches: (value: T) => boolean) {
+  return !!variants?.length && variants.every(({ value }) => matches(value));
 }
 
 function isKafkaReceiver(
@@ -191,12 +239,15 @@ function isKafkaReceiver(
     if (!evidence) return false;
     if ('client' in evidence) return !field && evidence.client === client;
     const fields = context.fields(evidence.struct);
-    if (field) return fields?.named.get(field) === client;
+    if (field) return allAgree(fields, (value) => value.named.get(field) === client);
     const method = client === 'sarama' ? 'Consume' : 'SubscribeTopics';
-    return !!fields?.embedded.has(client) && !context.hasMethod(evidence.struct + '.' + method);
+    return (
+      !context.hasMethod(evidence.struct + '.' + method) &&
+      allAgree(fields, (value) => value.embedded.has(client) && !value.named.has(method))
+    );
   };
   const binding = bindings.lookup(owner);
-  if (!binding) return matches(context.global(owner.text) ?? null);
+  if (!binding) return allAgree(context.global(owner.text), matches);
   if (binding.type) return matches(receiverEvidence(binding.type, imports, bindings));
   return (
     binding.values.length > 0 &&
@@ -204,7 +255,7 @@ function isKafkaReceiver(
   );
 }
 
-function bindGoTopics(shared?: TopicDeclarations) {
+function bindGoTopics(shared?: TopicDeclarations, build: GoBuildConstraint = null) {
   const contexts = new WeakMap<Tree, ReturnType<typeof goTopicContext>>();
   return (value: SyntaxNode, captures: TopicCaptures) => {
     const receiver = captures.group ?? captures.subscriber ?? captures.readerPackage;
@@ -212,7 +263,7 @@ function bindGoTopics(shared?: TopicDeclarations) {
       const tree = receiver.tree;
       let context = contexts.get(tree);
       if (!context) {
-        context = goTopicContext(tree.rootNode, shared);
+        context = goTopicContext(tree.rootNode, shared, build);
         contexts.set(tree, context);
       }
       if (captures.readerPackage) {
@@ -242,7 +293,7 @@ export function prepareGoTopics(
     siblings.push(file);
     directories.set(dir, siblings);
   }
-  const decoders = new Map<string, typeof decodeGoTopic>();
+  const packages = new Map<string, TopicDeclarations>();
   return async (file: string, source: string) => {
     if (!/\b(?:Consume|SubscribeTopics)\b/.test(source)) return;
     const dir = goPackageDir(file);
@@ -250,8 +301,9 @@ export function prepareGoTopics(
     const name = inferGoPackageName(source);
     if (!name || !siblings || siblings.length < 2) return;
     const key = JSON.stringify([dir, name]);
-    const cached = decoders.get(key);
-    if (cached) return cached;
+    const build = goFileBuildConstraint(file, source);
+    const cached = packages.get(key);
+    if (cached) return bindGoTopics(cached, build);
     const facts = newTopicDeclarations();
     await inSeries(siblings, async (sibling) => {
       const text = file === sibling ? source : readFile(sibling);
@@ -265,13 +317,13 @@ export function prepareGoTopics(
       await releaseTrees();
       try {
         const tree = parseSourceSafe(getGoParser(), text, undefined, undefined, sibling);
-        collectTopicDeclarations(tree.rootNode, facts);
+        collectTopicDeclarations(tree.rootNode, facts, goFileBuildConstraint(sibling, text));
       } catch {
         // A malformed sibling supplies no type evidence.
       }
     });
-    const decode = bindGoTopics(structuredClone(facts));
-    decoders.set(key, decode);
-    return decode;
+    const declarations = structuredClone(facts);
+    packages.set(key, declarations);
+    return bindGoTopics(declarations, build);
   };
 }

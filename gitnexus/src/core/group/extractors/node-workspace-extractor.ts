@@ -4,6 +4,10 @@ import type Parser from 'tree-sitter';
 import type { SyntaxNode } from 'tree-sitter';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import { findImplementationSibling } from '../../ingestion/filesystem-walker.js';
+import {
+  FUNCTION_NODE_TYPES,
+  outerParenthesizedExpression,
+} from '../../ingestion/utils/ast-helpers.js';
 import type { WorkspaceModuleResolver } from '../../ingestion/languages/index.js';
 import {
   decodeIdentifierEscapes,
@@ -436,8 +440,8 @@ async function packageEntryFile(
     const file = await resolveDefaultFile(stem, files, resolver, commonJs);
     if (file) return file;
     // Build output may be ignored. Preserve the full declared path under src.
-    if (!stem.startsWith('dist/')) continue;
-    const src = 'src/' + stem.slice('dist/'.length);
+    const src = stem.replace(/^(?:dist|build|out|output)\//, 'src/');
+    if (src === stem) continue;
     const source = await resolveDefaultFile(src, files, resolver, commonJs);
     if (source) return source;
     const declarationSource = src.replace(/\.d\.([cm]?ts)$/, '.$1');
@@ -561,6 +565,26 @@ function requiredPropertyName(item: SyntaxNode) {
     : item.childForFieldName('key')?.text;
 }
 
+// A deferred write affects subsequent reads in that function and its closures.
+// Only a direct invocation also runs the write in the enclosing context.
+function recordRequireWrite(write: SyntaxNode, first: Map<number, number>) {
+  let at =
+    write.type === 'for_in_statement'
+      ? (write.childForFieldName('body')?.startIndex ?? write.endIndex)
+      : write.endIndex;
+  for (let scope = write.parent; scope; scope = scope.parent) {
+    if (scope.parent && !FUNCTION_NODE_TYPES.has(scope.type) && scope.type !== 'generator_function')
+      continue;
+    first.set(scope.id, Math.min(first.get(scope.id) ?? Infinity, at));
+    if (scope.type !== 'function_expression' && scope.type !== 'arrow_function') return;
+    const callee = outerParenthesizedExpression(scope);
+    const call = callee.parent;
+    if (call?.type !== 'call_expression' || call.childForFieldName('function')?.id !== callee.id)
+      return;
+    at = call.endIndex;
+  }
+}
+
 function localRequireScopes(root: SyntaxNode) {
   const scopes = new Set<number>();
   const writes: SyntaxNode[] = [];
@@ -574,19 +598,17 @@ function localRequireScopes(root: SyntaxNode) {
     if (isAssignment(owner)) writes.push(owner);
     else scopes.add(bindingScope(owner).id);
   }
-  // A write with no local declaration replaces the module's loader. A loop
-  // assigns its target before its body, after evaluating its iterable.
-  const write = writes.find((owner) => nearestBinding(owner, scopes) === undefined);
-  const changedAt =
-    write?.type === 'for_in_statement'
-      ? write.childForFieldName('body')?.startIndex
-      : write?.endIndex;
+  const first = new Map<number, number>();
+  for (const write of writes) {
+    if (nearestBinding(write, scopes) === undefined) recordRequireWrite(write, first);
+  }
   return {
     shadows(node: SyntaxNode) {
-      return (
-        (changedAt !== undefined && node.startIndex >= changedAt) ||
-        nearestBinding(node, scopes) !== undefined
-      );
+      for (let scope = node.parent; scope; scope = scope.parent) {
+        if (scopes.has(scope.id) || node.startIndex >= (first.get(scope.id) ?? Infinity))
+          return true;
+      }
+      return false;
     },
   };
 }

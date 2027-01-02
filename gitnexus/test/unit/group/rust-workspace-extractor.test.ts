@@ -516,6 +516,21 @@ describe('RustWorkspaceExtractor', () => {
       [],
     ],
     [
+      'when nested cfg_attr disables a local module and an import',
+      '#[cfg_attr(all(), cfg_attr(all(), cfg(any())))] mod shared;\nuse shared::Foo;\n#[cfg_attr(all(), cfg_attr(not(any()), cfg(any())))] use shared::Hidden;',
+      ['Foo'],
+    ],
+    [
+      'when an inactive outer cfg_attr leaves the local module enabled',
+      '#[cfg_attr(any(), cfg_attr(all(), cfg(any())))] mod shared;\nuse shared::Local;',
+      [],
+    ],
+    [
+      'when nested cfg_attr depends on an outer feature',
+      '#[cfg_attr(feature="external", cfg_attr(all(), cfg(any())))] mod shared;\nuse shared::Foo;\n#[cfg(not(feature="external"))] use shared::Local;',
+      ['Foo'],
+    ],
+    [
       'in debug builds outside tests',
       '#[cfg(test)] mod shared;\n#[cfg(debug_assertions)]\nuse shared::Local;',
       ['Local'],

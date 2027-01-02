@@ -99,6 +99,7 @@ function crossLinkKey(link: CrossLink, symbolKey: (endpoint: CrossLinkEndpoint) 
   return [
     link.type,
     link.contractId,
+    link.providerContractId ?? link.contractId,
     link.matchType,
     symbolKey(link.from),
     symbolKey(link.to),

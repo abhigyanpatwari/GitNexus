@@ -1230,6 +1230,20 @@ new services.AuthServiceClient(1);`,
       expect(contracts.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
     });
 
+    it('binds a nested namespace name in the enclosing namespace only', async () => {
+      writeFile(
+        'src/client.ts',
+        `import * as services from './auth_grpc_pb';
+namespace Outer {
+  namespace services { export class FakeServiceClient {} }
+  new services.FakeServiceClient();
+}
+new services.AuthServiceClient();`,
+      );
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
+    });
+
     it('keeps var declarations inside a TypeScript namespace', async () => {
       writeFile(
         'src/client.ts',

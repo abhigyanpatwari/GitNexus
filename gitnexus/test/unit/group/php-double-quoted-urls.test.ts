@@ -89,6 +89,71 @@ function change($copy, /* url */ string &$target) { $target='/api/orders'; }`),
     ).toEqual(expected);
   });
 
+  it.each([
+    ["call_user_func_array('change', [&$path]);", []],
+    ["call_user_func_array(args: array('target' => &$path), callback: 'change');", []],
+    ["call_user_func_array('change', ['copy' => &$other, 'target' => &$path]);", []],
+    ["call_user_func_array('change', [$path]);", [['GET', '/api/users']]],
+    ["call_user_func_array('change', [&$other, &$path]);", [['GET', '/api/users']]],
+    [
+      "call_user_func_array('change', ['copy' => &$path, 'target' => &$other]);",
+      [['GET', '/api/users']],
+    ],
+    ["call_user_func('change', $path);", [['GET', '/api/users']]],
+  ] as const)(
+    'matches callback array references to declared parameters in %s',
+    (call, expected) => {
+      expect(
+        consumers(`$path='/api/users';
+function change(&$target, $copy = null) { $target='/api/orders'; }
+${call}
+new Request('GET', $path);`),
+      ).toEqual(expected);
+    },
+  );
+
+  it.each([
+    ['C::change($path);', []],
+    ['c::CHANGE(target: $path);', []],
+    ['(new C())->update($path);', []],
+    ['$c = new C(); $c->update($path);', []],
+    ['Other::change($path);', [['GET', '/api/users']]],
+    ['$later = C::change(...);', [['GET', '/api/users']]],
+    ['$c = new C(); $c = new Other(); $c->update($path);', [['GET', '/api/users']]],
+  ] as const)('checks references against the called PHP method in %s', (call, expected) => {
+    expect(
+      consumers(`$path='/api/users';
+class C {
+  static function change(&$target) { $target='/api/orders'; }
+  function update(&$target) { $target='/api/orders'; }
+}
+class Other {
+  static function change($target) {}
+  function update($target) {}
+}
+${call}
+new Request('GET', $path);`),
+    ).toEqual(expected);
+  });
+
+  it('uses the containing PHP class for self and this reference calls', () => {
+    expect(
+      consumers(`namespace App;
+class C {
+  static function change(&$target) { $target='/api/orders'; }
+  function update(&$target) { $target='/api/orders'; }
+  function send() {
+    $path='/api/users';
+    self::change($path);
+    new Request('GET', $path);
+    $path='/api/items';
+    $this->update($path);
+    new Request('POST', $path);
+  }
+}`),
+    ).toEqual([]);
+  });
+
   it('checks imported reference parameters inside a method without touching file locals', () => {
     expect(
       consumers(String.raw`namespace App;

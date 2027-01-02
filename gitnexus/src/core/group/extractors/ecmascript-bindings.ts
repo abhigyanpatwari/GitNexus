@@ -54,9 +54,12 @@ export function bindingScope(owner: Parser.SyntaxNode): Parser.SyntaxNode {
     (scope.type === 'variable_declarator' && scope.parent?.type === 'variable_declaration') ||
     (scope.type === 'for_in_statement' && scope.childForFieldName('kind')?.type === 'var');
   if (
-    ['function_declaration', 'generator_function_declaration', 'function_signature'].includes(
-      scope.type,
-    )
+    [
+      'function_declaration',
+      'generator_function_declaration',
+      'function_signature',
+      'internal_module',
+    ].includes(scope.type)
   ) {
     scope = scope.parent ?? scope;
   }

@@ -10,6 +10,7 @@ import {
   stringLiteral,
 } from '../../../ingestion/route-extractors/go-shared.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
+import { ParseTimeoutError } from '../../../tree-sitter/safe-parse.js';
 import {
   compilePatterns,
   runCompiledPatterns,
@@ -1260,6 +1261,19 @@ async function prepareGoMuxes(args: GoPrepareArgs): Promise<GoMuxContext | undef
     const groups = await goMuxFilesByDir(args.files);
     if (!groups.size) return;
     const releaseTrees = args.releaseTrees ?? createTreeReleaser();
+    const timedOut = new Set<string>();
+    const parseMuxSource = async (file: string, source: string) => {
+      if (timedOut.has(file)) return;
+      await releaseTrees();
+      try {
+        return args.parseSource(args.parser, source)?.rootNode;
+      } catch (error) {
+        if (!(error instanceof ParseTimeoutError)) throw error;
+        // The parser was reset. Later passes can still use the other files.
+        timedOut.add(file);
+        return;
+      }
+    };
     const modules = new Map<string, MuxModule | null>();
     const packages = new Map<string, MuxHelpers>();
     const candidates = new Map<string, Set<string>>();
@@ -1276,8 +1290,7 @@ async function prepareGoMuxes(args: GoPrepareArgs): Promise<GoMuxContext | undef
         const checkHelpers = /\bServeMux\b/.test(source);
         if (files.length > 1 && /\bvar\b/.test(source)) variableFiles.push(file);
         if (!checkHelpers && !muxProgramImports(source, mod)) return;
-        await releaseTrees();
-        const root = args.parseSource(args.parser, source)?.rootNode;
+        const root = await parseMuxSource(file, source);
         if (!root) return;
         const name = muxPackageName(root);
         const key = muxPackageKey(file, name);
@@ -1299,8 +1312,7 @@ async function prepareGoMuxes(args: GoPrepareArgs): Promise<GoMuxContext | undef
       await inSeries(variableFiles, async (file) => {
         const source = args.readFile(file);
         if (!source) return;
-        await releaseTrees();
-        const root = args.parseSource(args.parser, source)?.rootNode;
+        const root = await parseMuxSource(file, source);
         if (root) collectMuxAliases(root, muxPackageKey(file, muxPackageName(root)), variables);
       });
       addMuxHelperAliases(packages, variables);
@@ -1315,8 +1327,7 @@ async function prepareGoMuxes(args: GoPrepareArgs): Promise<GoMuxContext | undef
       await inSeries(groups.get(dir) ?? [], async (file) => {
         const source = args.readFile(file);
         if (!source || !names.some((name) => source.includes(name))) return;
-        await releaseTrees();
-        const root = args.parseSource(args.parser, source)?.rootNode;
+        const root = await parseMuxSource(file, source);
         if (!root) return;
         const key = muxPackageKey(file, muxPackageName(root));
         const helpers = muxFileHelpers(root, mod, key, packages);

@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { syncGroup, stableRepoPoolId } from '../../../src/core/group/sync.js';
+import { dedupeCrossLinks } from '../../../src/core/group/normalization.js';
 import { GroupService } from '../../../src/core/group/service.js';
 import { HttpRouteExtractor } from '../../../src/core/group/extractors/http-route-extractor.js';
 import { makeGroupToolPort } from './fixtures.js';
@@ -604,6 +605,29 @@ service OrderService {
       closeSpy.mockRestore();
       await cleanupTempDir(tmpDir);
     }
+  });
+
+  it('keeps distinct HEAD winners on one symbol through sync and bridge deduplication', async () => {
+    const head = makeContract('http::HEAD::/items', 'provider', 'api');
+    head.meta = { headRouters: ['first'] };
+    const get = {
+      ...head,
+      contractId: 'http::GET::/items',
+      meta: { headRouters: ['second'], acceptsHead: true },
+    };
+    const caller = makeContract(head.contractId, 'consumer', 'client');
+    const result = await syncGroup(makeConfig({ api: 'api-repo', client: 'web-repo' }), {
+      extractorOverride: async () => [head, get, get, caller],
+      skipWrite: true,
+    });
+
+    expect(result.crossLinks.map((link) => link.providerContractId).sort()).toEqual([
+      get.contractId,
+      head.contractId,
+    ]);
+    expect(dedupeCrossLinks([...result.crossLinks, ...result.crossLinks])).toEqual(
+      result.crossLinks,
+    );
   });
 
   it('dedupes duplicate wildcard cross-links during sync', async () => {

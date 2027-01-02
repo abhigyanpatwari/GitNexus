@@ -108,6 +108,8 @@ export interface CrossLink {
   to: CrossLinkEndpoint;
   type: ContractType;
   contractId: string;
+  /** A HEAD request can select a GET and a HEAD on different routers of the same handler. */
+  providerContractId?: string;
   matchType: MatchType;
   confidence: number;
   /**

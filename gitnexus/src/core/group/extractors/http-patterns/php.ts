@@ -239,6 +239,12 @@ function capturesMutableVariable(
 }
 
 type WriterSites = ReadonlySet<number> | 'any-call';
+const WRITER_CALLS = [
+  'function_call_expression',
+  'scoped_call_expression',
+  'member_call_expression',
+  'nullsafe_member_call_expression',
+];
 
 function containsAssignmentTo(
   node: import('tree-sitter').SyntaxNode,
@@ -247,10 +253,7 @@ function containsAssignmentTo(
   writers?: WriterSites,
 ): boolean {
   if (node.type === 'function_definition') return false;
-  if (
-    node.type === 'function_call_expression' &&
-    (writers === 'any-call' || writers?.has(node.startIndex))
-  )
+  if (WRITER_CALLS.includes(node.type) && (writers === 'any-call' || writers?.has(node.startIndex)))
     return true;
   if (node.type === 'method_declaration' || node.type === 'anonymous_function') {
     if (!capturesMutableVariable(node, target, fileScope)) return false;
@@ -295,6 +298,7 @@ function* functionImports(root: SyntaxNode) {
 function directCallee(call: SyntaxNode) {
   // PHP's first-class callable syntax obtains a closure without invoking it.
   if (call.childForFieldName('arguments')?.firstNamedChild?.type === 'variadic_placeholder') return;
+  if (call.type !== 'function_call_expression') return call.childForFieldName('name');
   const target = call.childForFieldName('function');
   let inner = target;
   while (inner?.type === 'parenthesized_expression') {
@@ -305,6 +309,32 @@ function directCallee(call: SyntaxNode) {
     inner?.type === 'variable_name'
     ? inner
     : target;
+}
+
+function localInstance(receiver: SyntaxNode) {
+  const statement = receiver.closest(['expression_statement', 'return_statement']);
+  for (let prev = statement?.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
+    const expr = prev.type === 'expression_statement' && prev.firstNamedChild;
+    if (
+      expr &&
+      expr.type === 'assignment_expression' &&
+      expr.childForFieldName('left')?.text === receiver.text
+    )
+      return expr.childForFieldName('right');
+    if (containsAssignmentTo(prev, receiver.text, false)) break;
+  }
+  return null;
+}
+
+function methodClass(call: SyntaxNode) {
+  let receiver = call.childForFieldName('scope') ?? call.childForFieldName('object');
+  if (!receiver) return;
+  if (receiver.text === '$this' || ['self', 'static'].includes(receiver.text.toLowerCase()))
+    return call.closest(['class_declaration'])?.childForFieldName('name');
+  if (['name', 'qualified_name', 'relative_name'].includes(receiver.type)) return receiver;
+  if (receiver.type === 'variable_name') receiver = localInstance(receiver);
+  while (receiver?.type === 'parenthesized_expression') receiver = receiver.firstNamedChild;
+  if (receiver?.type === 'object_creation_expression') return receiver.firstNamedChild;
 }
 
 function referenceParameters(node: SyntaxNode) {
@@ -329,12 +359,37 @@ function argumentVariable(argument: SyntaxNode) {
   return value?.type === 'variable_name' ? value.text : undefined;
 }
 
-function callbackArgument(call: SyntaxNode) {
-  const argument = call.childForFieldName('arguments')?.namedChildren.find((arg) => {
-    const name = arg.childForFieldName('name');
-    return arg.type === 'argument' && (!name || name.text === 'callback');
-  });
+function callbackArgument(call: SyntaxNode, field: 'callback' | 'args' = 'callback') {
+  const args = call
+    .childForFieldName('arguments')
+    ?.namedChildren.filter((arg) => arg.type === 'argument');
+  const argument =
+    args?.find((arg) => arg.childForFieldName('name')?.text === field) ??
+    args?.[field === 'callback' ? 0 : 1];
   return argument && argumentValue(argument);
+}
+
+// call_user_func_array only forwards references explicitly stored in
+// the array. A string key selects a named parameter.
+function* arrayArguments(array: SyntaxNode) {
+  for (const item of array.namedChildren) {
+    if (item.type !== 'array_element_initializer') continue;
+    const parts = item.namedChildren.filter((part) => !part.isExtra);
+    const key = parts.length > 1 ? parts[0] : undefined;
+    const value = parts.at(-1);
+    yield {
+      name: key && isPhpString(key) ? phpStringText(key) : undefined,
+      variable: value?.type === 'by_ref' ? argumentVariable(value) : undefined,
+    };
+  }
+}
+
+function* argumentEntries(call: SyntaxNode) {
+  if (call.type === 'array_creation_expression') return yield* arrayArguments(call);
+  for (const arg of call.childForFieldName('arguments')?.namedChildren ?? []) {
+    if (arg.type !== 'argument') continue;
+    yield { name: arg.childForFieldName('name')?.text, variable: argumentVariable(arg) };
+  }
 }
 
 // PHP passes a variable by reference according to the declaration, even
@@ -343,14 +398,11 @@ function* referenceArguments(call: SyntaxNode, params: SyntaxNode[]) {
   const last = params.at(-1);
   const variadic = last?.type === 'variadic_parameter' ? last : undefined;
   let index = 0;
-  for (const arg of call.childForFieldName('arguments')?.namedChildren ?? []) {
-    if (arg.type !== 'argument') continue;
-    const name = arg.childForFieldName('name')?.text;
+  for (const { name, variable } of argumentEntries(call)) {
     const param = name
       ? params.find((p) => p.childForFieldName('name')?.text === '$' + name)
       : params[index++];
     if (!(param ?? variadic)?.childForFieldName('reference_modifier')) continue;
-    const variable = argumentVariable(arg);
     if (variable) yield variable;
   }
 }
@@ -393,6 +445,25 @@ function globalFunctions(root: SyntaxNode) {
       .descendantsOfType(['function_definition', 'anonymous_function', 'arrow_function'])
       .map((node) => [definition(node), referenceParameters(node)] as const),
   );
+  // Resolve reference parameters against the declaring class. Matching a
+  // method name alone would invalidate calls on unrelated objects.
+  const methods = new Set<string>();
+  for (const method of root.descendantsOfType('method_declaration')) {
+    const params = referenceParameters(method);
+    const owner = method.closest(['class_declaration'])?.childForFieldName('name');
+    const name = method.childForFieldName('name');
+    if (!params || !owner || !name) continue;
+    methods.add(fold(name.text));
+    declared.set(namespaceAt(method).prefix + fold(owner.text + '::' + name.text), params);
+  }
+  const methodTarget = (call: SyntaxNode, method: string) => {
+    if (!methods.has(method)) return;
+    const owner = methodClass(call);
+    if (!owner) return;
+    const name = fold(owner.text);
+    const prefix = name.startsWith('\\') ? '' : namespaceAt(call).prefix;
+    return prefix + name.replace(/^(?:namespace)?\\/, '') + '::' + method;
+  };
   const callbackTarget = (callee: SyntaxNode, globals?: GlobalWrites) => {
     if (callee.type === 'anonymous_function' || callee.type === 'arrow_function')
       return definition(callee);
@@ -407,6 +478,7 @@ function globalFunctions(root: SyntaxNode) {
   const calledFunction = (call: SyntaxNode, globals?: GlobalWrites) => {
     const callee = directCallee(call);
     if (!callee) return;
+    if (call.type !== 'function_call_expression') return methodTarget(call, fold(callee.text));
     if (['anonymous_function', 'arrow_function', 'variable_name'].includes(callee.type))
       return callbackTarget(callee, globals);
     const name = fold(callee.text);
@@ -419,11 +491,13 @@ function globalFunctions(root: SyntaxNode) {
   };
   const invokedFunction = (call: SyntaxNode, globals?: GlobalWrites) => {
     const name = calledFunction(call, globals);
-    if (name !== 'call_user_func' && name !== 'call_user_func_array')
-      return { name, params: name && declared.get(name) };
-    // The dispatcher's arguments are not the callback's by-reference parameters.
+    if (name !== 'call_user_func' && name !== 'call_user_func_array') return { name, args: call };
     const callback = callbackArgument(call);
-    return { name: callback && callbackTarget(callback, globals), params: undefined };
+    const args = name === 'call_user_func_array' && callbackArgument(call, 'args');
+    return {
+      name: callback && callbackTarget(callback, globals),
+      args: args && args.type === 'array_creation_expression' ? args : undefined,
+    };
   };
   return { definition, invokedFunction, declared };
 }
@@ -437,10 +511,11 @@ function globalWriterGraph(
   const callers = new Map<string | null, { site: number; caller?: string }[]>();
   const references = new Map<string, Set<number>>();
   for (const call of calls) {
-    const { name, params } = functions.invokedFunction(call, globals);
+    const { name, args } = functions.invokedFunction(call, globals);
     if (name === undefined || (name !== null && !functions.declared.has(name))) continue;
-    if (params) {
-      for (const variable of referenceArguments(call, params)) {
+    const params = name && functions.declared.get(name);
+    if (params && args) {
+      for (const variable of referenceArguments(args, params)) {
         const sites = references.get(variable) ?? new Set<number>();
         sites.add(call.startIndex);
         references.set(variable, sites);
@@ -530,7 +605,7 @@ function globalWriters(root: SyntaxNode): GlobalWrites {
     return { file: empty, references: empty, imports: new Map() };
   }
   const functions = globalFunctions(root);
-  const calls = root.descendantsOfType('function_call_expression');
+  const calls = root.descendantsOfType(WRITER_CALLS);
   const graph = globalWriterGraph(calls, functions);
   const initial = indexGlobalWriters(declarations, functions, graph);
   if (!graph.callers.has(null)) return initial;

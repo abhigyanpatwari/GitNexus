@@ -126,8 +126,8 @@ export function normalizeContractId(id: string): string {
   }
 }
 
-/** Local header lookup and cross-repo matching use the same include roots. */
-export function includeSearchPaths(file: string): string[] {
+/** Cross-repo provider aliases use conventional, publicly exposed roots. */
+function includeSearchPaths(file: string): string[] {
   const paths = [file];
   const folders = file.split('/');
   for (const [i, folder] of folders.entries()) {
@@ -271,6 +271,10 @@ function matchedLink(
     to: endpoint(provider),
     type: consumer.type,
     contractId: consumer.contractId,
+    ...(consumer.type === 'http' &&
+    normalizeContractId(consumer.contractId).startsWith('http::HEAD::')
+      ? { providerContractId: provider.contractId }
+      : {}),
     matchType,
     confidence: matchType === 'exact' ? 1 : Math.min(provider.confidence, consumer.confidence),
   };
@@ -346,7 +350,7 @@ function servesHead(
   );
 }
 
-export function preferExplicitHead(providers: StoredContract[]): StoredContract[] {
+function preferExplicitHead(providers: StoredContract[]): StoredContract[] {
   const explicit = explicitHeadRoutes(providers);
   return providers.filter((p) => servesHead(p, explicit));
 }
@@ -464,9 +468,10 @@ function recordTopicLink(
 }
 
 function recordLinkEnds(
-  { from, to, contractId, matchType, alsoMatchedExactly }: RegistryLink,
+  { from, to, contractId, matchType, alsoMatchedExactly, providerContractId }: RegistryLink,
   manifestEnds: Set<string>,
   idsBySymbol: Map<string, Set<string>>,
+  selectedProviders: Set<string>,
 ): void {
   for (const [role, end] of [
     ['consumer', from],
@@ -480,6 +485,10 @@ function recordLinkEnds(
     // so the name has to find it as well.
     for (const uid of new Set([end.symbolUid, ''])) {
       const key = symbolKey(role, { ...end, symbolUid: uid });
+      if (role === 'provider' && providerContractId) {
+        selectedProviders.add(JSON.stringify([key, providerContractId]));
+        continue;
+      }
       const ids = idsBySymbol.get(key) ?? new Set();
       idsBySymbol.set(key, ids.add(contractId));
     }
@@ -489,7 +498,7 @@ function recordLinkEnds(
 /**
  * The contracts at both ends of `links`.
  *
- * A matched link records the symbol at each end but only the id of its consumer,
+ * A matched link records the symbol at each end and usually only the id of its consumer,
  * and the provider's id can differ (`http::GET::/users` links to
  * `http::*::/users`). So a contract is linked when its symbol is at that end and
  * its id fits; the id matters because one symbol can carry several contracts. A
@@ -505,6 +514,7 @@ export function findLinkedContracts(
   links: RegistryLink[],
 ): Set<StoredContract> {
   const manifestEnds = new Set<string>();
+  const selectedProviders = new Set<string>();
   const linkedTopics = new Set<StoredContract>();
   let topicLookup: ReturnType<typeof topicEndpointLookup> | undefined;
   const idsBySymbol = new Map<string, Set<string>>();
@@ -513,7 +523,7 @@ export function findLinkedContracts(
       topicLookup ??= topicEndpointLookup(contracts);
       recordTopicLink(topicLookup, link, linkedTopics);
     } else {
-      recordLinkEnds(link, manifestEnds, idsBySymbol);
+      recordLinkEnds(link, manifestEnds, idsBySymbol, selectedProviders);
     }
   }
 
@@ -550,7 +560,14 @@ export function findLinkedContracts(
       }
       if (linkedTopics.has(contract)) return true;
       if (manifestEnds.has(JSON.stringify([role, repo, contractId]))) return true;
-      const ids = idsBySymbol.get(symbolKey(role, contract));
+      const key = symbolKey(role, contract);
+      if (
+        role === 'provider' &&
+        selectedProviders.size &&
+        selectedProviders.has(JSON.stringify([key, contractId]))
+      )
+        return true;
+      const ids = idsBySymbol.get(key);
       if (!ids) return false;
       if (role === 'consumer') return ids.has(contractId);
       return providerLinkMatch(contract, ids);

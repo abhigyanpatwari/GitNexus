@@ -468,10 +468,11 @@ service LoopB extends LoopA { void b() }`,
     },
   );
   it.skipIf(process.platform === 'win32')(
-    'preserves a unique include when an unrelated file is symlinked',
+    'preserves a unique include alongside direct and chained links to an unrelated file',
     async () => {
       writeFile('notes.md', 'docs');
       await fsp.symlink('notes.md', path.join(tmpDir, 'README.md'), 'file');
+      await fsp.symlink('README.md', path.join(tmpDir, 'guide.md'), 'file');
       writeFile('idl/common/base.thrift', 'service Base { void ping() }');
       writeFile(
         'services/user.thrift',

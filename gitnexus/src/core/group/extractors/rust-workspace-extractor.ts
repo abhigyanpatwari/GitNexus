@@ -250,15 +250,20 @@ function cfgAtom(predicate: string) {
   return { flag, enabled, fixed: value === undefined ? undefined : value === enabled };
 }
 
+function* cfgAttributes(attributes: string[]): Iterable<string> {
+  for (const attr of attributes) {
+    if (attr.startsWith('cfg(')) yield attr.slice(4, -1);
+    else if (attr.startsWith('cfg_attr(')) yield* cfgAttr(attr.slice(9, -1));
+  }
+}
+
 // cfg_attr(P, cfg(Q)) keeps the item when P is false or Q is true.
-function* cfgAttr(body: string) {
+function* cfgAttr(body: string): Iterable<string> {
   const [when, ...attributes] = cfgOperands(body);
   if (!when) return;
   const gate = cfgAtom(when);
   if (gate.fixed === false) return;
-  for (const attr of attributes) {
-    if (!attr.startsWith('cfg(')) continue;
-    const predicate = attr.slice(4, -1);
+  for (const predicate of cfgAttributes(attributes)) {
     if (gate.fixed === true) {
       yield predicate;
       continue;

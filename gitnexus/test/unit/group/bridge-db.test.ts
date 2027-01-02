@@ -24,7 +24,11 @@ import {
 } from '../../../src/core/group/bridge-db.js';
 import { getGroupSyncLockDir, withGroupSyncLock } from '../../../src/core/group/group-lock.js';
 import { BRIDGE_SCHEMA_VERSION } from '../../../src/core/group/bridge-schema.js';
-import { runExactMatch, withoutDeclaredProvider } from '../../../src/core/group/matching.js';
+import {
+  findLinkedContracts,
+  runExactMatch,
+  withoutDeclaredProvider,
+} from '../../../src/core/group/matching.js';
 import { retryRename } from '../../../src/storage/fs-atomic.js';
 import type { BridgeHandle, CrossLink } from '../../../src/core/group/types.js';
 import { makeContract } from './fixtures.js';
@@ -46,6 +50,13 @@ import { makeContract } from './fixtures.js';
  * Windows.
  */
 const itLbugReopen = process.platform === 'win32' ? it.skip : it;
+
+function registration(offsets: readonly number[], router = 'api') {
+  return {
+    headRouters: [router],
+    headOrders: offsets.map((offset) => ({ router, stack: 'routes', offset })),
+  };
+}
 
 describe('bridge-db core', () => {
   let tmpDir: string;
@@ -573,10 +584,6 @@ describe('writeBridge + read', () => {
   ] as const)(
     'keeps the winning row when GET at %s and HEAD at %s use one handler',
     async (get, head, winner) => {
-      const registration = (offsets: readonly number[]) => ({
-        headRouters: ['api'],
-        headOrders: offsets.map((offset) => ({ router: 'api', stack: 'routes', offset })),
-      });
       const contracts = [
         makeContract({ repo: 'client', role: 'consumer', contractId: 'http::HEAD::/items' }),
         makeContract({
@@ -610,6 +617,55 @@ describe('writeBridge + read', () => {
     },
   );
 
+  itLbugReopen(
+    'keeps the winning GET on a second router when the same handler loses HEAD',
+    async () => {
+      const contracts = [
+        makeContract({ repo: 'client', role: 'consumer', contractId: 'http::HEAD::/items' }),
+        makeContract({
+          contractId: 'http::GET::/items',
+          symbolUid: 'first',
+          meta: { acceptsHead: true, ...registration([1], 'a') },
+        }),
+        makeContract({
+          contractId: 'http::HEAD::/items',
+          symbolUid: 'shared',
+          meta: registration([2], 'a'),
+        }),
+        makeContract({
+          contractId: 'http::GET::/items',
+          symbolUid: 'shared',
+          meta: { acceptsHead: true, ...registration([1], 'b') },
+        }),
+      ];
+      const { matched, unmatched } = runExactMatch(contracts);
+      expect(unmatched).toEqual([contracts[2]]);
+      expect(findLinkedContracts(contracts, matched)).toEqual(
+        new Set([contracts[0], contracts[1], contracts[3]]),
+      );
+      await writeBridge(tmpDir, {
+        contracts,
+        crossLinks: matched,
+        missingRepos: [],
+        repoSnapshots: {},
+      });
+      const handle = await openBridgeDbReadOnly(tmpDir);
+      if (!handle) throw new Error('Expected the bridge to open');
+      try {
+        const rows = await queryBridge(
+          handle,
+          'MATCH (:Contract)-[:ContractLink]->(b:Contract) RETURN b.symbolUid AS handler, b.contractId AS target ORDER BY handler',
+        );
+        expect(rows).toEqual([
+          { handler: 'first', target: 'http::GET::/items' },
+          { handler: 'shared', target: 'http::GET::/items' },
+        ]);
+      } finally {
+        await closeBridgeDb(handle);
+      }
+    },
+  );
+
   itLbugReopen('stores HEAD on the handler selected for each consumer', async () => {
     const client = { repo: 'client', role: 'consumer', contractId: 'http::HEAD::/items' } as const;
     const contracts = [
@@ -629,8 +685,10 @@ describe('writeBridge + read', () => {
     ];
     const { matched } = runExactMatch(contracts);
     expect(matched.map((link) => link.to.symbolUid)).toEqual(['list', 'status']);
+    const stored = contracts.map((c) => withoutDeclaredProvider(c));
+    expect(findLinkedContracts(stored, matched)).toEqual(new Set(stored.slice(0, 4)));
     await writeBridge(tmpDir, {
-      contracts: contracts.map((c) => withoutDeclaredProvider(c)),
+      contracts: stored,
       crossLinks: matched,
       missingRepos: [],
       repoSnapshots: {},

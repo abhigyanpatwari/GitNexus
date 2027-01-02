@@ -117,6 +117,12 @@ function elixirCode(content: string): string {
   return result;
 }
 
+function startsCall(source: string, offset: number) {
+  const call = /(?:[A-Z]\w*\.)*[a-z_]\w*[?!]?\s*\(/y;
+  call.lastIndex = offset;
+  return call.test(source);
+}
+
 function collectMixDefinitions(code: string) {
   const definitions = new Map<string, string[]>();
   const markers = /\bdefp?\s+(\w+)|^[\t ]*(@\w+)[\t ]+|\bdo\b|\bfn\b|\bend\b/gm;
@@ -134,7 +140,7 @@ function collectMixDefinitions(code: string) {
     // A keyword argument (`do:`) has no matching `end`.
     if (token[0] === 'do' && code[token.index + 2] === ':') continue;
     const bodyStart = token.index + token[0].length;
-    if (token[2] && !'[@('.includes(code[bodyStart])) continue;
+    if (token[2] && !'[@('.includes(code[bodyStart]) && !startsCall(code, bodyStart)) continue;
     if (token[1] || token[2]) {
       finish(token.index);
       current = token[1] ?? token[2];
@@ -182,11 +188,15 @@ function* depsBodies(code: string): Iterable<string> {
 function* dependencyLists(code: string): Iterable<[string, number]> {
   for (const body of depsBodies(code)) {
     let depth = 0;
-    for (const token of body.matchAll(/[[\]]/g)) {
-      if (token[0] === '[') {
-        if (depth === 0) yield [body, token.index + 1];
-        depth++;
-      } else if (depth > 0) depth--;
+    // Skip the outer list flattened by Enum.concat/1. Inside a dependency
+    // list, count every bracket so option tuples stay nested.
+    for (const token of body.matchAll(/(?<![\w.:])Enum\.concat\s*\(\s*\[(?=\s*[[@])|[[\]]/g)) {
+      if (token[0] === ']') depth = Math.max(0, depth - 1);
+      else if (depth > 0) depth++;
+      else if (token[0] === '[') {
+        yield [body, token.index + 1];
+        depth = 1;
+      }
     }
   }
 }
@@ -194,14 +204,12 @@ function* dependencyLists(code: string): Iterable<[string, number]> {
 function mixDependencies(code: string): string[] {
   const deps = new Set<string>();
   const versionOrOptions = /""|@\w+|\w+\s*:|\[/y;
-  const versionCall = /(?:[A-Z]\w*\.)*[a-z_]\w*[?!]?\s*\(/y;
   const versionVariable = /(?!(?:true|false|nil)\b)[a-z_]\w*[?!]?(?=\s*[,}])/y;
   function startsRequirement(source: string, offset: number) {
     versionOrOptions.lastIndex = offset;
-    versionCall.lastIndex = offset;
     versionVariable.lastIndex = offset;
     return (
-      versionOrOptions.test(source) || versionCall.test(source) || versionVariable.test(source)
+      versionOrOptions.test(source) || startsCall(source, offset) || versionVariable.test(source)
     );
   }
   for (const [source, start] of dependencyLists(code)) {
@@ -298,7 +306,7 @@ function resolveModule(expr: string, aliases: Map<string, string>): string {
 
 // Advance to each reference in order so a nested alias cannot escape its block.
 function aliasScopes(code: string) {
-  const markers = /(?<![\w.:])(?:defp?|do|fn|case|cond|receive|else|end)\b|[()[\]{};\n]/g;
+  const markers = /(?<![\w.:])(?:def\w*|do|fn|case|cond|receive|else|end)\b|[()[\]{};\n]/g;
   const clauseHead = /[^;\n]*?->/y;
   let marker = markers.exec(code);
   let aliases = new Map<string, string>();
@@ -339,7 +347,8 @@ function aliasScopes(code: string) {
         aliases = new Map(aliases);
         defining = false;
       }
-    } else if (token === 'def' || token === 'defp') {
+    } else if (token.startsWith('def')) {
+      if (!/^def(?:macro)?p?$/.test(token)) return;
       aliases = inline?.parent ?? aliases;
       inline = undefined;
       defining = true;

@@ -2,6 +2,7 @@ import { dirname, join } from 'path';
 import { perFileSet } from '../../utils/per-file-set.js';
 import {
   collapseRepoPath,
+  loadCFamilyResolutionConfig,
   nearestScope,
   normalizeRepoPath,
   type CTranslationUnitPaths,
@@ -186,6 +187,16 @@ export function resolveCFamilyImport(
   }
 
   return bestMatch;
+}
+
+/** Group sync has its own indexable file set. Share the compiler's search
+ * roots without falling back to unrelated headers with the same suffix. */
+export function createQuotedIncludePaths(repoPath: string) {
+  const config = loadCFamilyResolutionConfig(repoPath, new Set());
+  return (fromFile: string) => {
+    const { user, header } = listsFor(config, fromFile);
+    return user.length ? [...user, ...header] : header;
+  };
 }
 
 function listsFor(
