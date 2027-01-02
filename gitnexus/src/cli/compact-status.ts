@@ -83,7 +83,12 @@ async function fullStatus(options: StatusOptions) {
       storageState: inspection.state,
       message,
     };
-    console.log(options.json ? JSON.stringify(payload) : message);
+    if (options.json) console.log(JSON.stringify(payload));
+    else {
+      console.log(`Repository: ${inspection.repoPath}`);
+      console.log(`Index storage: ${inspection.storagePath || '<unresolved>'}`);
+      console.log(message);
+    }
     process.exitCode = 1;
   }
 }

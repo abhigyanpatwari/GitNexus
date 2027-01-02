@@ -163,7 +163,7 @@ describe('status of an index that belongs to another path', () => {
   ])('reports the reason for %s and fails', async (_, options) => {
     const { statusCliCommand } = await import('../../src/cli/compact-status.js');
     await statusCliCommand(options);
-    expect(output()).toBe(error.message);
+    expect(output()).toBe(`Repository: /repo\nIndex storage: /repo/.gitnexus\n${error.message}`);
     expect(process.exitCode).toBe(1);
 
     vi.mocked(requireStoragePath).mockReset().mockRejectedValueOnce(error);
