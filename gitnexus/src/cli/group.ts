@@ -86,12 +86,9 @@ export function registerGroupCommands(program: Command): void {
     .command('group')
     .description('Manage repository groups for cross-index impact analysis');
 
-  // Every subcommand takes the group name first. A name that cannot name a
-  // directory is an argument error: report it like commander's own, not as the
-  // stack trace of the storage call that rejects it.
   group.hook('preAction', async (_group, subcommand) => {
     const name = subcommand.args[0];
-    if (name === undefined) return;
+    if (name === undefined || (name === '' && subcommand.name() === 'list')) return;
     const { validateGroupName } = await import('../core/group/storage.js');
     try {
       validateGroupName(name);

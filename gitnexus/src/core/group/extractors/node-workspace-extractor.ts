@@ -8,7 +8,13 @@ import {
   decodeIdentifierEscapes,
   decodeStringLiteral,
 } from '../../ingestion/utils/ecmascript-literals.js';
-import { bindingOwner, bindingScope, bindsName, nearestBinding } from './ecmascript-bindings.js';
+import {
+  bindingOwner,
+  bindingScope,
+  bindsName,
+  nearestBinding,
+  staticString,
+} from './ecmascript-bindings.js';
 import type { CypherExecutor } from '../contract-extractor.js';
 import type { GroupManifestLink, ContractRole } from '../types.js';
 import { findWorkspaceFiles } from './workspace-files.js';
@@ -36,7 +42,6 @@ interface ResolvedExport {
 
 interface ImportedSymbol extends ResolvedExport {
   packageName: string;
-  filePath: string;
 }
 
 async function parsePackageManifest(
@@ -176,6 +181,7 @@ interface ExportBinding {
   name: string;
   source?: string;
   wholeModule?: boolean;
+  namespace?: boolean;
 }
 
 interface ModuleExports {
@@ -249,6 +255,13 @@ function recordReExports(
 ) {
   const from = node.childForFieldName('source');
   const source = from && decodeStringLiteral(from.text);
+  const namespace = node.namedChildren.find((child) => child.type === 'namespace_export');
+  const aliasNode = namespace?.lastNamedChild;
+  if (source && aliasNode) {
+    const name = aliasNode.type === 'string' ? decodeStringLiteral(aliasNode.text) : aliasNode.text;
+    if (name) table.named.set(name, { name, source, namespace: true });
+    return;
+  }
   if (source && node.children.some((child) => child.type === '*')) table.stars.push(source);
   const clause = node.namedChildren.find((child) => child.type === 'export_clause');
   for (const spec of clause?.namedChildren ?? []) {
@@ -318,29 +331,42 @@ async function readExports(
   return table.stars.map((source) => ({ name, source }));
 }
 
+function resolveDefaultFile(
+  stem: string,
+  files: ReadonlySet<string>,
+  resolver: WorkspaceModuleResolver,
+  commonJs: boolean,
+): string | null {
+  if (commonJs && resolver.resolveRequire) return resolver.resolveRequire(stem, files);
+  return resolver.resolveFile(stem, files);
+}
+
 function relativeExportFile(
   file: string,
   source: string,
   files: ReadonlySet<string>,
   resolver: WorkspaceModuleResolver,
+  commonJs: boolean,
 ): string | null {
   if (!source.startsWith('./') && !source.startsWith('../')) return null;
-  return resolver.resolveFile(path.posix.join(path.posix.dirname(file), source), files);
+  const stem = path.posix.join(path.posix.dirname(file), source);
+  return resolveDefaultFile(stem, files, resolver, commonJs);
 }
 
 function packageEntryFile(
   entries: readonly string[],
   files: ReadonlySet<string>,
   resolver: WorkspaceModuleResolver,
+  commonJs: boolean,
 ): string | null {
   for (const entry of entries) {
     const stem = entry.replace(/^\.\//, '');
-    const file = resolver.resolveFile(stem, files);
+    const file = resolveDefaultFile(stem, files, resolver, commonJs);
     if (file) return file;
     // Build output may be ignored. Preserve the full declared path under src.
     if (!stem.startsWith('dist/')) continue;
     const src = 'src/' + stem.slice('dist/'.length);
-    const source = resolver.resolveFile(src, files);
+    const source = resolveDefaultFile(src, files, resolver, commonJs);
     if (source) return source;
     const declarationSource = src.replace(/\.d\.([cm]?ts)$/, '.$1');
     if (declarationSource !== src) {
@@ -367,10 +393,17 @@ async function defaultExport(
   binding: ImportBinding,
 ): Promise<ResolvedExport | null> {
   let fallback = binding.name === 'default' ? null : { symbolName: binding.name };
-  const entry = packageEntryFile(entries, files, resolver);
+  const entry = packageEntryFile(entries, files, resolver, binding.mode === 'require');
   if (!entry) return fallback;
   const visited = new Set<string>();
   const pending = [{ file: entry, name: binding.name, wholeModule: binding.wholeModule }];
+  const followExport = (file: string, source: string, exported: ExportBinding) => {
+    // A forwarding source rules out a repository-wide name guess even if
+    // that source is outside this package.
+    fallback = null;
+    const next = relativeExportFile(file, source, files, resolver, !!exported.wholeModule);
+    if (next) pending.push({ file: next, name: exported.name, wholeModule: exported.wholeModule });
+  };
   const declarations = new Map<string, ResolvedExport>();
   for (let item = pending.pop(); item; item = pending.pop()) {
     const { file, name, wholeModule } = item;
@@ -385,6 +418,7 @@ async function defaultExport(
       binding.mode,
       wholeModule,
     )) {
+      if (exported.namespace) return null;
       if (!exported.source) {
         declarations.set(file + '\0' + exported.name, {
           symbolName: exported.name,
@@ -392,12 +426,7 @@ async function defaultExport(
         });
         continue;
       }
-      // An explicit forwarding source rules out a repository-wide name guess,
-      // even when that source lives outside this package.
-      fallback = null;
-      const next = relativeExportFile(file, exported.source, files, resolver);
-      if (next)
-        pending.push({ file: next, name: exported.name, wholeModule: exported.wholeModule });
+      followExport(file, exported.source, exported);
     }
   }
   if (declarations.size > 1) return null;
@@ -447,9 +476,7 @@ function requiredModule(call: SyntaxNode | null): string | null {
   const arg = call
     .childForFieldName('arguments')
     ?.namedChildren.find((child) => child.type !== 'comment');
-  if (arg?.type !== 'string' && arg?.type !== 'template_string') return null;
-  if (arg.namedChildren.some((part) => part.type === 'template_substitution')) return null;
-  return decodeStringLiteral(arg.text);
+  return staticString(arg);
 }
 
 function requiredPropertyName(item: SyntaxNode) {
@@ -517,7 +544,7 @@ async function scanImports(
       if (!packageName || !knownPackages.has(packageName)) continue;
       const symbol = await resolveImport(packageName, binding, resolver);
       if (symbol && isExportedName(binding.name === 'default' ? symbol.symbolName : binding.name))
-        results.push({ packageName, ...symbol, filePath: relFile });
+        results.push({ packageName, ...symbol });
     }
   }
 

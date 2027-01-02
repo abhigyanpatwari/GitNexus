@@ -163,12 +163,17 @@ function setupArguments(setup: SyntaxNode) {
 
 function* dependencyItems(value: SyntaxNode | undefined): Iterable<SyntaxNode> {
   const pending = value ? [value] : [];
-  while (pending.length) {
-    const node = pending.pop();
-    if (node?.type === 'list' || node?.type === 'tuple') yield* node.namedChildren;
-    else if (
-      node?.type === 'parenthesized_expression' ||
-      node?.childForFieldName('operator')?.text === '+'
+  const visited = new Set<number>();
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    if (visited.has(node.id)) continue;
+    visited.add(node.id);
+    if (node.type === 'list' || node.type === 'tuple') yield* node.namedChildren;
+    else if (node.type === 'identifier') {
+      const assigned = setupAssignments(node).get(node.text);
+      if (assigned) pending.push(assigned);
+    } else if (
+      node.type === 'parenthesized_expression' ||
+      node.childForFieldName('operator')?.text === '+'
     ) {
       for (const child of node.namedChildren) pending.push(child);
     }

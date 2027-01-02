@@ -29,6 +29,9 @@ export interface TopicMeta {
   symbolName: string;
   /** A leading caret denotes a subscription pattern in the Confluent clients. */
   allowsRegex?: boolean;
-  /** Decode a static literal, checking any required options against the full captures. */
-  decode: (value: SyntaxNode, captures: CaptureMap) => string | null | undefined;
+  /** Decode the static topic names supplied by a literal or options object. */
+  decode: (
+    value: SyntaxNode,
+    captures: CaptureMap,
+  ) => string | readonly string[] | null | undefined;
 }

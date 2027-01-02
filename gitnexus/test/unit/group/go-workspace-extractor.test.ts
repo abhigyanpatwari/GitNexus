@@ -22,6 +22,10 @@ describe('GoWorkspaceExtractor', () => {
   }
 
   async function contractsFor(files: Record<string, string>) {
+    return (await linksFor(files)).map((link) => link.contract).sort();
+  }
+
+  async function linksFor(files: Record<string, string>) {
     await writeFile('lib/go.mod', 'module org/lib\n');
     await writeFile('app/go.mod', 'module org/app\nrequire org/lib v1.0.0\n');
     for (const [file, source] of Object.entries(files)) await writeFile(file, source);
@@ -29,7 +33,7 @@ describe('GoWorkspaceExtractor', () => {
       { lib: 'lib', app: 'app' },
       new Map(['lib', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
     );
-    return result.links.map((link) => link.contract).sort();
+    return result.links;
   }
 
   it('selects package names separately for each importing file’s build constraints', async () => {
@@ -110,17 +114,13 @@ func f(x any) {
   ])(
     'links mutually exclusive declarations in %s and %s separately',
     async (first, second, a, b) => {
-      await contractsFor({
+      const links = await linksFor({
         ['lib/' + first]: a + 'package lib\ntype Native struct{}\nfunc Open() {}\n',
         ['lib/' + second]: b + 'package lib\ntype Native struct{}\nfunc Open() {}\n',
         'lib/common.go': 'package lib\ntype Other struct{}\nfunc (o Other) Open() {}\n',
         'app/main.go':
           'package main\nimport "org/lib"\nvar _ lib.Native\nfunc main() { lib.Open() }\n',
       });
-      const { links } = await extractGoWorkspaceLinks(
-        { lib: 'lib', app: 'app' },
-        new Map(['lib', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
-      );
       expect(links.map((link) => [link.contract, link.providerFile]).sort()).toEqual([
         ['org/lib::Native', first],
         ['org/lib::Native', second],
@@ -131,15 +131,11 @@ func f(x any) {
   );
 
   it('retains every platform declaring a later name in a constant spec', async () => {
-    await contractsFor({
+    const links = await linksFor({
       'lib/config_linux.go': 'package lib\nconst A, Token = 1, 2\n',
       'lib/config_windows.go': 'package lib\nconst Token = 3\n',
       'app/main.go': 'package main\nimport "org/lib"\nconst Selected = lib.Token\n',
     });
-    const { links } = await extractGoWorkspaceLinks(
-      { lib: 'lib', app: 'app' },
-      new Map(['lib', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
-    );
     expect(links.map(({ providerFile }) => providerFile).sort()).toEqual([
       'config_linux.go',
       'config_windows.go',
@@ -147,29 +143,23 @@ func f(x any) {
   });
 
   it('keeps overlapping candidate declarations in one ambiguous lookup', async () => {
-    expect(
-      await contractsFor({
-        'lib/a.go': '//go:build linux\n\npackage lib\ntype Token struct{}\n',
-        'lib/b.go': '//go:build amd64\n\npackage lib\ntype Token struct{}\n',
-        'app/main.go': 'package main\nimport "org/lib"\nvar _ lib.Token\n',
-      }),
-    ).toEqual(['org/lib::Token']);
+    const links = await linksFor({
+      'lib/a.go': '//go:build linux\n\npackage lib\ntype Token struct{}\n',
+      'lib/b.go': '//go:build amd64\n\npackage lib\ntype Token struct{}\n',
+      'app/main.go': 'package main\nimport "org/lib"\nvar _ lib.Token\n',
+    });
+    expect(links.map((link) => link.contract)).toEqual(['org/lib::Token']);
+    expect(links[0].providerFiles?.slice().sort()).toEqual(['a.go', 'b.go']);
   });
 
   it('retains the selected subpackage and build-compatible files for aliased imports', async () => {
-    await contractsFor({
+    const links = await linksFor({
       'lib/a/decoy.go': 'package a\ntype Token struct{}\n',
       'lib/z/token.go': 'package z\ntype Token struct{}\n',
       'lib/z/other_windows.go': 'package z\ntype Other struct{}\n',
       'app/main_linux.go': 'package main\nimport api "org/lib/z"\nvar _ api.Token\n',
     });
-    const result = await extractGoWorkspaceLinks(
-      { lib: 'lib', app: 'app' },
-      new Map(['lib', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
-    );
-    expect(result.links).toMatchObject([
-      { contract: 'org/lib::Token', providerFile: 'z/token.go' },
-    ]);
+    expect(links).toMatchObject([{ contract: 'org/lib::Token', providerFile: 'z/token.go' }]);
   });
 
   it('selects the parent module when the longer workspace prefix lacks the imported directory', async () => {

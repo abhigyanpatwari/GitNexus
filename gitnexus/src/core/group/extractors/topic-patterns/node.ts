@@ -1,8 +1,6 @@
 import type { SyntaxNode } from 'tree-sitter';
-import {
-  decodeStringLiteral,
-  prototypePropertyKey,
-} from '../../../ingestion/utils/ecmascript-literals.js';
+import { prototypePropertyKey } from '../../../ingestion/utils/ecmascript-literals.js';
+import { staticString } from '../ecmascript-bindings.js';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
 import {
@@ -13,9 +11,7 @@ import {
 import type { TopicMeta } from './types.js';
 
 function staticTopic(value: SyntaxNode): string | null {
-  if (value.hasError || value.namedChildren.some((part) => part.type === 'template_substitution'))
-    return null;
-  return decodeStringLiteral(value.text);
+  return value.hasError ? null : staticString(value);
 }
 
 function optionKey(node: SyntaxNode): string | null {
@@ -25,39 +21,48 @@ function optionKey(node: SyntaxNode): string | null {
   return staticTopic(value);
 }
 
-function overridesTopic(node: SyntaxNode, key: string): boolean {
-  const pending = [node];
-  while (pending.length) {
-    const option = pending.pop();
-    if (!option) break;
+function spreadSource(option: SyntaxNode) {
+  let source = option.namedChildren.find((child) => !child.isExtra);
+  while (source?.type === 'parenthesized_expression')
+    source = source.namedChildren.find((child) => !child.isExtra);
+  return source?.type === 'object' ? source : null;
+}
+
+// Walk in reverse evaluation order. An unknown spread or computed key can
+// replace any earlier value, including one in an enclosing options object.
+function* topicProperties(options: SyntaxNode) {
+  const pending = options.namedChildren.slice();
+  for (let option = pending.pop(); option; option = pending.pop()) {
     if (option.type === 'spread_element') {
-      const source = option.namedChildren.find((child) => !child.isExtra);
-      if (source?.type !== 'object') return true;
-      pending.push(...source.namedChildren);
+      const source = spreadSource(option);
+      if (!source) return;
+      for (const child of source.namedChildren) pending.push(child);
       continue;
     }
+    yield option;
+  }
+}
+
+function effectiveTopicValue(options: SyntaxNode, key: string): SyntaxNode | null {
+  for (const option of topicProperties(options)) {
     const property =
       option.type === 'shorthand_property_identifier'
         ? option
         : (option.childForFieldName('key') ?? option.childForFieldName('name'));
     if (!property) continue;
     const name = optionKey(property);
-    if (name === key || name === null) return true;
+    if (name === null) return null;
+    if (name === key) return option.childForFieldName('value');
   }
-  return false;
+  return null;
 }
 
-function effectiveKey(node: SyntaxNode, key: string) {
-  if (optionKey(node) !== key) return false;
-  // A later property can overwrite the pair inside its object or overwrite
-  // the spread itself in the enclosing subscription options.
-  for (let pair = node.parent; pair; pair = pair.parent?.parent ?? null) {
-    for (let next = pair.nextNamedSibling; next; next = next.nextNamedSibling) {
-      if (overridesTopic(next, key)) return false;
-    }
-    if (pair.parent?.parent?.type !== 'spread_element') break;
-  }
-  return true;
+function kafkaOptions(options: SyntaxNode, key: 'topic' | 'topics') {
+  const value = effectiveTopicValue(options, key);
+  if (!value) return null;
+  if (key === 'topic') return staticTopic(value);
+  if (value.type !== 'array') return null;
+  return value.namedChildren.map(staticTopic).filter((name) => name !== null);
 }
 
 /**
@@ -78,28 +83,24 @@ function effectiveKey(node: SyntaxNode, key: string) {
  * instances — `.js` files use the JavaScript grammar, `.ts` uses
  * TypeScript.typescript, and `.tsx` uses TypeScript.tsx.
  *
- * Every query MUST bind `@value` to the topic literal node.
+ * Bind `@value` to the topic literal or Kafka options object.
  */
 function kafkaTopic(role: TopicMeta['role'], key: 'topic' | 'topics'): PatternSpec<TopicMeta> {
   const [object, property] = role === 'provider' ? ['producer', 'send'] : ['consumer', 'subscribe'];
-  const literal = '[(string) (template_string)] @value';
-  const value = key === 'topics' ? `(array ${literal})` : literal;
-  const pair = `(pair key: [(property_identifier) (string) (computed_property_name)] @key value: ${value})`;
   return {
     meta: {
       role,
       broker: 'kafka',
       confidence: 0.8,
       symbolName: `${object}.${property}`,
-      decode: (node, captures) => (effectiveKey(captures.key, key) ? staticTopic(node) : null),
+      decode: (node) => kafkaOptions(node, key),
     },
     query: `
       (call_expression
         function: (member_expression
           object: (identifier) @obj (#eq? @obj "${object}")
           property: (property_identifier) @prop (#eq? @prop "${property}"))
-        arguments: (arguments
-          (object [${pair} (spread_element (object ${pair}))])))
+        arguments: (arguments . (comment)* . (object) @value))
     `,
   };
 }

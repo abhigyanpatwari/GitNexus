@@ -5,6 +5,7 @@ import {
   runCompiledPatterns,
   type LanguagePatterns,
 } from '../tree-sitter-scanner.js';
+import { declaredVariables, innermostSpan, type SourceSpan } from '../thrift-patterns/jvm.js';
 import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
 
 /**
@@ -62,8 +63,6 @@ const PLAIN_IMPL_BASE_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
-// gRPC stub factories: `XxxGrpc.newStub(ch)`, `XxxGrpc.newBlockingStub(ch)`,
-// `XxxGrpc.newBlockingV2Stub(ch)` and `XxxGrpc.newFutureStub(ch)`.
 const STUB_PATTERNS = compilePatterns({
   name: 'java-grpc-stub',
   language: Java,
@@ -140,78 +139,69 @@ function extractServiceFromImplBase(text: string): string | null {
   return m[1].replace(/Grpc$/, '');
 }
 
-function parameterShadows(scope: Parser.SyntaxNode, name: string) {
-  const params = scope.childForFieldName('parameters');
-  if (!params) return false;
-  if (params.type === 'identifier') return params.text === name;
-  return params.namedChildren.some(
-    (param) =>
-      (param.type === 'identifier' ? param : param.childForFieldName('name'))?.text === name,
-  );
-}
-
-function hasLocalDeclaration(scope: Parser.SyntaxNode, receiver: Parser.SyntaxNode) {
-  for (const statement of scope.namedChildren) {
-    if (statement.startIndex >= receiver.startIndex) break;
-    if (statement.type !== 'local_variable_declaration') continue;
-    if (
-      statement.namedChildren.some(
-        (part) =>
-          part.type === 'variable_declarator' &&
-          part.startIndex < receiver.startIndex &&
-          part.childForFieldName('name')?.text === receiver.text,
-      )
-    )
-      return true;
-  }
-  return false;
-}
-
-function scopeShadows(scope: Parser.SyntaxNode, receiver: Parser.SyntaxNode) {
-  const name = receiver.text;
-  const matches = (node: Parser.SyntaxNode) => node.childForFieldName('name')?.text === name;
-  switch (scope.type) {
-    case 'class_body':
-    case 'interface_body':
-    case 'enum_body':
-      return scope.namedChildren.some(
-        (field) =>
-          ['field_declaration', 'constant_declaration'].includes(field.type) &&
-          field.childrenForFieldName('declarator').some(matches),
-      );
-    case 'catch_clause':
-      return scope.namedChildren.some(
-        (node) => node.type === 'catch_formal_parameter' && matches(node),
-      );
-    case 'enhanced_for_statement':
-      return (
-        matches(scope) &&
-        (scope.childForFieldName('body')?.startIndex ?? Infinity) <= receiver.startIndex
-      );
-    case 'try_with_resources_statement': {
-      // Resource bindings do not extend into catch or finally.
-      const body = scope.childForFieldName('body');
-      if (!body || receiver.startIndex >= body.endIndex) return false;
-      return scope
-        .childForFieldName('resources')
-        ?.namedChildren.some((node) => node.startIndex < receiver.startIndex && matches(node));
+function* receiverBindings(root: Parser.SyntaxNode) {
+  yield* declaredVariables(root);
+  // Interface and enum constants are separate from ordinary field declarations.
+  for (const field of root.descendantsOfType(['constant_declaration', 'enum_constant'])) {
+    const body = field.parent;
+    if (!body) continue;
+    const declarations =
+      field.type === 'enum_constant' ? [field] : field.childrenForFieldName('declarator');
+    for (const declaration of declarations) {
+      const name = declaration.childForFieldName('name')?.text;
+      if (name) yield { name, spans: [{ start: body.startIndex, end: body.endIndex }] };
     }
-    default:
-      return false;
   }
 }
 
-function shadowsStubFactory(receiver: Parser.SyntaxNode) {
-  // A local class or anonymous method can capture bindings in outer methods.
-  for (let scope = receiver.parent; scope; scope = scope.parent) {
-    if (parameterShadows(scope, receiver.text) || scopeShadows(scope, receiver)) return true;
-    if (
-      ['block', 'constructor_body', 'for_statement'].includes(scope.type) &&
-      hasLocalDeclaration(scope, receiver)
-    )
-      return true;
+function stubReceiverScopes(root: Parser.SyntaxNode) {
+  const bindings = new Map<string, SourceSpan[]>();
+  for (const { name, spans } of receiverBindings(root)) {
+    if (!GRPC_SUFFIX_RE.test(name)) continue;
+    const named = bindings.get(name) ?? [];
+    named.push(...spans);
+    bindings.set(name, named);
   }
-  return false;
+  return new Map([...bindings].map(([name, spans]) => [name, innermostSpan(spans)]));
+}
+
+function grpcImports(tree: Parser.Tree) {
+  const imports = new Map<string, string>();
+  for (const match of runCompiledPatterns(GRPC_CLASS_IMPORT_PATTERNS, tree)) {
+    const pkgNode = match.captures.import_pkg;
+    const nameNode = match.captures.import_name;
+    if (pkgNode && nameNode) imports.set(nameNode.text, pkgNode.text);
+  }
+  return imports;
+}
+
+function* stubConsumers(
+  tree: Parser.Tree,
+  protoPackageFor: (serviceName: string) => string | undefined,
+): Iterable<GrpcDetection> {
+  let receivers: ReturnType<typeof stubReceiverScopes> | undefined;
+  for (const match of runCompiledPatterns(STUB_PATTERNS, tree)) {
+    const grpcClsNode = match.captures.grpc_cls;
+    if (!grpcClsNode) continue;
+    const grpcMatch = GRPC_SUFFIX_RE.exec(grpcClsNode.text);
+    if (!grpcMatch) continue;
+    // All generated factories take a single Channel. Ignore comments around it.
+    const args = match.captures.arguments.namedChildren.filter((node) => !node.isExtra);
+    if (args.length !== 1) continue;
+    receivers ??= stubReceiverScopes(tree.rootNode);
+    if (receivers.get(grpcClsNode.text)?.(grpcClsNode.startIndex)) continue;
+    const serviceName = grpcMatch[1];
+    const protoPackage = protoPackageFor(serviceName);
+    yield {
+      role: 'consumer',
+      serviceName,
+      symbolName: `${serviceName}Stub`,
+      source: 'java_stub',
+      confidenceWithProto: 0.75,
+      confidenceWithoutProto: 0.55,
+      ...(protoPackage ? { protoPackage } : {}),
+    };
+  }
 }
 
 export const JAVA_GRPC_PLUGIN: GrpcLanguagePlugin = {
@@ -234,13 +224,7 @@ export const JAVA_GRPC_PLUGIN: GrpcLanguagePlugin = {
     // the same file (rare for grpc — the second import would be a
     // compile error in Java), the last one wins. Java's compiler
     // forbids that case so we don't bother modelling it.
-    const grpcClassImports = new Map<string, string>();
-    for (const match of runCompiledPatterns(GRPC_CLASS_IMPORT_PATTERNS, tree)) {
-      const pkgNode = match.captures.import_pkg;
-      const nameNode = match.captures.import_name;
-      if (!pkgNode || !nameNode) continue;
-      grpcClassImports.set(nameNode.text, pkgNode.text);
-    }
+    const grpcClassImports = grpcImports(tree);
 
     /**
      * Resolve the fully-qualified proto package for a short service
@@ -297,28 +281,7 @@ export const JAVA_GRPC_PLUGIN: GrpcLanguagePlugin = {
       });
     }
 
-    // ─── Consumers: `XxxGrpc.newStub(...)`, `newBlockingStub(...)`, … ─
-    for (const match of runCompiledPatterns(STUB_PATTERNS, tree)) {
-      const grpcClsNode = match.captures.grpc_cls;
-      if (!grpcClsNode) continue;
-      const grpcMatch = GRPC_SUFFIX_RE.exec(grpcClsNode.text);
-      if (!grpcMatch) continue;
-      if (shadowsStubFactory(grpcClsNode)) continue;
-      // All generated factories take a single Channel. Ignore comments around it.
-      const args = match.captures.arguments.namedChildren.filter((node) => !node.isExtra);
-      if (args.length !== 1) continue;
-      const serviceName = grpcMatch[1];
-      const protoPackage = protoPackageFor(serviceName);
-      out.push({
-        role: 'consumer',
-        serviceName,
-        symbolName: `${serviceName}Stub`,
-        source: 'java_stub',
-        confidenceWithProto: 0.75,
-        confidenceWithoutProto: 0.55,
-        ...(protoPackage ? { protoPackage } : {}),
-      });
-    }
+    for (const consumer of stubConsumers(tree, protoPackageFor)) out.push(consumer);
 
     return out;
   },

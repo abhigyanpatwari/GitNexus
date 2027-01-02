@@ -32,14 +32,29 @@ function shadowsFactory(fn: SyntaxNode, local: string) {
   });
 }
 
-// Resolve only preceding bindings on the path from this use to the module.
-// A local import, parameter or reassignment can hide an outer constructor.
+// A closure observes its outer bindings at invocation. When no direct call
+// is visible, use the enclosing block's final bindings.
+function subscriptionScope(statement: SyntaxNode) {
+  const definition =
+    statement.type === 'decorated_definition'
+      ? statement.childForFieldName('definition')
+      : statement;
+  if (definition?.type !== 'function_definition') return statement.previousNamedSibling;
+  const name = definition.childForFieldName('name')?.text;
+  for (let next = statement.nextNamedSibling; next; next = next.nextNamedSibling) {
+    const call = next.firstNamedChild;
+    if (call?.type === 'call' && call.childForFieldName('function')?.text === name)
+      return next.previousNamedSibling;
+  }
+  return statement.parent?.lastNamedChild ?? null;
+}
+
 function subscriptionTarget(name: SyntaxNode) {
   const local = name.text;
   for (let cur: SyntaxNode | null = name; cur; cur = cur.parent) {
     if (cur.type === 'function_definition' && shadowsFactory(cur, local)) return null;
     if (cur.parent?.type !== 'module' && cur.parent?.type !== 'block') continue;
-    for (let prev = cur.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
+    for (let prev = subscriptionScope(cur); prev; prev = prev.previousNamedSibling) {
       const binding = subscriptionBinding(prev, local);
       if (binding !== undefined) return binding;
     }
@@ -81,7 +96,7 @@ function subscriptionLoop(loop: SyntaxNode, receiver: SyntaxNode) {
 }
 
 function subscriptionAssignment(statement: SyntaxNode, receiver: SyntaxNode) {
-  for (let prev = statement.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
+  for (let prev = subscriptionScope(statement); prev; prev = prev.previousNamedSibling) {
     if (subscriptionLoop(prev, receiver)) return false;
     if (prev.type !== 'expression_statement') continue;
     const assignment = prev.firstNamedChild;

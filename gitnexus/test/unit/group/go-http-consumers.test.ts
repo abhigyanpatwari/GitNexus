@@ -1,7 +1,3 @@
-/**
- * Group HTTP-contract layer: net/http consumers that build a request with
- * `http.NewRequest` or `http.NewRequestWithContext`.
- */
 import { describe, it, expect } from 'vitest';
 import Parser from 'tree-sitter';
 import Go from 'tree-sitter-go';

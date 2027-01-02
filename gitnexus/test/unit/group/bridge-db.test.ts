@@ -586,8 +586,10 @@ describe('writeBridge + read', () => {
         makeContract({ contractId: 'http::HEAD::/items', meta: registration(head) }),
         makeContract({ contractId: 'http::POST::/other' }),
       ];
-      const { matched } = runExactMatch(contracts);
+      const { matched, unmatched } = runExactMatch(contracts);
       expect(matched).toHaveLength(1);
+      expect(unmatched).not.toContain(contracts[winner === 'GET' ? 1 : 2]);
+      expect(unmatched).toContain(contracts[winner === 'GET' ? 2 : 1]);
       await writeBridge(tmpDir, {
         contracts,
         crossLinks: matched,

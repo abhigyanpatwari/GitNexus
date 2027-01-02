@@ -937,6 +937,19 @@ export class AuthGateway {
       expect(consumers[0].contractId).toBe('grpc::auth.v1.AuthService/*');
     });
 
+    it('decodes escaped gRPC service names on both sides without a proto', async () => {
+      writeFile(
+        'src/provider.ts',
+        String.raw`class Hero { @GrpcMethod('Hero\x53ervice', 'Find') find() {} }`,
+      );
+      writeFile('src/client.ts', String.raw`client.getService<HeroService>('Hero\x53ervice');`);
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((c) => [c.role, c.contractId]).sort()).toEqual([
+        ['consumer', 'grpc::HeroService/*'],
+        ['provider', 'grpc::HeroService/Find'],
+      ]);
+    });
+
     it('test_extract_ts_getService_without_decorator_returns_consumer', async () => {
       writeFile(
         'proto/auth.proto',
@@ -995,7 +1008,6 @@ export const authClient = new AuthServiceClient('localhost:50051', credentials.c
         "import { credentials } from '@grpc/grpc-js';",
       ],
       ['ts', "import services = require('./generated/auth_grpc_pb');", ''],
-      // A file can also load other services at runtime
       [
         'ts',
         "import * as services from './generated/auth_grpc_pb';",
@@ -1016,12 +1028,9 @@ export const authClient = new services.AuthServiceClient('localhost:50051', cred
     });
 
     it.each([
-      // No gRPC module in the file
       ["import * as services from './rest';", 'services', []],
-      // Another module in the file is a gRPC module, this one is not
       ["import * as grpc from '@grpc/grpc-js';\nimport * as rest from './rest';", 'rest', []],
       ["const grpc = require('@grpc/grpc-js');\nconst rest = require('./rest');", 'rest', []],
-      // The name also stands for something else in the file
       [
         `import * as grpc from '@grpc/grpc-js';
 function one() { const services = require('./auth_grpc_pb'); }
@@ -1045,9 +1054,7 @@ function two() { const api = require('./auth_grpc_pb'); }`,
         'auth',
         ['consumer grpc::AuthService/*'],
       ],
-      // Not a module
       ["import * as grpc from '@grpc/grpc-js';", 'services', []],
-      // A service that is really named like this, loaded at runtime
       [
         "import * as grpc from '@grpc/grpc-js';\nconst proto = grpc.loadPackageDefinition(definition);",
         'proto.auth.v1',
@@ -1184,6 +1191,17 @@ function demo(credentials) { new api.FakeServiceClient('localhost:4', credential
         ]);
       },
     );
+
+    it('does not shadow an imported gRPC module with a function return type', async () => {
+      writeFile(
+        'src/client.ts',
+        `import Services from './auth_grpc_pb';
+type Factory = () => Services;
+new Services.AuthServiceClient();`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
+    });
 
     it('keeps var declarations inside a TypeScript namespace', async () => {
       writeFile(

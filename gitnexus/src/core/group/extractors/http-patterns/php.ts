@@ -297,6 +297,41 @@ function directCallee(call: SyntaxNode) {
   return inner?.type === 'anonymous_function' || inner?.type === 'arrow_function' ? inner : target;
 }
 
+function referenceParameters(node: SyntaxNode) {
+  const params = node
+    .childForFieldName('parameters')
+    ?.namedChildren.filter(
+      (param) => param.type === 'simple_parameter' || param.type === 'variadic_parameter',
+    );
+  return params?.some((p) => p.childForFieldName('reference_modifier')) ? params : undefined;
+}
+
+function argumentVariable(argument: SyntaxNode) {
+  let value = argument.namedChildren.find((child) => !child.isExtra && child.type !== 'name');
+  while (value?.type === 'parenthesized_expression') {
+    value = value.namedChildren.find((child) => !child.isExtra);
+  }
+  return value?.type === 'variable_name' ? value.text : undefined;
+}
+
+// PHP passes a variable by reference according to the declaration, even
+// when the call uses a different variable name or reorders named arguments.
+function* referenceArguments(call: SyntaxNode, params: SyntaxNode[]) {
+  const last = params.at(-1);
+  const variadic = last?.type === 'variadic_parameter' ? last : undefined;
+  let index = 0;
+  for (const arg of call.childForFieldName('arguments')?.namedChildren ?? []) {
+    if (arg.type !== 'argument') continue;
+    const name = arg.childForFieldName('name')?.text;
+    const param = name
+      ? params.find((p) => p.childForFieldName('name')?.text === '$' + name)
+      : params[index++];
+    if (!(param ?? variadic)?.childForFieldName('reference_modifier')) continue;
+    const variable = argumentVariable(arg);
+    if (variable) yield variable;
+  }
+}
+
 // Repeated blocks of the same namespace share declarations but not imports.
 function globalFunctions(root: SyntaxNode) {
   const fold = (name: string) => name.replaceAll(/[A-Z]/g, (c) => c.toLowerCase());
@@ -324,10 +359,10 @@ function globalFunctions(root: SyntaxNode) {
     node.type === 'function_definition'
       ? namespaceAt(node).prefix + fold(node.childForFieldName('name')?.text ?? '')
       : `closure:${node.startIndex}`;
-  const declared = new Set(
+  const declared = new Map(
     root
       .descendantsOfType(['function_definition', 'anonymous_function', 'arrow_function'])
-      .map(definition),
+      .map((node) => [definition(node), referenceParameters(node)] as const),
   );
   const calledFunction = (call: SyntaxNode) => {
     const callee = directCallee(call);
@@ -348,9 +383,18 @@ function globalFunctions(root: SyntaxNode) {
 // A nested function or closure does not execute when its parent is called.
 function globalWriterGraph(root: SyntaxNode, functions: ReturnType<typeof globalFunctions>) {
   const callers = new Map<string, { site: number; caller?: string }[]>();
+  const references = new Map<string, Set<number>>();
   for (const call of root.descendantsOfType('function_call_expression')) {
     const name = functions.calledFunction(call);
     if (!name || !functions.declared.has(name)) continue;
+    const params = functions.declared.get(name);
+    if (params) {
+      for (const variable of referenceArguments(call, params)) {
+        const sites = references.get(variable) ?? new Set<number>();
+        sites.add(call.startIndex);
+        references.set(variable, sites);
+      }
+    }
     const owner = call.closest([
       'function_definition',
       'method_declaration',
@@ -363,20 +407,17 @@ function globalWriterGraph(root: SyntaxNode, functions: ReturnType<typeof global
     sites.push({ site: call.startIndex, caller });
     callers.set(name, sites);
   }
-  return callers;
+  return { callers, references };
 }
 
 // Walk backwards from direct writers to the call sites that can reach them.
 function globalWriterCalls(
-  root: SyntaxNode,
+  { callers, references }: ReturnType<typeof globalWriterGraph>,
   byVariable: Map<string, Set<string>>,
-  functions: ReturnType<typeof globalFunctions>,
 ) {
-  const writes = new Map<string, Set<number>>();
-  if (!byVariable.size) return writes;
-  const callers = globalWriterGraph(root, functions);
+  const writes = new Map(references);
   for (const [variable, writers] of byVariable) {
-    const sites = new Set<number>();
+    const sites = new Set(references.get(variable));
     // Set iteration visits newly added callers once, including cycles.
     for (const writer of writers) {
       for (const { site, caller } of callers.get(writer) ?? []) {
@@ -392,8 +433,12 @@ function globalWriterCalls(
 // Named functions can be called before or after their declaration.
 function globalWriters(root: import('tree-sitter').SyntaxNode) {
   const declarations = root.descendantsOfType('global_declaration');
-  if (!declarations.length) return new Map<string, Set<number>>();
+  if (!declarations.length && !root.descendantsOfType('reference_modifier').length) {
+    const empty = new Map<string, Set<number>>();
+    return { file: empty, references: empty };
+  }
   const functions = globalFunctions(root);
+  const graph = globalWriterGraph(root, functions);
   const byVariable = new Map<string, Set<string>>();
   for (const declaration of declarations) {
     const owner = declaration.closest([
@@ -406,14 +451,17 @@ function globalWriters(root: import('tree-sitter').SyntaxNode) {
     const body = owner.childForFieldName('body');
     if (!body || !name) continue;
     for (const variable of declaration.namedChildren) {
-      if (variable.type !== 'variable_name' || !containsAssignmentTo(body, variable.text, false))
+      if (
+        variable.type !== 'variable_name' ||
+        !containsAssignmentTo(body, variable.text, false, graph.references.get(variable.text))
+      )
         continue;
       const writers = byVariable.get(variable.text) ?? new Set<string>();
       writers.add(name);
       byVariable.set(variable.text, writers);
     }
   }
-  return globalWriterCalls(root, byVariable, functions);
+  return { file: globalWriterCalls(graph, byVariable), references: graph.references };
 }
 
 /**
@@ -526,7 +574,7 @@ function resolveLocalStringLiteral(
     const fileScope =
       scope.type === 'program' ||
       !scope.closest(['function_definition', 'method_declaration', 'anonymous_function']);
-    const writers = fileScope ? globals.get(target) : undefined;
+    const writers = (fileScope ? globals.file : globals.references).get(target);
     const literal = literalFromSiblings(stmt, target, fileScope, writers);
     if (literal !== undefined) return literal;
     if (!isOuterScopeVisible(scope, target)) return null;

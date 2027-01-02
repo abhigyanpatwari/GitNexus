@@ -69,6 +69,15 @@ import type {
 import type { ElementAccessRoute } from './scope-resolution/contract/scope-resolver.js';
 import type { SemanticModel } from './model/semantic-model.js';
 
+export type WorkspaceFormat = 'gomod' | 'jvm' | 'cargo';
+
+export interface WorkspaceImport {
+  readonly name: string;
+  readonly isStatic: boolean;
+  /** A member can be imported without a static modifier. */
+  readonly mayImportMembers?: boolean;
+}
+
 /** A package declaration may only apply to a subset of the importing files. */
 export interface WorkspacePackage {
   readonly name: string;
@@ -587,7 +596,7 @@ interface LanguageProviderConfig {
   readonly importPathPreprocessor?: (cleaned: string, importNode: SyntaxNode) => string;
 
   /** Project format that can own a source file in workspace discovery. */
-  readonly workspaceFormat?: (fileName: string) => 'gomod' | 'jvm' | 'cargo' | null;
+  readonly workspaceFormat?: (fileName: string) => WorkspaceFormat | null;
 
   /** Importable package declared by a workspace source, if any. */
   readonly readWorkspacePackage?: (source: string, filePath: string) => WorkspacePackage | null;
@@ -595,6 +604,7 @@ interface LanguageProviderConfig {
   /** Resolve package entry points and re-exports against known workspace files. */
   readonly workspaceModuleResolver?: {
     resolveFile(stem: string, files: ReadonlySet<string>): string | null;
+    resolveRequire?(stem: string, files: ReadonlySet<string>): string | null;
     matchSubpathMap(
       paths: ReadonlyMap<string, readonly string[]>,
       specifier: string,
@@ -608,11 +618,7 @@ interface LanguageProviderConfig {
     source: string,
     filePath: string,
     onImport?: (importPath: string, alias?: string) => boolean,
-  ) => readonly {
-    readonly name: string;
-    readonly isStatic: boolean;
-    /** A member can be imported without a static modifier. */ readonly mayImportMembers?: boolean;
-  }[];
+  ) => readonly WorkspaceImport[];
 
   // ── Enclosing owner resolution ─────────────────────────────────
   /** Resolve a container node during enclosing-owner tree walks.

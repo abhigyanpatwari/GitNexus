@@ -27,7 +27,6 @@ interface CrateMeta {
 interface ImportedSymbol {
   crateName: string;
   symbolName: string;
-  filePath: string;
 }
 
 /**
@@ -131,32 +130,42 @@ async function scanImports(repoPath: string, knownCrates: Set<string>): Promise<
       continue;
     }
 
-    const local = localModuleScopes(content, normalizedCrates);
-    // Match patterns, also when rustfmt wraps the group over several lines:
-    //   use crate_name::Type;
-    //   use crate_name::module::Type;
-    //   use crate_name::{Type1, Type2};
-    //   use crate_name::module::{Type1, Type2};
-    // An unfinished declaration ends before the next one, so it can't hide it.
-    const useRegex =
-      /(?:^|(?<=[;\]]))[\t ]*use\s+(\w+)::((?:[\p{ID_Continue}\t\r :{},*#]|\n(?![\t ]*use\s))+);/gmu;
-    let match;
-    while ((match = useRegex.exec(content)) !== null) {
-      const crateName = match[1];
-      const originalCrateName = normalizedCrates.get(crateName);
-      if (!originalCrateName || local(crateName, match.index + match[0].indexOf('use'))) continue;
-
-      const importPath = match[2].trim();
-
-      for (const symbolName of importedNames(importPath)) {
-        if (isTypeName(symbolName)) {
-          results.push({ crateName: originalCrateName, symbolName, filePath: relFile });
-        }
-      }
-    }
+    collectCrateImports(content, normalizedCrates, results);
   }
 
   return results;
+}
+
+function collectCrateImports(
+  content: string,
+  normalizedCrates: Map<string, string>,
+  results: ImportedSymbol[],
+) {
+  let local: ReturnType<typeof localModuleScopes> | undefined;
+  // Match patterns, also when rustfmt wraps the group over several lines:
+  //   use crate_name::Type;
+  //   use crate_name::module::Type;
+  //   use crate_name::{Type1, Type2};
+  //   use crate_name::module::{Type1, Type2};
+  // An unfinished declaration ends before the next one, so it can't hide it.
+  const useRegex =
+    /(?:^|(?<=[;\]]))[\t ]*use\s+(\w+)::((?:[\p{ID_Continue}\t\r :{},*#]|\n(?![\t ]*use\s))+);/gmu;
+  let match;
+  while ((match = useRegex.exec(content)) !== null) {
+    const crateName = match[1];
+    const originalCrateName = normalizedCrates.get(crateName);
+    if (!originalCrateName) continue;
+    local ??= localModuleScopes(content, normalizedCrates);
+    if (local(crateName, match.index + match[0].indexOf('use'))) continue;
+
+    const importPath = match[2].trim();
+
+    for (const symbolName of importedNames(importPath)) {
+      if (isTypeName(symbolName)) {
+        results.push({ crateName: originalCrateName, symbolName });
+      }
+    }
+  }
 }
 
 /** A line comment, the start of a block comment, a string (raw or not, closed or not) or a character. */

@@ -4,17 +4,19 @@ import TypeScript from 'tree-sitter-typescript';
 import {
   compilePatterns,
   runCompiledPatterns,
-  unquoteLiteral,
   type CompiledPatterns,
   type LanguagePatterns,
   type PatternSpec,
 } from '../tree-sitter-scanner.js';
-import {
-  decodeIdentifierEscapes,
-  decodeStringLiteral,
-} from '../../../ingestion/utils/ecmascript-literals.js';
+import { decodeIdentifierEscapes } from '../../../ingestion/utils/ecmascript-literals.js';
 import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
-import { bindingOwner, bindingScope, bindsName, nearestBinding } from '../ecmascript-bindings.js';
+import {
+  bindingOwner,
+  bindingScope,
+  bindsName,
+  nearestBinding,
+  staticString,
+} from '../ecmascript-bindings.js';
 
 /**
  * Node.js / TypeScript gRPC plugin family. Detects:
@@ -233,13 +235,6 @@ const JAVASCRIPT_BUNDLE = compileBundle(JavaScript, 'javascript-grpc');
 const TYPESCRIPT_BUNDLE = compileBundle(TypeScript.typescript, 'typescript-grpc');
 const TSX_BUNDLE = compileBundle(TypeScript.tsx, 'tsx-grpc');
 
-/** The text of a string without `${...}` and escapes, or null for any other expression. */
-function staticString(node: Parser.SyntaxNode): string | null {
-  if (node.type !== 'string' && node.type !== 'template_string') return null;
-  if (node.namedChildren.some((child) => child.type === 'template_substitution')) return null;
-  return decodeStringLiteral(node.text);
-}
-
 function inferredRpcName(name: string | null, identifier: boolean): string | null {
   if (!name) return null;
   const key = identifier ? decodeIdentifierEscapes(name) : name;
@@ -266,7 +261,6 @@ function resolveGrpcMethodNames(
     }
   }
   let nameNode = handler?.type === 'method_definition' ? handler.childForFieldName('name') : null;
-  // `['findOne']() {}`
   if (nameNode?.type === 'computed_property_name') nameNode = nameNode.firstNamedChild;
   const handlerName =
     nameNode?.type === 'property_identifier' ? nameNode.text : nameNode && staticString(nameNode);
@@ -443,7 +437,6 @@ function hasChannelCredentials(
 function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetection[] {
   const out: GrpcDetection[] = [];
 
-  // ─── Provider: @GrpcMethod, @GrpcStreamMethod, @GrpcStreamCall ────
   for (const match of runCompiledPatterns(bundle.grpcMethod, tree)) {
     const { decorator, args } = match.captures;
     if (!decorator || !args) continue;
@@ -486,7 +479,7 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
   for (const match of runCompiledPatterns(bundle.getService, tree)) {
     const svcNode = match.captures.service;
     if (!svcNode) continue;
-    const svc = unquoteLiteral(svcNode.text);
+    const svc = staticString(svcNode);
     if (!svc) continue;
     out.push({
       role: 'consumer',
@@ -498,7 +491,6 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
     });
   }
 
-  // ─── Consumer: new XxxServiceClient(...), new services.XxxServiceClient(...) ──
   const qualifiedCtors = runCompiledPatterns(bundle.newQualifiedCtor, tree);
   const resolveModule = qualifiedCtors.some(({ captures }) =>
     SERVICE_CLIENT_RE.test(captures.ctor?.text),
@@ -515,10 +507,8 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
       (/grpc/i.test(source.path) || hasChannelCredentials(captures.args, resolveModule))
     );
   };
-  for (const match of [
-    ...runCompiledPatterns(bundle.newSimpleCtor, tree),
-    ...qualifiedCtors.filter(isGeneratedClient),
-  ]) {
+  const generated = new Set(qualifiedCtors.filter(isGeneratedClient));
+  for (const match of [...runCompiledPatterns(bundle.newSimpleCtor, tree), ...generated]) {
     const ctorNode = match.captures.ctor;
     if (!ctorNode) continue;
     const svcMatch = SERVICE_CLIENT_RE.exec(ctorNode.text);
@@ -546,7 +536,7 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
       const ctorNode = match.captures.ctor;
       if (!ctorNode) continue;
       if (!CAPITALIZED_SERVICE_RE.test(ctorNode.text)) continue;
-      if (isGeneratedClient(match)) continue; // see above
+      if (generated.has(match)) continue;
       out.push({
         role: 'consumer',
         serviceName: ctorNode.text,

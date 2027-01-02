@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { inSeries } from '../../../lib/utils.js';
 import { glob } from 'glob';
@@ -160,39 +161,52 @@ function extractIncludes(content: string, sanitizedContent: string): string[] {
     .map((match) => path.posix.normalize(match[2]));
 }
 
+// Include ignored and hidden directories, but bound the cost even when
+// large dependency trees contain no Thrift files at all.
+const MAX_INCLUDE_ENTRIES = 10_000;
+
+async function* listIncludePaths(root: string) {
+  const pending = [''];
+  for (let dir = pending.pop(); dir !== undefined; dir = pending.pop()) {
+    const entries = await fs.opendir(path.join(root, dir));
+    for await (const entry of entries) {
+      const file = path.join(dir, entry.name);
+      yield { entry, file };
+      if (entry.isDirectory() && entry.name !== '.git') pending.push(file);
+    }
+  }
+}
+
 // When no relative target exists we don't know the compiler's -I flags.
 // Count paths, including ignored files, before considering a suffix unique.
 // This names-only walk runs at most once and only for a possible search hit.
 // Ignored files are never read or eligible as service definitions.
 async function indexThriftPaths(repoPath: string) {
   const pathsByName = new Map<string, string[]>();
-  const paths = await glob('**/*', {
-    cwd: await resolveGlobRoot(repoPath),
-    dot: true,
-    follow: false,
-    withFileTypes: true,
-    ignore: {
-      childrenIgnored: (entry) => entry.name === '.git' || entry.isSymbolicLink(),
-      ignored: (entry) => !entry.isSymbolicLink() && !entry.name.endsWith('.thrift'),
-    },
-  });
-  for (const entry of paths) {
-    // A linked directory could hide a matching IDL. For a regular file
-    // only the link's own name can shadow a candidate. Never read its contents here.
-    if (entry.isSymbolicLink()) {
-      const target = await entry.readlink();
-      if (!target || !(await target.lstat())?.isFile()) {
-        return new Map<string, string[]>();
-      }
+  let visited = 0;
+  try {
+    const root = await resolveGlobRoot(repoPath);
+    for await (const { entry, file } of listIncludePaths(root)) {
+      if (++visited > MAX_INCLUDE_ENTRIES) return;
+      // A linked directory could hide a matching IDL. For a regular file
+      // only the link's own name can shadow a candidate. Never read its contents here.
+      if (entry.isSymbolicLink()) {
+        const link = path.join(root, file);
+        const target = path.resolve(path.dirname(link), await fs.readlink(link));
+        if (!(await fs.lstat(target)).isFile()) return;
+      } else if (!entry.isFile()) continue;
       if (!entry.name.endsWith('.thrift')) continue;
-    } else if (!entry.isFile()) continue;
-    const file = normalizeThriftPath(entry.relative());
-    const key = path.posix.basename(file);
-    const group = pathsByName.get(key) ?? [];
-    group.push(file);
-    pathsByName.set(key, group);
+      const relative = normalizeThriftPath(file);
+      const key = path.posix.basename(relative);
+      const group = pathsByName.get(key) ?? [];
+      group.push(relative);
+      pathsByName.set(key, group);
+    }
+    return pathsByName;
+  } catch {
+    // A partial walk cannot establish uniqueness.
+    return;
   }
-  return pathsByName;
 }
 
 function searchIncludePaths(repoPath: string) {
@@ -200,7 +214,7 @@ function searchIncludePaths(repoPath: string) {
   return async (suffixes: string[], candidate: string) => {
     index ??= indexThriftPaths(repoPath);
     const pathsByName = await index;
-    const files = pathsByName.get(path.posix.basename(candidate)) ?? [];
+    const files = pathsByName?.get(path.posix.basename(candidate)) ?? [];
     return (
       files.includes(candidate) &&
       !files.some(

@@ -20,7 +20,6 @@ interface GoModuleMeta {
 interface ImportedSymbol {
   modulePath: string;
   symbolName: string;
-  filePath: string;
   providerFiles: string[];
 }
 
@@ -145,7 +144,7 @@ async function findImportPackage(
 
   // A longer workspace prefix need not contain the package. Never look
   // through an external module or the importing module itself.
-  for (const parent of parentModules(importPath, matched, knownModules)) {
+  for (const parent of parentModules(matched, knownModules)) {
     const candidate = knownModules.get(parent);
     if (!candidate) break;
     const sources = await packageNames(candidate, importPath.slice(parent.length + 1));
@@ -184,10 +183,12 @@ async function importOwners(
   return new Map([...alternatives, ...owners]);
 }
 
-function parentModules(importPath: string, matched: string, modules: Map<string, string>) {
-  return [...modules.keys()]
-    .filter((name) => name.length < matched.length && importPath.startsWith(name + '/'))
-    .sort((a, b) => b.length - a.length);
+function* parentModules(importPath: string, modules: ReadonlyMap<string, string>) {
+  for (let end = importPath.lastIndexOf('/'); end > 0; end = importPath.lastIndexOf('/', end - 1)) {
+    const parent = importPath.slice(0, end);
+    // Empty owners reserve a module boundary, so their keys still count.
+    if (modules.has(parent)) yield parent;
+  }
 }
 
 // Give each mutually exclusive declaration a distinct lookup. With incomplete
@@ -206,14 +207,13 @@ function providerGroups(sources: PackageSource[], name: string): string[][] {
 function* symbolProviders(
   refs: readonly { name: string }[],
   owners: Awaited<ReturnType<typeof importOwners>>,
-  filePath: string,
 ): Generator<ImportedSymbol> {
   for (const { name } of refs) {
     const [pkg, symbolName] = name.split('.');
     const owner = owners.get(pkg);
     if (!owner) continue;
     for (const providerFiles of providerGroups(owner.sources, symbolName)) {
-      yield { modulePath: owner.modulePath, providerFiles, symbolName, filePath };
+      yield { modulePath: owner.modulePath, providerFiles, symbolName };
     }
   }
 }
@@ -246,7 +246,7 @@ async function scanGoImports(
       );
       if (!refs?.length) continue;
       const owners = await importOwners(imports, content, relFile, knownModules, packageNames);
-      for (const symbol of symbolProviders(refs, owners, relFile)) results.push(symbol);
+      for (const symbol of symbolProviders(refs, owners)) results.push(symbol);
     } catch (error) {
       if (!(error instanceof ParseTimeoutError)) throw error;
       logger.warn({ file: relFile }, 'Skipping workspace imports after parse timeout');
@@ -277,12 +277,9 @@ function importName({ importPath, alias }: GoImport): string {
 
 /** The module an import belongs to: `org/lib/v2`, not `org/lib`, for `org/lib/v2/types`. */
 function findMatchingModule(importPath: string, knownModules: Map<string, string>): string | null {
-  let longest: string | null = null;
-  for (const modPath of knownModules.keys()) {
-    if (importPath !== modPath && !importPath.startsWith(modPath + '/')) continue;
-    if (longest === null || modPath.length > longest.length) longest = modPath;
-  }
-  return longest;
+  if (knownModules.has(importPath)) return importPath;
+  const [parent] = parentModules(importPath, knownModules);
+  return parent ?? null;
 }
 
 function findGoFiles(repoPath: string): Promise<string[]> {

@@ -17,6 +17,8 @@ describe('PHP consumers with a double-quoted URL', () => {
   it.each([
     ['Http::get("http://users/api/users");', 'GET', '/api/users'],
     ['$client->post("/api/users");', 'POST', '/api/users'],
+    ['$client->delete("/api/users/me");', 'DELETE', '/api/users/me'],
+    ["$client->delete('/api/users/me');", 'DELETE', '/api/users/me'],
     ['file_get_contents("http://users/api/users");', 'GET', '/api/users'],
     ['new Request("PUT", "/api/users");', 'PUT', '/api/users'],
     ['$verb = "PUT"; $path = "/api/users"; new Request($verb, $h . $path);', 'PUT', '/api/users'],
@@ -51,11 +53,6 @@ describe('PHP consumers with a double-quoted URL', () => {
     expect(consumers(code)).toEqual([]);
   });
 
-  it('gives the same result for both kinds of quotes', () => {
-    const double = '$client->delete("/api/users/me");';
-    expect(consumers(double)).toEqual(consumers(double.replaceAll('"', "'")));
-  });
-
   it('uses the same UTF-8 path on both sides of a Laravel route', () => {
     const path = String.raw`"/caf\xC3\xA9"`;
     const tree = parser.parse(`Route::get(${path}, handler);`);
@@ -73,6 +70,54 @@ describe('PHP consumers with a double-quoted URL', () => {
     const tree = parser.parse(`Route::get(${expr},handler);`);
     expect(extractRouteUriArg(tree.rootNode.descendantsOfType('arguments')[0])).toBe(value);
   });
+  it.each([
+    ['change($other, $path);', []],
+    ['if ($ok) change($other, /* url */ ($path));', []],
+    ['change(target: $path, copy: $other);', []],
+    ['change($path, $other);', [['GET', '/api/users']]],
+    ['change(target: $other, copy: $path);', [['GET', '/api/users']]],
+    ["change($other, $path); $path='/api/current';", [['GET', '/api/current']]],
+    ['$later = change(...);', [['GET', '/api/users']]],
+    ['', [['GET', '/api/users']]],
+  ] as const)('invalidates only arguments passed by reference in %s', (call, expected) => {
+    expect(
+      consumers(`$path='/api/users';
+$other='other';
+${call}
+new Request('GET', $path);
+function change($copy, /* url */ string &$target) { $target='/api/orders'; }`),
+    ).toEqual(expected);
+  });
+
+  it('checks imported reference parameters inside a method without touching file locals', () => {
+    expect(
+      consumers(String.raw`namespace App;
+function change(&$path) { $path='/api/orders'; }
+namespace Client;
+use function App\change as updatePath;
+$path='/api/users';
+class Api {
+  function send() {
+    $path='/api/items';
+    UPDATEPATH($path);
+    new Request('POST', $path);
+  }
+}
+new Request('GET', $path);`),
+    ).toEqual([['GET', '/api/users']]);
+  });
+
+  it.each([
+    "function change(&$path) { $path='/api/orders'; } change($path);",
+    "function change(&...$paths) { $paths[1]='/api/orders'; } change($other, $path);",
+    "(function (&$url) { $url='/api/orders'; })($path);",
+    `function change(&$url) { $url='/api/orders'; }
+function refresh() { global $path; change($path); }
+refresh();`,
+  ])('stops folding a path changed through a reference in %s', (change) => {
+    expect(consumers(`$path='/api/users'; ${change} new Request('GET', $path);`)).toEqual([]);
+  });
+
   it.each([
     ['global $other, $path;', []],
     ['global $other;', [['GET', '/api/users']]],

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import * as path from 'node:path';
@@ -196,7 +196,6 @@ service OrderService {
       'idl/base.thrift',
       'namespace java demo.base\ninclude "shared/core.thrift"\nservice Base extends core.Core { string ping() }',
     );
-    // Files with the same names, which are not included
     writeFile('old/base.thrift', 'namespace java demo.old\nservice Base { void removed() }');
     writeFile('idl/core.thrift', 'namespace java demo.old\nservice Core { void removed() }');
     writeFile(
@@ -301,6 +300,59 @@ service LoopB extends LoopA { void b() }`,
     },
   );
 
+  it.each([
+    ['complete walk', 1, ['own', 'ping']],
+    ['entry limit', 20_000, ['own']],
+    ['read error', 1, ['own']],
+  ] as const)(
+    'preserves relative includes and checks the search folder on a %s',
+    async (reason, total, expected) => {
+      writeFile('node_modules/ordinary.txt', '');
+      writeFile('legacy/common/base.thrift', 'service Base { void ping() }');
+      writeFile(
+        'idl/client.thrift',
+        'include "common/base.thrift"\nservice Client extends base.Base { void own() }',
+      );
+      writeFile(
+        'idl/local.thrift',
+        'include "../legacy/common/base.thrift"\nservice Local extends base.Base { void local() }',
+      );
+      const folder = path.join(tmpDir, 'node_modules');
+      const [ordinary] = fs.readdirSync(folder, { withFileTypes: true });
+      let visited = 0;
+      let closed = false;
+      async function* includeWalkEntries() {
+        try {
+          while (visited < total) {
+            visited++;
+            yield ordinary;
+            if (reason === 'read error') throw new Error('directory read failed');
+          }
+        } finally {
+          closed = true;
+        }
+      }
+      const fakeDirectory: AsyncIterable<fs.Dirent> = {
+        [Symbol.asyncIterator]: includeWalkEntries,
+      };
+      const original = fsp.opendir;
+      const open = vi.spyOn(fsp, 'opendir').mockImplementation(async (dir, options) => {
+        if (dir !== folder) return original(dir, options);
+        return fakeDirectory as fs.Dir;
+      });
+      try {
+        const { servicesByName } = await buildThriftContext(tmpDir);
+        expect(servicesByName.get('Client')?.[0].methods).toEqual(expected);
+        expect(servicesByName.get('Local')?.[0].methods).toEqual(['local', 'ping']);
+        expect(visited).toBeGreaterThan(0);
+        expect(visited).toBeLessThanOrEqual(10_000);
+        expect(closed).toBe(true);
+      } finally {
+        open.mockRestore();
+      }
+    },
+  );
+
   it('does not replace an ignored local include with an unrelated file', async () => {
     writeFile('.gitnexusignore', 'idl/common/base.thrift\n');
     writeFile('idl/common/base.thrift', 'service Base { void ping() }');
@@ -313,6 +365,22 @@ service LoopB extends LoopA { void b() }`,
     expect(servicesByName.get('Client')?.[0].methods).toEqual(['own']);
   });
 
+  it.skipIf(process.platform === 'win32')(
+    'counts an ignored file symlink by its include path',
+    async () => {
+      writeFile('notes.md', 'docs');
+      writeFile('idl/common/base.thrift', 'service Base { void ping() }');
+      writeFile(
+        'services/user.thrift',
+        'include "common/base.thrift"\nservice UserService extends base.Base { void own() }',
+      );
+      const shadow = path.join(tmpDir, 'node_modules/common/base.thrift');
+      await fsp.mkdir(path.dirname(shadow), { recursive: true });
+      await fsp.symlink('../../notes.md', shadow, 'file');
+      const { servicesByName } = await buildThriftContext(tmpDir);
+      expect(servicesByName.get('UserService')?.[0].methods).toEqual(['own']);
+    },
+  );
   it.skipIf(process.platform === 'win32')(
     'preserves a unique include when an unrelated file is symlinked',
     async () => {

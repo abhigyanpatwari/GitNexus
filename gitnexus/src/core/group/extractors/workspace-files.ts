@@ -1,9 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createScanIgnorePredicate } from '../../../config/ignore-service.js';
+import type { WorkspaceFormat } from '../../ingestion/language-provider.js';
 import { outsideRepository } from './fs-utils.js';
 
-export async function findWorkspaceSources(repoPath: string, format: 'gomod' | 'jvm' | 'cargo') {
+export async function findWorkspaceSources(repoPath: string, format: WorkspaceFormat) {
   const { getProviderForFile } = await import('../../ingestion/languages/index.js');
   return findWorkspaceFiles(
     repoPath,

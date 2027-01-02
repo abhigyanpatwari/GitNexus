@@ -486,6 +486,13 @@ describe('PythonWorkspaceExtractor', () => {
   ])('does not infer unused or out-of-scope dependencies from %s', async (source) => {
     expect(await contractsFor('setup.py', source)).toEqual([]);
   });
+  it.each([
+    "base = ['datalib']\nsetup(name='myapp', install_requires=base + ['other'])",
+    "base = ['datalib']\ndeps = ['other'] + (base + [])\nbase = []\nsetup(name='myapp', install_requires=deps)",
+    "base = ['datalib']\nbase = base + ['other']\nsetup(name='myapp', install_requires=base)",
+  ])('resolves named lists at the point of concatenation in %s', async (source) => {
+    expect(await contractsFor('setup.py', source)).toEqual(['datalib::Record']);
+  });
   it.each(['main()', "if __name__ == '__main__':\n    main()"])(
     'follows a setup wrapper invoked by %s and skips dormant functions',
     async (entry) => {

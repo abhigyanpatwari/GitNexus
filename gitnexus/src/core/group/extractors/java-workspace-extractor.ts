@@ -4,6 +4,7 @@ import path from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import type { ClassExtractor } from '../../ingestion/class-types.js';
+import type { WorkspaceImport } from '../../ingestion/language-provider.js';
 import type { SyntaxNode } from 'tree-sitter';
 import { ParseTimeoutError, parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import type { CypherExecutor } from '../contract-extractor.js';
@@ -366,7 +367,6 @@ function isTestSource(file: string): boolean {
   return /(?:^|[/\\])src[/\\](?:test|testFixtures|[\w-]+Test)[/\\]/.test(file);
 }
 
-type WorkspaceImport = { name: string; isStatic: boolean; mayImportMembers?: boolean };
 type SourceIndex = {
   files: Map<string, string[]>;
   imports: { ref: WorkspaceImport; testSource: boolean }[];
@@ -557,15 +557,14 @@ async function scanJavaImports(
     if (symbol) results.push(symbol);
   }
 
-  async function importedSymbol(
-    ref: WorkspaceImport,
-    testSource: boolean,
-  ): Promise<ImportedSymbol | undefined> {
+  async function importOwner(ref: WorkspaceImport, testSource: boolean) {
     const { name, isStatic } = ref;
     const dot = name.lastIndexOf('.');
     const parent = name.slice(0, dot);
-    let owner = isStatic ? parent : name;
-    let provider = await findProvider(owner, testSource);
+    // Both static and ordinary on-demand imports can name a type's members.
+    if (isStatic || name.endsWith('.*'))
+      return { owner: parent, provider: await findProvider(parent, testSource) };
+    const provider = await findProvider(name, testSource);
     if (provider === undefined && ref.mayImportMembers && dot > 0) {
       const enclosing = await findProvider(parent, testSource);
       // Generated code can be absent from the checkout. A member such as
@@ -574,19 +573,28 @@ async function scanJavaImports(
         enclosing !== undefined ||
         (isPascalCase(parent.slice(parent.lastIndexOf('.') + 1)) &&
           !isPascalCase(name.slice(dot + 1)))
-      ) {
-        owner = parent;
-        provider = enclosing;
-      }
+      )
+        return { owner: parent, provider: enclosing };
     }
+    return { owner: name, provider };
+  }
+
+  async function importedSymbol(
+    ref: WorkspaceImport,
+    testSource: boolean,
+  ): Promise<ImportedSymbol | undefined> {
+    const resolved = await importOwner(ref, testSource);
     // null records a local or ambiguous declaration. Never guess its owner.
-    if (provider === null) return;
-    provider ??= coordinateOwner(owner);
+    if (resolved.provider === null) return;
+    const provider = resolved.provider ?? coordinateOwner(resolved.owner);
     if (!provider) return;
-    if (isStatic && !name.endsWith('.*') && (await declaresType(provider.repoPath, name)))
-      owner = name;
+    const member =
+      ref.isStatic && !ref.name.endsWith('.*')
+        ? await declaresType(provider.repoPath, ref.name)
+        : undefined;
+    const owner = member ? ref.name : resolved.owner;
     const symbolName = owner.slice(owner.lastIndexOf('.') + 1);
-    const declaration = await declaresType(provider.repoPath, owner);
+    const declaration = member ?? (await declaresType(provider.repoPath, owner));
     if (!declaration && !isPascalCase(symbolName)) return;
     return {
       artifactKey: provider.groupId + ':' + provider.artifactId,

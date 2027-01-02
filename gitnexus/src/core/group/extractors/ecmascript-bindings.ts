@@ -1,8 +1,15 @@
 import type Parser from 'tree-sitter';
+import { decodeStringLiteral } from '../../ingestion/utils/ecmascript-literals.js';
+
+export function staticString(node: Parser.SyntaxNode | undefined): string | null {
+  if (node?.type !== 'string' && node?.type !== 'template_string') return null;
+  if (node.namedChildren.some((child) => child.type === 'template_substitution')) return null;
+  return decodeStringLiteral(node.text);
+}
 
 // The workspace and gRPC scanners must agree on which declaration a use sees.
 const DECLARATION_RE =
-  /declarator$|parameters?$|pattern$|^arrow_function$|^function|^(?:assignment_expression|augmented_assignment_expression|class|class_declaration|abstract_class_declaration|enum_declaration|internal_module|for_in_statement|catch_clause|import_specifier)$/;
+  /declarator$|parameters?$|pattern$|^(?:arrow_function|function_expression|function_declaration|function_signature|assignment_expression|augmented_assignment_expression|class|class_declaration|abstract_class_declaration|enum_declaration|internal_module|for_in_statement|catch_clause|import_specifier)$/;
 
 // Static initialisers and TypeScript namespaces contain even var declarations.
 // The name of a class expression is local to the class.

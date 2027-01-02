@@ -400,7 +400,8 @@ producer.send('payment.processed', value=msg)`,
         'Go consumer group with escaped names',
         'app/main.go',
         String.raw`package app
-func run(){ group.Consume(ctx, []string{"order\u002eplaced", "order\056paid"}, handler) }`,
+import "github.com/IBM/sarama"
+func run(group sarama.ConsumerGroup){ group.Consume(ctx, []string{"order\u002eplaced", "order\056paid"}, handler) }`,
         'kafka',
       ],
       [
@@ -449,7 +450,7 @@ var cfg = kafka.ReaderConfig{GroupTopics: []string{"order\x2eplaced", "order\U00
       [
         'mixed raw and interpreted Go literals',
         'app/main.go',
-        'package app\nfunc run(){ group.Consume(ctx, []string{`order.placed`, "order.paid"}, handler) }',
+        'package app\nimport "github.com/Shopify/sarama"\nfunc run(group sarama.ConsumerGroup){ group.Consume(ctx, []string{`order.placed`, "order.paid"}, handler) }',
         'kafka',
       ],
       [
@@ -475,7 +476,8 @@ consumer.subscribe(['order.placed', 'order.paid'])`,
         'sarama consumer group',
         'internal/consumer.go',
         `package consumer
-func run() { _ = group.Consume(ctx, []string{"order.placed", "order.paid"}, handler) }`,
+import "github.com/IBM/sarama"
+func run(group sarama.ConsumerGroup) { _ = group.Consume(ctx, []string{"order.placed", "order.paid"}, handler) }`,
         'kafka',
       ],
       [
@@ -557,6 +559,47 @@ producer.send({topic: 'old', ['topic']: 'sent'});`,
         ]);
       },
     );
+
+    it('finds Kafka clients assigned after a function definition in deferred scopes', async () => {
+      writeFile(
+        'app/reader.py',
+        `from kafka import KafkaConsumer
+stale = KafkaConsumer()
+def run():
+    reader.subscribe(['orders'])
+def unrelated():
+    stale.subscribe(['outdated'])
+def outer():
+    def inner():
+        client.subscribe(['nested'])
+    client = KafkaConsumer()
+    inner()
+reader = KafkaConsumer()
+stale = Events()
+run()
+reader = Events()
+unrelated()
+outer()
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual(['topic::nested', 'topic::orders']);
+    });
+
+    it('uses the effective KafkaJS topics inside nested spreads', async () => {
+      writeFile(
+        'src/broker.ts',
+        `consumer.subscribe({topics: ['old'], ...{...{topics: ['live', 'known']}}});
+producer.send({...{...{['topic']: 'posted'}}});
+consumer.subscribe({...{...{topics: ['stale']}}, ...unknown});`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::known',
+        'topic::live',
+        'topic::posted',
+      ]);
+    });
 
     it('follows Python Kafka clients into closures but stops at parameters and loop targets', async () => {
       writeFile(
@@ -651,7 +694,7 @@ Listener().subscribe(['out-of-scope'])
         `package consumer
 type Options struct { Name string }
 func run() {
-  catalog.SubscribeTopics(Options{"billing"})
+  catalog.SubscribeTopics(Options{"billing"}, nil)
   catalog.SubscribeTopics([]string{"absent"})
   c.SubscribeTopics([]string{"live"}, nil)
 }`,
@@ -687,8 +730,48 @@ func run() {
       ]);
     });
 
+    it('requires Sarama evidence for receivers of three-argument Consume calls', async () => {
+      writeFile(
+        'src/main.go',
+        `package app
+import broker "github.com/IBM/sarama"
+var client broker.ConsumerGroup
+func run(q broker.ConsumerGroup, worker Worker) {
+  stream, err := broker.NewConsumerGroup(peers, id, config)
+  stream.Consume(ctx, []string{"factory"}, handler)
+  worker.Consume(ctx, []string{"unrelated"}, handler)
+  q.Consume(ctx, []string{"parameter"}, handler)
+  client.Consume(ctx, []string{"package"}, handler)
+  if err == nil {
+    q := Worker{}
+    q.Consume(ctx, []string{"shadowed"}, handler)
+  }
+}`,
+      );
+      writeFile(
+        'src/other.go',
+        `package app
+import "example.org/sarama"
+func other(group sarama.ConsumerGroup) { group.Consume(ctx, []string{"other"}, handler) }`,
+      );
+      writeFile(
+        'src/worker.go',
+        `package app
+func consume(){ worker.Consume(ctx, []string{"billing"}, handler) }`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::factory',
+        'topic::package',
+        'topic::parameter',
+      ]);
+    });
+
     it('requires a Sarama handler argument', async () => {
-      writeFile('src/main.go', 'package app\nfunc run(){ q.Consume(ctx, []string{"billing"}) }');
+      writeFile(
+        'src/main.go',
+        'package app\nimport "github.com/IBM/sarama"\nfunc run(q sarama.ConsumerGroup){ q.Consume(ctx, []string{"billing"}) }',
+      );
       expect(await extractor.extract(null, tmpDir, makeRepo(tmpDir))).toEqual([]);
     });
 
@@ -747,7 +830,8 @@ func run() {
         'sarama consumer group',
         'internal/consumer.go',
         `package consumer
-func run() { _ = group.Consume(/* run */ ctx, /* topics */ []string{"order.placed", "order.paid"}, handler) }`,
+import "github.com/IBM/sarama"
+func run(group sarama.ConsumerGroup) { _ = group.Consume(/* run */ ctx, /* topics */ []string{"order.placed", "order.paid"}, handler) }`,
       ],
       [
         'confluent-kafka-go SubscribeTopics',
@@ -781,7 +865,8 @@ func run() {
       writeFile(
         'internal/consumer.go',
         `package consumer
-func run() { _ = queue.Consume(/* labels */ []string{"billing"}, handler) }`,
+import "github.com/IBM/sarama"
+func run(queue sarama.ConsumerGroup) { _ = queue.Consume(/* labels */ []string{"billing"}, handler) }`,
       );
 
       const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));

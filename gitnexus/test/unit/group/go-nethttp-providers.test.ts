@@ -41,6 +41,14 @@ ${body}
     .map(({ method, path: p, name }) => ({ method, path: p, name }));
 }
 
+function goProgramFiles(imports: readonly string[]) {
+  return `package main
+import (
+  ${imports.map((name) => `_ "example.com/app/${name}"`).join('\n  ')}
+)
+func main() {}`;
+}
+
 describe('Go net/http providers', () => {
   it.each([
     {
@@ -523,6 +531,59 @@ func init() { h.HandleFunc("HEAD /items", status) }`,
       ).toEqual(expected);
     },
   );
+
+  it.each([
+    ['one executable imports both packages', ['get', 'head'], [], ['status']],
+    ['imports are transitive', ['routes'], [], ['status']],
+    ['both executables import both packages', ['routes'], ['get', 'head'], ['status']],
+    ['executables import different packages', ['get'], ['head'], ['list', 'status']],
+    ['only one executable imports HEAD', ['routes'], ['get'], ['list', 'status']],
+    ['only one executable imports GET', ['routes'], ['head'], ['status']],
+    ['the other package is unreferenced', ['get'], [], ['list', 'status']],
+  ] as const)('matches default muxes when %s', async (_, first, second, expected) => {
+    expect(
+      await goHeadHandlers({
+        'go.mod': 'module example.com/app\n',
+        'cmd/a/main.go': goProgramFiles(first),
+        'cmd/a/main_test.go': 'package main\nimport _ "example.com/app/head"',
+        ...(second.length ? { 'cmd/b/main.go': goProgramFiles(second) } : {}),
+        'routes/all.go': `package routes
+import _ "example.com/app/get"
+import _ "example.com/app/head"`,
+        'get/handler.go': `package get
+import "net/http"
+func init() { http.HandleFunc("GET /items", list) }`,
+        'head/handler.go': `package head
+import h "net/http"
+func init() { h.DefaultServeMux.HandleFunc("HEAD /items", status) }`,
+        'client.go': `package client
+import "net/http"
+func send() { http.Head("/items") }`,
+      }),
+    ).toEqual(expected);
+  });
+
+  it.each([
+    ['example.com/service/api', ['status']],
+    ['example.com/root/app/api', ['list', 'status']],
+  ] as const)('uses the nearest module for a command importing %s', async (path, expected) => {
+    expect(
+      await goHeadHandlers({
+        'go.mod': 'module example.com/root\n',
+        'app/go.mod': 'module "example.com/service" // nested module\n',
+        'app/main.go': `package main
+import "net/http"
+import routes "${path}"
+func main() { http.HandleFunc("GET /items", list); routes.Register(); http.Head("/items") }`,
+        'app/api/init.go': `package api
+import "net/http"
+func Register() { registerHead(http.DefaultServeMux) }`,
+        'app/api/head.go': `package api
+import "net/http"
+func registerHead(m *http.ServeMux) { m.HandleFunc("HEAD /items", status) }`,
+      }),
+    ).toEqual(expected);
+  });
 
   it.each([
     [

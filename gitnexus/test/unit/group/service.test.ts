@@ -274,7 +274,6 @@ describe('GroupService', () => {
           },
         ];
         const unlinked = [
-          // Same provider endpoint and id as Kafka, different broker.
           {
             ...makeContract('topic::orders', 'provider', 'app/backend'),
             meta: { broker: 'rabbitmq' },

@@ -156,39 +156,34 @@ function httpMatchingKeys(id: string, index: Map<string, StoredContract[]>): str
   return keys;
 }
 
-function findMatchingKeys(contractId: string, index: Map<string, StoredContract[]>): string[] {
-  const normalized = normalizeContractId(contractId);
+function sameThriftMethod(key: string, service: string, method: string) {
+  if (!key.startsWith('thrift::') || key.endsWith('/*')) return false;
+  const rest = key.substring('thrift::'.length);
+  const slash = rest.indexOf('/');
+  if (slash < 0 || rest.substring(slash + 1) !== method) return false;
+  const provider = rest.substring(0, slash);
+  return provider === service || provider.endsWith('.' + service);
+}
+
+function findMatchingKeys(normalized: string, index: Map<string, StoredContract[]>): string[] {
   if (normalized.startsWith('http::')) return httpMatchingKeys(normalized, index);
-
   if (index.has(normalized)) return [normalized];
+  if (!normalized.startsWith('thrift::')) return [];
 
-  if (normalized.startsWith('thrift::')) {
-    const rest = normalized.substring('thrift::'.length);
-    const slashIdx = rest.indexOf('/');
-    if (slashIdx > 0) {
-      const service = rest.substring(0, slashIdx);
-      const method = rest.substring(slashIdx + 1);
-      if (!service.includes('.') && method && method !== '*') {
-        const matches: string[] = [];
-        for (const key of index.keys()) {
-          if (!key.startsWith('thrift::') || key.endsWith('/*')) continue;
-          const providerRest = key.substring('thrift::'.length);
-          const providerSlashIdx = providerRest.indexOf('/');
-          if (providerSlashIdx < 0) continue;
-          const providerService = providerRest.substring(0, providerSlashIdx);
-          const providerMethod = providerRest.substring(providerSlashIdx + 1);
-          if (providerMethod !== method) continue;
-          if (providerService === service || providerService.endsWith('.' + service)) {
-            matches.push(key);
-          }
-        }
-        matches.sort();
-        return matches.length === 1 ? matches : [];
-      }
-    }
+  const rest = normalized.substring('thrift::'.length);
+  const slash = rest.indexOf('/');
+  if (slash <= 0) return [];
+  const service = rest.substring(0, slash);
+  const method = rest.substring(slash + 1);
+  if (service.includes('.') || !method || method === '*') return [];
+
+  let match: string | undefined;
+  for (const key of index.keys()) {
+    if (!sameThriftMethod(key, service, method)) continue;
+    if (match !== undefined) return [];
+    match = key;
   }
-
-  return [];
+  return match ? [match] : [];
 }
 
 /**
@@ -293,18 +288,14 @@ function headRoutes(provider: StoredContract): string[] {
     : [headRouteKey(provider)];
 }
 
-// An earlier GET can claim HEAD only on a stack with comparable registrations.
+// Express dispatches to the first matching HEAD or GET on each stack.
 // Equal offsets belong to the same route builder, where explicit HEAD wins.
-function firstGetOffsets(contracts: StoredContract[]): Map<string, number> {
-  const first = new Map<string, number>();
-  for (const p of contracts) {
-    if (p.role !== 'provider' || !p.meta.acceptsHead || !Array.isArray(p.meta.headOrders)) continue;
-    for (const order of p.meta.headOrders) {
-      const key = JSON.stringify([headRouteKey(p, order.router), order.stack]);
-      first.set(key, Math.min(first.get(key) ?? Infinity, order.offset));
-    }
+function registerHeadOffset(first: Map<string, number>, provider: StoredContract) {
+  if (!Array.isArray(provider.meta.headOrders)) return;
+  for (const order of provider.meta.headOrders) {
+    const key = JSON.stringify([headRouteKey(provider, order.router), order.stack]);
+    first.set(key, Math.min(first.get(key) ?? Infinity, order.offset));
   }
-  return first;
 }
 
 function eligibleHeadRoutes(provider: StoredContract, first: Map<string, number>) {
@@ -323,16 +314,17 @@ function eligibleHeadRoutes(provider: StoredContract, first: Map<string, number>
 }
 
 function explicitHeadRoutes(contracts: StoredContract[]) {
-  const first = firstGetOffsets(contracts);
+  const first = new Map<string, number>();
+  const heads: StoredContract[] = [];
+  for (const p of contracts) {
+    if (p.role !== 'provider' || p.type !== 'http') continue;
+    if (normalizeContractId(p.contractId).startsWith('http::HEAD::')) heads.push(p);
+    else if (!p.meta.acceptsHead) continue;
+    registerHeadOffset(first, p);
+  }
   const routes = new Set<string>();
   const providers = new Set<StoredContract>();
-  for (const p of contracts) {
-    if (
-      p.role !== 'provider' ||
-      p.type !== 'http' ||
-      !normalizeContractId(p.contractId).startsWith('http::HEAD::')
-    )
-      continue;
+  for (const p of heads) {
     for (const route of eligibleHeadRoutes(p, first)) {
       routes.add(route);
       providers.add(p);
@@ -354,7 +346,6 @@ function servesHead(
   );
 }
 
-/** The bridge and the matcher must agree when one symbol serves both verbs. */
 export function preferExplicitHead(providers: StoredContract[]): StoredContract[] {
   const explicit = explicitHeadRoutes(providers);
   return providers.filter((p) => servesHead(p, explicit));
@@ -366,19 +357,18 @@ function exactProviders(
   consumer: StoredContract,
   index: Map<string, StoredContract[]>,
 ): StoredContract[] {
-  const providers = findMatchingKeys(consumer.contractId, index)
+  const normalized = normalizeContractId(consumer.contractId);
+  const providers = findMatchingKeys(normalized, index)
     .flatMap((key) => index.get(key) ?? [])
     .filter(
       (provider) => isAllowedProvider(consumer, provider) && crossesBoundary(consumer, provider),
     );
-  if (
-    consumer.type === 'http' &&
-    normalizeContractId(consumer.contractId).startsWith('http::HEAD::')
-  )
+  if (consumer.type === 'http' && normalized.startsWith('http::HEAD::'))
     return preferExplicitHead(providers);
   if (consumer.type !== 'include') return providers;
-  const path = normalizeContractId(consumer.contractId);
-  const exact = providers.filter((provider) => normalizeContractId(provider.contractId) === path);
+  const exact = providers.filter(
+    (provider) => normalizeContractId(provider.contractId) === normalized,
+  );
   if (exact.length || consumer.meta.source === 'manifest') return exact;
   const inferred = providers.filter((provider) => provider.meta.source !== 'manifest');
   return inferred.length === 1 ? inferred : [];
@@ -527,8 +517,31 @@ export function findLinkedContracts(
     }
   }
 
-  const explicit = explicitHeadRoutes(contracts);
+  let explicit: ReturnType<typeof explicitHeadRoutes> | undefined;
   let thriftIndex: Map<string, StoredContract[]> | undefined;
+  const providerLinkMatch = (contract: StoredContract, ids: ReadonlySet<string>) => {
+    const keys = providerKeys(contract.contractId);
+    // Thrift's bare-name fallback depends on exact keys and ambiguity
+    // across all providers. Other protocols can test just this contract,
+    // avoiding a full index scan for every HTTP wildcard.
+    let index: Map<string, StoredContract[]>;
+    if (keys[0].startsWith('thrift::')) {
+      thriftIndex ??= buildProviderIndex(contracts);
+      index = thriftIndex;
+    } else {
+      index = new Map(keys.map((key) => [key, [contract]]));
+    }
+    for (const linkId of ids) {
+      const normalized = normalizeContractId(linkId);
+      if (normalized.startsWith('http::HEAD::')) {
+        explicit ??= explicitHeadRoutes(contracts);
+        if (!servesHead(contract, explicit)) continue;
+      }
+      if (findMatchingKeys(normalized, index).some((key) => keys.includes(key))) return true;
+    }
+    return false;
+  };
+
   return new Set(
     contracts.filter((contract) => {
       const { role, repo, contractId } = contract;
@@ -540,25 +553,7 @@ export function findLinkedContracts(
       const ids = idsBySymbol.get(symbolKey(role, contract));
       if (!ids) return false;
       if (role === 'consumer') return ids.has(contractId);
-      const keys = providerKeys(contractId);
-      // Thrift's bare-name fallback depends on exact keys and ambiguity
-      // across all providers. Other protocols can test just this contract,
-      // avoiding a full index scan for every HTTP wildcard.
-      let index: Map<string, StoredContract[]>;
-      if (keys[0].startsWith('thrift::')) {
-        thriftIndex ??= buildProviderIndex(contracts);
-        index = thriftIndex;
-      } else {
-        index = new Map(keys.map((key) => [key, [contract]]));
-      }
-      return [...ids].some((linkId) => {
-        if (
-          normalizeContractId(linkId).startsWith('http::HEAD::') &&
-          !servesHead(contract, explicit)
-        )
-          return false;
-        return findMatchingKeys(linkId, index).some((key) => keys.includes(key));
-      });
+      return providerLinkMatch(contract, ids);
     }),
   );
 }

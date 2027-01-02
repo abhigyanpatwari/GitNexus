@@ -762,9 +762,12 @@ function muxPackageDir(file: string) {
 
 // Files in different command directories often all declare "package main".
 // Without a package clause we can only prove identity within one file.
-function muxPackageKey(file: string, root: Parser.SyntaxNode) {
+function muxPackageName(root: Parser.SyntaxNode) {
   const clause = root.namedChildren.find((node) => node.type === 'package_clause');
-  const name = clause?.namedChildren.find((node) => node.type === 'package_identifier')?.text;
+  return clause?.namedChildren.find((node) => node.type === 'package_identifier')?.text;
+}
+
+function muxPackageKey(file: string, name: string | undefined) {
   return name ? JSON.stringify([muxPackageDir(file), name]) : file;
 }
 
@@ -925,7 +928,7 @@ function muxParameters(fn: Parser.SyntaxNode, imports: RouterImports) {
 type MuxHelper = { file: string; params: Map<number, number> };
 type MuxHelpers = Map<string, MuxHelper | null>;
 type MuxAliases = Map<string, string | null>;
-type GoMuxContext = Map<string, MuxAliases>;
+type GoMuxContext = { aliases: Map<string, MuxAliases>; programs: Map<string, string[]> };
 type MuxFile = { file: string; imports: RouterImports; mounted: ReturnType<typeof mountedRouters> };
 
 function serveMuxParameters(
@@ -1026,28 +1029,127 @@ async function goMuxFilesByDir(files: string[]) {
     siblings.push(file);
     groups.set(dir, siblings);
   }
-  return [...groups.values()].filter((files) => files.length > 1);
+  return groups;
 }
 
-// Only files that can declare a ServeMux parameter need a declaration pass.
+type MuxPackage = { key: string; main: boolean; imports: Set<string> };
+type MuxModule = { dir: string; path: string; packages: Map<string, MuxPackage | null> };
+
+// A nested module owns its subtree. Never resolve an external import by a
+// matching directory suffix, even when only one package has that suffix.
+function muxModuleForDir(
+  dir: string,
+  readFile: GoPrepareArgs['readFile'],
+  cache: Map<string, MuxModule | null>,
+): MuxModule | null {
+  const cached = cache.get(dir);
+  if (cached !== undefined) return cached;
+  const manifest = readFile(posix.join(dir, 'go.mod'));
+  const path = /^[ \t]*module[ \t]+(["`]?)([^\s"`]+)\1[ \t]*(?:\/\/.*)?$/m.exec(
+    manifest ?? '',
+  )?.[2];
+  let mod: MuxModule | null = path ? { dir, path, packages: new Map() } : null;
+  const parent = posix.dirname(dir);
+  if (manifest == null && dir !== parent) mod = muxModuleForDir(parent, readFile, cache);
+  cache.set(dir, mod);
+  return mod;
+}
+
+// Skip unrelated source files. Escaped import paths require the parser.
+function muxProgramImports(source: string, mod: MuxModule | null) {
+  return (
+    mod &&
+    (source.includes(mod.path) ||
+      source.includes('net/http') ||
+      source.includes('\\') ||
+      /\bmain\b/.test(source))
+  );
+}
+
+function recordMuxPackage(
+  mod: MuxModule,
+  dir: string,
+  key: string,
+  name: string,
+  root: Parser.SyntaxNode,
+) {
+  const path = posix.join(mod.path, posix.relative(mod.dir, dir));
+  const previous = mod.packages.get(path);
+  if (previous === null || (previous && previous.key !== key)) {
+    mod.packages.set(path, null);
+    return;
+  }
+  const pkg = previous ?? { key, main: false, imports: new Set<string>() };
+  pkg.main ||=
+    name === 'main' &&
+    root.namedChildren.some(
+      (node) =>
+        node.type === 'function_declaration' && node.childForFieldName('name')?.text === 'main',
+    );
+  // Blank imports run init functions too.
+  for (const spec of root.descendantsOfType('import_spec')) {
+    const imported = stringLiteral(spec.childForFieldName('path'));
+    if (imported?.startsWith(mod.path)) pkg.imports.add(imported);
+  }
+  mod.packages.set(path, pkg);
+}
+
+function muxReachablePackages(entry: MuxPackage, mod: MuxModule) {
+  const reachable = new Set([entry]);
+  for (const pkg of reachable) {
+    for (const path of pkg.imports) {
+      const target = mod.packages.get(path);
+      if (target && !target.main) reachable.add(target);
+    }
+  }
+  return reachable;
+}
+
+// Keep one router per importing executable. If a GET package also runs
+// without the HEAD package, that program still needs its fallback.
+function muxPrograms(modules: Map<string, MuxModule | null>) {
+  const owners = new Map<string, string[]>();
+  for (const mod of new Set(modules.values())) {
+    if (!mod) continue;
+    for (const entry of mod.packages.values()) {
+      if (!entry?.main) continue;
+      for (const pkg of muxReachablePackages(entry, mod)) {
+        const programs = owners.get(pkg.key) ?? [];
+        programs.push(entry.key);
+        owners.set(pkg.key, programs);
+      }
+    }
+  }
+  return owners;
+}
+
+// Collect local imports alongside the ServeMux parameter declaration pass.
 // Revisit possible callers after all sibling signatures are known, including
 // callers without net/http imports that can make an argument ambiguous.
 async function prepareGoMuxes(args: GoPrepareArgs): Promise<GoMuxContext | undefined> {
   try {
     const groups = await goMuxFilesByDir(args.files);
-    if (!groups.length) return;
+    if (!groups.size) return;
     const releaseTrees = args.releaseTrees ?? createTreeReleaser();
-    const context: GoMuxContext = new Map();
+    const aliases = new Map<string, MuxAliases>();
+    const modules = new Map<string, MuxModule | null>();
     args.parser.setLanguage(Go);
-    await inSeries(groups, async (files) => {
+    await inSeries(groups, async ([dir, files]) => {
+      const mod = groups.size > 1 ? muxModuleForDir(dir, args.readFile, modules) : null;
+      if (!mod && files.length < 2) return;
       const packages = new Map<string, MuxHelpers>();
       await inSeries(files, async (file) => {
         const source = args.readFile(file);
-        if (!source || !/\bServeMux\b/.test(source)) return;
+        if (!source) return;
+        const checkHelpers = files.length > 1 && /\bServeMux\b/.test(source);
+        if (!checkHelpers && !muxProgramImports(source, mod)) return;
         await releaseTrees();
         const root = args.parseSource(args.parser, source)?.rootNode;
         if (!root) return;
-        const key = muxPackageKey(file, root);
+        const name = muxPackageName(root);
+        const key = muxPackageKey(file, name);
+        if (mod && name) recordMuxPackage(mod, dir, key, name, root);
+        if (!checkHelpers) return;
         const helpers = serveMuxParameters(
           root,
           readFrameworkImports(root),
@@ -1064,30 +1166,30 @@ async function prepareGoMuxes(args: GoPrepareArgs): Promise<GoMuxContext | undef
         await releaseTrees();
         const root = args.parseSource(args.parser, source)?.rootNode;
         if (!root) return;
-        const key = muxPackageKey(file, root);
+        const key = muxPackageKey(file, muxPackageName(root));
         const helpers = packages.get(key);
         if (!helpers) return;
         const caller = { file, imports: readFrameworkImports(root), mounted: mountedRouters(root) };
-        context.set(key, sharedMuxParameters(root, caller, helpers, context.get(key)));
+        aliases.set(key, sharedMuxParameters(root, caller, helpers, aliases.get(key)));
       });
     });
-    return structuredClone(context);
+    return structuredClone({ aliases, programs: muxPrograms(modules) });
   } catch {
     return undefined;
   }
 }
 
 function muxScope(root: Parser.SyntaxNode, caller: MuxFile, repoContext: unknown) {
-  const packageKey = muxPackageKey(caller.file, root);
+  const key = muxPackageKey(caller.file, muxPackageName(root));
   const context = repoContext as GoMuxContext | undefined;
-  const aliases = context?.get(packageKey) ?? sharedMuxParameters(root, caller);
-  return { file: caller.file, packageKey, aliases };
+  const aliases = context?.aliases.get(key) ?? sharedMuxParameters(root, caller);
+  const programs = context?.programs.get(key) ?? [key];
+  return { file: caller.file, programs, aliases };
 }
 
 function serveMuxRouterId(
   binding: number | undefined,
-  host: string | undefined,
-  { file, packageKey, aliases }: ReturnType<typeof muxScope>,
+  { file, aliases }: ReturnType<typeof muxScope>,
 ) {
   const seen = new Set<string>();
   let current = muxBindingId(file, binding);
@@ -1097,8 +1199,22 @@ function serveMuxRouterId(
     if (next == null) break;
     current = next;
   }
-  const id = current === DEFAULT_MUX ? `${DEFAULT_MUX}:${packageKey}` : current;
-  return host ? JSON.stringify([id, host]) : id;
+  return current;
+}
+
+function recordMuxRoutes(
+  out: HttpDetection[],
+  detection: HttpDetection,
+  binding: string,
+  programs: string[],
+  host?: string,
+) {
+  // Only ServeMux gives GET registrations implicit HEAD coverage.
+  if (detection.method === 'GET') detection.acceptsHead = true;
+  const ids = binding === DEFAULT_MUX ? programs.map((key) => `${DEFAULT_MUX}:${key}`) : [binding];
+  for (const id of ids) {
+    out.push({ ...detection, routerId: host ? JSON.stringify([id, host]) : id });
+  }
 }
 
 /**
@@ -1201,7 +1317,6 @@ const NEW_REQUEST_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
-/** The verb of `"POST"` or of the net/http constant `http.MethodPost`, or null. */
 function requestMethod(arg: Parser.SyntaxNode | undefined, pkg: string): string | null {
   if (arg?.type === 'selector_expression') {
     if (arg.childForFieldName('operand')?.text !== pkg) return null;
@@ -1303,7 +1418,7 @@ export const GO_HTTP_PLUGIN: HttpLanguagePlugin = {
     // net/http-style HandleFunc / Handle on a proven router. A `_test.go`
     // file's routers are httptest mocks, not services.
     const mounted = mountedRouters(tree.rootNode);
-    const scope = muxScope(tree.rootNode, { file: fileRel ?? '', imports, mounted }, _repoContext);
+    let scope: ReturnType<typeof muxScope> | undefined;
     for (const match of fileRel?.endsWith('_test.go')
       ? []
       : runCompiledPatterns(HANDLE_FUNC_PATTERNS, tree)) {
@@ -1330,19 +1445,21 @@ export const GO_HTTP_PLUGIN: HttpLanguagePlugin = {
       // ordinary GET consumer, which it does not serve.
       const methods = (call && gorillaMethods(call)) ?? [route.method];
       for (const method of new Set(methods)) {
-        out.push({
+        const detection: HttpDetection = {
           role: 'provider',
           framework: 'go-stdlib',
           method,
-          // Only ServeMux gives GET registrations implicit HEAD coverage.
-          ...(router.serveMux && method === 'GET' ? { acceptsHead: true } : {}),
-          ...(router.serveMux && (method === 'GET' || method === 'HEAD')
-            ? { routerId: serveMuxRouterId(router.binding, route.host, scope) }
-            : {}),
           path: joinRoutePath(router.prefix, route.path),
           confidence: 0.8,
           ...handlerDetection(handler, declaredNames),
-        });
+        };
+        if (!router.serveMux || (method !== 'GET' && method !== 'HEAD')) {
+          out.push(detection);
+          continue;
+        }
+        scope ??= muxScope(tree.rootNode, { file: fileRel ?? '', imports, mounted }, _repoContext);
+        const binding = serveMuxRouterId(router.binding, scope);
+        recordMuxRoutes(out, detection, binding, scope.programs, route.host);
       }
     }
 
@@ -1366,7 +1483,6 @@ export const GO_HTTP_PLUGIN: HttpLanguagePlugin = {
       });
     }
 
-    // net/http NewRequest and NewRequestWithContext
     for (const match of runCompiledPatterns(NEW_REQUEST_PATTERNS, tree)) {
       const pkg = match.captures.pkg;
       if (!imports.http.has(pkg.text) || isLocalName(pkg)) continue;

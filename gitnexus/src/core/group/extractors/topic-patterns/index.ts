@@ -1,6 +1,6 @@
 import * as path from 'node:path';
+import { decodeGoTopic } from '../../../ingestion/languages/go/sarama.js';
 import { pythonRouteStringLiteral } from '../../../ingestion/languages/python/string-literal.js';
-import { stringLiteral as goStringLiteral } from '../../../ingestion/route-extractors/go-shared.js';
 import type { CompiledPatterns } from '../tree-sitter-scanner.js';
 import type { TopicMeta } from './types.js';
 import { JAVA_TOPIC_PROVIDER } from './java.js';
@@ -37,7 +37,7 @@ function withDecoder(
  */
 const REGISTRY: Record<string, CompiledPatterns<TopicMeta>> = {
   '.java': JAVA_TOPIC_PROVIDER,
-  '.go': withDecoder(GO_TOPIC_PROVIDER, goStringLiteral),
+  '.go': withDecoder(GO_TOPIC_PROVIDER, decodeGoTopic),
   '.py': withDecoder(PYTHON_TOPIC_PROVIDER, decodePythonTopic(pythonRouteStringLiteral)),
   '.js': JAVASCRIPT_TOPIC_PROVIDER,
   '.jsx': JAVASCRIPT_TOPIC_PROVIDER,

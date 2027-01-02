@@ -24,8 +24,8 @@ import {
  *   1. `getProviderForFile(rel)` → compiled plugin (or `undefined` if the
  *      file's extension isn't registered, in which case we skip it).
  *   2. `scanFile(parser, provider, content)` → list of `{meta, captures}`
- *      pairs, one per matched literal.
- *   3. `meta.decode(captures.value, captures)` → the static topic name
+ *      pairs, one per matched argument.
+ *   3. `meta.decode(captures.value, captures)` → the static topic names
  *      under that language's escape rules. Skip subscription regexes after decoding.
  *   4. `makeContract(topic, meta, relPath)` → `ExtractedContract`.
  *
@@ -98,9 +98,11 @@ export class TopicExtractor implements ContractExtractor {
       for (const match of matches) {
         const valueNode = match.captures.value;
         if (!valueNode) continue;
-        const topicName = match.meta.decode(valueNode, match.captures);
-        if (!topicName || (match.meta.allowsRegex && topicName.startsWith('^'))) continue;
-        out.push(makeContract(topicName, match.meta, rel));
+        const names = match.meta.decode(valueNode, match.captures);
+        for (const topicName of typeof names === 'string' ? [names] : (names ?? [])) {
+          if (!topicName || (match.meta.allowsRegex && topicName.startsWith('^'))) continue;
+          out.push(makeContract(topicName, match.meta, rel));
+        }
       }
     });
 

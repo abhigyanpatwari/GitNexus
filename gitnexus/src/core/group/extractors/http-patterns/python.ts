@@ -528,6 +528,16 @@ function pythonUrlLiteral(node: Parser.SyntaxNode): string | null {
   return url;
 }
 
+function readRequestArguments(args: Parser.SyntaxNode | undefined) {
+  const [methodNode, pathNode] =
+    args?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
+  if (methodNode?.type !== 'string' || pathNode?.type !== 'string') return;
+  const methodRaw = unquoteLiteral(methodNode.text);
+  const path = pythonUrlLiteral(pathNode);
+  if (methodRaw === null || path === null) return;
+  return { methodRaw, path, pathNode };
+}
+
 // Pre-scan: collect local string assignments (uri = "api/v1/endpoint/")
 function buildLocalStringMap(tree: Parser.Tree): Map<string, string> {
   const map = new Map<string, string>();
@@ -542,14 +552,12 @@ function buildLocalStringMap(tree: Parser.Tree): Map<string, string> {
   return map;
 }
 
-/** Modules with an HTTP client, and the names in them that create one. */
 const HTTP_CLIENT_FACTORIES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['httpx', new Set(['AsyncClient', 'Client'])],
   ['requests', new Set(['Session', 'session'])],
   ['aiohttp', new Set(['ClientSession'])],
 ]);
 
-// ─── Consumer: HTTP client assignments (see HTTP_CLIENT_FACTORIES) ───
 // Module-scope clients are only matched
 // at module scope; calls inside functions require a function/class-local tracked
 // client to avoid false positives from same-name local variables.
@@ -577,9 +585,11 @@ function recordBinding(
   bindings: ClientBindings,
   target: Parser.SyntaxNode,
   kind: ClientBinding['kind'],
-  moduleName?: string,
-  factory?: Parser.SyntaxNode,
-  offset = target.startIndex,
+  {
+    module: moduleName,
+    factory,
+    offset = target.startIndex,
+  }: Partial<Omit<ClientBinding, 'kind'>> = {},
 ) {
   const parent = target.parent;
   const definition = parent?.type === 'function_definition' || parent?.type === 'class_definition';
@@ -621,9 +631,9 @@ function recordImport(bindings: ClientBindings, node: Parser.SyntaxNode) {
     if (item.id === from?.id || item.type === 'comment') continue;
     const name = item.childForFieldName('name')?.text ?? item.text;
     const alias = item.childForFieldName('alias') ?? item;
-    if (!from) recordBinding(bindings, alias, 'module', name);
+    if (!from) recordBinding(bindings, alias, 'module', { module: name });
     else if (HTTP_CLIENT_FACTORIES.get(from.text)?.has(name))
-      recordBinding(bindings, alias, 'factory', from.text);
+      recordBinding(bindings, alias, 'factory', { module: from.text });
     else recordBinding(bindings, alias, 'other');
   }
 }
@@ -675,7 +685,7 @@ function shadowDestructuredNames(
   offset: number,
 ) {
   if (target.type === 'identifier') {
-    recordBinding(bindings, target, 'other', undefined, undefined, offset);
+    recordBinding(bindings, target, 'other', { offset });
   } else if (['tuple_pattern', 'list_pattern', 'pattern_list'].includes(target.type)) {
     for (const part of target.namedChildren) shadowDestructuredNames(bindings, part, offset);
   }
@@ -696,11 +706,11 @@ function recordAssignment(bindings: ClientBindings, node: Parser.SyntaxNode) {
     return;
   }
   if (node.type === 'assignment' && (!value || value.type === 'none')) {
-    recordBinding(bindings, target, 'placeholder', undefined, undefined, offset);
+    recordBinding(bindings, target, 'placeholder', { offset });
     return;
   }
   const factory = node.type !== 'for_statement' && value?.type === 'call' ? value : undefined;
-  recordBinding(bindings, target, factory ? 'client' : 'other', undefined, factory, offset);
+  recordBinding(bindings, target, factory ? 'client' : 'other', { factory, offset });
 }
 
 function shadowParameters(bindings: ClientBindings, node: Parser.SyntaxNode) {
@@ -712,7 +722,6 @@ function shadowParameters(bindings: ClientBindings, node: Parser.SyntaxNode) {
   }
 }
 
-/** Collect definitions first, then resolve each use in its lexical scope. */
 function collectHttpClients(tree: Parser.Tree): ClientBindings {
   const bindings: ClientBindings = new Map();
   for (const node of tree.rootNode.descendantsOfType([
@@ -827,7 +836,6 @@ function trackedHttpClientModule(
   return entry?.factory ? clientFactoryModule(bindings, entry.factory) : undefined;
 }
 
-// ─── Consumer: HTTP client .get/.post/...("url") ────────────────────
 const HTTP_CLIENT_VERB_PATTERNS = compilePatterns({
   name: 'python-http-client-verb',
   language: Python,
@@ -845,7 +853,6 @@ const HTTP_CLIENT_VERB_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
-// ─── Consumer: HTTP client .request("METHOD", "url") ───────────────
 const HTTP_CLIENT_GENERIC_PATTERNS = compilePatterns({
   name: 'python-http-client-generic',
   language: Python,
@@ -1203,7 +1210,6 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
   },
   scan(tree, repoContext, fileRel) {
     const out: HttpDetection[] = [];
-    const httpClients = collectHttpClients(tree);
     const ctx = repoContext as PythonRepoContext | undefined;
     // Local-binding → { declared name, module } for the file's `from … import …`
     // statements, so an imperatively-registered handler (Flask `view_func`) that
@@ -1422,12 +1428,9 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
 
     // Consumers: requests.request("METHOD", "url")
     for (const match of runCompiledPatterns(REQUESTS_GENERIC_PATTERNS, tree)) {
-      const [methodNode, pathNode] =
-        match.captures.args?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
-      if (methodNode?.type !== 'string' || pathNode?.type !== 'string') continue;
-      const methodRaw = unquoteLiteral(methodNode.text);
-      const path = pythonUrlLiteral(pathNode);
-      if (methodRaw === null || path === null) continue;
+      const request = readRequestArguments(match.captures.args);
+      if (!request) continue;
+      const { methodRaw, path, pathNode } = request;
       out.push({
         role: 'consumer',
         framework: 'python-requests',
@@ -1439,13 +1442,18 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
       });
     }
 
-    // Consumers: <HTTP client>.<verb>("url")
+    let httpClients: ClientBindings | undefined;
+    const clientModuleFor = (client: Parser.SyntaxNode) => {
+      httpClients ??= collectHttpClients(tree);
+      return trackedHttpClientModule(httpClients, client);
+    };
+
     for (const match of runCompiledPatterns(HTTP_CLIENT_VERB_PATTERNS, tree)) {
       const clientNode = match.captures.client;
       const methodNode = match.captures.method;
       const pathNode = match.captures.path;
       if (!clientNode || !methodNode || !pathNode) continue;
-      const clientModule = trackedHttpClientModule(httpClients, clientNode);
+      const clientModule = clientModuleFor(clientNode);
       if (!clientModule) continue;
       const path = pythonUrlLiteral(pathNode);
       if (path === null) continue;
@@ -1460,18 +1468,13 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
       });
     }
 
-    // Consumers: <HTTP client>.request("METHOD", "url")
     for (const match of runCompiledPatterns(HTTP_CLIENT_GENERIC_PATTERNS, tree)) {
       const clientNode = match.captures.client;
-      const [methodNode, pathNode] =
-        match.captures.args?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
-      if (methodNode?.type !== 'string' || pathNode?.type !== 'string') continue;
-      if (!clientNode) continue;
-      const clientModule = trackedHttpClientModule(httpClients, clientNode);
+      const request = readRequestArguments(match.captures.args);
+      if (!request || !clientNode) continue;
+      const clientModule = clientModuleFor(clientNode);
       if (!clientModule) continue;
-      const methodRaw = unquoteLiteral(methodNode.text);
-      const path = pythonUrlLiteral(pathNode);
-      if (methodRaw === null || path === null) continue;
+      const { methodRaw, path, pathNode } = request;
       out.push({
         role: 'consumer',
         framework: `python-${clientModule}`,

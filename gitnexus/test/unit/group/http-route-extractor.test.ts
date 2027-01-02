@@ -5375,7 +5375,9 @@ async def standalone():
         };
         const contracts = await extractor.extract(rows, tmpDir, makeRepo(tmpDir));
         const consumers = contracts.filter((c) => c.role === 'consumer');
-        // The base-prefixed graph URL and the written /users URL are distinct paths.
+        expect(consumers.filter((c) => c.contractId === 'http::GET::/users')).toHaveLength(
+          literal ? 0 : 1,
+        );
         expect(consumers.filter((c) => c.contractId === 'http::GET::/api/users')).toHaveLength(1);
         expect(consumers.every((c) => c.symbolUid === uid)).toBe(true);
         expect(consumers[0]).toMatchObject({

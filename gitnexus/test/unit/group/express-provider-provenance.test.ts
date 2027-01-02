@@ -53,6 +53,11 @@ describe('Express group provider provenance', () => {
   it.each([
     ['router.get("/items", list); router.head("/items", status);', 'list'],
     ['router.head("/items", status); router.get("/items", list);', 'status'],
+    ['router.head("/items", status); router.head("/items", later);', 'status'],
+    [
+      'router.head("/items", status); router.head("/items", later); router.get("/items", list);',
+      'status',
+    ],
     [
       `router.head("/items", status);
        router.get("/items", list);

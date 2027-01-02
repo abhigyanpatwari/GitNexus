@@ -11,6 +11,37 @@ public class Helpers {
         Object newFutureStub(Object channel) { return channel; }
     }
 
+    enum Status {
+        EnumConstantGrpc;
+
+        final LocalFactory AuthServiceGrpc = new LocalFactory();
+        Object newStub(Object channel) { return channel; }
+
+        void enumCases(Object channel) {
+            AuthServiceGrpc.newFutureStub(channel);
+            EnumConstantGrpc.newStub(channel);
+        }
+    }
+
+    void patterns(Object value, Object channel) {
+        if (value instanceof LocalFactory AuthServiceGrpc) {
+            AuthServiceGrpc.newFutureStub(channel);
+        }
+        if (!(value instanceof LocalFactory GuardGrpc)) return;
+        GuardGrpc.newFutureStub(channel);
+    }
+
+    void classicSwitch(int kind, Object channel) {
+        switch (kind) {
+            case 1:
+                LocalFactory AuthServiceGrpc = new LocalFactory();
+                AuthServiceGrpc.newFutureStub(channel);
+                break;
+            default:
+                break;
+        }
+    }
+
     void fields(Object channel, LocalFactory[] factories) {
         for (LocalFactory LoopGrpc : factories) LoopGrpc.newFutureStub(channel);
         FieldGrpc.newBlockingV2Stub(channel);

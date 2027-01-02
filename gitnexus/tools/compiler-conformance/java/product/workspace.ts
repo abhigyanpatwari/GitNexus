@@ -69,6 +69,24 @@ describe('JavaWorkspaceExtractor', () => {
     );
   });
 
+  it('links a non-static wildcard import of member types to its declaring class', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'lib'));
+    await writeFile(
+      'lib/src/main/java/Outer.java',
+      'package sample.lib; public class Outer { public static class Nested {} }',
+    );
+    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:lib']));
+    await writeFile(
+      'app/src/main/java/App.java',
+      'import sample.lib.Outer.*; import com.acme.lib.*; class App { Nested field; }',
+    );
+    const result = await extractNamed(['lib', 'app']);
+    assert.deepEqual(
+      result.links.map((link) => [link.contract, link.providerFile]),
+      [['lib::Outer', 'src/main/java/Outer.java']],
+    );
+  });
+
   it('discovers cross-project imports via Maven pom.xml', async () => {
     await writeFile('models/pom.xml', pomTemplate('com.acme', 'models'));
     await writeFile(

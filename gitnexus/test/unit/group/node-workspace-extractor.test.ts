@@ -286,13 +286,18 @@ describe('NodeWorkspaceExtractor', () => {
     expect(result.links.every((l) => l.contract === '@org/shared::Schema')).toBe(true);
   });
 
-  async function contractsFor(
+  async function contractsFor(...args: Parameters<typeof linksFor>): Promise<string[]> {
+    const links = await linksFor(...args);
+    return links.map((link) => link.contract).sort();
+  }
+
+  async function linksFor(
     appSource: string,
     files: Record<string, string> = {
       'index.ts': 'export default interface User {}\nexport class Account {}\n',
     },
     manifest: Record<string, unknown> = {},
-  ): Promise<string[]> {
+  ) {
     await writeFile('lib/package.json', JSON.stringify({ name: '@myorg/shared', ...manifest }));
     await writeFile(
       'app/package.json',
@@ -307,7 +312,7 @@ describe('NodeWorkspaceExtractor', () => {
         ['app', path.join(tmpDir, 'app')],
       ]),
     );
-    return result.links.map((link) => link.contract).sort();
+    return result.links;
   }
 
   it.each([
@@ -473,6 +478,36 @@ describe('NodeWorkspaceExtractor', () => {
     expect(links).toEqual(['@myorg/shared::Service']);
   });
 
+  it('respects a namespace export that shadows a star export', async () => {
+    const links = await contractsFor(
+      "import { User, Item } from '@myorg/shared';",
+      {
+        'index.ts': "export * as User from './namespace'; export * from './models';",
+        'namespace.ts': 'export class Account {}',
+        'models.ts': 'export class User {} export class Item {}',
+      },
+      { exports: './index.ts' },
+    );
+    expect(links).toEqual(['@myorg/shared::Item']);
+  });
+
+  it.each(['jsx', 'mjs', 'cjs'])(
+    'uses a directory index before a non-implicit .%s extension for a CommonJS forwarder',
+    async (extension) => {
+      await writeFile('app/src/server.js', "const Button = require('@myorg/shared');");
+      const links = await contractsFor(
+        '',
+        {
+          'index.js': "module.exports = require('./Button');",
+          ['Button.' + extension]: 'module.exports = class Direct {};',
+          'Button/index.js': 'module.exports = class Directory {};',
+        },
+        { main: './index.js' },
+      );
+      expect(links).toEqual(['@myorg/shared::Directory']);
+    },
+  );
+
   it('does not guess a local declaration when a package forwards an external name', async () => {
     const links = await contractsFor(
       "import { User, Local } from '@myorg/shared';",
@@ -485,23 +520,29 @@ describe('NodeWorkspaceExtractor', () => {
     expect(links).toEqual(['@myorg/shared::Local']);
   });
 
-  it('resolves plain require to the JavaScript module value separately from a default property', async () => {
-    await writeFile(
-      'app/src/server.js',
-      `const { default: Missing } = require('@myorg/shared');
-      const Service = require('@myorg/shared');`,
-    );
-    expect(
-      await contractsFor(
-        '',
-        {
-          'index.js': 'module.exports = class Runtime {};',
-          'index.ts': 'export default class Source {}',
-        },
-        { main: './index' },
-      ),
-    ).toEqual(['@myorg/shared::Runtime']);
-  });
+  it.each([
+    ['', []],
+    ["const Service = require('@myorg/shared');", ['@myorg/shared::Runtime']],
+  ] as const)(
+    'resolves plain require to the JavaScript module value separately from a default property with %s',
+    async (additional, expected) => {
+      await writeFile(
+        'app/src/server.js',
+        `const { default: Missing } = require('@myorg/shared');
+      ${additional}`,
+      );
+      expect(
+        await contractsFor(
+          '',
+          {
+            'index.js': 'module.exports = class Runtime {};',
+            'index.ts': 'export default class Source {}',
+          },
+          { main: './index' },
+        ),
+      ).toEqual(expected);
+    },
+  );
 
   it('resolves only the corresponding source for unbuilt package exports', async () => {
     const links = await contractsFor(
@@ -581,16 +622,12 @@ describe('NodeWorkspaceExtractor', () => {
   });
 
   it('pins named value and type imports to separate exported subpaths', async () => {
-    await contractsFor(
+    const links = await linksFor(
       "import { Client } from '@myorg/shared/a'; import type { Client as Z } from '@myorg/shared/z';",
       { 'a.ts': 'export class Client {}', 'z.ts': 'export class Client {}' },
       { exports: { './a': './a.ts', './z': './z.ts' } },
     );
-    const result = await extractNodeWorkspaceLinks(
-      { lib: '@myorg/shared', app: '@myorg/api' },
-      new Map(['lib', 'app'].map((dir) => [dir, path.join(tmpDir, dir)])),
-    );
-    expect(result.links.map((link) => link.providerFile).sort()).toEqual(['a.ts', 'z.ts']);
+    expect(links.map((link) => link.providerFile).sort()).toEqual(['a.ts', 'z.ts']);
   });
 
   it('uses the declaration behind a named type export and rejects conflicting star exports', async () => {
@@ -609,18 +646,16 @@ describe('NodeWorkspaceExtractor', () => {
   });
 
   it('keeps separate default declarations when two subpaths export the same name', async () => {
-    expect(
-      await contractsFor(
-        "import type A from '@myorg/shared/a'; import type Z from '@myorg/shared/z';",
-        { 'a.ts': 'export default class Client {}', 'z.ts': 'export default class Client {}' },
-        { exports: { './a': './a.ts', './z': './z.ts' } },
-      ),
-    ).toEqual(['@myorg/shared::Client', '@myorg/shared::Client']);
-    const result = await extractNodeWorkspaceLinks(
-      { lib: '@myorg/shared', app: '@myorg/api' },
-      new Map(['lib', 'app'].map((dir) => [dir, path.join(tmpDir, dir)])),
+    const links = await linksFor(
+      "import type A from '@myorg/shared/a'; import type Z from '@myorg/shared/z';",
+      { 'a.ts': 'export default class Client {}', 'z.ts': 'export default class Client {}' },
+      { exports: { './a': './a.ts', './z': './z.ts' } },
     );
-    expect(result.links.map((link) => link.providerFile).sort()).toEqual(['a.ts', 'z.ts']);
+    expect(links.map((link) => link.contract)).toEqual([
+      '@myorg/shared::Client',
+      '@myorg/shared::Client',
+    ]);
+    expect(links.map((link) => link.providerFile).sort()).toEqual(['a.ts', 'z.ts']);
   });
 
   it.each([

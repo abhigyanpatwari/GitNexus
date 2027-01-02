@@ -18,7 +18,6 @@ interface ImportedModule {
   appName: string;
   modulePrefix: string;
   moduleName: string;
-  filePath: string;
 }
 
 // Quoted text and comments do not declare dependencies. Keep executable
@@ -273,7 +272,7 @@ async function scanElixirImports(
 
     for (const mod of referencedModules(elixirCode(content))) {
       const app = matchModuleToApp(mod, knownApps);
-      if (app) results.push({ ...app, moduleName: mod, filePath: relFile });
+      if (app) results.push({ ...app, moduleName: mod });
     }
   }
 
@@ -374,10 +373,10 @@ function matchModuleToApp(
   moduleName: string,
   knownApps: Map<string, string>,
 ): { appName: string; modulePrefix: string } | null {
-  for (const [modulePrefix, appName] of knownApps) {
-    if (moduleName === modulePrefix || moduleName.startsWith(modulePrefix + '.')) {
-      return { appName, modulePrefix };
-    }
+  for (let end = moduleName.length; end > 0; end = moduleName.lastIndexOf('.', end - 1)) {
+    const modulePrefix = moduleName.slice(0, end);
+    const appName = knownApps.get(modulePrefix);
+    if (appName !== undefined) return { appName, modulePrefix };
   }
   return null;
 }
@@ -449,7 +448,7 @@ async function namespaceOwners(
   }
   // Reserve the local namespace unless the project confirms a different one.
   if (!prefixes.get(app.appName)) owners.set(app.modulePrefix, app.appName);
-  return new Map([...owners].sort(([a], [b]) => b.length - a.length));
+  return owners;
 }
 
 export async function extractElixirWorkspaceLinks(
