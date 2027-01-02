@@ -1,6 +1,7 @@
 /** Process names are built from two function names, so several processes can share one. */
 import { load } from 'js-yaml';
-import { expect, it, vi } from 'vitest';
+import { afterAll, expect, it, vi } from 'vitest';
+import { closeLbug } from '../../src/core/lbug/pool-adapter.js';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { readResource } from '../../src/mcp/resources.js';
 import { listRegisteredRepos } from '../../src/storage/repo-manager.js';
@@ -24,6 +25,8 @@ const MANY = Array.from({ length: 25 }, (_, i) => `proc_many_${i + 10}`);
 withTestLbugDB(
   'mcp-process-same-name',
   (handle) => {
+    afterAll(() => closeLbug(handle.dbPath));
+
     const read = async (name: string): Promise<string> => {
       vi.mocked(listRegisteredRepos).mockResolvedValue([
         {
@@ -47,6 +50,17 @@ withTestLbugDB(
         trace: { 1: 'run (src/a: copy.ts)' },
         same_name_count: 1,
         same_name: [{ id: 'proc_b', steps: 1, starts_at: 'Function:b.ts:run' }],
+      });
+    });
+
+    it('keeps a legacy alternative readable by ID when its entry point is null', async () => {
+      expect(load(await read('Legacy → Trace'))).toMatchObject({
+        id: 'proc_legacy_1',
+        same_name: [{ id: 'proc_legacy_2', starts_at: null }],
+      });
+      expect(load(await read('proc_legacy_2'))).toMatchObject({
+        id: 'proc_legacy_2',
+        trace: { 1: 'run (legacy2.ts)' },
       });
     });
 
@@ -76,6 +90,9 @@ withTestLbugDB(
       ...flow('proc_a', 'Run → Save', 'src/a: copy.ts'),
       ...flow('proc_b', 'Run → Save', 'b.ts'),
       ...flow('proc_c', 'Run → Load', 'c.ts'),
+      ...flow('proc_legacy_1', 'Legacy → Trace', 'legacy1.ts'),
+      ...flow('proc_legacy_2', 'Legacy → Trace', 'legacy2.ts'),
+      "MATCH (p:Process {id: 'proc_legacy_2'}) SET p.entryPointId = NULL",
       ...MANY.flatMap((id) => flow(id, 'Run → Many', `${id}.ts`)),
     ],
     poolAdapter: true,

@@ -1,6 +1,7 @@
 /** context and impact name the kind of every symbol, also of a struct, a macro or a union. */
-import { beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { formatContextResult } from '../../src/cli/eval-server.js';
+import { closeLbug } from '../../src/core/lbug/pool-adapter.js';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { listRegisteredRepos } from '../../src/storage/repo-manager.js';
 import { withTestLbugDB } from '../helpers/test-indexed-db.js';
@@ -32,6 +33,7 @@ withTestLbugDB(
       backend = new LocalBackend();
       await backend.init();
     });
+    afterAll(() => closeLbug(handle.dbPath));
 
     it.each(['Struct', 'Enum', 'Macro', 'Union', 'Trait', 'Typedef', 'Section', 'Function'])(
       'names the kind of a %s',

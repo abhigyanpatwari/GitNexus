@@ -453,13 +453,13 @@ async function getContextResource(backend: LocalBackend, repoName?: string): Pro
  */
 async function getClustersResource(backend: LocalBackend, repoName?: string): Promise<string> {
   try {
-    const result = await backend.queryClusters(repoName, 100);
+    const displayLimit = 20;
+    const result = await backend.queryClusters(repoName, displayLimit);
 
     if (!result.clusters || result.clusters.length === 0) {
       return 'modules: []\ntotal: 0\n# No functional areas detected. Run: gitnexus analyze';
     }
 
-    const displayLimit = 20;
     const lines: string[] = ['modules:'];
     const toShow = result.clusters.slice(0, displayLimit);
 
@@ -481,7 +481,7 @@ async function getClustersResource(backend: LocalBackend, repoName?: string): Pr
 
     return lines.join('\n');
   } catch (err: any) {
-    return `error: ${err.message}`;
+    return `error: ${JSON.stringify(err.message)}`;
   }
 }
 
@@ -516,7 +516,7 @@ async function getProcessesResource(backend: LocalBackend, repoName?: string): P
 
     return lines.join('\n');
   } catch (err: any) {
-    return `error: ${err.message}`;
+    return `error: ${JSON.stringify(err.message)}`;
   }
 }
 

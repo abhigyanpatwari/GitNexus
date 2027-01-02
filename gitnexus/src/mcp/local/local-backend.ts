@@ -1696,14 +1696,6 @@ interface ProcessRow {
   step: number;
 }
 
-interface CommunityRow {
-  id: string;
-  label: string;
-  heuristicLabel: string;
-  cohesion: number;
-  symbolCount: number;
-}
-
 interface ProcessSummary {
   id: string;
   label: string;
@@ -5839,52 +5831,50 @@ export class LocalBackend {
   }
 
   /**
-   * Aggregate same-named clusters: group by heuristicLabel, sum symbols,
-   * weighted-average cohesion, filter out tiny clusters (<5 symbols).
-   * Raw communities stay intact in LadybugDB for Cypher queries.
+   * Count eligible modules before paging, then return only that page from LadybugDB.
+   * Both scans use the same label fallback. The largest community represents its
+   * module, with the lowest ID breaking ties regardless of row order.
    */
-  private aggregateClusters(clusters: CommunityRow[]) {
-    const groups = new Map<
-      string,
-      { count: number; totalSymbols: number; weightedCohesion: number; largest: CommunityRow }
-    >();
-
-    for (const c of clusters) {
-      const label = c.heuristicLabel || c.label || 'Unknown';
-      const symbols = c.symbolCount || 0;
-      const cohesion = c.cohesion || 0;
-      const existing = groups.get(label);
-
-      if (!existing) {
-        groups.set(label, {
-          count: 1,
-          totalSymbols: symbols,
-          weightedCohesion: cohesion * symbols,
-          largest: c,
-        });
-      } else {
-        existing.count++;
-        existing.totalSymbols += symbols;
-        existing.weightedCohesion += cohesion * symbols;
-        if (symbols > (existing.largest.symbolCount || 0)) {
-          existing.largest = c;
-        }
-      }
-    }
-
-    return Array.from(groups.entries())
-      .map(([label, g]) => ({
-        id: g.largest.id,
-        label,
-        heuristicLabel: label,
-        symbolCount: g.totalSymbols,
-        cohesion: g.totalSymbols > 0 ? g.weightedCohesion / g.totalSymbols : 0,
-        subCommunities: g.count,
-      }))
-      .filter((c) => c.symbolCount >= 5)
-      .sort(
-        (a, b) => b.symbolCount - a.symbolCount || compareCodeUnits(String(a.id), String(b.id)),
-      );
+  private async aggregateClusters(repo: RepoHandle, limit: number) {
+    const label = `CASE WHEN c.heuristicLabel <> '' THEN c.heuristicLabel
+                        WHEN c.label <> '' THEN c.label ELSE 'Unknown' END`;
+    const rows = await executeQuery(
+      repo.lbugPath,
+      `
+      MATCH (c:Community)
+      WITH ${label} AS moduleName, sum(c.symbolCount) AS symbols
+      WHERE symbols >= 5
+      WITH count(*) AS total
+      MATCH (c:Community)
+      WITH total, ${label} AS name, c.id AS cid, coalesce(c.symbolCount, 0) AS n,
+           coalesce(c.cohesion, 0.0) AS cohesion
+      WITH total, name, sum(n) AS symbolCount, sum(n * cohesion) AS weighted,
+           count(*) AS subCommunities,
+           list_reduce(collect({id: cid, size: n}), (a, b) ->
+             CASE WHEN a.size > b.size OR (a.size = b.size AND a.id < b.id)
+                  THEN a ELSE b END).id AS representative
+      WHERE symbolCount >= 5
+      RETURN representative AS id, name, symbolCount, weighted, subCommunities, total
+      ORDER BY symbolCount DESC, id
+      LIMIT ${Math.max(1, Math.trunc(limit))}
+    `,
+    );
+    // A zero-length page still needs one row carrying the full count.
+    return {
+      clusters: rows.slice(0, limit).map((row) => {
+        const name = row.name ?? row[1];
+        const symbolCount = Number(row.symbolCount ?? row[2]);
+        return {
+          id: row.id ?? row[0],
+          label: name,
+          heuristicLabel: name,
+          symbolCount,
+          cohesion: Number(row.weighted ?? row[3]) / symbolCount,
+          subCommunities: Number(row.subCommunities ?? row[4]),
+        };
+      }),
+      total: Number(queryRowValue(rows[0], 'total', 5) ?? 0),
+    };
   }
 
   private async overview(
@@ -5904,25 +5894,7 @@ export class LocalBackend {
 
     if (params.showClusters !== false) {
       try {
-        // Fetch more raw communities than the display limit so aggregation has enough data
-        const rawLimit = Math.max(limit * 5, 200);
-        const clusters = await executeQuery(
-          repo.lbugPath,
-          `
-          MATCH (c:Community)
-          RETURN c.id AS id, c.label AS label, c.heuristicLabel AS heuristicLabel, c.cohesion AS cohesion, c.symbolCount AS symbolCount
-          ORDER BY c.symbolCount DESC, c.id
-          LIMIT ${rawLimit}
-        `,
-        );
-        const rawClusters = clusters.map((c: any) => ({
-          id: c.id || c[0],
-          label: c.label || c[1],
-          heuristicLabel: c.heuristicLabel || c[2],
-          cohesion: c.cohesion || c[3],
-          symbolCount: c.symbolCount || c[4],
-        }));
-        result.clusters = this.aggregateClusters(rawClusters).slice(0, limit);
+        result.clusters = (await this.aggregateClusters(repo, limit)).clusters;
       } catch {
         result.clusters = [];
       }
@@ -6726,14 +6698,15 @@ export class LocalBackend {
         cutWindow(ctorIncoming, 'incoming');
         cutWindow(fileIncoming, 'incoming');
         cutWindow(typedPropertyIncoming, 'incoming');
-        cutWindow(typedProperties, 'typed_properties');
         for (const row of typedProperties) {
           assertQueryIdentity(row, 'uid', 0, [
             ['name', 1],
             ['filePath', 2],
             ['kind', 3],
           ]);
+          assertSymbolFilePath(queryRowValue(row, 'uid', 0), queryRowValue(row, 'filePath', 2));
         }
+        cutWindow(typedProperties, 'typed_properties');
         typedPropertyRows = typedProperties;
 
         // Deduplicate by (relType, uid) — a caller can have multiple relation
@@ -12304,30 +12277,12 @@ export class LocalBackend {
   /**
    * Query clusters (communities) directly from graph.
    * Used by getClustersResource — avoids legacy overview() dispatch.
-   * Reads every community: one cluster can consist of many small ones, and the
-   * sums and the total must include them.
    */
   async queryClusters(repoName?: string, limit = 100) {
     const repo = await this.resolveRepo(repoName);
     await this.ensureInitialized(repo);
 
-    const clusters = await executeQuery(
-      repo.lbugPath,
-      `
-      MATCH (c:Community)
-      RETURN c.id AS id, c.label AS label, c.heuristicLabel AS heuristicLabel, c.cohesion AS cohesion, c.symbolCount AS symbolCount
-      ORDER BY c.symbolCount DESC, c.id
-    `,
-    );
-    const rawClusters = clusters.map((c) => ({
-      id: c.id ?? c[0],
-      label: c.label ?? c[1],
-      heuristicLabel: c.heuristicLabel ?? c[2],
-      cohesion: c.cohesion ?? c[3],
-      symbolCount: c.symbolCount ?? c[4],
-    }));
-    const aggregated = this.aggregateClusters(rawClusters);
-    return { clusters: aggregated.slice(0, limit), total: aggregated.length };
+    return this.aggregateClusters(repo, limit);
   }
 
   /**
@@ -12479,7 +12434,7 @@ export class LocalBackend {
       sameName: others.map((p) => ({
         id: p.id ?? p[0],
         stepCount: p.stepCount ?? p[4],
-        entryPointId: p.entryPointId ?? p[5],
+        entryPointId: p.entryPointId ?? p[5] ?? null,
       })),
     };
   }

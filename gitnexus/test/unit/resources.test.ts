@@ -280,7 +280,7 @@ describe('readResource', () => {
       },
     });
     const result = await readResource('gitnexus://repo/test/clusters', backend);
-    expect(backend.queryClusters).toHaveBeenCalledWith('test', 100);
+    expect(backend.queryClusters).toHaveBeenCalledWith('test', 20);
     expect(load(result)).toMatchObject({ total: 1, modules: [{ name: 'Auth' }] });
   });
 
@@ -290,6 +290,16 @@ describe('readResource', () => {
   ])('reports an empty %s preview with a numeric zero total', async (resource, key) => {
     const result = await readResource(`gitnexus://repo/test/${resource}`, createMockBackend());
     expect(load(result)).toEqual({ [key]: [], total: 0 });
+  });
+
+  it.each([
+    ['clusters', 'queryClusters', 'Community'],
+    ['processes', 'queryProcesses', 'Process'],
+  ])('preserves the %s query error as one YAML string', async (resource, method, table) => {
+    const message = `Prepare failed: Binder exception: Table ${table} does not exist.`;
+    const backend = createMockBackend({ [method]: vi.fn().mockRejectedValue(new Error(message)) });
+    const result = await readResource(`gitnexus://repo/test/${resource}`, backend);
+    expect(load(result)).toEqual({ error: message });
   });
 
   it('handles cluster query error gracefully', async () => {
