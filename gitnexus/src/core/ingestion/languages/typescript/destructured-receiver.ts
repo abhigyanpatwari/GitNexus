@@ -1,9 +1,14 @@
 import type { TypeRef } from 'gitnexus-shared';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import {
+  bindsTypeParameter,
+  findClassBindingInScope,
+} from '../../scope-resolution/scope/walkers.js';
+import {
   foldReceiverChainPosition,
   resolveCompoundReceiverTyped,
 } from '../../scope-resolution/passes/compound-receiver.js';
+import { callStrictNullChecks } from './global-declarations.js';
 import { declarationScope, type ParamAccessGuard } from './module-kind.js';
 
 type Lookup = NonNullable<ScopeResolver['suppressReceiverLookup']>;
@@ -33,14 +38,35 @@ function projectedSpelling(
   return resolved?.declaredSpelling ?? resolved?.def.qualifiedName;
 }
 
-function unsafeDereference(
-  spelling: string,
+export function unsafeDereference(
+  spelling: string | readonly string[],
   defaulted: boolean,
   guard: ParamAccessGuard | undefined,
 ): boolean {
   if (guard === true) return false;
-  const arms = new Set(spelling.split('|').map((arm) => arm.trim()));
-  return (guard !== 'null' && arms.has('null')) || (!defaulted && arms.has('undefined'));
+  const arms =
+    typeof spelling === 'string' ? spelling.split('|').map((arm) => arm.trim()) : spelling;
+  return (
+    (guard !== 'null' && arms.includes('null')) ||
+    (guard !== 'undefined' && !defaulted && arms.includes('undefined'))
+  );
+}
+
+// A guard on the initializer narrows every saved use. A later guard
+// applies only at its own call, and may remove the other nullish arm.
+function savedPropertyGuard(
+  binding: TypeRef,
+  site: LookupContext['site'],
+  guards?: Record<string, ParamAccessGuard>,
+): ParamAccessGuard | undefined {
+  if (!guards) return;
+  const selected = binding.bindingRange;
+  const call = site.nameRange;
+  const before = selected ? guards[selected.startLine + ':' + selected.startCol] : undefined;
+  const at = site.atRange;
+  const root = site.receiverChain && guards[at.startLine + ':' + at.startCol];
+  const current = root || (call ? guards[call.startLine + ':' + call.startCol] : undefined);
+  return before && current && before !== current ? true : (before ?? current);
 }
 
 function unsafeProjection(
@@ -61,19 +87,45 @@ function unsafeProjection(
 }
 
 /**
- * Refuses a receiver only when it is a local bound by a destructured formal of
- * its declaring scope: `lexicalNames` is captured for those formals alone
- * (`captureDestructuredParamNames`). Every other receiver, and every receiver in
- * a file with no destructured parameter, returns false at the first check,
- * before any guard fact is read.
+ * Formal bindings have lexical names. Projected locals instead retain
+ * the optional slot spelling or the nullable union at their declaration.
  */
 export const suppressDestructuredReceiver: Lookup = (binding, ctx) => {
   const name = ctx.site.explicitReceiver?.name;
-  if (!name || !ctx.scopes.scopeTree.getScope(binding.declaredAtScope)?.lexicalNames?.has(name))
-    return false;
   const facts = declarationScope(ctx.parsed.captureSideChannel);
+  const member = ctx.site.nameRange;
+  // A reassignment at this use can invalidate even a receiver whose
+  // annotation was reduced to a single class before union dispatch.
+  if (
+    member &&
+    facts?.receiverGuards?.assignments?.[member.startLine + ':' + member.startCol] === null
+  )
+    return true;
+  const optionalSlot =
+    binding.declaredSpelling?.endsWith('?') && binding.declaredSpelling === binding.rawName + '?';
+  const field = 'nullableField' in binding;
+  const projectedSlot = optionalSlot || 'nullableTuple' in binding || field;
+  if (
+    !name ||
+    (!projectedSlot &&
+      !ctx.scopes.scopeTree.getScope(binding.declaredAtScope)?.lexicalNames?.has(name))
+  )
+    return false;
+  if (
+    bindsTypeParameter(binding.declaredAtScope, binding.rawName, ctx.scopes) &&
+    !findClassBindingInScope(binding.declaredAtScope, binding.rawName, ctx.scopes, undefined, {
+      purpose: 'type',
+      position: binding.lookupPosition,
+      uniqueQualifiedNameFallback: false,
+    })
+  )
+    return true;
+  if (projectedSlot && callStrictNullChecks(ctx.site, ctx.scopes) === false) return false;
   const range = ctx.site.atRange;
-  const guard = facts?.safeParamAccesses?.[`${range.startLine}:${range.startCol}`];
+  const guard = field
+    ? savedPropertyGuard(binding, ctx.site, facts?.receiverGuards?.optionalAccess)
+    : facts?.safeParamAccesses?.[`${range.startLine}:${range.startCol}`];
+  if (optionalSlot) return guard !== true && guard !== 'undefined';
   if (!binding.rawName.startsWith('__destruct_param_:')) {
     return unsafeDereference(binding.declaredSpelling ?? binding.rawName, false, guard);
   }

@@ -136,6 +136,20 @@ describe('buildPositionIndex', () => {
       expect(idx.atPosition('a.ts', 22, 0)).toBe('scope:mod'); // gap between siblings
     });
 
+    it('keeps points inclusive and skips scopes ending at a nonempty capture', () => {
+      const idx = buildPositionIndex([
+        mkScope('scope:mod', 'a.ts', 'Module', r(1, 0, 10, 0)),
+        mkScope('scope:fn', 'a.ts', 'Function', r(2, 0, 5, 8), 'scope:mod'),
+        mkScope('scope:inner', 'a.ts', 'Block', r(3, 0, 5, 8), 'scope:fn'),
+        mkScope('scope:later', 'a.ts', 'Block', r(5, 9, 6, 0), 'scope:mod'),
+      ]);
+      expect(idx.atPosition('a.ts', 5, 8)).toBe('scope:inner');
+      expect(idx.atPosition('a.ts', 5, 7, 'exclusive')).toBe('scope:inner');
+      expect(idx.atPosition('a.ts', 5, 8, 'exclusive')).toBe('scope:mod');
+      expect(idx.atPosition('a.ts', 5, 9, 'exclusive')).toBe('scope:later');
+      expect(idx.atPosition('a.ts', 10, 0, 'exclusive')).toBeUndefined();
+    });
+
     it('returns the right (later-start) sibling when two siblings share a boundary point', () => {
       // Legal touching-boundary scenario per ScopeTree's non-overlap rule:
       // [5:0..10:0] and [10:0..15:0] meet at (10, 0) but do not overlap

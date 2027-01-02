@@ -10,14 +10,19 @@ import type {
   CallableFlowInvokeSite,
   CallableFlowOperand,
   CallableFlowSite,
+  ImportEdge,
   NodeLabel,
   ParameterTypeClass,
   ParsedFile,
+  Range,
+  ReferenceSite,
+  Scope,
   ScopeId,
+  ScopeLookupPolicy,
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
-import { EdgeConfidence, makeScopeId } from 'gitnexus-shared';
+import { EdgeConfidence, makeScopeId, nameClaimsFor, selectClaimsAtScope } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -29,12 +34,18 @@ import {
   simpleQualifiedName,
 } from '../graph-bridge/ids.js';
 import {
+  claimedClassValue,
   resolveInheritanceBaseInScope,
   lookupNameClaim,
   findReceiverTypeBinding,
 } from '../scope/walkers.js';
+import {
+  declaredNamespaceValue,
+  publishedImportMember,
+} from '../scope/published-namespace-member.js';
 import { definitionIdPosition } from '../utils/definition-id.js';
 import { narrowOverloadCandidates } from './overload-narrowing.js';
+import { selectedCallKey } from './provider-call-outcome.js';
 import { classOfQualifiedTypeSpelling } from './compound-receiver.js';
 import type { ScopeResolver } from '../contract/scope-resolver.js';
 
@@ -93,6 +104,7 @@ export interface EmitCallableValueFlowInput {
   readonly onWarn?: (warning: CallableValueFlowWarning) => void;
   /** When set, skip a second `collectDeferredIndirectSites` walk. */
   readonly deferredIndirectSites?: ReadonlySet<string>;
+  readonly invocationFilters?: DeferredIndirectCollection['invocationFilters'];
   /** Member invokes whose direct registrations are owned by property dispatch.
    * If the fan-out cap allows emission, calleeIds already carries those targets into actual→formal flow. */
   readonly handledPropertyCalls?: ReadonlySet<string>;
@@ -102,10 +114,118 @@ export interface EmitCallableValueFlowInput {
    *  bound member (`f := p.Save`) types `p` the way receiver-bound calls do. */
   readonly qualifiedTypeLookupSpelling?: ScopeResolver['qualifiedTypeLookupSpelling'];
   readonly isNamespaceMemberVisible?: ScopeResolver['isNamespaceMemberVisible'];
+  readonly separateStaticAndInstanceMethods?: boolean;
+}
+
+type InvocationFilter = (definition: SymbolDefinition) => boolean;
+
+function onlyUnmatchedRange(ranges: ReadonlySet<string>, matched: ReadonlySet<string>) {
+  let unmatched: string | undefined;
+  for (const key of ranges) {
+    if (matched.has(key)) continue;
+    if (unmatched !== undefined) return;
+    unmatched = key;
+  }
+  return unmatched;
+}
+
+// Full range sets are only needed at starts with a mismatched call.
+// Pair exact spans first, then allow a single unambiguous wrapper.
+function matchCallRanges(parsed: ParsedFile, starts: ReadonlySet<string>) {
+  const wrappers = new Map<string, string>();
+  if (starts.size === 0) return wrappers;
+  const ranges = new Map<string, { references: Set<string>; invokes: Set<string> }>();
+  for (const start of starts) ranges.set(start, { references: new Set(), invokes: new Set() });
+  for (const site of parsed.callableFlowSites ?? []) {
+    if (site.kind !== 'invoke') continue;
+    const start = callableFlowSiteKey(parsed.filePath, site.callSite);
+    ranges.get(start)?.invokes.add(selectedCallKey(parsed.filePath, site.callSite));
+  }
+  for (const site of parsed.referenceSites) {
+    if (site.kind !== 'call') continue;
+    const start = callableFlowSiteKey(parsed.filePath, site.atRange);
+    ranges.get(start)?.references.add(selectedCallKey(parsed.filePath, site.atRange));
+  }
+  for (const { references, invokes } of ranges.values()) {
+    const reference = onlyUnmatchedRange(references, invokes);
+    if (!reference) continue;
+    const invoke = onlyUnmatchedRange(invokes, references);
+    if (invoke) wrappers.set(reference, invoke);
+  }
+  return wrappers;
+}
+
+function callFlowRanges(parsed: ParsedFile) {
+  const invokeStarts = new Set<string>();
+  const invokeKeys = new Set<string>();
+  const argumentKeys = new Set<string>();
+  for (const site of parsed.callableFlowSites ?? []) {
+    if (site.kind === 'argument') argumentKeys.add(selectedCallKey(parsed.filePath, site.callSite));
+    if (site.kind !== 'invoke') continue;
+    invokeStarts.add(callableFlowSiteKey(parsed.filePath, site.callSite));
+    invokeKeys.add(selectedCallKey(parsed.filePath, site.callSite));
+  }
+  const canonical = new Set<string>();
+  const mismatches = new Set<string>();
+  if (invokeStarts.size === 0)
+    return { canonical, argumentKeys, wrappers: new Map<string, string>() };
+  for (const site of parsed.referenceSites) {
+    if (site.kind !== 'call') continue;
+    const start = callableFlowSiteKey(parsed.filePath, site.atRange);
+    if (!invokeStarts.has(start)) continue;
+    canonical.add(start);
+    if (!invokeKeys.has(selectedCallKey(parsed.filePath, site.atRange))) mismatches.add(start);
+  }
+  return { canonical, argumentKeys, wrappers: matchCallRanges(parsed, mismatches) };
+}
+
+function recordCallSignature(
+  signatures: Map<string, CallableFlowExpectedSignature>,
+  key: string,
+  site: ReferenceSite,
+) {
+  const signature: CallableFlowExpectedSignature = {
+    ...(site.arity !== undefined ? { parameterCount: site.arity } : {}),
+    ...(site.argumentTypes !== undefined ? { parameterTypes: site.argumentTypes } : {}),
+    ...(site.argumentTypeClasses !== undefined
+      ? { parameterTypeClasses: site.argumentTypeClasses }
+      : {}),
+  };
+  const previous = signatures.get(key);
+  if (previous === undefined || signatureEvidence(signature) > signatureEvidence(previous)) {
+    signatures.set(key, signature);
+  }
+}
+
+// Use the same reference-to-invoke match for filtering and overload selection,
+// including when the solver has to build its own signature index.
+function collectInvocationEvidence(
+  parsed: ParsedFile,
+  signatures: Map<string, CallableFlowExpectedSignature>,
+  recordFilter?: (site: ReferenceSite, key: string, invoke?: string) => void,
+) {
+  if (!parsed.callableFlowSites?.length) return;
+  const { canonical, argumentKeys, wrappers } = callFlowRanges(parsed);
+  if (canonical.size === 0 && argumentKeys.size === 0) return;
+  for (const site of parsed.referenceSites) {
+    if (site.kind !== 'call') continue;
+    const key = selectedCallKey(parsed.filePath, site.atRange);
+    const argument = argumentKeys.has(key);
+    // Direct calls can pass callbacks without an indirect invoke.
+    if (!argument && !canonical.has(callableFlowSiteKey(parsed.filePath, site.atRange))) continue;
+    const invoke = wrappers.get(key);
+    recordFilter?.(site, key, invoke);
+    if (argument) recordCallSignature(signatures, key, site);
+    if (invoke && argumentKeys.has(invoke)) recordCallSignature(signatures, invoke, site);
+  }
+  return canonical;
 }
 
 export interface DeferredIndirectCollection {
+  /** The free/reference skip set uses start positions. Call evidence below
+   * belongs to a single expression, including its end position. */
   readonly sites: ReadonlySet<string>;
+  readonly invocationFilters?: ReadonlyMap<string, InvocationFilter>;
   readonly callSignaturesBySite: ReadonlyMap<string, CallableFlowExpectedSignature>;
 }
 
@@ -132,7 +252,9 @@ export function collectDeferredIndirectSites(
 export function collectDeferredIndirectCollection(
   parsedFiles: readonly ParsedFile[],
   scopes?: ScopeResolutionIndexes,
+  filter?: ScopeResolver['callableValueFilter'],
 ): DeferredIndirectCollection {
+  let invocationFilters: Map<string, InvocationFilter> | undefined;
   const out = new Set<string>();
   const callSignaturesBySite = new Map<string, CallableFlowExpectedSignature>();
   // Ordinary methods also produce formal/argument facts. Without an invoke
@@ -143,6 +265,33 @@ export function collectDeferredIndirectCollection(
   ) {
     return { sites: out, callSignaturesBySite };
   }
+  const flowCells = collectFlowCells(parsedFiles, scopes);
+  for (const parsed of parsedFiles) {
+    const canonical = collectInvocationEvidence(
+      parsed,
+      callSignaturesBySite,
+      (site, key, invoke) => {
+        const accepts = scopes && filter?.(site, parsed.filePath, scopes);
+        if (!accepts) return;
+        invocationFilters ??= new Map();
+        invocationFilters.set(key, accepts);
+        if (invoke) invocationFilters.set(invoke, accepts);
+      },
+    );
+    if (!canonical?.size) continue;
+    for (const site of parsed.callableFlowSites ?? []) {
+      if (site.kind !== 'invoke') continue;
+      const key = callableFlowSiteKey(parsed.filePath, site.callSite);
+      if (canonical.has(key) && shouldDeferInvoke(parsed.filePath, site, flowCells, scopes)) {
+        out.add(key);
+      }
+    }
+  }
+  if (out.size === 0) callSignaturesBySite.clear();
+  return { sites: out, callSignaturesBySite, ...(invocationFilters && { invocationFilters }) };
+}
+
+function collectFlowCells(parsedFiles: readonly ParsedFile[], scopes?: ScopeResolutionIndexes) {
   const flowCells = new Set<string>();
   if (scopes !== undefined) {
     for (const parsed of parsedFiles) {
@@ -156,50 +305,35 @@ export function collectDeferredIndirectCollection(
       }
     }
   }
-  for (const parsed of parsedFiles) {
-    const invokeKeys = new Set<string>();
-    const argumentKeys = new Set<string>();
-    for (const site of parsed.callableFlowSites ?? []) {
-      if (site.kind === 'invoke')
-        invokeKeys.add(callableFlowSiteKey(parsed.filePath, site.callSite));
-      if (site.kind === 'argument')
-        argumentKeys.add(callableFlowSiteKey(parsed.filePath, site.callSite));
-    }
-    if (invokeKeys.size === 0 && argumentKeys.size === 0) continue;
-    const canonical = new Set<string>();
-    for (const site of parsed.referenceSites) {
-      if (site.kind !== 'call') continue;
-      const key = callableFlowSiteKey(parsed.filePath, site.atRange);
-      if (invokeKeys.has(key)) canonical.add(key);
-      if (!argumentKeys.has(key)) continue;
-      const signature: CallableFlowExpectedSignature = {
-        ...(site.arity !== undefined ? { parameterCount: site.arity } : {}),
-        ...(site.argumentTypes !== undefined ? { parameterTypes: site.argumentTypes } : {}),
-        ...(site.argumentTypeClasses !== undefined
-          ? { parameterTypeClasses: site.argumentTypeClasses }
-          : {}),
-      };
-      const previous = callSignaturesBySite.get(key);
-      if (previous === undefined || signatureEvidence(signature) > signatureEvidence(previous)) {
-        callSignaturesBySite.set(key, signature);
-      }
-    }
-    for (const site of parsed.callableFlowSites ?? []) {
-      if (site.kind !== 'invoke') continue;
-      const key = callableFlowSiteKey(parsed.filePath, site.callSite);
-      if (!canonical.has(key)) continue;
-      if (
-        scopes === undefined ||
-        site.invocationKind === 'member-pointer' ||
-        site.callee.indirection > 0 ||
-        flowCells.has(canonicalBindingKey(parsed.filePath, site.callee, scopes))
-      ) {
-        out.add(key);
-      }
-    }
-  }
-  if (out.size === 0) callSignaturesBySite.clear();
-  return { sites: out, callSignaturesBySite };
+  return flowCells;
+}
+
+function shouldDeferInvoke(
+  filePath: string,
+  site: CallableFlowInvokeSite,
+  flowCells: ReadonlySet<string>,
+  scopes?: ScopeResolutionIndexes,
+) {
+  if (!scopes) return true;
+  // Published members have an owner. A write to some other receiver's
+  // same-named field cannot redefine this namespace's member.
+  if (
+    site.receiver &&
+    site.invocationKind === 'indirect' &&
+    declaredNamespaceValue(
+      site.receiver.qualifiedName ?? site.receiver.name,
+      site.callee.name,
+      site.inScope,
+      scopes,
+      site.callSite,
+    ) !== undefined
+  )
+    return false;
+  return (
+    site.invocationKind === 'member-pointer' ||
+    site.callee.indirection > 0 ||
+    flowCells.has(canonicalBindingKey(filePath, site.callee, scopes))
+  );
 }
 
 function flowCellOperand(site: CallableFlowSite): CallableFlowOperand | undefined {
@@ -220,6 +354,37 @@ function flowCellOperand(site: CallableFlowSite): CallableFlowOperand | undefine
   }
 }
 
+// A captured member store can be in a different lexical region from a
+// later copy. Only reclassify a declaration reference when the receiver's
+// write history proves the value was replaced at this source position.
+function copyWrittenMember(
+  site: CallableFlowSite,
+  scopes: ScopeResolutionIndexes,
+): CallableFlowSite {
+  if (
+    site.kind !== 'seed' ||
+    !site.targetQualifiedName ||
+    site.expectedSignature ||
+    site.destination.qualifiedName === site.targetQualifiedName
+  )
+    return site;
+  const { destination, targetRange, targetQualifiedName, targetName } = site;
+  if (!assignedMember(destination.inScope, targetQualifiedName, scopes, targetRange)) return site;
+  return {
+    kind: 'copy',
+    destination,
+    source: {
+      name: targetName,
+      qualifiedName: targetQualifiedName,
+      inScope: destination.inScope,
+      atRange: targetRange,
+      indirection: 0,
+      addressOf: false,
+      expressionKind: 'bound-member',
+    },
+  };
+}
+
 export function emitCallableValueFlow(input: EmitCallableValueFlowInput): CallableValueFlowResult {
   const facts: FileFact[] = [];
   const invokes: FileInvoke[] = [];
@@ -230,11 +395,12 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     for (const site of parsed.callableFlowSites ?? []) {
       if (site.kind === 'invoke') {
         const key = callableFlowSiteKey(parsed.filePath, site.callSite);
-        if (input.handledPropertyCalls?.has(key)) continue;
+        if (input.handledPropertyCalls?.has(selectedCallKey(parsed.filePath, site.callSite)))
+          continue;
         if (canonicalInvokeKeys.has(key)) invokes.push({ filePath: parsed.filePath, site });
         else unmatchedInvokes++;
       } else {
-        facts.push({ filePath: parsed.filePath, site });
+        facts.push({ filePath: parsed.filePath, site: copyWrittenMember(site, input.scopes) });
       }
     }
   }
@@ -268,8 +434,13 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   const targetIndexes: CallableTargetIndexes = {
     ...buildCallableTargetIndexes(uniqueGraphTargets, input.scopes),
     classOfQualifiedReceiver: qualifiedReceiverLookup(input),
+    isStatic: input.separateStaticAndInstanceMethods
+      ? (target) => input.graph.getNode(target.id)?.properties.isStatic === true
+      : undefined,
   };
 
+  // A definite write starts a separate value. Each bucket still has the full
+  // dispatch cap for alternatives that can reach the same invocation.
   const bindingKey = (filePath: string, operand: CallableFlowOperand): string =>
     canonicalBindingKey(filePath, operand, input.scopes);
   const destinationKey = (filePath: string, operand: CallableFlowOperand): string =>
@@ -316,8 +487,6 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     `${kind}\0${key}`;
   const watch = (kind: 'target' | 'address' | 'call', key: string): void => {
     if (activeWorkItem === undefined) return;
-    // Only deferred invokes can discover new callees and requeue their arguments.
-    if (kind === 'call' && !canonicalInvokeKeys.has(key)) return;
     const dependency = dependencyKey(kind, key);
     let bucket = watchers.get(dependency);
     if (bucket === undefined) {
@@ -488,9 +657,30 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
 
   // Explicit seeds use lexical/qualified registries and contextual signature
   // narrowing. No arbitrary first-overload choice is permitted.
+  const anchoredSeeds = new Map<readonly Target[], FormalOwnerIndex>();
+  let anchoredFile: string | undefined;
   for (const fact of facts) {
     if (fact.site.kind !== 'seed') continue;
     const destination = destinationKey(fact.filePath, fact.site.destination);
+    if (fact.site.targetQualifiedName) {
+      const local = targetIndexes.byFileAndName.get(fact.filePath + '\0' + fact.site.targetName);
+      if (local) {
+        if (anchoredFile !== fact.filePath) {
+          anchoredSeeds.clear();
+          anchoredFile = fact.filePath;
+        }
+        const exact = declarationTargets(
+          local,
+          fact.filePath,
+          fact.site.targetRange,
+          anchoredSeeds,
+        );
+        if (exact.length) {
+          if (exact.length === 1) addTarget(destination, exact[0], `binding:${destination}`);
+          continue;
+        }
+      }
+    }
     const candidates = resolveSeedCandidates(
       fact.filePath,
       fact.site.destination.inScope,
@@ -502,6 +692,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
       globalBySimpleName,
       targetIndexes,
       input.graph,
+      fact.site.targetRange,
     );
     for (const target of candidates) addTarget(destination, target, `binding:${destination}`);
   }
@@ -564,6 +755,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     aliasesByTargetId,
   );
   const callSignaturesBySite = input.callSignaturesBySite ?? indexCallSignatures(input.parsedFiles);
+
   const dynamicCallees = new Map<string, Map<string, Target>>();
   const dynamicOverflow = new Set<string>();
   const dynamicTargetHistory = new Map<string, Set<string>>();
@@ -627,8 +819,9 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   }
 
   for (const invoke of invokes) {
+    const callKey = selectedCallKey(invoke.filePath, invoke.site.callSite);
+    const accepts = input.invocationFilters?.get(callKey);
     addWorkItem(() => {
-      const callKey = callableFlowSiteKey(invoke.filePath, invoke.site.callSite);
       const targets = operandTargets(invoke.filePath, invoke.site.callee);
       if (targets.overflow || targets.targets.size > MAX_CALLABLE_VALUE_TARGETS) {
         if (!dynamicOverflow.has(callKey)) {
@@ -651,6 +844,9 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
         targetIndexes,
         input.graph,
       );
+      if (accepts) {
+        for (const [id, target] of expanded) if (!accepts(target.def)) expanded.delete(id);
+      }
       const history = dynamicTargetHistory.get(callKey) ?? new Set<string>();
       for (const id of expanded.keys()) history.add(id);
       dynamicTargetHistory.set(callKey, history);
@@ -665,15 +861,21 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   for (const fact of facts) {
     if (fact.site.kind !== 'argument') continue;
     const site = fact.site;
+    const callKey = selectedCallKey(fact.filePath, site.callSite);
+    const accepts = input.invocationFilters?.get(callKey);
+    const deferred = canonicalInvokeKeys.has(callableFlowSiteKey(fact.filePath, site.callSite));
     addWorkItem(() => {
-      const callKey = callableFlowSiteKey(fact.filePath, site.callSite);
       const callSignature = callSignaturesBySite.get(callKey);
-      const indexedFormals = (targetId: string): readonly IndexedFormal[] =>
-        narrowIndexedFormals(
-          formalsByGraphId.get(targetId)?.get(site.parameterIndex) ?? [],
-          callSignature,
-        );
-      watch('call', callKey);
+      const indexedFormals = (targetId: string): readonly IndexedFormal[] => {
+        const formals = formalsByGraphId.get(targetId)?.get(site.parameterIndex) ?? [];
+        // The direct-callee accumulator is position-only. Recheck its owners
+        // against this expression before propagating an argument to them.
+        const allowed = accepts
+          ? formals.filter(({ ownerDef }) => ownerDef === undefined || accepts(ownerDef))
+          : formals;
+        return narrowIndexedFormals(allowed, callSignature);
+      };
+      if (deferred) watch('call', callKey);
       const targetIds = new Set<string>();
       for (const id of input.calleeIds.get(fact.filePath)?.get(posKey(site.callSite)) ?? []) {
         targetIds.add(id);
@@ -693,7 +895,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
           targetIndexes,
           input.graph,
         )) {
-          targetIds.add(target.id);
+          if (!accepts || accepts(target.def)) targetIds.add(target.id);
         }
         hasIndexedFormal = [...targetIds].some((id) => indexedFormals(id).length > 0);
       }
@@ -800,7 +1002,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   let ambiguousInvokes = 0;
   const seen = new Set<string>();
   for (const invoke of invokes) {
-    const key = callableFlowSiteKey(invoke.filePath, invoke.site.callSite);
+    const key = selectedCallKey(invoke.filePath, invoke.site.callSite);
     if (dynamicOverflow.has(key)) {
       ambiguousInvokes++;
       continue;
@@ -870,11 +1072,14 @@ export function buildGraphTargetIndex(
       // name. An aliasing local is not. So look the node up by position and
       // admit only an exact hit.
       const positionalKey = valueBindingPositionKey(def, callableNames);
-      const positionalId =
-        positionalKey === undefined ? undefined : callableByPosition.get(positionalKey);
+      const positionalId = positionalKey && callableByPosition.get(positionalKey);
       // `''` marks an ambiguous position (two callables claiming one
       // file/line/name) — undecidable, so admit neither.
-      if (positionalId === undefined || positionalId === '') continue;
+      if (
+        !positionalId ||
+        (def.declarationRange && outsideValueDeclaration(def.declarationRange, graph, positionalId))
+      )
+        continue;
       out.set(def.nodeId, { id: positionalId, def });
       continue;
     }
@@ -889,6 +1094,20 @@ export function buildGraphTargetIndex(
     out.set(def.nodeId, { id, def });
   }
   return out;
+}
+
+/** A closure may start inside its declaration (after a name or type).
+ * Reject a same-line namesake only when both anchors prove it lies outside. */
+function outsideValueDeclaration(range: Range, graph: KnowledgeGraph, id: string): boolean {
+  const position = graph.getNode(id)?.properties;
+  if (typeof position?.startColumn !== 'number' || position.startLine === undefined) return false;
+  const line = position.startLine + 1;
+  return (
+    line < range.startLine ||
+    line > range.endLine ||
+    (line === range.startLine && position.startColumn < range.startCol) ||
+    (line === range.endLine && position.startColumn >= range.endCol)
+  );
 }
 
 /**
@@ -1183,6 +1402,7 @@ interface CallableTargetIndexes {
   /** The class a receiver's QUALIFIED declared type names, when the provider
    *  recovers one; null refuses a qualified miss, undefined permits bare lookup. */
   readonly classOfQualifiedReceiver?: (typeRef: TypeRef) => SymbolDefinition | null | undefined;
+  readonly isStatic?: (target: Target) => boolean;
 }
 
 function buildCallableTargetIndexes(
@@ -1213,6 +1433,111 @@ function buildCallableTargetIndexes(
   return { byQualifiedName, byOwnerAndName, byFileAndName };
 }
 
+/** Namespace members have a binding in their declaring body. A local
+ * variable with the same last component belongs to a separate binding. */
+function publishedOperand(
+  qualified: string,
+  name: string,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  position?: Range,
+) {
+  const dot = qualified.lastIndexOf('.');
+  if (dot <= 0 || qualified.slice(dot + 1) !== name) return;
+  const members = declaredNamespaceValue(qualified.slice(0, dot), name, scope, scopes, position);
+  if (members !== undefined) return members?.size === 1 ? members.values().next().value : null;
+}
+
+/** Bind a value receiver before looking up a matching qualified name.
+ * An imported class may have a different local name. A blocked receiver
+ * cannot fall through to an unrelated declaration with that spelling. */
+function callableReceiver(
+  qualified: string,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  position?: Range,
+): SymbolDefinition | 'instance' | null | undefined {
+  const split = qualified.indexOf('.');
+  if (split <= 0 || split !== qualified.lastIndexOf('.')) return;
+  const owner = qualified.slice(0, split);
+  const claim = lookupNameClaim(inScope, owner, scopes, { purpose: 'value', position });
+  // A script class can be visible without a local declaration. An absent
+  // value cannot justify a project-wide match on qualified spelling alone.
+  if (claim.status === 'absent' && !claim.typeBinding) return null;
+  const member = publishedImportMember(claim, qualified.slice(split + 1), scopes, 'value');
+  if (member !== undefined)
+    return member?.type === 'Function' && !member.isOverloadSignature ? member : null;
+  const selected = claimedClassValue(claim, owner, scopes);
+  // A constructor-side assignment has its own value cell. Adding the old
+  // declaration here would merge the values before and after a write.
+  if (selected)
+    return hasMemberAssignment(selected.nodeId + qualified.slice(split), scopes, inScope, position)
+      ? null
+      : selected;
+  // A typed parameter can own the name without a callable value definition.
+  if (claim.typeBinding) return 'instance';
+  if (
+    claim.status === 'blocked' ||
+    claim.claims.some((entry) => entry.kind === 'import') ||
+    claim.bindings.some(({ def }) => VALUE_BINDING_DEF_TYPES.has(def.type))
+  )
+    return null;
+}
+
+function qualifiedSeedTargets(
+  qualified: string,
+  name: string,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  graphTargets: ReadonlyMap<string, Target>,
+  targetIndexes: CallableTargetIndexes,
+  position?: Range,
+): readonly Target[] {
+  const member = publishedOperand(qualified, name, inScope, scopes, position);
+  if (member !== undefined) {
+    const target = member && targetForDef(member.def, graphTargets);
+    return target ? [target] : [];
+  }
+  const receiver = targetIndexes.isStatic
+    ? callableReceiver(qualified, inScope, scopes, position)
+    : undefined;
+  if (receiver === null) return [];
+  if (receiver && receiver !== 'instance' && receiver.type === 'Function') {
+    const target = targetForDef(receiver, graphTargets);
+    return target ? [target] : [];
+  }
+  if (receiver === undefined) {
+    const exact = directCallableTargets(qualified, scopes, graphTargets, targetIndexes);
+    if (exact?.length) return exact;
+  }
+  return resolveBoundMemberCandidates(
+    qualified,
+    name,
+    inScope,
+    scopes,
+    graphTargets,
+    targetIndexes,
+    { lexicalClass: receiver === 'instance' ? undefined : receiver, position },
+  );
+}
+
+function directCallableTargets(
+  qualified: string,
+  scopes: ScopeResolutionIndexes,
+  graphTargets: ReadonlyMap<string, Target>,
+  targetIndexes: CallableTargetIndexes,
+) {
+  const targets: Target[] = [];
+  for (const id of scopes.qualifiedNames.get(qualified)) {
+    const def = scopes.defs.get(id);
+    const target = def && targetForDef(def, graphTargets);
+    if (target) targets.push(target);
+  }
+  return targets.length
+    ? targets
+    : targetIndexes.byQualifiedName.get(normalizeSymbolName(qualified));
+}
+
 function resolveSeedCandidates(
   filePath: string,
   inScope: ScopeId,
@@ -1231,32 +1556,19 @@ function resolveSeedCandidates(
   globalBySimpleName: ReadonlyMap<string, readonly Target[]>,
   targetIndexes: CallableTargetIndexes,
   graph: KnowledgeGraph,
+  position?: Range,
 ): readonly Target[] {
-  let candidates: Target[] = [];
-  let lexicalShadow = false;
+  let candidates: readonly Target[];
   if (targetQualifiedName !== undefined) {
-    for (const defId of scopes.qualifiedNames.get(targetQualifiedName)) {
-      const def = scopes.defs.get(defId);
-      if (def === undefined) continue;
-      const target = targetForDef(def, graphTargets);
-      if (target !== undefined) candidates.push(target);
-    }
-    if (candidates.length === 0) {
-      const normalizedTarget = normalizeSymbolName(targetQualifiedName);
-      candidates.push(...(targetIndexes.byQualifiedName.get(normalizedTarget) ?? []));
-    }
-    if (candidates.length === 0) {
-      candidates.push(
-        ...resolveBoundMemberCandidates(
-          targetQualifiedName,
-          targetName,
-          inScope,
-          scopes,
-          graphTargets,
-          targetIndexes,
-        ),
-      );
-    }
+    candidates = qualifiedSeedTargets(
+      targetQualifiedName,
+      targetName,
+      inScope,
+      scopes,
+      graphTargets,
+      targetIndexes,
+      position,
+    );
     // HARD INVARIANT — a qualified/bound reference that resolves to nothing
     // must return NOTHING, never degrade to a workspace-wide same-simple-name
     // lookup. Language layers depend on this as their over-capture backstop:
@@ -1271,11 +1583,10 @@ function resolveSeedCandidates(
       scopes,
       graphTargets,
     );
-    candidates = lexical.targets;
-    lexicalShadow = lexical.shadowed;
-    if (candidates.length === 0 && !lexicalShadow) {
-      candidates = [...(globalBySimpleName.get(targetName) ?? [])];
-    }
+    candidates =
+      lexical.targets.length || lexical.shadowed
+        ? lexical.targets
+        : (globalBySimpleName.get(targetName) ?? []);
   }
   candidates = narrowTargetCandidates(dedupeTargets(candidates), expected, graph);
   if (isUnresolvedOverloadSet(candidates)) return [];
@@ -1311,6 +1622,12 @@ function resolveOperandCandidates(
     const candidates = narrowTargetCandidates(lexical.targets, expected, graph);
     return isUnresolvedOverloadSet(candidates) ? [] : candidates;
   }
+  if (
+    operand.expressionKind === 'bound-member' &&
+    operand.qualifiedName &&
+    assignedMember(operand.inScope, operand.qualifiedName, scopes, operand.atRange)
+  )
+    return [];
   return resolveSeedCandidates(
     filePath,
     operand.inScope,
@@ -1322,6 +1639,171 @@ function resolveOperandCandidates(
     globalBySimpleName,
     targetIndexes,
     graph,
+    operand.atRange,
+  );
+}
+
+type ClassWriteCell = { owner: ScopeId; members: Map<string, CallableWrite[]> };
+const classWrites = new WeakMap<ScopeResolutionIndexes, Map<ScopeId, ClassWriteCell>>();
+const LITERAL_MEMBER = 'literal.';
+
+function memberKey(qualified: string, scopes: ScopeResolutionIndexes, scope: ScopeId, at?: Range) {
+  const dot = qualified.indexOf('.');
+  if (dot <= 0 || dot !== qualified.lastIndexOf('.')) return;
+  const name = qualified.slice(0, dot);
+  const claim = lookupNameClaim(scope, name, scopes, { purpose: 'value', position: at });
+  const slot = instanceMemberKey(claim.scope, name, qualified.slice(dot), at);
+  if (slot) return slot;
+  const def = claimedClassValue(claim, name, scopes);
+  if (def) return def.nodeId + qualified.slice(dot);
+  if (claim.status !== 'resolved' || claim.bindings.length !== 1) return;
+  const origin = claim.bindings[0].def.propertyOwnerOrigin;
+  if (origin) return writeKey(LITERAL_MEMBER + qualified.slice(dot + 1), origin);
+}
+
+function collectClassWrites(scopes: ScopeResolutionIndexes, scope: Scope, cell: ClassWriteCell) {
+  const writes = scope.lookupPolicy?.callableWrites;
+  if (!writes) return;
+  for (const [name, ranges] of Object.entries(writes)) {
+    for (const range of ranges) {
+      const slot = memberKey(name, scopes, scope.id, range);
+      if (!slot) continue;
+      const write = repeatedMemberWrite(scopes, scope.id, name, slot, ranges, range);
+      // Match before grouping by slot, while both the spelling and the
+      // declaring scope of this particular write are still available.
+      const definite =
+        slot.startsWith(LITERAL_MEMBER) &&
+        definiteMemberWrites(scopes).has(memberWriteId(scope.id, name, range));
+      const update = definite ? { ...write, definite } : write;
+      const updates = cell.members.get(slot);
+      if (updates) updates.push(update);
+      else cell.members.set(slot, [update]);
+    }
+  }
+}
+
+// Follow the first activation in the original binding's history, even
+// when a saved alias and a replacement now refer to different instances.
+// Do not rely on object identity surviving serialization of the scopes.
+function repeatedMemberWrite(
+  scopes: ScopeResolutionIndexes,
+  scope: ScopeId,
+  name: string,
+  slot: string,
+  history: readonly Range[],
+  range: CallableWrite,
+): CallableWrite {
+  const at = range.sameValueAs;
+  if (!at) return range;
+  const first = memberKey(name, scopes, scope, at);
+  if (!first || first === slot) return range;
+  const write = assignedAt(history, at, true);
+  return write && posKey(write) === posKey(at)
+    ? { ...range, original: { slot: first, write } }
+    : range;
+}
+
+// An object literal owns its properties, but its initializers evaluate
+// in the same order as expressions in the enclosing block. A method or
+// another deferred scope starts an independent sequence.
+function sharesMemberWrites(scope: Scope) {
+  return scope.kind === 'Block' || scope.kind === 'Object';
+}
+
+const literalWrites = new WeakMap<ScopeResolutionIndexes, ReadonlySet<string>>();
+
+// Evicting a scope shard recreates its ranges. Equal coordinates alone
+// can also describe different members or the same code in another file.
+function memberWriteId(scope: ScopeId, name: string, range: Range) {
+  return JSON.stringify([
+    scope,
+    name,
+    range.startLine,
+    range.startCol,
+    range.endLine,
+    range.endCol,
+  ]);
+}
+
+// A write range includes the destination. The value reference ends at the
+// same position for a direct store. Other writes cannot prove a new value.
+function definiteMemberWrites(scopes: ScopeResolutionIndexes) {
+  const cached = literalWrites.get(scopes);
+  if (cached) return cached;
+  const confirmed = new Set<string>();
+  for (const site of scopes.referenceSites) {
+    if (site.kind !== 'value-ref' || !site.propertyKey || !site.propertyOwner?.straightLine)
+      continue;
+    const writes = scopes.scopeTree.getScope(site.inScope)?.lookupPolicy?.callableWrites;
+    const name = site.propertyOwner.name + '.' + site.propertyKey;
+    if (!writes || !Object.hasOwn(writes, name)) continue;
+    // Resolving a computed key can append an earlier store. Search the
+    // completion order so that the matching value still identifies its write.
+    const { endLine, endCol } = site.atRange;
+    const write = assignedAt(writes[name], {
+      startLine: endLine,
+      startCol: endCol,
+      endLine,
+      endCol,
+    });
+    if (write?.endLine === endLine && write.endCol === endCol)
+      confirmed.add(memberWriteId(site.inScope, name, write));
+  }
+  literalWrites.set(scopes, confirmed);
+  return confirmed;
+}
+
+// Keep the original binding histories through the last uncertain assignment.
+// A later definite assignment starts a new sequence shared by all aliases.
+function orderMemberWrites(cell: ClassWriteCell) {
+  for (const [key, updates] of cell.members) {
+    updates.sort((a, b) => a.startLine - b.startLine || a.startCol - b.startCol);
+    if (!key.startsWith(LITERAL_MEMBER)) continue;
+    let start = updates.length;
+    while (start && updates[start - 1].definite) start--;
+    if (start) updates.splice(0, start);
+  }
+}
+
+function classWriteCell(scopes: ScopeResolutionIndexes, scope: ScopeId) {
+  const tree = scopes.scopeTree;
+  let cache = classWrites.get(scopes);
+  const known = cache?.get(scope);
+  if (known) return known;
+  let owner = tree.getScope(scope);
+  while (owner?.parent && sharesMemberWrites(owner) && !owner.lookupPolicy?.deferParentActivation)
+    owner = tree.getScope(owner.parent);
+  if (!owner || (!owner.lookupPolicy?.callableWrites && !tree.getChildren(owner.id).length)) return;
+  cache ??= new Map();
+  const cell: ClassWriteCell = { owner: owner.id, members: new Map() };
+  const blocks = [owner];
+  for (const block of blocks) {
+    cache.set(block.id, cell);
+    collectClassWrites(scopes, block, cell);
+    for (const id of tree.getChildren(block.id)) {
+      const child = tree.getScope(id);
+      if (child && sharesMemberWrites(child) && !child.lookupPolicy?.deferParentActivation)
+        blocks.push(child);
+    }
+  }
+  orderMemberWrites(cell);
+  classWrites.set(scopes, cache);
+  return cell;
+}
+
+function hasMemberAssignment(
+  qualified: string,
+  scopes: ScopeResolutionIndexes,
+  inScope: ScopeId,
+  at?: Range,
+) {
+  if (!at) return false;
+  const history = classWriteCell(scopes, inScope)?.members.get(qualified);
+  const first = history && completedWrites(history)[0];
+  return (
+    first &&
+    (first.endLine < at.startLine ||
+      (first.endLine === at.startLine && first.endCol <= at.startCol))
   );
 }
 
@@ -1332,6 +1814,7 @@ function resolveBoundMemberCandidates(
   scopes: ScopeResolutionIndexes,
   graphTargets: ReadonlyMap<string, Target>,
   targetIndexes: CallableTargetIndexes,
+  { lexicalClass, position }: { lexicalClass?: SymbolDefinition; position?: Range },
 ): readonly Target[] {
   const normalized = normalizeSymbolName(qualifiedName);
   const lastDot = normalized.lastIndexOf('.');
@@ -1341,15 +1824,16 @@ function resolveBoundMemberCandidates(
   const receiverOperand: CallableFlowOperand = {
     name: receiverName,
     inScope,
-    atRange: zeroRange(),
+    atRange: position ?? zeroRange(),
     indirection: 0,
     addressOf: false,
   };
-  const typeRef = receiverType(receiverOperand, scopes);
+  const typeRef = lexicalClass ? undefined : receiverType(receiverOperand, scopes);
   const receiverClass =
-    typeRef === undefined
+    lexicalClass ??
+    (typeRef === undefined
       ? resolveInheritanceBaseInScope(inScope, receiverName, scopes)
-      : classOfReceiverType(typeRef, inScope, scopes, targetIndexes);
+      : classOfReceiverType(typeRef, inScope, scopes, targetIndexes));
   if (receiverClass === undefined) {
     if (typeRef !== undefined) return [];
     return namespaceCallableTargets(normalized, memberName, inScope, scopes, graphTargets);
@@ -1359,11 +1843,28 @@ function resolveBoundMemberCandidates(
   for (const owner of owners) {
     for (const target of targetIndexes.byOwnerAndName.get(`${owner}\0${memberName}`) ?? []) {
       const canonical = targetForDef(target.def, graphTargets);
-      if (canonical !== undefined) out.push(canonical);
+      if (
+        canonical &&
+        (!targetIndexes.isStatic || targetIndexes.isStatic(canonical) === !!lexicalClass)
+      )
+        out.push(canonical);
     }
     if (out.length > 0) break;
   }
   return dedupeTargets(out);
+}
+
+// A provider can prove an import still denotes the declaration but no longer
+// supplies its original callable. Keep that evidence local to this resolution.
+const changedImports = new WeakMap<ScopeResolutionIndexes, Set<ImportEdge>>();
+
+export function invalidateCallableImport(scopes: ScopeResolutionIndexes, edge: ImportEdge) {
+  let imports = changedImports.get(scopes);
+  if (!imports) {
+    imports = new Set();
+    changedImports.set(scopes, imports);
+  }
+  imports.add(edge);
 }
 
 function lexicalCallableLookup(
@@ -1376,9 +1877,286 @@ function lexicalCallableLookup(
     purpose: 'value',
   });
   const targets = claim.bindings
-    .map((binding) => targetForDef(binding.def, graphTargets))
+    .map(({ def, via }) =>
+      via && changedImports.get(scopes)?.has(via) ? undefined : targetForDef(def, graphTargets),
+    )
     .filter((target): target is Target => target !== undefined);
   return { targets: dedupeTargets(targets), shadowed: claim.status !== 'absent' };
+}
+
+function writeKey(key: string, { startLine, startCol }: Range) {
+  return `${key}\0${startLine}:${startCol}`;
+}
+
+// Return the first deferred scope, undefined for a direct read, or null
+// when an incomplete or cyclic path cannot prove either case.
+function deferredRead(
+  scopes: ScopeResolutionIndexes,
+  from: ScopeId,
+  owner: ScopeId,
+): Scope | undefined | null {
+  if (from === owner) return;
+  let id: ScopeId | null = from;
+  const seen = new Set<ScopeId>();
+  while (id !== null && id !== owner && !seen.has(id)) {
+    seen.add(id);
+    const scope = scopes.scopeTree.getScope(id);
+    if (!scope) return null;
+    if (scope.lookupPolicy?.deferParentActivation) return scope;
+    id = scope.lookupPolicy?.parentScope ?? scope.parent;
+  }
+  return id === owner ? undefined : null;
+}
+
+type CallableWrite = NonNullable<ScopeLookupPolicy['callableWrites']>[string][number] & {
+  /** A straight-line literal member store confirmed before grouping aliases. */
+  readonly definite?: boolean;
+  /** An earlier invocation installed this value on a different instance. */
+  readonly original?: { slot: string; write: Range };
+};
+
+// A nested write completes before its containing assignment. Keep source order
+// for destinations and materialize a second order only for overlapping writes.
+const completions = new WeakMap<readonly CallableWrite[], readonly CallableWrite[]>();
+
+function compareWriteEnd(a: Range, b: Range) {
+  return a.endLine - b.endLine || a.endCol - b.endCol;
+}
+
+function completedWrites(writes: readonly CallableWrite[]) {
+  if (writes.length < 2) return writes;
+  const cached = completions.get(writes);
+  if (cached) return cached;
+  const nested = writes.some((item, i) => i > 0 && compareWriteEnd(item, writes[i - 1]) < 0);
+  const ordered = nested ? [...writes].sort(compareWriteEnd) : writes;
+  completions.set(writes, ordered);
+  return ordered;
+}
+
+// A destination belongs to its own write. Its initializer still reads
+// the preceding value, including when the next statement is adjacent.
+function assignedAt(history: readonly CallableWrite[], at: Range, destination = false) {
+  const writes = destination ? history : completedWrites(history);
+  let low = 0;
+  let high = writes.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    const write = writes[mid];
+    const line = destination ? write.startLine : write.endLine;
+    const col = destination ? write.startCol : write.endCol;
+    if (line < at.startLine || (line === at.startLine && col <= at.startCol)) low = mid + 1;
+    else high = mid;
+  }
+  return low === 0 ? undefined : writes[low - 1];
+}
+
+/** An initial value cannot be assumed after a write. A deferred read may
+ * follow even a later write, and an empty list marks an unsequenced write. */
+export function initialValueReplaced(
+  owner: Scope,
+  writes: readonly Range[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  return (
+    !writes.length ||
+    !!assignedAt(writes, site.atRange) ||
+    deferredRead(scopes, site.inScope, owner.id) !== undefined
+  );
+}
+
+function assignedValueKey(
+  key: string,
+  writes: readonly Range[],
+  operand: CallableFlowOperand,
+  destination: boolean,
+) {
+  const write = assignedAt(writes, operand.atRange, destination);
+  return write ? writeKey(key, write.sameValueAs ?? write) : key;
+}
+
+function memberWriteScope(
+  scope: ScopeId,
+  qualified: string,
+  scopes: ScopeResolutionIndexes,
+  position?: Range,
+) {
+  const owner = scopes.scopeTree.getScope(scope);
+  if (!owner) return;
+  const root = qualified.slice(0, qualified.indexOf('.'));
+  if (
+    !sharesMemberWrites(owner) &&
+    (owner.typeBindings.has(root) || !owner.lookupPolicy?.callableWrites)
+  )
+    return owner;
+  const claim = lookupNameClaim(scope, root, scopes, { purpose: 'value', position });
+  const aliases = claim.scope?.lookupPolicy?.callableReceiverAliases;
+  if (
+    claim.scope &&
+    ((aliases && Object.hasOwn(aliases, root)) ||
+      deferredRead(scopes, scope, claim.scope.id) === undefined)
+  )
+    return claim.scope;
+  return owner;
+}
+
+// An alias can live in a nested block. Its lexical declaration supplies the
+// identity but the enclosing execution scope owns the shared sequence of writes.
+function instanceMemberKey(owner: Scope | undefined, name: string, suffix: string, at?: Range) {
+  const aliases = owner?.lookupPolicy?.callableReceiverAliases;
+  if (!aliases || !at || !Object.hasOwn(aliases, name)) return;
+  const creation = aliases[name];
+  if (
+    creation.endLine > at.startLine ||
+    (creation.endLine === at.startLine && creation.endCol > at.startCol)
+  )
+    return;
+  return writeKey(suffix, receiverReset(owner, name, at) ?? creation);
+}
+
+function receiverReset(owner: Scope | undefined, name: string, at: Range) {
+  const writes = owner?.lookupPolicy?.callableWrites;
+  return writes && Object.hasOwn(writes, name) ? assignedAt(writes[name], at) : undefined;
+}
+
+function memberAtInvocation(
+  scopes: ScopeResolutionIndexes,
+  from: ScopeId,
+  qualified: string,
+  at: Range,
+) {
+  const scope = scopes.scopeTree.getScope(from);
+  const calls = scope?.lookupPolicy?.callableMemberInvocation?.[qualified];
+  if (!calls || !scope?.parent) return;
+  // Only the assignment visible when control returns to the caller
+  // contributes a value. Later writes may follow a suspension.
+  const local = scope.lookupPolicy?.callableWrites?.[qualified];
+  const source = local?.length && assignedAt(local, at, true);
+  for (const call of calls) {
+    if (local?.length && source !== assignedAt(local, call.source, true)) continue;
+    return { inScope: scope.parent, atRange: call.at, qualifiedName: call.qualifiedName };
+  }
+}
+
+// A closure can write and call a captured receiver before returning.
+// The declaration supplies its type while the local writes supply its value.
+function memberReceiverSource(
+  owner: Scope | undefined,
+  name: string,
+  scope: ScopeId,
+  at: Range,
+  scopes: ScopeResolutionIndexes,
+) {
+  const local = owner?.typeBindings.get(name)?.source;
+  if (local || !owner?.lookupPolicy?.deferParentActivation) return local;
+  const claim = lookupNameClaim(scope, name, scopes, { purpose: 'value', position: at });
+  return claim.scope?.typeBindings.get(name)?.source;
+}
+
+// A declared parameter or constructed instance describes the signature.
+// A definite write supplies the callable value currently held by its member.
+export function assignedMember(
+  inScope: ScopeId,
+  qualified: string,
+  scopes: ScopeResolutionIndexes,
+  at: Range,
+  destination = false,
+) {
+  const call = memberAtInvocation(scopes, inScope, qualified, at);
+  if (call) {
+    inScope = call.inScope;
+    at = call.atRange;
+    qualified = call.qualifiedName;
+  }
+  const owner = memberWriteScope(inScope, qualified, scopes, at);
+  const dot = qualified.indexOf('.');
+  const name = qualified.slice(0, dot);
+  const slot = instanceMemberKey(owner, name, qualified.slice(dot), at);
+  const writes = owner?.lookupPolicy?.callableWrites;
+  const local = writes && Object.hasOwn(writes, qualified) ? writes[qualified] : undefined;
+  const updates = slot ? classWriteCell(scopes, inScope)?.members.get(slot) : local;
+  if (!updates) return;
+  const source = memberReceiverSource(owner, name, inScope, at, scopes);
+  if (source !== 'parameter-annotation' && source !== 'constructor-inferred') return;
+  const value = assignedAt(updates, at, destination);
+  if (!value) return;
+  // An untracked conditional assignment cannot give a previous write
+  // its own source. Require the destination to fall inside this write.
+  if (
+    destination &&
+    (value.endLine < at.endLine || (value.endLine === at.endLine && value.endCol < at.endCol))
+  )
+    return;
+  const reset = receiverReset(owner, name, at);
+  if (
+    !reset ||
+    reset.endLine < value.startLine ||
+    (reset.endLine === value.startLine && reset.endCol <= value.startCol)
+  )
+    return (
+      value.original?.write ??
+      (value.sameValueAs ? assignedAt(updates, value.sameValueAs, true) : value)
+    );
+}
+
+function sharedMemberBinding(
+  filePath: string,
+  cell: ClassWriteCell,
+  slot: string,
+  at: Range,
+  destination: boolean,
+) {
+  const updates = cell.members.get(slot);
+  if (!updates) return;
+  const write = assignedAt(updates, at, destination);
+  if (!write && slot.startsWith(LITERAL_MEMBER)) return;
+  const key = `${filePath}\0${cell.owner}\0${write?.original?.slot ?? slot}`;
+  return write ? writeKey(key, write.sameValueAs ?? write) : key;
+}
+
+function qualifiedBindingKey(
+  filePath: string,
+  operand: CallableFlowOperand,
+  qualified: string,
+  scopes: ScopeResolutionIndexes,
+  destination: boolean,
+  position?: Range,
+) {
+  const member = publishedOperand(qualified, operand.name, operand.inScope, scopes, position);
+  if (member) return `${member.def.filePath}\0${member.scope}\0${member.local}`;
+  if (operand.expressionKind === 'binding' && member === undefined) {
+    const owner = qualifiedBindingScope(filePath, operand, qualified, scopes);
+    return owner === undefined
+      ? `${filePath}\0${operand.inScope}\0${qualified}`
+      : `${filePath}\0${owner}\0${operand.name}`;
+  }
+  // A qualified expression can identify a storage binding inside it, as
+  // in tbl[i]. Only a named member requires a separate receiver identity.
+  if (
+    member !== null &&
+    (operand.expressionKind !== 'bound-member' || !qualified.endsWith('.' + operand.name))
+  )
+    return;
+  const call = memberAtInvocation(scopes, operand.inScope, qualified, operand.atRange);
+  if (call) {
+    operand = { ...operand, ...call };
+    position = call.atRange;
+    qualified = call.qualifiedName;
+  }
+  const cell = classWriteCell(scopes, operand.inScope);
+  const slot = cell?.members.size && memberKey(qualified, scopes, operand.inScope, position);
+  const shared = slot && sharedMemberBinding(filePath, cell, slot, operand.atRange, destination);
+  if (shared) return shared;
+  const owner = memberWriteScope(operand.inScope, qualified, scopes, position);
+  const key = `${filePath}\0${owner?.id ?? operand.inScope}\0${qualified}`;
+  const writes = owner?.lookupPolicy?.callableWrites;
+  if (!writes || !Object.hasOwn(writes, qualified)) return key;
+  // Replacing the receiver also starts a new member value.
+  const receiver = qualified.slice(0, qualified.indexOf('.'));
+  const current = Object.hasOwn(writes, receiver)
+    ? assignedValueKey(key, writes[receiver], operand, false)
+    : key;
+  return assignedValueKey(current, writes[qualified], operand, destination);
 }
 
 /** A pointer initializer may itself name a namespace function. Require
@@ -1472,15 +2250,14 @@ function bindingLookupPosition(
       seen.add(owner);
       const scope = scopes.scopeTree.getScope(owner);
       if (scope === undefined) break;
-      const declaration = scope.nameClaims?.find(
+      const declaration = nameClaimsFor(scope, operand.name).find(
         (claim) =>
-          claim.name === operand.name &&
           (claim.range.startLine < destinationPosition.startLine ||
             (claim.range.startLine === destinationPosition.startLine &&
               claim.range.startCol <= destinationPosition.startCol)) &&
           (claim.range.endLine > destinationPosition.startLine ||
             (claim.range.endLine === destinationPosition.startLine &&
-              claim.range.endCol >= destinationPosition.startCol)),
+              claim.range.endCol > destinationPosition.startCol)),
       );
       if (declaration) return { ...position, ...declaration.availableFrom };
       owner = scope.lookupPolicy?.parentScope ?? scope.parent;
@@ -1494,19 +2271,33 @@ function lexicalBindingScope(
   operand: CallableFlowOperand,
   scopes: ScopeResolutionIndexes,
   destination: boolean,
-): ScopeId | undefined {
-  const claim = lookupNameClaim(operand.inScope, operand.name, scopes, {
+) {
+  const lookup = {
     position: bindingLookupPosition(operand, scopes, destination),
-    purpose: 'value',
-  });
-  if (claim.scope?.kind !== 'Module' || claim.bindings.length !== 1) return claim.scope?.id;
+    purpose: 'value' as const,
+  };
+  const claim = lookupNameClaim(operand.inScope, operand.name, scopes, lookup);
+  // An inactive declaration still owns the name, but its initializer
+  // cannot supply an earlier read in the same execution.
+  if (
+    !destination &&
+    lookup.position &&
+    claim.status === 'blocked' &&
+    claim.scope &&
+    claim.claims.some((c) => c.kind === 'binding' && c.availableFrom) &&
+    selectClaimsAtScope(claim.scope, operand.name, lookup).status === 'blocked' &&
+    deferredRead(scopes, operand.inScope, claim.scope.id) === undefined
+  )
+    return null;
+  if (claim.scope?.kind !== 'Module' || claim.bindings.length !== 1) return claim.scope;
   // A reopened namespace can see a sibling's variable through a module
   // augmentation. Match its declaration, keeping ordinary locals lexical.
   const def = claim.bindings[0]?.def;
   if (def?.type !== 'Variable' || def.filePath !== filePath || !def.namespacePrefix)
-    return claim.scope.id;
+    return claim.scope;
   const qualified = `.${def.namespacePrefix}.${operand.name}`;
-  return qualifiedBindingScope(filePath, operand, qualified, scopes) ?? claim.scope.id;
+  const owner = qualifiedBindingScope(filePath, operand, qualified, scopes);
+  return owner === undefined ? claim.scope : (scopes.scopeTree.getScope(owner) ?? claim.scope);
 }
 
 function canonicalBindingKey(
@@ -1515,14 +2306,46 @@ function canonicalBindingKey(
   scopes: ScopeResolutionIndexes,
   destination = false,
 ): string {
-  if (operand.expressionKind === 'binding' && operand.qualifiedName !== undefined) {
-    const owner = qualifiedBindingScope(filePath, operand, operand.qualifiedName, scopes);
-    return owner === undefined
-      ? `${filePath}\0${operand.inScope}\0${operand.qualifiedName}`
-      : `${filePath}\0${owner}\0${operand.name}`;
+  if (operand.qualifiedName !== undefined) {
+    const position = operand.atRange.startLine > 0 ? operand.atRange : undefined;
+    const member = qualifiedBindingKey(
+      filePath,
+      operand,
+      operand.qualifiedName,
+      scopes,
+      destination,
+      position,
+    );
+    if (member !== undefined) return member;
   }
   const lexical = lexicalBindingScope(filePath, operand, scopes, destination);
-  if (lexical !== undefined) return `${filePath}\0${lexical}\0${operand.name}`;
+  if (lexical === null) return `${filePath}\0${operand.inScope}\0${operand.name}\0?`;
+  if (lexical === undefined) return unresolvedBindingKey(filePath, operand, scopes);
+  const key = `${filePath}\0${lexical.id}\0${operand.name}`;
+  const byName = lexical.lookupPolicy?.callableWrites;
+  if (!byName || !Object.hasOwn(byName, operand.name)) return key;
+  const writes = byName[operand.name];
+  const deferred = deferredRead(scopes, operand.inScope, lexical.id);
+  if (deferred === undefined) return assignedValueKey(key, writes, operand, destination);
+  // A closure can order its own writes, but its destinations must not
+  // contaminate a captured initializer or a sibling closure's reads.
+  const own = deferred?.lookupPolicy?.callableWrites;
+  if (own && Object.hasOwn(own, operand.name)) {
+    const assigned = assignedValueKey(key, own[operand.name], operand, destination);
+    if (assigned !== key) return assigned;
+  }
+  if (destination) return writeKey(key, operand.atRange);
+  // A closure's source position cannot order its execution. Only a write
+  // proven to reach every later invocation can supply a unique value.
+  const last = writes.at(-1);
+  return last?.reachesDeferredReads ? writeKey(key, last) : key + '\0?';
+}
+
+function unresolvedBindingKey(
+  filePath: string,
+  operand: CallableFlowOperand,
+  scopes: ScopeResolutionIndexes,
+): string {
   let current: ScopeId | null = operand.inScope;
   const visited = new Set<ScopeId>();
   let enclosingFunction: ScopeId | undefined;
@@ -1582,6 +2405,34 @@ function indexFormalOwners(targets: readonly Target[]): FormalOwnerIndex {
   return { byPosition, uniqueByGraphId };
 }
 
+/** Join a provider's declaration range before considering a graph-id fallback.
+ * Only colliding names need an index, built once per bucket. */
+function declarationTargets(
+  targets: readonly Target[],
+  filePath: string,
+  { startLine, startCol }: Range,
+  cache: Map<readonly Target[], FormalOwnerIndex>,
+  caller?: string,
+): readonly Target[] {
+  if (targets.length === 0) return targets;
+  if (targets.length === 1) {
+    const [target] = targets;
+    return target.id === caller ||
+      (target.def.filePath === filePath && definitionStartsAt(target.def, startLine, startCol))
+      ? targets
+      : [];
+  }
+  let index = cache.get(targets);
+  if (!index) {
+    index = indexFormalOwners(targets);
+    cache.set(targets, index);
+  }
+  const exact = index.byPosition.get(`${filePath}\0${startLine}\0${startCol}`);
+  if (exact) return exact;
+  const resolved = caller && index.uniqueByGraphId.get(caller);
+  return resolved ? [resolved] : [];
+}
+
 function indexFormalsByGraphId(
   parsedFiles: readonly ParsedFile[],
   scopes: ScopeResolutionIndexes,
@@ -1590,8 +2441,9 @@ function indexFormalsByGraphId(
   aliasesByTargetId: ReadonlyMap<string, readonly string[]>,
 ): ReadonlyMap<string, ReadonlyMap<number, readonly IndexedFormal[]>> {
   const building = new Map<string, Map<number, IndexedFormal[]>>();
+  const ownerIndexes = new Map<readonly Target[], FormalOwnerIndex>();
   for (const parsed of parsedFiles) {
-    let ownerIndexes: Map<string, FormalOwnerIndex> | undefined;
+    if (ownerIndexes.size) ownerIndexes.clear();
     for (const site of parsed.callableFlowSites ?? []) {
       if (site.kind !== 'formal') continue;
       const resolvedCaller = resolveCallerGraphId(
@@ -1605,35 +2457,13 @@ function indexFormalsByGraphId(
       // defs as a fallback (important for function-reference parameters).
       const fallbackTargets =
         targetIndexes.byFileAndName.get(`${parsed.filePath}\0${site.ownerName}`) ?? [];
-      const { startLine, startCol } = site.ownerRange;
-      let ownerTargets = fallbackTargets;
-      if (fallbackTargets.length === 1) {
-        const [target] = fallbackTargets;
-        if (
-          target.id !== resolvedCaller &&
-          (target.def.filePath !== parsed.filePath ||
-            !definitionStartsAt(target.def, startLine, startCol))
-        ) {
-          ownerTargets = [];
-        }
-      } else if (fallbackTargets.length > 1) {
-        // Same-named methods can share a file. Index a colliding bucket once
-        // so joining each formal does not scan all of the possible owners.
-        ownerIndexes ??= new Map();
-        let index = ownerIndexes.get(site.ownerName);
-        if (index === undefined) {
-          index = indexFormalOwners(fallbackTargets);
-          ownerIndexes.set(site.ownerName, index);
-        }
-        const anchored = index.byPosition.get(`${parsed.filePath}\0${startLine}\0${startCol}`);
-        if (anchored !== undefined) {
-          ownerTargets = anchored;
-        } else {
-          const resolved =
-            resolvedCaller === undefined ? undefined : index.uniqueByGraphId.get(resolvedCaller);
-          ownerTargets = resolved == null ? [] : [resolved];
-        }
-      }
+      const ownerTargets = declarationTargets(
+        fallbackTargets,
+        parsed.filePath,
+        site.ownerRange,
+        ownerIndexes,
+        resolvedCaller,
+      );
       const indexFormal = (graphId: string, ownerDef?: SymbolDefinition): void => {
         let byIndex = building.get(graphId);
         if (byIndex === undefined) {
@@ -1685,23 +2515,7 @@ function indexCallSignatures(
   parsedFiles: readonly ParsedFile[],
 ): ReadonlyMap<string, CallableFlowExpectedSignature> {
   const out = new Map<string, CallableFlowExpectedSignature>();
-  for (const parsed of parsedFiles) {
-    for (const site of parsed.referenceSites) {
-      if (site.kind !== 'call') continue;
-      const signature: CallableFlowExpectedSignature = {
-        ...(site.arity !== undefined ? { parameterCount: site.arity } : {}),
-        ...(site.argumentTypes !== undefined ? { parameterTypes: site.argumentTypes } : {}),
-        ...(site.argumentTypeClasses !== undefined
-          ? { parameterTypeClasses: site.argumentTypeClasses }
-          : {}),
-      };
-      const key = callableFlowSiteKey(parsed.filePath, site.atRange);
-      const previous = out.get(key);
-      if (previous === undefined || signatureEvidence(signature) > signatureEvidence(previous)) {
-        out.set(key, signature);
-      }
-    }
-  }
+  for (const parsed of parsedFiles) collectInvocationEvidence(parsed, out);
   return out;
 }
 

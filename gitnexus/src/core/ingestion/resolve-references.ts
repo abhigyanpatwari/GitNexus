@@ -38,7 +38,10 @@
  *     branch-on-ambiguity behavior should consume the registries directly.
  */
 
-import { publishedNamespaceMember } from './scope-resolution/scope/published-namespace-member.js';
+import {
+  publishedNamespaceMember,
+  publishedTypeMember,
+} from './scope-resolution/scope/published-namespace-member.js';
 import {
   buildClassRegistry,
   buildFieldRegistry,
@@ -76,6 +79,7 @@ import {
   lookupBindingsAt,
   lookupNameClaim,
   resolveQualifiedInheritanceBase,
+  typeParameterAt,
 } from './scope-resolution/scope/walkers.js';
 import { normalizeQualifiedName } from './utils/qualified-name.js';
 import type {
@@ -128,6 +132,34 @@ export interface ResolveReferencesOutput {
   readonly stats: ResolveStats;
 }
 
+function publishedTypeReference(
+  input: ResolveReferencesInput,
+  parts: readonly string[],
+  claim: NameClaimResult,
+  options: NameLookupOptions,
+) {
+  if (!claim.imports.some((edge) => edge.kind === 'namespace')) return;
+  if (parts.length > 2) {
+    const nested = publishedNamespaceMember(
+      claim.bindings,
+      parts.slice(1),
+      input.scopes,
+      options.purpose ?? 'type',
+      claim.imports,
+    );
+    if (
+      nested &&
+      CLASS_KINDS.includes(nested.def.type) &&
+      (input.isNamespaceMemberVisible?.(nested.def) ?? true)
+    )
+      return nested.def;
+    return;
+  }
+  if (parts.length !== 2 || options.purpose !== 'type') return;
+  const def = publishedTypeMember(claim, parts.slice(1), input.scopes);
+  if (def?.type === 'TypeAlias' && (input.isNamespaceMemberVisible?.(def) ?? true)) return def;
+}
+
 function lookupOwnedTypeMember(
   input: ResolveReferencesInput,
   scope: ScopeId,
@@ -135,7 +167,8 @@ function lookupOwnedTypeMember(
   claim: NameClaimResult,
   options: NameLookupOptions,
 ): SymbolDefinition | undefined {
-  if (!input.qualifiedTypeMemberKind || parts.length < 2) return;
+  const published = publishedTypeReference(input, parts, claim, options);
+  if (published || !input.qualifiedTypeMemberKind || parts.length < 2) return published;
   const owner =
     parts.length === 2
       ? claim.bindings[0]?.def
@@ -205,6 +238,11 @@ function withBoundTypes(input: ResolveReferencesInput, lookup: ReferenceLookup):
   };
 }
 
+function hasValueBarrier(claim: NameClaimResult): boolean {
+  if (claim.claims.length) return claim.claims.some((entry) => entry.invalidatesValue);
+  return claim.typeBinding !== undefined && claim.scope?.lookupPolicy?.nameClaimsComplete === true;
+}
+
 /** Preserve every candidate for callers that must reject ambiguous edits. */
 export function createReferenceLookup(
   input: ResolveReferencesInput,
@@ -216,18 +254,29 @@ export function createReferenceLookup(
     // Finalized call candidates belong to the provider-aware free-call and
     // receiver passes, which enforce ownership and edge deduplication. Keep
     // the primary call registry lexical; value/type reads still need imports.
-    lexicalLookup: (scope, name, options) =>
-      currentSite?.kind === 'call'
-        ? lookupLexicalName(
-            cachedNameLookupStart(scope, name, scopes, options?.skipEnclosingClasses),
-            name,
-            { scopes: scopes.scopeTree },
-            // The site's own name, written without a receiver, is a callee.
-            currentSite.explicitReceiver === undefined && name === currentSite.name
-              ? { ...options, callee: true }
-              : options,
-          )
-        : lookupNameClaim(scope, name, scopes, options),
+    lexicalLookup: (scope, name, options) => {
+      if (currentSite?.kind === 'call') {
+        const bare = currentSite.explicitReceiver === undefined && name === currentSite.name;
+        return lookupLexicalName(
+          cachedNameLookupStart(scope, name, scopes, options?.skipEnclosingClasses),
+          name,
+          { scopes: scopes.scopeTree },
+          bare ? { ...options, callee: true } : options,
+        );
+      }
+      const claim = lookupNameClaim(scope, name, scopes, options);
+      if (
+        claim.status !== 'blocked' ||
+        currentSite?.kind !== 'read' ||
+        currentSite.explicitReceiver !== undefined ||
+        name !== currentSite.name ||
+        !hasValueBarrier(claim)
+      )
+        return claim;
+      // A source read still names the declaration after a write. Value and
+      // callee lookups must retain the barrier, including on cache hits.
+      return lookupNameClaim(scope, name, scopes, { ...options, declarationOnly: true });
+    },
     onLexicalClaim:
       input.recordSourceBinding === undefined
         ? undefined
@@ -257,7 +306,8 @@ export function createReferenceLookup(
       const claim = lookupNameClaim(scope, root, scopes, options);
       if (
         claim.status === 'blocked' ||
-        bindsTypeParameter(scope, root, scopes) ||
+        (bindsTypeParameter(scope, root, scopes) &&
+          !typeParameterAt(scope, root, scopes)?.scope.lookupPolicy?.typeParametersAreTypeOnly) ||
         (claim.bindings.length > 0 &&
           claim.bindings.every(
             ({ def }) =>

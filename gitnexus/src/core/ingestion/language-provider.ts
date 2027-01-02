@@ -636,6 +636,13 @@ interface LanguageProviderConfig {
    * Default: undefined. */
   readonly resolveMemberOwnerNode?: (definitionNode: SyntaxNode) => SyntaxNode | null;
 
+  /** A nearer binding prevents a member assignment from naming a file-level owner. */
+  readonly isAssignmentOwnerShadowed?: (
+    assignment: SyntaxNode,
+    name: string,
+    root: SyntaxNode,
+  ) => boolean;
+
   /**
    * The type a CONTAINER node declares, when the language names it from its
    * context rather than from a name child of the node — a binding wrapper,
@@ -740,6 +747,8 @@ interface LanguageProviderConfig {
   readonly mroStrategy?: MroStrategy;
   /** Static and instance methods have separate override and implementation contracts. */
   readonly separateStaticAndInstanceMethods?: boolean;
+  /** Implemented contracts constrain a class without contributing methods to its lookup order. */
+  readonly implementsIsContractOnly?: boolean;
   /** The structural resolver publishes all method-to-contract edges. An
    * embedded owner's interfaces need not hold for the embedding type. */
   readonly providesStructuralMethodImplementations?: boolean;

@@ -27,7 +27,7 @@ export function productFiles(
 
 export function runTestFiles(
   files,
-  { cwd = root, env = process.env, nodeArgs = ['--import', 'tsx'], serial = true } = {},
+  { cwd = root, env = process.env, nodeArgs = ['--import', 'tsx'], serial = true, timeout } = {},
 ) {
   assert.ok(files.length, 'No conformance tests selected');
   runNode(
@@ -40,6 +40,7 @@ export function runTestFiles(
     ],
     {
       cwd,
+      timeout,
       env: { ...env, GITNEXUS_CONFORMANCE_TEST_FILES: JSON.stringify(files) },
     },
   );

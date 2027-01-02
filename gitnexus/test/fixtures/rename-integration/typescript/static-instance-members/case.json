@@ -1,0 +1,53 @@
+{
+  "language": "typescript",
+  "description": "Rename the static method after persisted cache replay while keeping the instance method and paired fields independent.",
+  "categories": [
+    "class",
+    "static-member",
+    "receiver",
+    "same-name"
+  ],
+  "target": {
+    "name": "read",
+    "kind": "Method",
+    "file": "app.ts",
+    "startLine": 2
+  },
+  "newName": "load",
+  "expect": {
+    "status": "success",
+    "edits": 2
+  },
+  "warmParseCache": true,
+  "exactOutgoing": true,
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": {
+        "name": "readClass",
+        "kind": "Function",
+        "file": "app.ts"
+      },
+      "to": {
+        "name": "read",
+        "kind": "Method",
+        "file": "app.ts",
+        "startLine": 2
+      }
+    },
+    {
+      "type": "CALLS",
+      "from": {
+        "name": "readInstance",
+        "kind": "Function",
+        "file": "app.ts"
+      },
+      "to": {
+        "name": "read",
+        "kind": "Method",
+        "file": "app.ts",
+        "startLine": 3
+      }
+    }
+  ]
+}

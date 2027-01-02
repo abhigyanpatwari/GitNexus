@@ -1,23 +1,34 @@
-import type { CaptureMatch } from 'gitnexus-shared';
+import type { CaptureMatch, SymbolDefinition } from 'gitnexus-shared';
 import type { LanguageProvider } from '../../language-provider.js';
-import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { assertCloneable } from '../../workers/clone-safety.js';
 import { hasCompilerCommonJsIndicator, isCommonJsModule } from './cjs-export-assignment.js';
-import { boundNames, canonicalTypeScriptName } from './identifiers.js';
-import { hasEsmSyntax, type ConditionalEsmExports } from '../../ts-js-export-marker.js';
+import { canonicalTypeScriptName } from './identifiers.js';
+import { boundNames } from './write-paths.js';
+import {
+  hasEsmSyntax,
+  type ConditionalEsmExports,
+  type EsmExportEvidence,
+} from '../../ts-js-export-marker.js';
 import type { CallEvidence } from './argument-evidence.js';
 import type { EnumValues } from './enum-arguments.js';
 import type { IndexedInvocations } from './indexed-invocations.js';
+import type { ReturnedCallables } from './returned-callables.js';
 import type { IndexSignatures } from './index-signatures.js';
+import type { ReceiverGuards } from './receiver-guards.js';
+import type { TypeProjections } from './type-projections.js';
+import type { ReceiverFacts } from './awaited.js';
+import type { GenericResults } from './generic-results.js';
 
 type CaptureEmitter = NonNullable<LanguageProvider['emitScopeCaptures']>;
 
-/** A truthy or optional access excludes both nullish values. A strict null check excludes only null. */
-export type ParamAccessGuard = true | 'null';
+/** A truthy or optional access excludes both nullish values. A strict check excludes only the tested one. */
+export type ParamAccessGuard = true | 'null' | 'undefined';
 
-type DeclarationScope = {
+type DeclarationScope = ReceiverFacts & {
   kind: 'typescript-declarations';
   commonJs: boolean;
+  commonJsObjectExport?: true;
   script: boolean;
   globalNames: string[];
   scriptNames?: string[];
@@ -26,13 +37,21 @@ type DeclarationScope = {
   containsJsx?: boolean;
   referencePaths?: string[];
   safeParamAccesses?: Record<string, ParamAccessGuard>;
+  /** Saved slot at function entry. False means no null check was present. */
+  savedIndexGuards?: Record<string, ParamAccessGuard | false>;
   paramDefaultSteps?: Record<string, number[]>;
-  callArguments?: CallEvidence;
   enumValues?: EnumValues;
   indexSignatures?: IndexSignatures;
   indexedInvocations?: IndexedInvocations;
+  returnedCallables?: ReturnedCallables;
+  genericResults?: GenericResults;
+  receiverGuards?: ReceiverGuards;
+  projections?: TypeProjections;
+  assignedExport?: string;
+  requireAssignments?: Record<string, true>;
   possibleCommonJsDefaults?: string[];
   conditionalEsmExports?: ConditionalEsmExports;
+  defaultWrappers?: string[];
 };
 
 export function declarationScope(channel: unknown): DeclarationScope | undefined {
@@ -65,15 +84,56 @@ function pendingDeclarations(filePath: string): DeclarationScope | undefined {
   if (pending?.filePath === filePath) return ensureDeclarationScope(pending);
 }
 
+export function recordAwaitedValue(filePath: string, facts: ReceiverFacts): void {
+  if (
+    !facts.declaredReceivers &&
+    !facts.documentedBase &&
+    !facts.programImports &&
+    !facts.exportedKeys &&
+    !facts.importedKeys &&
+    !facts.exportedConstructors &&
+    !facts.importedResults &&
+    !facts.overloadBodies &&
+    !facts.delegatedMethods &&
+    !facts.changedReceivers &&
+    !facts.opaqueMemberWrites &&
+    !facts.memberFallbacks &&
+    !facts.awaitedValues &&
+    !facts.shadowedPromises &&
+    !facts.valueAliases &&
+    !facts.literalValues &&
+    !facts.replacedLiteralMembers &&
+    !facts.staticMemberBlockers &&
+    !facts.nestedLiterals &&
+    !facts.changedLiteralCalls &&
+    !facts.initializedMethods &&
+    !facts.firstInstanceCalls &&
+    !facts.prototypeCalls &&
+    !facts.prototypeEscapes &&
+    !facts.wrappedReceiverCalls &&
+    !facts.awaitedReceiverCalls &&
+    !facts.indexedResults &&
+    !facts.generatorValues &&
+    !facts.explicitCallTypes &&
+    !facts.annotatedCallables &&
+    !facts.namespaceAliases
+  )
+    return;
+  const scope = pendingDeclarations(filePath);
+  if (scope) Object.assign(scope, facts);
+}
+
 export function recordParamGuards(
   filePath: string,
   sites: Record<string, ParamAccessGuard>,
   defaults: Record<string, number[]>,
+  savedIndexes?: Record<string, ParamAccessGuard | false>,
 ): void {
   const scope = pendingDeclarations(filePath);
   if (scope) {
     scope.safeParamAccesses = sites;
     scope.paramDefaultSteps = defaults;
+    if (savedIndexes) scope.savedIndexGuards = savedIndexes;
   }
 }
 
@@ -85,16 +145,23 @@ export function recordPossibleCommonJsDefault(filePath: string, node: SyntaxNode
   scope.possibleCommonJsDefaults.push(`${node.startPosition.row + 1}:${node.startPosition.column}`);
 }
 
-/** Workers serialize only explicit ESM publications for files with conflicting CommonJS evidence. */
+/** Persist the wrapper span and only the declarations whose format still depends on configuration. */
 export function recordConditionalEsmExports(
   filePath: string,
-  evidence: ConditionalEsmExports | undefined,
+  evidence: EsmExportEvidence | undefined,
   captures: readonly CaptureMatch[],
 ): void {
-  // A file with no local declarations publishes the same empty local surface in either format.
-  if (!evidence || !captures.some((match) => match['@declaration.name'])) return;
+  if (!evidence) return;
+  const conditional = evidence.conditionalEsmExports;
+  const hasDeclarations = conditional && captures.some((match) => match['@declaration.name']);
+  if (!evidence.defaultWrappers?.length && !hasDeclarations) return;
   const scope = pendingDeclarations(filePath);
-  if (scope) scope.conditionalEsmExports = evidence;
+  if (!scope) return;
+  if (evidence.defaultWrappers)
+    scope.defaultWrappers = evidence.defaultWrappers.map((call) =>
+      sourceRangeKey(syntheticCapture('@reference.call.free', call, '').range),
+    );
+  if (hasDeclarations) scope.conditionalEsmExports = conditional;
 }
 
 export function withCommonJsModuleKind(emit: CaptureEmitter): CaptureEmitter {
@@ -104,15 +171,33 @@ export function withCommonJsModuleKind(emit: CaptureEmitter): CaptureEmitter {
   };
 }
 
-function leadingReferencePaths(statements: readonly SyntaxNode[], sourceText?: string): string[] {
+function referencePathDirective(comment: string): string | undefined {
+  const tag = /^\/\/\/[ \t]*<reference(?=[ \t])/iu.exec(comment);
+  if (!tag) return;
+  // Consume quoted attributes in order. A path inside another value is not a reference.
+  const attribute = /[ \t]*([A-Za-z-]+)[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)')/uy;
+  attribute.lastIndex = tag[0].length;
+  let path: string | undefined;
+  let noDefaultLib = false;
+  for (let match = attribute.exec(comment); match; match = attribute.exec(comment)) {
+    const key = match[1].toLowerCase();
+    const value = match[2] ?? match[3];
+    if (key === 'types' || key === 'lib') return;
+    if (key === 'no-default-lib') noDefaultLib = value === 'true';
+    if (key === 'path') path = value;
+  }
+  return noDefaultLib ? undefined : path;
+}
+
+function leadingReferencePaths(root: SyntaxNode, sourceText?: string): string[] {
   const paths: string[] = [];
-  if (!sourceText?.includes('<reference')) return paths;
-  for (const statement of statements) {
-    if (statement?.type !== 'comment' && statement?.type !== 'hash_bang_line') break;
-    const directive = /^\/\/\/\s*<reference\s+path\s*=\s*(?:"([^"]+)"|'([^']+)')\s*\/>/i.exec(
-      statement.text,
-    );
-    if (directive) paths.push(directive[1] ?? directive[2]);
+  if (!sourceText?.includes('///')) return paths;
+  for (let i = 0; i < root.namedChildCount; i++) {
+    const statement = root.namedChild(i);
+    if (statement?.type === 'hash_bang_line') continue;
+    if (statement?.type !== 'comment') break;
+    const path = referencePathDirective(sourceText.slice(statement.startIndex, statement.endIndex));
+    if (path !== undefined) paths.push(path);
   }
   return paths;
 }
@@ -158,6 +243,9 @@ class DeclarationNames {
   }
 
   private recordDeclaration(node: SyntaxNode | null, names: string[]) {
+    // Both script and declare-global bodies can wrap a namespace in a statement.
+    if (node?.type === 'expression_statement' && node.firstNamedChild?.type === 'internal_module')
+      node = node.firstNamedChild;
     if (!node) return;
     if (
       node.type === 'ambient_declaration' ||
@@ -202,14 +290,8 @@ class DeclarationNames {
     hasScriptVars: boolean,
   ) {
     if (!statement) return;
-    if (script) {
-      const declaration =
-        statement.type === 'expression_statement' &&
-        statement.firstNamedChild?.type === 'internal_module'
-          ? statement.firstNamedChild
-          : statement;
-      this.recordDeclaration(declaration, declarationFile ? this.globalNames : this.scriptNames);
-    }
+    if (script)
+      this.recordDeclaration(statement, declarationFile ? this.globalNames : this.scriptNames);
     if (hasScriptVars && statement.type !== 'variable_declaration')
       this.recordNestedVars(statement, this.scriptNames);
     if (
@@ -224,6 +306,40 @@ class DeclarationNames {
   }
 }
 
+function assignedExportName(statement: SyntaxNode) {
+  if (statement.type !== 'export_statement' || statement.hasError) return;
+  if (!statement.children.some((child) => child.type === '=')) return;
+  const target = statement.namedChildren.find((child) => !child.isExtra);
+  if (target?.type === 'identifier') return canonicalTypeScriptName(target.text);
+}
+
+// Remember the specific import assignment names to keep namespace
+// imports and ordinary require calls out of class binding lookup.
+function moduleAssignments(statements: readonly SyntaxNode[], source?: string) {
+  if (source && !source.includes('require') && !/\bexport\s*(?:=|\/[*/])/u.test(source)) return;
+  let assignedExport: string | undefined;
+  let requireAssignments: Record<string, true> | undefined;
+  for (const statement of statements) {
+    if (statement.type === 'import_statement') {
+      const clause = statement.namedChildren.find(
+        (child) => child.type === 'import_require_clause',
+      );
+      const name = clause?.namedChildren.find((child) => child.type === 'identifier');
+      if (name) {
+        requireAssignments ??= {};
+        requireAssignments[':' + canonicalTypeScriptName(name.text)] = true;
+      }
+      continue;
+    }
+    const name = assignedExportName(statement);
+    if (name) {
+      if (assignedExport) return;
+      assignedExport = name;
+    }
+  }
+  if (assignedExport || requireAssignments) return { assignedExport, requireAssignments };
+}
+
 function collectModuleDeclarations(
   root: SyntaxNode,
   filePath: string,
@@ -233,12 +349,14 @@ function collectModuleDeclarations(
 ) {
   const ordinarySource = /\.[cm]?tsx?$/.test(filePath);
   const mayDeclareGlobals = sourceText?.includes('global');
-  if (!ordinarySource && !mayDeclareGlobals) return;
+  const referencePaths = leadingReferencePaths(root, sourceText);
+  if (!ordinarySource && (!externalModule || !mayDeclareGlobals))
+    return referencePaths.length ? { referencePaths } : undefined;
   const statements = root.namedChildren;
-  const referencePaths = leadingReferencePaths(statements, sourceText);
-  if (externalModule && !referencePaths.length && !mayDeclareGlobals) return;
-  const script = !externalModule && ordinarySource;
-  if (!script && !externalModule) return;
+  const assignments =
+    ordinarySource && externalModule ? moduleAssignments(statements, sourceText) : undefined;
+  if (externalModule && !referencePaths.length && !mayDeclareGlobals) return assignments;
+  const script = !externalModule;
 
   const declarationFile = /\.d\.[cm]?ts$/.test(filePath);
   const hasScriptVars = script && !declarationFile && (!sourceText || /\bvar\b/.test(sourceText));
@@ -251,13 +369,36 @@ function collectModuleDeclarations(
     !globalNames.length &&
     !referencePaths.length
   )
-    return;
+    return assignments;
   return {
+    ...assignments,
     script,
     globalNames,
     ...(referencePaths.length && { referencePaths }),
     ...(script && !declarationFile && { scriptNames }),
   };
+}
+
+export function recordReceiverGuards(
+  filePath: string,
+  guards?: ReceiverGuards,
+  projections?: TypeProjections,
+): void {
+  const guarded =
+    guards?.tags ||
+    guards?.predicates ||
+    guards?.uses ||
+    guards?.aliases ||
+    guards?.assignments ||
+    guards?.optionalParameters ||
+    guards?.indexedAccess ||
+    guards?.instanceAccess ||
+    guards?.optionalAccess;
+  if (!guarded && !projections) return;
+  const scope = pendingDeclarations(filePath);
+  if (!scope) return;
+  if (guarded) scope.receiverGuards = guards;
+  if (projections) scope.projections = projections;
 }
 
 export function recordCommonJsModuleKind(
@@ -266,21 +407,32 @@ export function recordCommonJsModuleKind(
   sourceText?: string,
   captures?: CaptureMatch[],
   callArguments?: CallEvidence,
-  enumValues?: EnumValues,
-  indexSignatures?: IndexSignatures,
+  facts?: Pick<
+    DeclarationScope,
+    'enumValues' | 'indexSignatures' | 'receiverGuards' | 'projections'
+  >,
 ): void {
   pending = { filePath, value: isCommonJsModule(root, filePath) };
-  if (callArguments || enumValues || indexSignatures) {
+  if (callArguments || facts?.enumValues || facts?.indexSignatures) {
     const scope = ensureDeclarationScope(pending);
     if (callArguments) scope.callArguments = callArguments;
-    if (enumValues) scope.enumValues = enumValues;
-    if (indexSignatures) scope.indexSignatures = indexSignatures;
+    if (facts?.enumValues) scope.enumValues = facts.enumValues;
+    if (facts?.indexSignatures) scope.indexSignatures = facts.indexSignatures;
   }
+  recordReceiverGuards(filePath, facts?.receiverGuards, facts?.projections);
   const externalModule = hasEsmSyntax(root, sourceText);
   const metadata = collectModuleDeclarations(root, filePath, externalModule, sourceText, captures);
   if (metadata) Object.assign(ensureDeclarationScope(pending), metadata);
   if (externalModule) return;
-  if (/\.[cm]?jsx?$/i.test(filePath) && hasCompilerCommonJsIndicator(root)) return;
+  if (/\.[cm]?jsx?$/i.test(filePath)) {
+    const declarations = pending;
+    if (
+      hasCompilerCommonJsIndicator(root, () => {
+        ensureDeclarationScope(declarations).commonJsObjectExport = true;
+      })
+    )
+      return;
+  }
   recordScriptCandidate(root, filePath, pending);
 }
 
@@ -294,11 +446,62 @@ function recordScriptCandidate(root: SyntaxNode, filePath: string, entry: Pendin
     scope.containsJsx = true;
 }
 
+export function memberShape(
+  def: SymbolDefinition,
+  facts: IndexedInvocations | undefined,
+): IndexedInvocations['members'][string] | undefined {
+  const at = def.declarationRange;
+  if (at) return facts?.members[`${at.startLine}:${at.startCol}`];
+}
+
 export function recordIndexedInvocationFacts(filePath: string, facts: IndexedInvocations): void {
-  if (/\.[cm]?jsx?$/iu.test(filePath)) return;
-  if (!Object.keys(facts.calls).length && !Object.keys(facts.members).length) return;
+  // JavaScript has no indexed type contracts, but an explicit reset still
+  // rules out an invocation on the former receiver.
+  if (/\.[cm]?jsx?$/iu.test(filePath)) {
+    if (!facts.callGuards) return;
+    facts = { calls: {}, members: {}, callGuards: facts.callGuards };
+  }
+  if (
+    !facts.constructionSources &&
+    !facts.receiverTypes &&
+    !facts.nullableMembers &&
+    !facts.callGuards &&
+    !facts.contractOperands &&
+    !facts.contractReceivers &&
+    !facts.unionMethods &&
+    !Object.keys(facts.calls).length &&
+    !Object.keys(facts.members).length
+  )
+    return;
   const scope = pendingDeclarations(filePath);
   if (scope) scope.indexedInvocations = facts;
+}
+
+export function recordReturnedCallables(filePath: string, facts: ReturnedCallables): void {
+  if (
+    !facts.callbackArguments &&
+    !facts.callbackInvocations &&
+    !facts.conditionalMembers &&
+    !facts.factories &&
+    !facts.getters &&
+    !facts.returnedNames &&
+    !facts.identityReturns &&
+    !facts.calls &&
+    !facts.dynamicScopes &&
+    !facts.commonJsCalls &&
+    !facts.immediateCalls &&
+    !facts.memberCalls &&
+    !facts.moduleWrites
+  )
+    return;
+  const scope = pendingDeclarations(filePath);
+  if (scope) scope.returnedCallables = facts;
+}
+
+export function recordGenericResults(filePath: string, facts: GenericResults): void {
+  if (!facts.signatures && !facts.calls && !facts.argumentSources) return;
+  const scope = pendingDeclarations(filePath);
+  if (scope) scope.genericResults = facts;
 }
 
 export function collectCommonJsModuleKind(

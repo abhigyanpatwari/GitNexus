@@ -11,6 +11,8 @@
  * there: an untyped `x.Off` is no evidence of `Mode.Off`, and the member must
  * not make a same-named object key in another file ambiguous.
  */
+import { compareCodeUnits } from '../../../../../dist/lib/utils.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 import {
   describe,
   it,
@@ -97,6 +99,85 @@ describe('TypeScript enum members (#4216)', () => {
         'staticWriteOnClass → cfg.ts:count',
         'instanceRead → cfg.ts:inst',
       ]),
+    );
+  });
+});
+
+describe('TypeScript static receivers exported by namespaces (#4216)', () => {
+  it('selects the published enum member and leaves shadows and dynamic keys alone', async () => {
+    await assertCachedCalls(
+      {
+        'lib.ts': `export namespace CSS { export enum Display { Flex = 'flex', Grid = 'grid' } }
+export function local() { return CSS.Display.Flex; }
+`,
+        'other.ts': `export namespace CSS { export enum Display { Flex = 'other' } }
+`,
+        'use.ts': `import { CSS as Sheet } from './lib.js';
+import { CSS as Other } from './other.js';
+import * as ns from './lib.js';
+export function named() { return Sheet.Display.Flex; }
+export function nested() { return ns.CSS.Display['Flex']; }
+export function grouped() { return (Sheet.Display).Flex; }
+export function decoy() { return Other.Display.Flex; }
+export function shadow(Sheet: any) { return Sheet.Display.Flex; }
+export function unknown(ns: any) { return ns.CSS.Display.Flex; }
+export function dynamic(key: 'Grid' | 'Flex') { return Sheet.Display[key]; }
+`,
+      },
+      [],
+      ({ graph }) => {
+        const accesses = Array.from(graph.iterRelationshipsByType('ACCESSES'), ({ id }) => id);
+        expect(accesses.sort(compareCodeUnits)).toEqual([
+          'rel:ACCESSES:Function:lib.ts:local->Enum:lib.ts:CSS.Display:read:2:33:2:44',
+          'rel:ACCESSES:Function:lib.ts:local->Property:lib.ts:CSS.Display.Flex:read:2:33:2:49',
+          'rel:ACCESSES:Function:use.ts:decoy->Enum:other.ts:CSS.Display:read:7:33:7:46',
+          'rel:ACCESSES:Function:use.ts:decoy->Property:other.ts:CSS.Display.Flex:read:7:33:7:51',
+          'rel:ACCESSES:Function:use.ts:dynamic->Enum:lib.ts:CSS.Display:read:10:55:10:68',
+          'rel:ACCESSES:Function:use.ts:grouped->Enum:lib.ts:CSS.Display:read:6:36:6:49',
+          'rel:ACCESSES:Function:use.ts:grouped->Property:lib.ts:CSS.Display.Flex:read:6:35:6:55',
+          'rel:ACCESSES:Function:use.ts:named->Enum:lib.ts:CSS.Display:read:4:33:4:46',
+          'rel:ACCESSES:Function:use.ts:named->Property:lib.ts:CSS.Display.Flex:read:4:33:4:51',
+          'rel:ACCESSES:Function:use.ts:nested->Enum:lib.ts:CSS.Display:read:5:34:5:48',
+          'rel:ACCESSES:Function:use.ts:nested->Property:lib.ts:CSS.Display.Flex:read:5:34:5:56',
+        ]);
+      },
+    );
+  });
+
+  it('keeps imported static members separate from same-named instance members', async () => {
+    await assertCachedCalls(
+      {
+        'lib.ts': `export namespace CSS {
+  export class Layout {
+    static picks = 42;
+    picks = false;
+    static pick() { return 1; }
+    pick() { return false; }
+  }
+}
+`,
+        'use.ts': `import { CSS } from './lib.js';
+import { CSS as Alias } from './lib.js';
+export function check() { return [CSS.Layout.picks, CSS.Layout.pick()]; }
+export function other() { return [Alias.Layout.picks, Alias.Layout.pick()]; }
+export function shadow(CSS: any) { return [CSS.Layout.picks, CSS.Layout.pick()]; }
+`,
+      },
+      [
+        'Function:use.ts:check -> Method:lib.ts:CSS.Layout.pick#0@5:4',
+        'Function:use.ts:other -> Method:lib.ts:CSS.Layout.pick#0@5:4',
+      ],
+      ({ graph }) => {
+        const reads = Array.from(graph.iterRelationshipsByType('ACCESSES'), ({ id }) => id);
+        expect(reads.sort(compareCodeUnits)).toEqual([
+          'rel:ACCESSES:Function:use.ts:check->Class:lib.ts:CSS.Layout:read:3:34:3:44',
+          'rel:ACCESSES:Function:use.ts:check->Class:lib.ts:CSS.Layout:read:3:52:3:62',
+          'rel:ACCESSES:Function:use.ts:check->Property:lib.ts:CSS.Layout.picks@2:4:read:3:34:3:50',
+          'rel:ACCESSES:Function:use.ts:other->Class:lib.ts:CSS.Layout:read:4:34:4:46',
+          'rel:ACCESSES:Function:use.ts:other->Class:lib.ts:CSS.Layout:read:4:54:4:66',
+          'rel:ACCESSES:Function:use.ts:other->Property:lib.ts:CSS.Layout.picks@2:4:read:4:34:4:52',
+        ]);
+      },
     );
   });
 });

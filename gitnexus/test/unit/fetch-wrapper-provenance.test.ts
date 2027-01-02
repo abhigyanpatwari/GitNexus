@@ -209,11 +209,37 @@ for (const [language, grammar] of [
         true,
         true,
       ],
+      // Parameter initializers close over the parameter environment. A
+      // declaration in the body cannot hide the platform binding there.
       [
-        'collapsed parameter environments',
+        'body var after a default closure',
         'function load(url, send = () => fetch(url)) { var fetch = () => 0; return send(); }',
+        true,
+        true,
+      ],
+      [
+        'parameter hides fetch in a later default closure',
+        'function load(url, fetch = (value) => 0, send = () => fetch(url)) { return send(); }',
         false,
         false,
+      ],
+      [
+        'body var hides fetch in a body closure',
+        'function load(url) { var fetch = (value) => 0; const send = () => fetch(url); return send(); }',
+        false,
+        false,
+      ],
+      [
+        'function in body after a default closure',
+        'function load(url, send = () => fetch(url)) { function fetch() { return 0; } return send(); }',
+        true,
+        true,
+      ],
+      [
+        'const in body after a default closure',
+        'function load(url, send = () => fetch(url)) { const fetch = () => 0; return send(); }',
+        true,
+        true,
       ],
     ])('%s', (_shape, source, seed, forwardsUrl) => {
       const tree = parser.parse(source);

@@ -39,6 +39,7 @@ import { logHeapProbe } from '../../utils/heap-probe.js';
 import {
   clearParsedFileStore,
   loadParsedFilesForPaths,
+  visitParsedFilesForPaths,
   forceGc,
 } from '../../../../storage/parsedfile-store.js';
 import type { ResolutionOutcome } from '../resolution-outcome.js';
@@ -170,6 +171,37 @@ export function selectScopeSourcePathsToRead(
             preExtractedByPath.get?.(filePath),
           ) === true,
       );
+}
+
+// Evidence-only inputs never join the current language's symbol tables. In
+// particular, don't pin a second language's disk-backed results on the heap.
+async function inspectProjectFiles(
+  request: NonNullable<ReturnType<NonNullable<ScopeResolver['inspectProjectFiles']>>>,
+  repoPath: string,
+  stored: ReadonlyMap<string, ParsedFile>,
+  storagePath?: string,
+) {
+  const pending = new Set<string>();
+  for (const file of request.paths) {
+    const parsed = stored.get(file);
+    if (parsed) request.visit(file, parsed);
+    else pending.add(file);
+  }
+  // Path selection must stay stable for the whole scan, including a newer
+  // packed record for a file that was also present in a shard.
+  if (storagePath && pending.size)
+    await visitParsedFilesForPaths(storagePath, new Set(pending), (file) => {
+      request.visit(file.filePath, file);
+      pending.delete(file.filePath);
+    });
+  if (!pending.size) return;
+  const unparsed = [...pending];
+  const batchSize = 64;
+  for (let i = 0; i < unparsed.length; i += batchSize) {
+    const batch = unparsed.slice(i, i + batchSize);
+    const sources = await readFileContents(repoPath, batch);
+    for (const file of batch) request.visit(file, undefined, sources.get(file));
+  }
 }
 
 export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
@@ -454,6 +486,14 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
           return loadBatch(new Set(nextBatch), contents);
         };
         const contents = await loadBatch(scopeFilePaths);
+        const request = provider.inspectProjectFiles?.({
+          primaryFilePaths,
+          preExtractedByPath,
+          allScannedPaths,
+          resolutionConfig,
+        });
+        if (request)
+          await inspectProjectFiles(request, ctx.repoPath, preExtractedByPath, parsedFileStorePath);
         return { lang, provider, primaryFilePaths, resolutionConfig, scopeFilePaths, contents };
       };
 

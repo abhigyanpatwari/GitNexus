@@ -7,10 +7,23 @@ import type {
   ParameterInfo,
   MethodVisibility,
 } from '../../method-types.js';
-import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
+import { classNameAnchor } from '../../class-extractors/configs/typescript-javascript.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { memoizeDeclarationFact } from '../declaration-facts.js';
+import {
+  callableFieldSignature,
+  closureFieldInitializer,
+  hasMethodModifier,
+  isClassField,
+} from '../../languages/typescript/callable-fields.js';
+import {
+  methodPropertyName,
+  primitiveInitializerType,
+} from '../../languages/typescript/identifiers.js';
+import { declaredSymbolKey } from '../../languages/typescript/index-values.js';
+import { callableKinds } from '../../languages/typescript/default-factory.js';
+import { callableFlowName } from '../../languages/typescript/unbound-callables.js';
 
 // ---------------------------------------------------------------------------
 // TS/JS helpers
@@ -18,137 +31,87 @@ import { memoizeDeclarationFact } from '../declaration-facts.js';
 
 const VISIBILITY_KEYWORDS = new Set<MethodVisibility>(['public', 'private', 'protected']);
 
-/**
- * Extract parameters from formal_parameters.
- *
- * Handles both TS node types (required_parameter, optional_parameter, rest_parameter)
- * and JS node types (identifier, assignment_pattern, rest_pattern), plus destructured
- * parameters (object_pattern, array_pattern) in both grammars.
- */
+function typedParameterInfo(param: SyntaxNode): ParameterInfo | undefined {
+  const pattern = param.childForFieldName('pattern');
+  const required = param.type === 'required_parameter';
+  // A TypeScript `this` parameter constrains the receiver and consumes no argument.
+  if (!pattern || (required && pattern.type === 'this')) return;
+  // The TypeScript grammar can wrap a rest pattern in a required parameter.
+  const nestedRest = required && pattern.type === 'rest_pattern';
+  const name = nestedRest ? pattern.firstNamedChild : pattern;
+  if (!name) return;
+  const typeNode = param.childForFieldName('type')?.firstNamedChild;
+  const rawType = typeNode?.text?.trim() ?? null;
+  const initializer = required ? param.childForFieldName('value') : null;
+  return {
+    name: name.text,
+    type: typeNode
+      ? (extractSimpleTypeName(typeNode) ?? rawType)
+      : (primitiveInitializerType(initializer) ?? null),
+    rawType,
+    isOptional: param.type === 'optional_parameter' || !!initializer,
+    isVariadic: nestedRest,
+  };
+}
+
+function untypedParameterInfo(param: SyntaxNode): ParameterInfo | undefined {
+  let name: SyntaxNode | null;
+  switch (param.type) {
+    case 'identifier':
+    case 'undefined':
+    case 'object_pattern':
+    case 'array_pattern':
+      name = param;
+      break;
+    case 'assignment_pattern':
+      name = param.childForFieldName('left');
+      break;
+    case 'rest_pattern':
+      name = param.firstNamedChild;
+      break;
+    default:
+      return;
+  }
+  if (!name) return;
+  return {
+    name: name.text,
+    type: null,
+    rawType: null,
+    isOptional: param.type === 'assignment_pattern',
+    isVariadic: param.type === 'rest_pattern',
+  };
+}
+
 function extractTsJsParameters(node: SyntaxNode): ParameterInfo[] {
   const paramList = node.childForFieldName('parameters');
-  if (!paramList) return [];
+  if (!paramList) {
+    const single = node.childForFieldName('parameter');
+    return single ? [{ name: single.text, type: null, isOptional: false, isVariadic: false }] : [];
+  }
   const params: ParameterInfo[] = [];
-
-  for (let i = 0; i < paramList.namedChildCount; i++) {
-    const param = paramList.namedChild(i);
-    if (!param) continue;
-
-    switch (param.type) {
-      case 'required_parameter': {
-        const patternNode = param.childForFieldName('pattern');
-        if (!patternNode) break;
-
-        // Skip TS `this` parameter — it's a compile-time type constraint, not a real param
-        if (patternNode.type === 'this') break;
-
-        // Rest parameter: pattern is a rest_pattern (...args) — extract inner identifier
-        const isRest = patternNode.type === 'rest_pattern';
-        const nameNode = isRest ? patternNode.firstNamedChild : patternNode;
-        if (!nameNode) break;
-
-        // type field is a type_annotation — unwrap to get the inner type node
-        const typeAnnotation = param.childForFieldName('type');
-        const typeNode = typeAnnotation?.firstNamedChild;
-
-        // Default value: presence of a 'value' field means isOptional
-        const hasDefault = !!param.childForFieldName('value');
-
-        params.push({
-          name: nameNode.text,
-          type: typeNode
-            ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
-            : null,
-          rawType: typeNode?.text?.trim() ?? null,
-          isOptional: hasDefault,
-          isVariadic: isRest,
-        });
-        break;
-      }
-      case 'optional_parameter': {
-        const nameNode = param.childForFieldName('pattern');
-        if (!nameNode) break;
-        const typeAnnotation = param.childForFieldName('type');
-        const typeNode = typeAnnotation?.firstNamedChild;
-        params.push({
-          name: nameNode.text,
-          type: typeNode
-            ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
-            : null,
-          rawType: typeNode?.text?.trim() ?? null,
-          isOptional: true,
-          isVariadic: false,
-        });
-        break;
-      }
-      case 'rest_parameter': {
-        const nameNode = param.childForFieldName('pattern');
-        if (!nameNode) break;
-        const typeAnnotation = param.childForFieldName('type');
-        const typeNode = typeAnnotation?.firstNamedChild;
-        params.push({
-          name: nameNode.text,
-          type: typeNode
-            ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
-            : null,
-          rawType: typeNode?.text?.trim() ?? null,
-          isOptional: false,
-          isVariadic: true,
-        });
-        break;
-      }
-      case 'identifier': {
-        // JS: bare parameter name, no type info
-        params.push({
-          name: param.text,
-          type: null,
-          rawType: null,
-          isOptional: false,
-          isVariadic: false,
-        });
-        break;
-      }
-      case 'assignment_pattern': {
-        // JS: param = defaultValue — the left side is the name, isOptional = true
-        const left = param.childForFieldName('left');
-        if (left) {
-          params.push({
-            name: left.text,
-            type: null,
-            rawType: null,
-            isOptional: true,
-            isVariadic: false,
-          });
-        }
-        break;
-      }
-      case 'rest_pattern': {
-        // JS: ...args
-        const inner = param.firstNamedChild;
-        if (inner) {
-          params.push({
-            name: inner.text,
-            type: null,
-            rawType: null,
-            isOptional: false,
-            isVariadic: true,
-          });
-        }
-        break;
-      }
-      case 'object_pattern':
-      case 'array_pattern': {
-        // Destructured parameter — use full text as name
-        params.push({
-          name: param.text,
-          type: null,
-          rawType: null,
-          isOptional: false,
-          isVariadic: false,
-        });
-        break;
-      }
+  let requiredPrefix = 0;
+  for (const param of paramList.namedChildren) {
+    const typedParameter =
+      param.type === 'required_parameter' || param.type === 'optional_parameter';
+    const info = typedParameter ? typedParameterInfo(param) : untypedParameterInfo(param);
+    if (!info) continue;
+    params.push(info);
+    if (typedParameter && !info.isOptional && !info.isVariadic) requiredPrefix = params.length;
+  }
+  // Graph metadata omits null types. Preserve each unknown slot preceding a
+  // typed parameter so an annotation never moves onto another formal.
+  let typed = false;
+  for (let i = params.length - 1; i >= 0; i--) {
+    const param = params[i];
+    // A typed default before a required parameter accepts undefined but
+    // still occupies an argument position. Rest parameters add no minimum.
+    if (i < requiredPrefix && param.isOptional) {
+      param.isOptional = false;
+      const type = param.rawType ?? param.type;
+      if (type) param.rawType = '(' + type + ') | undefined';
     }
+    if (param.type !== null) typed = true;
+    else if (typed) param.type = '';
   }
   return params;
 }
@@ -227,7 +190,7 @@ function extractTsJsVisibility(node: SyntaxNode): MethodVisibility {
     }
   }
   // Pass 2: ES2022 private methods (#name) are inherently private
-  const nameNode = node.childForFieldName('name');
+  const nameNode = node.childForFieldName('name') ?? node.childForFieldName('property');
   if (nameNode && nameNode.type === 'private_property_identifier') return 'private';
   // No accessibility_modifier found — default to public.
   // Note: tree-sitter-typescript does not wrap modifiers in a 'modifiers' node
@@ -267,18 +230,20 @@ function extractDecoratorName(decorator: SyntaxNode): string | undefined {
   return undefined;
 }
 
-// ---------------------------------------------------------------------------
-// Config
-// ---------------------------------------------------------------------------
+function fieldSignature(node: SyntaxNode): SyntaxNode | undefined {
+  const initializer = closureFieldInitializer(node);
+  if (!initializer) return node;
+  return node.type === 'field_definition' ? initializer : callableFieldSignature(node, initializer);
+}
+
+const parameters = memoizeDeclarationFact(extractTsJsParameters);
 
 // TS and JS share the same config base. TS-only node types (abstract_class_declaration,
 // interface_declaration, abstract_method_signature, method_signature, interface_body) are
 // included because the JS grammar never produces these nodes — they are harmless no-ops.
 // This mirrors the field extractor's typescript-javascript.ts shared pattern.
 //
-// Note: TS and JS share a method config but NOT a field extractor because the TS field
-// extractor needs a hand-written class for type_alias_declaration object literals and
-// nested type discovery. Methods have no such requirement.
+// TypeScript adds object type aliases below so overloads share one owner.
 const shared: Omit<MethodExtractionConfig, 'language'> = {
   typeDeclarationNodes: [
     'class',
@@ -297,32 +262,71 @@ const shared: Omit<MethodExtractionConfig, 'language'> = {
     'method_definition',
     'method_signature',
     'abstract_method_signature',
+    'public_field_definition',
+    'field_definition',
     'function_declaration',
     'generator_function_declaration',
     'function_signature',
+    ...callableKinds,
   ],
   bodyNodeTypes: ['class_body', 'interface_body'],
 
+  // Static and instance methods on a bound class can share the same signature.
+  extractOwnerName(node) {
+    return classNameAnchor(node)?.text;
+  },
+  extractLiteralName(node, filePath) {
+    if (!isClassField(node)) {
+      const key = node.childForFieldName('name');
+      return (
+        methodPropertyName(key, filePath) ??
+        (declaredSymbolKey(key) !== undefined ? key?.text : undefined)
+      );
+    }
+    if (!closureFieldInitializer(node)) return;
+    const key = node.childForFieldName('name') ?? node.childForFieldName('property');
+    return (
+      methodPropertyName(key, filePath) ??
+      (key?.type === 'computed_property_name' ? undefined : key?.text)
+    );
+  },
   extractName(node) {
-    const nameNode = node.childForFieldName('name');
-    return nameNode?.text;
+    if (callableKinds.has(node.type)) return callableFlowName(node);
+    // A non-callable field or an unknown computed key has no method name.
+    if (isClassField(node)) return;
+    const key = node.childForFieldName('name');
+    return key?.type === 'computed_property_name' ? undefined : key?.text;
+  },
+  extractGraphIdSuffix(node) {
+    return isClassField(node) || callableKinds.has(node.type) ? '' : undefined;
+  },
+  signatureNode: fieldSignature,
+  extractReturnType(node, signature = fieldSignature(node)) {
+    if (!signature) return;
+    return (
+      extractTsJsReturnType(signature) ??
+      (signature === node ? undefined : extractJsDocReturnType(node))
+    );
+  },
+  extractParameters(node) {
+    // The declaration itself is also read for position-qualified IDs during rename.
+    if (!isClassField(node)) return parameters(node);
+    return parameters(fieldSignature(node) ?? closureFieldInitializer(node) ?? node);
   },
 
-  extractReturnType: extractTsJsReturnType,
-  extractParameters: memoizeDeclarationFact(extractTsJsParameters),
   extractVisibility: extractTsJsVisibility,
 
   isStatic(node) {
-    return hasKeyword(node, 'static');
+    return hasMethodModifier(node, 'static');
   },
 
   isAbstract(node, ownerNode) {
-    // Explicit abstract keyword on the method itself
-    if (hasKeyword(node, 'abstract')) return true;
-    // Interface methods are implicitly abstract — TS interfaces never have method bodies
-    // (unlike Java default methods), so no !body check needed
-    if (ownerNode.type === 'interface_declaration') return true;
-    return false;
+    // Both interfaces and object type aliases declare methods without implementations.
+    return (
+      hasMethodModifier(node, 'abstract') ||
+      ownerNode.type === 'interface_declaration' ||
+      ownerNode.type === 'type_alias_declaration'
+    );
   },
 
   isFinal(_node) {
@@ -332,16 +336,18 @@ const shared: Omit<MethodExtractionConfig, 'language'> = {
   extractAnnotations: extractTsJsDecorators,
 
   isAsync(node) {
-    return hasKeyword(node, 'async');
+    return hasMethodModifier(closureFieldInitializer(node) ?? node, 'async');
   },
 
   isOverride(node) {
-    return hasKeyword(node, 'override');
+    return hasMethodModifier(node, 'override_modifier');
   },
 };
 
 export const typescriptMethodConfig: MethodExtractionConfig = {
   ...shared,
+  typeDeclarationNodes: [...shared.typeDeclarationNodes, 'type_alias_declaration'],
+  bodyNodeTypes: [...shared.bodyNodeTypes, 'object_type'],
   language: SupportedLanguages.TypeScript,
 };
 

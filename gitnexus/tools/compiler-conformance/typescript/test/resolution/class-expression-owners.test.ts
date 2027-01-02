@@ -25,8 +25,82 @@ import {
 import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
 import { createTempDir } from '../../../../../test/helpers/test-db.js';
 import { parseFilesWithWorkers } from '../../../support/worker.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { typescriptModuleExports } from '../../../../../dist/core/ingestion/languages/typescript/module-exports.js';
 
 describe('named class-expression owners through the real parse worker', () => {
+  it('keeps private names and declared values separate across nested JSDoc casts', async () => {
+    const { data } = await parseFilesWithWorkers([
+      {
+        path: 'published.js',
+        content: `export const Visible = ((class Inside {}));
+export const Cast = (/** @type {any} */ (class Hidden {}));
+/** @type {any} */
+export const Opaque = class Private {};`,
+      },
+    ]);
+    const published = typescriptModuleExports(data.parsedFiles[0]);
+    expect([...published.keys()].sort()).toEqual(['Cast', 'Opaque', 'Visible']);
+    expect(published.get('Cast')?.type).toBe('Const');
+    expect(published.get('Opaque')?.type).toBe('Const');
+    expect(published.get('Visible')?.type).toBe('Class');
+  });
+
+  it.each(['ts', 'js'])(
+    'binds immutable class expressions and preserves private names in .%s',
+    async (ext) => {
+      const lib = `library.${ext}`;
+      const app = `app.${ext}`;
+      const main = 'View@1:20';
+      const named = 'Hidden@2:23';
+      const inner = 'Hidden@4:39';
+      const split = 'Split@8:21.run#0';
+      const opaque = ext === 'ts' ? 'const Opaque: any' : '/** @type {any} */\nconst Opaque';
+      await assertCachedCalls(
+        {
+          [lib]: `class Base { ping() {} }
+export const View = class extends Base { render() {} static setup() {} };
+export const Named = ((class Hidden extends Base { run() { Hidden.prepare(); } static prepare() {} }));
+export function local() { return new View().render(); }
+export function inner() { const View = class Hidden { render() {} }; return new View().render(); }
+let Changed = class First { render() {} };
+if (Math.random()) Changed = class Last { render() {} };
+export function reassigned() { return new Changed().render(); }
+export const Split = class { run() { this.work(); } static run() {} work() {} };
+export function instance() { new Split().run(); }
+export function direct() { Split.run(); }
+${opaque} = class Specific { run() {} };
+export function erased() { new Opaque().run(); }`,
+          [app]: `import { View as Page, Named } from './library.js';
+class Hidden { run() {} }
+export function call() { const view = new Page(); view.render(); Page.setup(); view.ping(); }
+export function named() { new Named().run(); Named.prepare(); }
+export function unrelated() { new Hidden().run(); }`,
+        },
+        [
+          `Function:${lib}:local -> Class:${lib}:${main}`,
+          `Function:${lib}:local -> Method:${lib}:${main}.render#0`,
+          `Function:${lib}:inner -> Class:${lib}:${inner}`,
+          `Function:${lib}:inner -> Method:${lib}:${inner}.render#0`,
+          `Function:${lib}:instance -> Class:${lib}:Split@8:21`,
+          `Function:${lib}:instance -> Method:${lib}:${split}@9:29`,
+          `Function:${lib}:direct -> Method:${lib}:${split}@9:52`,
+          `Method:${lib}:${split}@9:29 -> Method:${lib}:Split@8:21.work#0`,
+          `Function:${app}:call -> Class:${lib}:${main}`,
+          `Function:${app}:call -> Method:${lib}:${main}.render#0`,
+          `Function:${app}:call -> Method:${lib}:${main}.setup#0`,
+          `Function:${app}:call -> Method:${lib}:Base.ping#0`,
+          `Function:${app}:named -> Class:${lib}:${named}`,
+          `Function:${app}:named -> Method:${lib}:${named}.run#0`,
+          `Function:${app}:named -> Method:${lib}:${named}.prepare#0`,
+          `Method:${lib}:${named}.run#0 -> Method:${lib}:${named}.prepare#0`,
+          `Function:${app}:unrelated -> Class:${app}:Hidden`,
+          `Function:${app}:unrelated -> Method:${app}:Hidden.run#0`,
+        ],
+      );
+    },
+  );
+
   it.each([
     ['ts', '#0'],
     ['tsx', '#0'],
@@ -233,12 +307,23 @@ export function use() { const service = new Service(); service.run(); Service.se
         {
           path: `control.${extension}`,
           content:
-            'class Control { status = 1; run() {} } const Anonymous = class { value = 2; method() {} };',
+            'class Control { status = 1; run() {} } const Anonymous = class { value = 2; method() {} }; void (class { ignored() {} });',
         },
       ]);
       expect(
-        graph.nodes.filter((node) => node.label === 'Class').map((node) => node.properties.name),
-      ).toEqual(['Control']);
+        graph.nodes
+          .filter((node) => node.label === 'Class')
+          .map((node) => node.properties.name)
+          .sort(),
+      ).toEqual(['Anonymous', 'Control']);
+      const expression = `Class:control.${extension}:Anonymous@0:57`;
+      expect(graph.getNode(expression)).toBeDefined();
+      expect(
+        graph.relationships
+          .filter((edge) => edge.sourceId === expression)
+          .map((edge) => graph.getNode(edge.targetId)?.properties.name)
+          .sort(),
+      ).toEqual(['method', 'value']);
       const owner = graph.getNode(`Class:control.${extension}:Control`);
       expect(owner).toBeDefined();
       const edges = graph.relationships.filter((edge) => edge.sourceId === owner!.id);

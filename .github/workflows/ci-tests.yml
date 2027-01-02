@@ -39,7 +39,9 @@ jobs:
           - { provider: ruby, label: Ruby }
           - { provider: r, label: R }
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The TypeScript comparisons alone exceeded 90 minutes at 1,826 suites.
+    # Allow the LCOV merge and bundled worker coverage check to finish.
+    timeout-minutes: ${{ matrix.provider == 'typescript' && 135 || 60 }}
     env:
       PROVIDER: ${{ matrix.provider }}
       GITNEXUS_REQUIRE_FTS: '1'

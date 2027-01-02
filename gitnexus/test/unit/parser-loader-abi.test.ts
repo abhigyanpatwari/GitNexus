@@ -183,3 +183,33 @@ describe('parser-loader ABI load-smoke (#1922)', () => {
     });
   }
 });
+
+describe('module grammar compatibility', () => {
+  it.each(['class', 'if', 'import', 'null', 'this', 'true', 'super'])(
+    'allows %s as a module name while keeping local bindings restricted',
+    (word) => {
+      const parser = new Parser();
+      parser.setLanguage(getLanguageGrammar(SupportedLanguages.JavaScript));
+      const source = [
+        `export * as ${word} from './api.js';`,
+        `export { value as ${word} } from './other.js';`,
+        `import { ${word} as value } from './api.js';`,
+      ];
+      for (const line of source) expect(parser.parse(line).rootNode.hasError).toBe(false);
+      expect(parser.parse(`import { ${word} } from './api.js';`).rootNode.hasError).toBe(true);
+      expect(parser.parse(`const ${word} = 1;`).rootNode.hasError).toBe(true);
+    },
+  );
+
+  it.each(['source.ts', 'view.tsx'])('exposes import types and accessors in %s', (file) => {
+    const parser = new Parser();
+    parser.setLanguage(getLanguageGrammar(SupportedLanguages.TypeScript, file));
+    const root = parser.parse(
+      "export type * from './api.js'; class Box { accessor item: import('./api.js').Item<T>; }",
+    ).rootNode;
+    expect(root.hasError).toBe(false);
+    const [type] = root.descendantsOfType('import_type');
+    expect(type.childForFieldName('qualifier')?.text).toBe('Item');
+    expect(type.childForFieldName('type_arguments')?.text).toBe('<T>');
+  });
+});

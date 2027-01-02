@@ -1,12 +1,16 @@
 import type Parser from 'tree-sitter';
+import { jsxComponentName } from './jsx.js';
 import {
   CLASS_KINDS,
+  getLanguageFromFilename,
   SupportedLanguages,
+  type GraphNode,
   type Range,
   type ReferenceSite,
   type SymbolDefinition,
   type TypeRef,
 } from 'gitnexus-shared';
+import { indexedMemberColumn } from '../../rename-provider.js';
 import type {
   RenameIssue,
   RenameOccurrence,
@@ -27,8 +31,16 @@ import {
 import { graphRenameFamily } from '../rename-family.js';
 import { resolveDefGraphId, simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { buildGraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
+import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
+import { positionQualifiedCallableName } from '../../workers/callable-id.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
-import { canonicalTypeScriptName } from './identifiers.js';
+import { canonicalTypeScriptName, keywordNames } from './identifiers.js';
+import {
+  closureFieldInitializer,
+  hasMethodModifier,
+  isCallableFieldDefinition,
+} from './callable-fields.js';
+import { typescriptMethodConfig } from '../../method-extractors/configs/typescript-javascript.js';
 import { canonicalizeEcmaBindings } from './canonicalize-bindings.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 
@@ -55,11 +67,6 @@ const names = new Set([
   'shorthand_property_identifier_pattern',
   'statement_identifier',
 ]);
-const keywordNames = new Set(
-  'break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield implements interface let package private protected public static await'.split(
-    ' ',
-  ),
-);
 const issue = (message: string, code = 'unsupported_occurrence'): RenameIssue => ({
   code,
   message,
@@ -77,7 +84,7 @@ function jsxTagRole(node: Parser.SyntaxNode): 'intrinsic' | 'component' | undefi
     ) &&
     parent.childForFieldName('name')?.id === node.id
   )
-    return /^[a-z]/.test(node.text) ? 'intrinsic' : 'component';
+    return jsxComponentName.test(node.text) ? 'component' : 'intrinsic';
   return undefined;
 }
 
@@ -441,6 +448,22 @@ function checkReceiverBinding(
   const source = sourcePath && files.get(sourcePath);
   if (!source?.tree)
     return issue('The receiver has no inspectable source binding.', 'ambiguous_reference');
+  if (name === 'this' && type.source === 'self') {
+    // Implicit receivers are anchored on the body. A TypeScript this parameter
+    // or JSDoc @this is anchored on the parameters and only proves a shape.
+    const span = type.bindingRange;
+    const anchor =
+      span &&
+      source.tree.rootNode.namedDescendantForPosition(
+        { row: span.startLine - 1, column: span.startCol },
+        { row: span.endLine - 1, column: span.endCol },
+      );
+    if (!anchor || anchor.parent?.childForFieldName('body')?.id !== anchor.id)
+      return {
+        code: 'ambiguous_reference',
+        message: 'A declared this type cannot prove the receiver constructor.',
+      };
+  }
   if (
     type.source === 'decorator-unknown' ||
     (type.declaredSpelling && type.declaredSpelling !== type.rawName)
@@ -822,33 +845,182 @@ function occurrencesBySpanStart(source: RenameSource): ReadonlyMap<number, Renam
   return byStart;
 }
 
+/** Property IDs use a zero-based row. A method suffix records the declaration
+ * line, even if its callable initializer starts on a later line. */
+function memberColumn({ id, label, properties }: GraphNode): Parser.Point | undefined {
+  if (label !== 'Method' && label !== 'Property') return;
+  const { filePath, name, startLine } = properties;
+  if (startLine === undefined || !id.startsWith(`${label}:${filePath}:`)) return;
+  const method = label === 'Method';
+  const tag = (method ? /#\d+@(\d+):(\d+)$/ : /@(\d+):(\d+)$/).exec(id);
+  if (!tag || !id.endsWith('.' + name, tag.index)) return;
+  const row = Number(tag[1]) - (method ? 1 : 0);
+  const column = Number(tag[2]);
+  if (row >= 0 && row <= startLine && Number.isSafeInteger(column)) return { row, column };
+}
+
+const methodLocations = new WeakMap<RenameSource, ReadonlyMap<string, SymbolDefinition | null>>();
+
+function plainMethodId(def: SymbolDefinition) {
+  if (!def.qualifiedName || (def.type !== 'Method' && def.type !== 'Property')) return;
+  // Vue extracts the signature during scope resolution, after the worker
+  // has assigned the method ID. Its IDs omit arity just like callable fields.
+  const count =
+    def.type === 'Method' &&
+    !isCallableFieldDefinition(def) &&
+    getLanguageFromFilename(def.filePath) !== SupportedLanguages.Vue
+      ? def.parameterCount
+      : undefined;
+  const suffix = count === undefined ? '' : '#' + count;
+  return `${def.type}:${def.filePath}:${def.qualifiedName}${suffix}`;
+}
+
+/** A local function can make line/name lookup ambiguous for two classes
+ * on the same line. Use a unique owner and arity, never source order. */
+function plainMethodPosition(node: GraphNode, source: RenameSource): Parser.Point | undefined {
+  if (node.label !== 'Method' && node.label !== 'Property') return;
+  let locations = methodLocations.get(source);
+  if (!locations) {
+    const byId = new Map<string, SymbolDefinition | null>();
+    for (const def of source.parsed.localDefs) {
+      const id = plainMethodId(def);
+      if (!id) continue;
+      byId.set(id, byId.has(id) ? null : def);
+    }
+    locations = byId;
+    methodLocations.set(source, byId);
+  }
+  const match = locations.get(node.id);
+  const at = match && definitionIdPosition(match.nodeId, match.filePath);
+  if (at && at.line - 1 === node.properties.startLine)
+    return { row: at.line - 1, column: at.column };
+}
+
+// Plain IDs encode neither the receiver side nor the field wrapper. Require
+// the exact initializer or class member before restoring either receiver side.
+function staticMethodAt(at: Parser.Point, source: RenameSource): boolean | undefined {
+  const declaration = source.tree?.rootNode
+    .descendantForPosition(at)
+    .closest(['method_definition', 'field_definition', 'public_field_definition']);
+  if (declaration?.parent?.type !== 'class_body') return;
+  const anchor = closureFieldInitializer(declaration) ?? declaration;
+  if (anchor.startPosition.row === at.row && anchor.startPosition.column === at.column)
+    return hasMethodModifier(declaration, 'static');
+}
+
+function memberDeclaration(files: RenameSemanticContext['files'], def: SymbolDefinition) {
+  return files
+    .get(def.filePath)
+    ?.occurrences.find((occurrence) => occurrence.definitionId === def.nodeId)?.node?.parent;
+}
+
 export const typescriptRenameProvider: RenameProvider = {
   acceptsSourceProvider: (provider) =>
     [SupportedLanguages.TypeScript, SupportedLanguages.JavaScript, SupportedLanguages.Vue].includes(
       provider.id,
     ),
-  canonicalName: canonicalTypeScriptName,
+  canonicalName(name, context) {
+    // A local type keeps its position in the graph ID. The spelling compared
+    // with the source has no position suffix. Preserve literal property keys.
+    const def = context?.definition;
+    if (
+      def &&
+      (def.type === 'TypeAlias' ||
+        def.type === 'Class' ||
+        def.type === 'Interface' ||
+        def.type === 'Enum') &&
+      name.includes('@')
+    )
+      return canonicalTypeScriptName(name.replace(/@\d+:\d+$/u, ''));
+    return canonicalTypeScriptName(name);
+  },
+  graphMember(node, source) {
+    if (
+      indexedMemberColumn(node.properties) !== undefined &&
+      node.properties.isStatic !== undefined
+    )
+      return;
+    const at = memberColumn(node);
+    if (!at) {
+      const position = plainMethodPosition(node, source);
+      if (!position) return;
+      const isStatic = staticMethodAt(position, source);
+      if (isStatic === undefined && node.label === 'Property') return;
+      return { startColumn: position.column, isStatic };
+    }
+    if (!source.tree) return;
+    for (
+      let declaration: Parser.SyntaxNode | null = source.tree.rootNode.descendantForPosition(at);
+      declaration &&
+      declaration.startPosition.row === at.row &&
+      declaration.startPosition.column === at.column;
+      declaration = declaration.parent
+    ) {
+      if (declaration.parent?.type !== 'class_body') continue;
+      // The graph ID uses the field wrapper. The scope and graph position
+      // both follow the callable inside the field (boundCallableStartPosition).
+      const anchor = closureFieldInitializer(declaration) ?? declaration;
+      const { row, column } = anchor.startPosition;
+      if (row !== node.properties.startLine) return;
+      return { startColumn: column, isStatic: hasMethodModifier(declaration, 'static') };
+    }
+  },
+  matchesGraphIdentity({ definition, node, files }) {
+    if (node.label !== 'Method' && node.label !== 'Property') return;
+    const positioned = memberColumn(node);
+    const declaration = memberDeclaration(files, definition);
+    if (!positioned && declaration?.parent?.type !== 'class_body') return;
+    const position = definitionIdPosition(definition.nodeId, definition.filePath);
+    if (!declaration || !position || definition.type !== node.label || !definition.qualifiedName)
+      return false;
+    const indexedColumn = indexedMemberColumn(node.properties);
+    const anchor = closureFieldInitializer(declaration) ?? declaration;
+    if (
+      anchor.startPosition.row + 1 !== position.line ||
+      anchor.startPosition.column !== position.column ||
+      (indexedColumn !== undefined && indexedColumn !== position.column) ||
+      (node.properties.isStatic !== undefined &&
+        hasMethodModifier(declaration, 'static') !== node.properties.isStatic)
+    )
+      return false;
+    // The planner also verifies the qualified name, which alone cannot prove the arity.
+    if (!positioned) return node.id === plainMethodId(definition) ? undefined : false;
+    // The worker counts written parameters even when a rest parameter
+    // leaves the maximum accepted argument count unknown.
+    const { row, column } = declaration.startPosition;
+    const name = definition.qualifiedName;
+    const id =
+      node.label === 'Property'
+        ? positionQualifiedCallableName(name, declaration.startPosition)
+        : `${name}#${typescriptMethodConfig.extractParameters(declaration).length}@${row + 1}:${column}`;
+    return node.id === `${node.label}:${definition.filePath}:${id}`;
+  },
   symbolFamily(context) {
-    const method = (def: typeof context.target) =>
-      context.files
-        .get(def.filePath)
-        ?.occurrences.find((occurrence) => occurrence.definitionId === def.nodeId)?.node?.parent;
-    const isPrivate = (def: typeof context.target) =>
+    const instance = (def: SymbolDefinition) => {
+      const member = memberDeclaration(context.files, def);
+      return member && !hasMethodModifier(member, 'static');
+    };
+    const isPrivate = (def: SymbolDefinition) =>
       (simpleQualifiedName(def) ?? '').startsWith('#') ||
-      method(def)?.children.some((node) => node.text === 'private') === true;
+      memberDeclaration(context.files, def)?.children.some((node) => node.text === 'private') ===
+        true;
     return graphRenameFamily(context, {
-      matches: (left, right) =>
-        left.type === 'Method' &&
-        right.type === 'Method' &&
-        !isPrivate(left) &&
-        !isPrivate(right) &&
-        canonicalTypeScriptName(simpleQualifiedName(left) ?? '') ===
-          canonicalTypeScriptName(simpleQualifiedName(right) ?? ''),
-      canCouple: (left, right) =>
-        !!method(left) &&
-        !!method(right) &&
-        !method(left)!.children.some((node) => node.type === 'static') &&
-        !method(right)!.children.some((node) => node.type === 'static'),
+      matches: (left, right) => {
+        if (
+          left.type !== 'Method' ||
+          right.type !== 'Method' ||
+          canonicalTypeScriptName(simpleQualifiedName(left) ?? '') !==
+            canonicalTypeScriptName(simpleQualifiedName(right) ?? '') ||
+          isPrivate(left) ||
+          isPrivate(right)
+        )
+          return false;
+        const a = instance(left);
+        const b = instance(right);
+        // Missing syntax still requires proof. Opposite receiver sides never override.
+        return a === undefined || b === undefined || a === b;
+      },
+      canCouple: (left, right) => instance(left) === true && instance(right) === true,
     });
   },
   validateName(name) {

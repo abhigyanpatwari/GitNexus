@@ -316,6 +316,30 @@ await import(${JSON.stringify(realWorker.href)});
     }
   }, 180000);
 
+  it('keeps an adjacent top-level fetch outside the preceding function', async () => {
+    const pool = createWorkerPool(realWorker, 1);
+    try {
+      const files = ['client.js', 'client.ts'].map((path) => ({
+        path,
+        content: "function closed() {fetch('/nested');}fetch('/top');",
+      }));
+      const results = await pool.dispatch<{ path: string; content: string }, ParseWorkerResult>(
+        files,
+      );
+      const calls = results.flatMap((result) => result.fetchCalls);
+      expect(calls).toHaveLength(4);
+      for (const { path } of files) {
+        const owners = calls
+          .filter((call) => call.filePath === path)
+          .map(({ fetchURL, enclosingId }) => [fetchURL, enclosingId]);
+        expect(owners).toContainEqual(['/nested', 'Function:' + path + ':closed']);
+        expect(owners).toContainEqual(['/top', null]);
+      }
+    } finally {
+      await pool.terminate();
+    }
+  }, 180000);
+
   it('records the requests of a component with two script blocks at the lines of the file', async () => {
     const pool = createWorkerPool(realWorker, 1);
     try {

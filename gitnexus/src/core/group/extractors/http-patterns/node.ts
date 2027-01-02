@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { inSeries } from '../../../../lib/utils.js';
 import Parser from 'tree-sitter';
 import JavaScript from 'tree-sitter-javascript';
@@ -47,6 +48,7 @@ import {
 import { normalizeExtractedRoutePath } from '../../../ingestion/route-extractors/route-path.js';
 import {
   buildJsRepoFacts,
+  deferredObjectConsumers,
   extractJsModuleFacts,
   isAxiosNamespace,
   isHttpClientRef,
@@ -425,6 +427,10 @@ function grammarForFile(rel: string): unknown | null {
   return null;
 }
 
+function moduleFingerprint(content: string) {
+  return createHash('sha256').update(content, 'utf16le').digest('hex');
+}
+
 async function buildNodeRepoContext(args: {
   repoPath: string;
   files: string[];
@@ -473,10 +479,26 @@ async function buildNodeRepoContext(args: {
 
   if (sawAxios) {
     const releaseTrees = args.releaseTrees ?? createTreeReleaser();
-    await inSeries(eligible, async ({ rel, language }) => {
+    // Compare the inputs without keeping source strings alive between passes.
+    const stamps = new Map<string, string>();
+    const collectModule = async (
+      { rel, language }: (typeof eligible)[number],
+      deferNamed: boolean,
+    ) => {
+      const key = normalizeRel(rel);
+      // Keep the module in resolution order even if validation fails. Removing
+      // it could make an unrelated same-basename file the new target.
+      const original = byFile.get(key);
+      if (!deferNamed && original) {
+        byFile.set(key, {
+          ...original,
+          unsafeObjectImports: new Set(original.constants.imports.keys()),
+        });
+      }
       try {
         const content = args.readFile(rel);
-        if (content === null) return;
+        if (content === null || Buffer.byteLength(content, 'utf8') > MAX_PREPASS_FILE_BYTES) return;
+        if (!deferNamed && stamps.get(key) !== moduleFingerprint(content)) return;
         // Lets the previous iterations' dropped trees be freed.
         await releaseTrees();
         // `parseSource` belongs INSIDE the guard: `safe-parse.ts` throws
@@ -489,12 +511,22 @@ async function buildNodeRepoContext(args: {
         if (!tree) return;
         // The context outlives this file; the clone copies the strings sliced
         // from its source, so they do not keep the whole source alive.
-        byFile.set(normalizeRel(rel), structuredClone(extractJsModuleFacts(tree)));
+        const facts = extractJsModuleFacts(tree, rel, deferNamed);
+        if (deferNamed && facts.constants.imports.size && !facts.unsafeObjectImports)
+          stamps.set(key, moduleFingerprint(content));
+        byFile.set(key, structuredClone(facts));
       } catch {
         // One malformed file must never abort the pre-pass — it simply stays
         // unresolved, exactly as it is without this pass at all.
       }
-    });
+    };
+    await inSeries(eligible, (file) => collectModule(file, true));
+    const deferred = deferredObjectConsumers(byFile);
+    if (deferred.size)
+      await inSeries(
+        eligible.filter(({ rel }) => deferred.has(normalizeRel(rel))),
+        (file) => collectModule(file, false),
+      );
   }
 
   // Both Node resolvers consume the same tsconfig/jsconfig/workspace inputs;

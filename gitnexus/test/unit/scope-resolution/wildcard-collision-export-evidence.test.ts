@@ -36,6 +36,197 @@ const mkScope = (id: ScopeId, filePath: string): Scope => ({
 });
 
 describe('exclusive wildcard order independence', () => {
+  const stars = (name: string, ...sources: string[]) =>
+    mkFile(name, {
+      parsedImports: sources.map((targetRaw) => ({ kind: 'wildcard', targetRaw })),
+    });
+  const copied = (file: string, targetRaw: string, localName = 'x') =>
+    mkFile(file, {
+      parsedImports: [
+        {
+          kind: 'reexport',
+          targetRaw,
+          importedName: 'x',
+          localName,
+          createsExportBinding: true,
+          exportsOnly: true,
+        },
+      ],
+    });
+
+  it.each([
+    ['a', 'b', 'opaque'],
+    ['a', 'opaque', 'b'],
+    ['b', 'a', 'opaque'],
+    ['b', 'opaque', 'a'],
+    ['opaque', 'a', 'b'],
+    ['opaque', 'b', 'a'],
+  ])('retains the proven conflict through %s, %s and %s', (first, second, third) => {
+    const sources = ['a', 'b'].map((name) =>
+      mkFile(name, { localDefs: [def(name + ':x', name, 'Function', 'x', true)] }),
+    );
+    const barrels = [
+      mkFile('opaque', {
+        parsedImports: [
+          {
+            kind: 'reexport',
+            targetRaw: 'expression',
+            importedName: 'default',
+            localName: 'x',
+            exportsOnly: true,
+          },
+        ],
+      }),
+      stars('barrel', first, second, third),
+      stars('downstream', 'barrel', 'back'),
+      stars('back', 'downstream'),
+      stars('partial', 'a', 'opaque'),
+      stars('duplicate', 'a', 'partial'),
+      stars('joined', 'partial', 'b'),
+      stars('delayed', 'a', 'b', 'late'),
+      // Let a copy reach its reader before the opaque path arrives.
+      // Its provisional binding must not count as an independent witness.
+      stars('only', 'a', 'late'),
+      copied('copy', 'only'),
+      stars('afterCopy', 'copy'),
+      stars('late', 'step1'),
+      stars('step1', 'step2'),
+      stars('step2', 'opaque'),
+    ];
+    const result = finalizeScopeModel([...sources, mkFile('expression'), ...barrels], {
+      hooks: {
+        resolveImportTarget: (name) => name,
+        namedImportsBindTopLevelOnly: true,
+        wildcardCollisionIsAmbiguous: true,
+        wildcardReexportExcludedNames: new Set(['default']),
+      },
+    });
+    for (const { filePath } of barrels) {
+      expect(result.moduleExports?.get(filePath, 'x')).toBeUndefined();
+      expect(result.moduleExports?.values(filePath).has('x')).toBe(false);
+    }
+    expect(result.stats.ambiguousWildcardExports).toEqual(
+      ['back', 'barrel', 'delayed', 'downstream', 'joined'].map((filePath) => ({
+        filePath,
+        name: 'x',
+        candidateDefIds: ['a:x', 'b:x'],
+      })),
+    );
+  });
+
+  it.each([
+    ['b-source', 'b', ['b:x']],
+    ['b-source', 'c', ['b:x', 'c:x']],
+    ['weak', 'b', ['b:x']],
+    ['z-source', 'c', ['b:x', 'c:x']],
+    ['z-source', 'b', ['b:x', 'z:x']],
+  ] as const)(
+    'keeps both final declarations after copying %s and receiving %s later',
+    (first, second, ids) => {
+      for (const reverse of [false, true]) {
+        const sources = [first, 'long', 'cycle'];
+        const files = [
+          mkFile('b', { localDefs: [def('b:x', 'b', 'Function', 'x', true)] }),
+          mkFile('c', { localDefs: [def('c:x', 'c', 'Function', 'x', true)] }),
+          mkFile('z', { localDefs: [def('z:x', 'z', 'Function', 'x', true)] }),
+          mkFile('weak', { localDefs: [def('weak:x', 'weak', 'Variable', 'x')] }),
+          copied('b-source', 'b'),
+          copied('c-source', second),
+          copied('z-source', 'z'),
+          stars('long', 'middle'),
+          stars('middle', 'short'),
+          stars('short', 'b-source', 'c-source'),
+          stars('barrel', ...(reverse ? sources.reverse() : sources)),
+          stars('cycle', 'barrel'),
+          copied('a-copy', 'barrel'),
+          stars('out', 'a-copy', 'back'),
+          stars('back', 'out'),
+        ];
+        const result = finalizeScopeModel(reverse ? files.reverse() : files, {
+          hooks: {
+            resolveImportTarget: (name) => name,
+            namedImportsBindTopLevelOnly: true,
+            wildcardCollisionIsAmbiguous: true,
+          },
+        });
+        const conflicts = result.stats.ambiguousWildcardExports;
+        const terminal = second === 'b' ? ['b:x'] : ['b:x', 'c:x'];
+        expect(conflicts).toEqual(
+          ['back', 'barrel', 'cycle', 'long', 'middle', 'out', 'short'].map((filePath) => ({
+            filePath,
+            name: 'x',
+            candidateDefIds: ['long', 'middle', 'short'].includes(filePath) ? terminal : ids,
+          })),
+        );
+        expect(result.moduleExports?.get('b-source', 'x')?.def.nodeId).toBe('b:x');
+        expect(result.moduleExports?.get('a-copy', 'x')).toBeUndefined();
+      }
+    },
+  );
+
+  it.each([
+    ['Function', true],
+    ['Variable', undefined],
+  ] as const)('updates a copied export after a later %s wins through a cycle', (kind, marked) => {
+    const initial = mkFile('z', { localDefs: [def('z:x', 'z', 'Variable', 'x')] });
+    const later = mkFile('a', { localDefs: [def('a:x', 'a', kind, 'x', marked)] });
+    const barrel = stars('barrel', 'z', 'long', 'back');
+    const copy = copied('copy', 'barrel', 'value');
+    const files = [
+      barrel,
+      initial,
+      later,
+      copy,
+      stars('long', 'middle'),
+      stars('middle', 'short'),
+      stars('short', 'a'),
+      stars('back', 'barrel'),
+      stars('repeat', 'copy', 'diamond'),
+      stars('diamond', 'copy', 'repeat'),
+      mkFile('other', { parsedImports: copy.parsedImports }),
+      stars('conflict', 'other', 'diamond'),
+      stars('forwarded', 'conflict'),
+    ];
+    const reader = mkFile('reader', {
+      parsedImports: ['copy', 'diamond'].map((targetRaw) => ({
+        kind: 'named',
+        targetRaw,
+        importedName: 'value',
+        localName: targetRaw,
+      })),
+    });
+    for (const ordering of [files, [...files].reverse()]) {
+      const hooks = {
+        resolveImportTarget: (name: string) => name,
+        namedImportsBindTopLevelOnly: true,
+        wildcardCollisionIsAmbiguous: true,
+      };
+      const result = finalizeScopeModel([...ordering, reader], { hooks });
+      // Two distinct copies still conflict, even with one final declaration.
+      expect(result.stats.ambiguousWildcardExports).toEqual([
+        { filePath: 'conflict', name: 'value', candidateDefIds: ['a:x'] },
+        { filePath: 'forwarded', name: 'value', candidateDefIds: ['a:x'] },
+      ]);
+      expect(result.imports.edgesAt(reader.moduleScope)?.map((edge) => edge.targetDefId)).toEqual([
+        'a:x',
+        'a:x',
+      ]);
+      if (!marked) continue;
+      // The same source can instead turn out to have conflicting owners.
+      const clash = ordering.map((file) =>
+        file.filePath === 'short' ? stars('short', 'a', 'b') : file,
+      );
+      clash.push(mkFile('b', { localDefs: [def('b:x', 'b', 'Function', 'x', true)] }));
+      const refused = finalizeScopeModel([...clash, reader], { hooks });
+      expect(refused.imports.edgesAt(reader.moduleScope)?.map((edge) => edge.linkStatus)).toEqual([
+        'unresolved',
+        'unresolved',
+      ]);
+      for (const witness of refused.stats.ambiguousWildcardExports)
+        expect(witness.candidateDefIds).toEqual(['a:x', 'b:x']);
+    }
+  });
+
   it.each([
     ['Variable', undefined, 'a:x', []],
     ['Function', true, undefined, ['a:x', 'b:x']],

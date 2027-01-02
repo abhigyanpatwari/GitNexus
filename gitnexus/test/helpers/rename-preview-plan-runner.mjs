@@ -35,6 +35,37 @@ const sources = {
   'c.ts':
     "import { target } from './a';\nexport function untracked() { return target() + target(); }\n",
 };
+if (mode === 'standard') {
+  sources['a.ts'] +=
+    'class Holder { static run() {} run() {} }\nconst holder = new Holder();\nHolder.run();\nholder.run();\n';
+}
+
+async function sameLinePreview(backend) {
+  const original = sources['a.ts'];
+  const file = path.join(root, 'a.ts');
+  const request = {
+    repo,
+    symbol_uid: 'Method:a.ts:Holder.run#0@2:15',
+    new_name: 'refresh',
+    dry_run: true,
+  };
+  const plan = await backend.callTool('rename', request);
+  assert.equal(plan.status, 'success', JSON.stringify(plan));
+  assert.equal(plan.total_edits, 2);
+  assert.deepEqual(
+    plan.changes[0].edits.map(({ start }) => start).sort((a, b) => a - b),
+    [original.indexOf('run()'), original.indexOf('Holder.run') + 'Holder.'.length],
+  );
+  // Both names, declaration columns and parameter counts still match the index.
+  const swapped = original.replace('static run() {} run()', 'run() {}        static run()');
+  await fs.writeFile(file, swapped);
+  const stale = await backend.callTool('rename', request);
+  assert.equal(stale.code, 'stale_graph', JSON.stringify(stale));
+  assert.equal(stale.plan_token, undefined);
+  assert.equal(await fs.readFile(file, 'utf8'), swapped);
+  await fs.writeFile(file, original);
+}
+
 const configs = {
   'tsconfig.json': '{"extends":"./base.config.json"}',
   'base.config.json': '{"compilerOptions":{"baseUrl":".","paths":{"@entry":["./a.ts"]}}}',
@@ -143,6 +174,7 @@ try {
   await adapter.closeLbug();
   backend = new LocalBackend();
   assert.equal(await backend.init(), true);
+  if (mode === 'standard') await sameLinePreview(backend);
   const request = { repo, symbol_uid: targets[0].id, new_name: 'renamed' };
   const preview = () => backend.callTool('rename', { ...request, dry_run: true });
   const apply = (plan, extra = {}) =>

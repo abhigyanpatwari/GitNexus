@@ -1,15 +1,24 @@
+import { callbackArgument, declaredCallback, selectedAliasType } from './declared-callbacks.mjs';
 import { compilerPath } from '../toolchain.mjs';
+import { callbackEvidence } from './callback-publication.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { compareCodeUnits } from '../compare.mjs';
 import {
   callableClassField,
   callableFieldBody,
+  computedLiteralName,
   declarationKey,
   diagnosticKey,
+  invocationBase,
+  isConstVariable,
+  invocationEvidence,
+  position,
   programDiagnostics,
   relative,
   sourceRange,
+  startOfDeclaration,
+  unwrapExpression,
 } from '../native/typescript.mjs';
 import { compilerImportTrace } from './import-trace.mjs';
 import { withWorkspacePackages } from './workspace.mjs';
@@ -17,9 +26,8 @@ import { existsSync, globSync, mkdtempSync, rmSync, statSync, writeFileSync } fr
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { API, SymbolFlags } from 'typescript/sync';
-import { NodeFlags, SyntaxKind } from 'typescript/ast';
-import { skipTrivia } from 'typescript/ast/scanner';
+import { API, SignatureKind, SymbolFlags, TypeFlags } from 'typescript/sync';
+import { SyntaxKind } from 'typescript/ast';
 
 export { sourceRange };
 
@@ -52,27 +60,6 @@ export function emptyReport() {
   return Object.fromEntries(relations.map((relation) => [relation, { sites: [], edges: [] }]));
 }
 
-function startOfDeclaration(node) {
-  // Tree-sitter represents export/default wrappers outside the declaration.
-  // A method's modifiers (including override) are part of the method.
-  if (
-    [
-      SyntaxKind.FunctionDeclaration,
-      SyntaxKind.ClassDeclaration,
-      SyntaxKind.InterfaceDeclaration,
-    ].includes(node.kind)
-  ) {
-    const prefix = Array.from(node.modifiers ?? []).filter(
-      (modifier) =>
-        modifier.kind === SyntaxKind.ExportKeyword ||
-        modifier.kind === SyntaxKind.DefaultKeyword ||
-        modifier.kind === SyntaxKind.DeclareKeyword,
-    );
-    if (prefix.length) return skipTrivia(node.getSourceFile().text, prefix.at(-1).end);
-  }
-  return node.getStart();
-}
-
 function declarationName(node, checker) {
   if (node.name) return declarationKey(node.name, checker);
   if (node.modifiers?.some((modifier) => modifier.kind === SyntaxKind.DefaultKeyword))
@@ -82,29 +69,25 @@ function declarationName(node, checker) {
 function identity(root, node) {
   const source = node.getSourceFile();
   if (node.kind === SyntaxKind.SourceFile) return relative(root, source);
-  const pos = source.getLineAndCharacterOfPosition(startOfDeclaration(node));
-  const fileLine = relative(root, source) + '#' + (pos.line + 1);
-  if (
-    [
-      SyntaxKind.InterfaceDeclaration,
-      SyntaxKind.TypeAliasDeclaration,
-      SyntaxKind.EnumDeclaration,
-    ].includes(node.kind)
-  ) {
-    return fileLine + ':' + (declarationName(node) ?? pos.character);
-  }
-  return fileLine + ':' + pos.character;
+  return relative(root, source) + '#' + position(source, startOfDeclaration(node));
 }
 
-// A TypeScript callable has one runtime method even when its signatures
-// occupy different lines. Keep the selected declaration in the site report.
-function graphIdentity(root, node, project) {
+// The receiver key groups overloads. The call site and the independently
+// checked published position preserve their exact declarations.
+function graphIdentity(root, node, project, callSource = false) {
   if (node.kind === SyntaxKind.Constructor)
-    return JSON.stringify([identity(root, node.parent), false, 'constructor']);
+    return JSON.stringify([
+      identity(root, node.parent),
+      false,
+      'constructor',
+      ...(callSource ? [identity(root, node)] : []),
+    ]);
   const field = callableClassField(node);
   if (
     field ||
     node.kind === SyntaxKind.MethodDeclaration ||
+    node.kind === SyntaxKind.GetAccessor ||
+    node.kind === SyntaxKind.SetAccessor ||
     node.kind === SyntaxKind.MethodSignature
   ) {
     const member = field ?? node;
@@ -125,18 +108,92 @@ function graphIdentity(root, node, project) {
       identity(root, owner),
       isStatic,
       declarationName(member, project.checker),
+      // The signature target may be shared. The body making this call is exact,
+      // including a getter and setter with the same name and receiver side.
+      ...(callSource ? [identity(root, node)] : []),
     ]);
   }
-  // Nested functions carry positional graph identities for each declaration.
-  if (
-    node.kind === SyntaxKind.FunctionDeclaration &&
-    node.name &&
-    enclosingCaller(node).kind === SyntaxKind.SourceFile
-  ) {
-    const signatures = project.checker.getSymbolAtLocation(node.name)?.declarations;
-    if (signatures?.length > 1) return identity(root, signatures[0].resolve(project));
+  // A call binds to a signature, but its runtime edge belongs to the unique
+  // implementation. Keep the selected signature's position in CALLS.sites.
+  return identity(root, callableDeclaration(node, project));
+}
+
+// Class methods share a graph node only when their published keys coincide.
+// A rest list has no arity suffix. An explicit this parameter consumes no slot.
+function methodArity({ parameters }) {
+  if (parameters.some((p) => p.dotDotDotToken)) return;
+  return parameters.length - (parameters[0]?.name?.text === 'this' ? 1 : 0);
+}
+
+function publishedMethodDeclaration(node, project) {
+  if (node.body) return node;
+  let implementation;
+  if (node.kind === SyntaxKind.Constructor) {
+    // Constructors have no name to resolve through getSymbolAtLocation.
+    // A computed ['constructor'] is an ordinary method on the same class.
+    const constructors = node.parent.members.filter(
+      (m) => m.kind === SyntaxKind.Constructor && m.body,
+    );
+    if (constructors.length === 1) implementation = constructors[0];
+  } else if (node.kind === SyntaxKind.MethodDeclaration) {
+    implementation = callableDeclaration(node, project);
   }
-  return identity(root, node);
+  if (!implementation || implementation === node) return node;
+  // Two differently spelled computed names can denote the same unique
+  // symbol in TypeScript, yet retain separate declaration positions.
+  if (declarationName(node, project.checker) !== declarationName(implementation, project.checker))
+    return node;
+  return methodArity(node) === methodArity(implementation) ? implementation : node;
+}
+
+function callableDeclaration(node, project) {
+  const free = node.kind === SyntaxKind.FunctionDeclaration;
+  if ((!free && node.kind !== SyntaxKind.MethodDeclaration) || !node.name || node.body) return node;
+  const signatures = project.checker.getSymbolAtLocation(node.name)?.declarations;
+  if (!signatures || signatures.length <= 1) return node;
+  const functions = signatures
+    .map((ref) => ref.resolve(project))
+    .filter((decl) => decl?.kind === node.kind);
+  const bodies = functions.filter((decl) => decl.body);
+  if (bodies.length === 1) return bodies[0];
+  if (
+    !bodies.length &&
+    functions.length &&
+    free &&
+    enclosingCaller(node).kind === SyntaxKind.SourceFile
+  )
+    return functions[0];
+  return node;
+}
+
+// A conditional can select two structurally identical functions. The checker
+// chooses one signature for the call, even if both bodies are reachable.
+function callableBranches(initializer, checker) {
+  const value = unwrapExpression(initializer);
+  if (value?.kind === SyntaxKind.ConditionalExpression) {
+    const condition = unwrapExpression(value.condition);
+    if (condition.kind !== SyntaxKind.Identifier) return;
+    const test = checker.getTypeAtLocation(condition);
+    if (test?.flags & TypeFlags.Boolean) return [value.whenTrue, value.whenFalse];
+    return;
+  }
+  if (value?.kind !== SyntaxKind.BinaryExpression) return;
+  const arms = [];
+  let left = value;
+  while (left.kind === SyntaxKind.BinaryExpression) {
+    const op = left.operatorToken.kind;
+    if (op !== SyntaxKind.QuestionQuestionToken && op !== SyntaxKind.BarBarToken) return;
+    const type = checker.getTypeAtLocation(left.left);
+    if (
+      !type?.isUnionType() ||
+      !type.getTypes().some((part) => part.flags & (TypeFlags.Null | TypeFlags.Undefined))
+    )
+      return;
+    arms.push(left.right);
+    left = unwrapExpression(left.left);
+  }
+  arms.push(left);
+  return arms;
 }
 
 function enclosingCaller(node) {
@@ -147,11 +204,14 @@ function enclosingCaller(node) {
         SyntaxKind.FunctionExpression,
         SyntaxKind.ArrowFunction,
         SyntaxKind.MethodDeclaration,
+        SyntaxKind.GetAccessor,
+        SyntaxKind.SetAccessor,
         SyntaxKind.MethodSignature,
         SyntaxKind.Constructor,
         SyntaxKind.ClassDeclaration,
         SyntaxKind.InterfaceDeclaration,
         SyntaxKind.TypeAliasDeclaration,
+        SyntaxKind.JSTypeAliasDeclaration,
         SyntaxKind.SourceFile,
       ].includes(parent.kind)
     ) {
@@ -196,11 +256,12 @@ export function compilerReport(root, expectedDiagnostics = [], inventory = false
 function collectDiagnostics(root, program, diagnostics) {
   const erasedValueUses = new Map();
   const nonCallableExpressions = new Set();
+  const rejectedMemberNames = new Set();
   for (const diagnostic of programDiagnostics(program)) {
-    if (diagnostic.code === 2349) {
-      nonCallableExpressions.add(
-        JSON.stringify([diagnostic.fileName, diagnostic.pos, diagnostic.end]),
-      );
+    if (diagnostic.code === 2349 || diagnostic.code === 2339) {
+      const span = JSON.stringify([diagnostic.fileName, diagnostic.pos, diagnostic.end]);
+      if (diagnostic.code === 2349) nonCallableExpressions.add(span);
+      rejectedMemberNames.add(span);
     }
     if (diagnostic.code === 1361 || diagnostic.code === 1362) {
       const positions = erasedValueUses.get(diagnostic.fileName) ?? new Set();
@@ -214,7 +275,7 @@ function collectDiagnostics(root, program, diagnostics) {
     }
     diagnostics.push(diagnosticKey(root, file, diagnostic));
   }
-  return { erasedValueUses, nonCallableExpressions };
+  return { erasedValueUses, nonCallableExpressions, rejectedMemberNames };
 }
 
 function reportProject(
@@ -282,7 +343,7 @@ function reportProject(
       }
     }
     assert.ok(files.size || references.length, 'Empty TypeScript project ' + config);
-    const { erasedValueUses, nonCallableExpressions } = collectDiagnostics(
+    const { erasedValueUses, nonCallableExpressions, rejectedMemberNames } = collectDiagnostics(
       root,
       program,
       diagnostics,
@@ -299,21 +360,216 @@ function reportProject(
       return target && program.getSourceFile(target);
     }
 
+    // A receiver identity includes the owner, side and name. Check the
+    // published coordinate independently of the selected overload.
+    function recordMethodTarget(site, target, selected) {
+      if (target === site.target || selected.kind === SyntaxKind.FunctionDeclaration) return;
+      const body = publishedMethodDeclaration(selected, project);
+      if (body !== selected)
+        assert.equal(graphIdentity(root, body, project), target, 'Overload owner');
+      const declaration = body === selected ? site.target : identity(root, body);
+      result.methodDeclarations ??= [];
+      result.methodDeclarations.push({ site, target, declaration });
+    }
+
     function edge(kind, from, to, site) {
-      if (to && files.has(to.getSourceFile().fileName)) {
-        const caller = graphIdentity(root, from, project);
-        const target = graphIdentity(root, to, project);
-        result[kind].edges.push({ from: caller, to: target });
-        if (site) {
-          const binding = {
-            ...sourceRange(root, site),
-            status: 'resolved',
-            target: identity(root, to),
-          };
-          result[kind].sites.push(binding);
-          if (kind === 'CALLS') result.publishedCalls.push({ ...binding, caller, target });
+      if (!to || !files.has(to.getSourceFile().fileName)) return;
+      const caller = graphIdentity(root, from, project, kind === 'CALLS');
+      const target = graphIdentity(root, to, project);
+      result[kind].edges.push({ from: caller, to: target });
+      if (site) {
+        const binding = {
+          ...sourceRange(root, site),
+          status: 'resolved',
+          target: identity(root, to),
+        };
+        if (kind !== 'CALLS') {
+          binding.owner = caller;
+          // Overloads can share a graph method. Accessors have distinct bodies.
+          if (
+            from.kind === SyntaxKind.GetAccessor ||
+            from.kind === SyntaxKind.SetAccessor ||
+            (from.kind === SyntaxKind.MethodDeclaration &&
+              checker.getSymbolAtLocation(from.name)?.declarations.length === 1)
+          )
+            binding.ownerDeclaration = identity(root, from);
+        }
+        result[kind].sites.push(binding);
+        if (kind === 'CALLS') {
+          recordMethodTarget(binding, target, to);
+          result.publishedCalls.push({
+            ...binding,
+            caller,
+            target,
+            ...invocationEvidence(site, project, root, to),
+          });
         }
       }
+    }
+
+    // A bodyless type may describe the optional override. Its declaration
+    // must be selected by the checker and used by the exact property.
+    function optionalCallback(arm, selected) {
+      if (
+        arm.kind !== SyntaxKind.PropertyAccessExpression ||
+        selected.kind !== SyntaxKind.FunctionType ||
+        selected.parent.kind !== SyntaxKind.TypeAliasDeclaration
+      )
+        return;
+      const symbol = checker.getSymbolAtLocation(arm.name);
+      const property = resolveAliasDeclaration(symbol);
+      if (
+        property?.kind !== SyntaxKind.PropertySignature ||
+        !(symbol.flags & SymbolFlags.Optional) ||
+        property.type?.kind !== SyntaxKind.TypeReference
+      )
+        return;
+      const name = property.type.typeName;
+      const alias = resolveAliasDeclaration(checker.getSymbolAtLocation(name), SymbolFlags.Type);
+      if (!alias || identity(root, alias) !== identity(root, selected.parent)) return;
+      return { ...sourceRange(root, name), target: identity(root, alias) };
+    }
+
+    function branchFunction(arm, implementation = false) {
+      if (arm.kind !== SyntaxKind.Identifier || isErasedValueUse(arm)) return;
+      const declared = resolveAliasDeclaration(checker.getSymbolAtLocation(arm));
+      const fn = implementation && declared ? callableDeclaration(declared, project) : declared;
+      if (!fn || !files.has(fn.getSourceFile().fileName)) return;
+      if (implementation && isConstVariable(fn)) {
+        const value = unwrapExpression(fn.initializer);
+        if (
+          value?.kind === SyntaxKind.ArrowFunction ||
+          value?.kind === SyntaxKind.FunctionExpression
+        )
+          return identity(root, value);
+      }
+      if (fn.kind !== SyntaxKind.FunctionDeclaration || !fn.body) return;
+      if (implementation) return identity(root, fn);
+      const type = checker.getTypeAtLocation(arm);
+      const signatures = type && checker.getSignaturesOfType(type, SignatureKind.Call);
+      const declaration = signatures?.length === 1 && signatures[0].declaration?.resolve(project);
+      if (declaration && identity(root, declaration) === identity(root, fn))
+        return identity(root, fn);
+    }
+
+    function recordCallableChoice(node, variable, selected) {
+      if (
+        variable.type ||
+        variable.name.kind !== SyntaxKind.Identifier ||
+        !files.has(selected.getSourceFile().fileName)
+      )
+        return;
+      const branches = callableBranches(variable.initializer, checker);
+      if (!branches) return;
+      const alias = sourceRange(root, variable.name);
+      const site = sourceRange(root, node);
+      const signature = identity(root, selected);
+      const targets = new Set();
+      const origins = [];
+      const uses = [];
+      for (const branch of branches) {
+        const arm = unwrapExpression(branch);
+        const target = branchFunction(arm);
+        if (target) targets.add(target);
+        else {
+          const use = optionalCallback(arm, selected);
+          if (!use) return;
+          uses.push(use);
+        }
+        const name = target ? arm : arm.name;
+        origins.push({
+          site,
+          alias,
+          source: sourceRange(root, name),
+          name: name.text,
+          kind: target ? 'binding' : 'property',
+        });
+      }
+      if (!targets.size || (!targets.has(signature) && !uses.length)) return;
+      result.callableChoices ??= [];
+      const annotation = selectedAliasType(root, selected);
+      result.callableChoices.push({
+        site,
+        alias,
+        signature,
+        origins,
+        uses,
+        annotation,
+        targets: [...targets],
+      });
+    }
+
+    const callback = callbackEvidence(root, project, (body) =>
+      graphIdentity(root, enclosingCaller(body), project, true),
+    );
+    function recordCallback(node, caller, variable, selected, member, signatureCallee) {
+      if (!selected || !files.has(selected.getSourceFile().fileName)) return;
+      const input = callbackArgument(root, project, node, selected, branchFunction);
+      if (input) {
+        result.callbackInputs ??= [];
+        result.callbackInputs.push(input);
+      }
+      if (signatureCallee && selected.kind === SyntaxKind.FunctionType) {
+        const declaration = declaredCallback(
+          root,
+          project,
+          node,
+          signatureCallee,
+          selected,
+          caller,
+        );
+        if (declaration) {
+          result.declaredCallbacks ??= [];
+          result.declaredCallbacks.push(declaration);
+        }
+      }
+      const evidence = callback(node, caller, variable, selected, member);
+      if (!evidence) return;
+      result.callbacks ??= [];
+      result.callbacks.push(evidence);
+    }
+    // Parentheses and non-null assertions can hide the field from the
+    // call syntax. Match its actual signature before crediting an
+    // initializer: a type assertion may supply a different declaration.
+    function wrappedFieldBody(callee, selected) {
+      const operand = unwrapExpression(callee);
+      if (operand === callee) return;
+      const key =
+        operand.kind === SyntaxKind.PropertyAccessExpression
+          ? operand.name
+          : operand.argumentExpression;
+      if (!key) return;
+      const body = callableFieldBody(symbolDeclaration(checker.getSymbolAtLocation(key), project));
+      if (!body) return;
+      const type = checker.getTypeAtLocation(operand);
+      const signatures =
+        type && checker.getSignaturesOfType(checker.getNonNullableType(type), SignatureKind.Call);
+      const original = signatures?.length === 1 && signatures[0].declaration?.resolve(project);
+      if (original && identity(root, original) === identity(root, selected)) return body;
+    }
+
+    // A named function stored on an object has two declarations to check.
+    // Look up a literal key on the receiver. The symbol of a dynamic key can
+    // instead name an unrelated declaration on the object supplying the key.
+    function storedProperty(callee) {
+      const access = unwrapExpression(callee);
+      let symbol;
+      if (access.kind === SyntaxKind.ElementAccessExpression) {
+        const name = computedLiteralName(access, checker);
+        if (name === undefined) return;
+        const type = checker.getTypeAtLocation(access.expression);
+        if (type) symbol = checker.getPropertyOfType(checker.getNonNullableType(type), name);
+      } else if (access.kind === SyntaxKind.PropertyAccessExpression) {
+        symbol = checker.getSymbolAtLocation(access.name);
+      }
+      if (symbol?.declarations.length !== 1) return;
+      const field = symbolDeclaration(symbol, project);
+      if (
+        field?.kind === SyntaxKind.ShorthandPropertyAssignment ||
+        (field?.kind === SyntaxKind.PropertyAssignment &&
+          unwrapExpression(field.initializer).kind === SyntaxKind.Identifier)
+      )
+        return field;
     }
 
     function call(node, callee) {
@@ -323,6 +579,7 @@ function reportProject(
         callee.kind === SyntaxKind.Identifier
           ? symbolDeclaration(checker.getSymbolAtLocation(callee), project)
           : undefined;
+      if (selected && isConstVariable(parameter)) recordCallableChoice(node, parameter, selected);
       if (parameter?.kind === SyntaxKind.Parameter && parameter.type) {
         result.PARAMETER_CALLS.sites.push({
           ...sourceRange(root, node),
@@ -344,15 +601,18 @@ function reportProject(
       const member = key && symbolDeclaration(checker.getSymbolAtLocation(key), project);
       const body =
         selected?.kind === SyntaxKind.FunctionType || selected?.kind === SyntaxKind.CallSignature
-          ? callableFieldBody(member)
+          ? (callableFieldBody(member) ?? wrappedFieldBody(callee, selected))
           : undefined;
-      if (!parameterSignature) edge('CALLS', caller, body ?? selected, node);
+      if (!parameterSignature) {
+        edge('CALLS', caller, body ?? selected, node);
+        recordCallback(node, caller, parameter, selected, property && member, !body && callee);
+      }
+      const field = property ? member : storedProperty(callee);
       if (
-        property &&
-        (member?.kind === SyntaxKind.ShorthandPropertyAssignment ||
-          member?.kind === SyntaxKind.PropertyAssignment)
+        field?.kind === SyntaxKind.ShorthandPropertyAssignment ||
+        field?.kind === SyntaxKind.PropertyAssignment
       )
-        edge('CALLABLE_PROPERTIES', caller, member, node);
+        edge('CALLABLE_PROPERTIES', caller, field, node);
       return selected;
     }
 
@@ -408,12 +668,19 @@ function reportProject(
       );
     }
 
-    function recordInheritedMethodSelection(node, instance) {
+    function isAccessor(node) {
+      return node?.kind === SyntaxKind.GetAccessor || node?.kind === SyntaxKind.SetAccessor;
+    }
+
+    function recordInheritedMethodSelection(node, instance, constructorType) {
       const inherited = new Map();
       for (const base of baseHierarchy(checker.getBaseTypes(instance))) {
-        for (const member of checker.getPropertiesOfType(base)) {
+        const receiver = constructorType
+          ? checker.getTypeOfSymbolAtLocation(base.getSymbol(), node)
+          : base;
+        for (const member of checker.getPropertiesOfType(receiver)) {
           const declaration = symbolDeclaration(member, project);
-          if (!isMethod(declaration)) continue;
+          if (!isMethod(declaration) && !isAccessor(declaration)) continue;
           const candidates = inherited.get(member.name) ?? new Set();
           candidates.add(identity(root, declaration));
           inherited.set(member.name, candidates);
@@ -423,11 +690,27 @@ function reportProject(
       // to the method visible on it. Ask the checker which declaration wins.
       for (const [name, candidates] of inherited) {
         if (candidates.size < 2) continue;
-        const selected = symbolDeclaration(propertyBySymbolName(instance, name), project);
-        if (isMethod(selected) && candidates.has(identity(root, selected))) {
+        const selected = symbolDeclaration(
+          propertyBySymbolName(constructorType ?? instance, name),
+          project,
+        );
+        if (
+          (isMethod(selected) || isAccessor(selected)) &&
+          candidates.has(identity(root, selected))
+        ) {
           edge('METHOD_OVERRIDES', node, selected);
         }
       }
+    }
+
+    // The checker exposes both accessors as one property. Only a
+    // declaration of the same kind overrides this particular body.
+    function baseOverrideTarget(method, member) {
+      if (isAccessor(method)) {
+        return member?.declarations.find(({ kind }) => kind === method.kind)?.resolve(project);
+      }
+      const target = symbolDeclaration(member, project);
+      if (isMethod(target)) return target;
     }
 
     function recordBase(node, base, extendsBase) {
@@ -442,7 +725,7 @@ function reportProject(
       );
       if (!classBase) return;
       for (const method of node.members) {
-        if (!isMethod(method)) continue;
+        if (!isMethod(method) && !isAccessor(method)) continue;
         const receiver = hasModifier(method, SyntaxKind.StaticKeyword)
           ? checker.getTypeAtLocation(base.expression)
           : type;
@@ -450,8 +733,8 @@ function reportProject(
           receiver,
           checker.getSymbolAtLocation(method.name)?.name,
         );
-        const target = symbolDeclaration(member, project);
-        if (isMethod(target)) edge('METHOD_OVERRIDES', node, target);
+        const target = baseOverrideTarget(method, member);
+        if (target) edge('METHOD_OVERRIDES', node, target);
       }
     }
 
@@ -464,6 +747,9 @@ function reportProject(
           const method = symbolDeclaration(implementation, project);
           if (
             method?.kind === SyntaxKind.MethodDeclaration &&
+            // An inherited class member can be its own witness. The class
+            // implements the contract, but the method has no second endpoint.
+            method !== declaration &&
             !hasModifier(method, SyntaxKind.AbstractKeyword)
           ) {
             edge('METHOD_IMPLEMENTS', method, declaration);
@@ -483,7 +769,12 @@ function reportProject(
       if (!classSymbol) return;
       const instance = checker.getDeclaredTypeOfSymbol(classSymbol);
       recordInheritedMethodSelection(node, instance);
-      if (node.kind === SyntaxKind.ClassDeclaration) recordMethodImplementations(instance);
+      if (node.kind === SyntaxKind.ClassDeclaration) {
+        // Constructors inherit their own set of properties independently of the prototype.
+        const constructorType = checker.getTypeOfSymbolAtLocation(classSymbol, node);
+        recordInheritedMethodSelection(node, instance, constructorType);
+        recordMethodImplementations(instance);
+      }
     }
 
     function isErasedValueUse(expression) {
@@ -491,23 +782,20 @@ function reportProject(
     }
 
     function rejectedConstruction(expression) {
-      return (
-        expression?.kind === SyntaxKind.NewExpression && isErasedValueUse(expression.expression)
-      );
+      const value = unwrapExpression(expression);
+      return value?.kind === SyntaxKind.NewExpression && isErasedValueUse(invocationBase(value));
     }
 
     // The checker continues type-checking after an illegal value use and can
     // return recovery signatures for a receiver initialized by that expression.
     function rejectedCall(node) {
-      if (isErasedValueUse(node.expression)) return true;
-      if (node.expression.kind !== SyntaxKind.PropertyAccessExpression) return false;
-      const receiver = node.expression.expression;
+      const receiver = invocationBase(node);
+      if (isErasedValueUse(receiver)) return true;
       if (receiver.kind !== SyntaxKind.Identifier) return false;
       const declaration = symbolDeclaration(checker.getSymbolAtLocation(receiver), project);
       return (
-        declaration?.kind === SyntaxKind.VariableDeclaration &&
+        isConstVariable(declaration) &&
         !declaration.type &&
-        (declaration.parent.flags & NodeFlags.Const) !== 0 &&
         rejectedConstruction(declaration.initializer)
       );
     }
@@ -517,11 +805,7 @@ function reportProject(
     function constructedMember(access) {
       if (access.expression.kind !== SyntaxKind.Identifier) return undefined;
       const variable = symbolDeclaration(checker.getSymbolAtLocation(access.expression), project);
-      if (
-        variable?.kind !== SyntaxKind.VariableDeclaration ||
-        !(variable.parent.flags & NodeFlags.Const)
-      )
-        return undefined;
+      if (!isConstVariable(variable)) return undefined;
       let value = variable.initializer;
       while (
         value &&
@@ -548,6 +832,8 @@ function reportProject(
       [SyntaxKind.InterfaceDeclaration, 'Interface'],
       [SyntaxKind.FunctionDeclaration, 'Function'],
       [SyntaxKind.MethodDeclaration, 'Method'],
+      [SyntaxKind.GetAccessor, 'Method'],
+      [SyntaxKind.SetAccessor, 'Method'],
       [SyntaxKind.MethodSignature, 'Method'],
       [SyntaxKind.Constructor, 'Method'],
     ]);
@@ -555,9 +841,12 @@ function reportProject(
       const field = symbolDeclaration(checker.getSymbolAtLocation(node.name), project);
       if (
         field?.kind !== SyntaxKind.PropertyDeclaration &&
+        field?.kind !== SyntaxKind.PropertyAssignment &&
         !(
           field?.kind === SyntaxKind.PropertySignature &&
-          field.parent.kind === SyntaxKind.InterfaceDeclaration
+          (field.parent.kind === SyntaxKind.InterfaceDeclaration ||
+            (field.parent.kind === SyntaxKind.TypeLiteral &&
+              field.parent.parent.kind === SyntaxKind.TypeAliasDeclaration))
         )
       )
         return;
@@ -578,15 +867,35 @@ function reportProject(
         edge('PROPERTY_READS', caller, field, node);
     }
 
-    function resolveAliasDeclaration(symbol) {
+    function resolveAliasDeclaration(symbol, meaning = SymbolFlags.Value) {
+      if (!symbol) return;
+      // A local type can share the import name of a value, and vice versa.
       const target =
-        symbol && (symbol.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
+        symbol.flags & SymbolFlags.Alias && !(symbol.flags & meaning)
+          ? checker.getAliasedSymbol(symbol)
+          : symbol;
+      if (!(target.flags & meaning)) return;
+      // A class supplies both meanings even when an interface augments it.
+      if (meaning === SymbolFlags.Type && !(target.flags & SymbolFlags.Class)) {
+        const type = target.declarations.find(
+          ({ kind }) =>
+            kind === SyntaxKind.InterfaceDeclaration ||
+            kind === SyntaxKind.TypeAliasDeclaration ||
+            kind === SyntaxKind.TypeParameter,
+        );
+        if (type) return type.resolve(project);
+      }
       return symbolDeclaration(target, project);
     }
 
-    function recordFunctionValue(node) {
+    function recordFunctionValue(node, initializer = node.initializer) {
       const shorthand = node.kind === SyntaxKind.ShorthandPropertyAssignment;
-      const value = shorthand ? node.name : node.initializer;
+      let value = shorthand ? node.name : initializer;
+      if (
+        node.kind === SyntaxKind.BinaryExpression ||
+        value?.kind === SyntaxKind.ParenthesizedExpression
+      )
+        value = unwrapExpression(value);
       if (value?.kind !== SyntaxKind.Identifier) return;
       const symbol = shorthand
         ? checker.getShorthandAssignmentValueSymbol(node)
@@ -671,17 +980,20 @@ function reportProject(
       }
     }
 
+    function hasDiagnostic(spans, node) {
+      return (
+        spans.size > 0 &&
+        spans.has(JSON.stringify([node.getSourceFile().fileName, node.getStart(), node.end]))
+      );
+    }
+
     function recordCall(node) {
+      // An erased tag or component can still have a recovery signature.
+      // Check its callee so a nested diagnostic cannot reject the outer call.
+      const callee = node.tagName ?? node.tag ?? node.expression;
       const rejected =
-        (erasedValueUses.size > 0 && rejectedCall(node)) ||
-        (nonCallableExpressions.size > 0 &&
-          nonCallableExpressions.has(
-            JSON.stringify([
-              node.getSourceFile().fileName,
-              node.expression.getStart(),
-              node.expression.end,
-            ]),
-          ));
+        (erasedValueUses.size > 0 && rejectedCall(callee)) ||
+        hasDiagnostic(nonCallableExpressions, callee);
       if (rejected) {
         result.REJECTED_CALLS.sites.push({
           ...sourceRange(root, node),
@@ -694,15 +1006,25 @@ function reportProject(
         edge('CALLS', enclosingCaller(node), symbolDeclaration(type?.getSymbol(), project), node);
         return;
       }
-      if (node.expression.kind === SyntaxKind.ImportKeyword && node.arguments.length) {
+      const deferred =
+        callee.kind === SyntaxKind.MetaProperty &&
+        callee.keywordToken === SyntaxKind.ImportKeyword &&
+        callee.name.text === 'defer';
+      if ((callee.kind === SyntaxKind.ImportKeyword || deferred) && node.arguments?.length) {
         edge('IMPORTS', node.getSourceFile(), importedDeclaration(node.arguments[0]));
       }
-      const selected = call(node, node.expression);
-      if (!selected && node.expression.kind === SyntaxKind.PropertyAccessExpression) {
-        result.uncheckedMemberSites.push({
-          ...sourceRange(root, node),
-          constructedTarget: constructedMember(node.expression),
-        });
+      const selected = call(node, callee);
+      if (!selected && callee.kind === SyntaxKind.PropertyAccessExpression) {
+        const site = sourceRange(root, node);
+        const constructedTarget =
+          node.kind === SyntaxKind.CallExpression ? constructedMember(callee) : undefined;
+        // A missing or non-callable member diagnostic can cover just the final name.
+        // Keep independently proved constructor targets under their existing check.
+        if (!constructedTarget && hasDiagnostic(rejectedMemberNames, callee.name)) {
+          result.REJECTED_CALLS.sites.push({ ...site, status: 'unresolved' });
+        } else {
+          result.uncheckedMemberSites.push({ ...site, constructedTarget });
+        }
       }
     }
 
@@ -710,7 +1032,10 @@ function reportProject(
       // TypeScript 7.1 represents interface bases and implemented types as type references.
       // recordHeritage already emits those edges. Their type arguments still count as uses.
       if (node.parent.kind === SyntaxKind.HeritageClause) return;
-      const decl = resolveAliasDeclaration(checker.getSymbolAtLocation(node.typeName));
+      const decl = resolveAliasDeclaration(
+        checker.getSymbolAtLocation(node.typeName),
+        SymbolFlags.Type,
+      );
       if (decl?.kind !== SyntaxKind.TypeParameter) {
         edge('USES', enclosingCaller(node), decl, node.typeName);
         return;
@@ -725,9 +1050,31 @@ function reportProject(
       }
     }
 
+    function recordImportType(node) {
+      if (node.argument.kind === SyntaxKind.LiteralType)
+        edge('IMPORTS', node.getSourceFile(), importedDeclaration(node.argument.literal));
+      if (node.qualifier && !node.isTypeOf) {
+        const type = resolveAliasDeclaration(
+          checker.getSymbolAtLocation(node.qualifier),
+          SymbolFlags.Type,
+        );
+        edge('USES', enclosingCaller(node), type, node);
+      }
+    }
+
     function visit(node) {
       if (inventory) recordDeclaration(node);
       switch (node.kind) {
+        case SyntaxKind.BinaryExpression: {
+          if (node.operatorToken.kind !== SyntaxKind.EqualsToken) break;
+          const target = unwrapExpression(node.left);
+          if (
+            target.kind === SyntaxKind.PropertyAccessExpression ||
+            target.kind === SyntaxKind.ElementAccessExpression
+          )
+            recordFunctionValue(node, node.right);
+          break;
+        }
         case SyntaxKind.PropertyAssignment:
         case SyntaxKind.ShorthandPropertyAssignment:
           recordFunctionValue(node);
@@ -748,6 +1095,18 @@ function reportProject(
         case SyntaxKind.ReturnStatement:
           recordReturnRead(node);
           break;
+        case SyntaxKind.ImportType:
+          recordImportType(node);
+          break;
+        case SyntaxKind.ImportEqualsDeclaration: {
+          // Only require("path") brings in a file. A qualified entity name
+          // refers to an already visible namespace in the current scope.
+          const ref = node.moduleReference;
+          if (ref.kind === SyntaxKind.ExternalModuleReference && ref.expression)
+            edge('IMPORTS', node.getSourceFile(), importedDeclaration(ref.expression));
+          break;
+        }
+        case SyntaxKind.JSImportDeclaration:
         case SyntaxKind.ImportDeclaration:
         case SyntaxKind.ExportDeclaration:
           if (node.moduleSpecifier)
@@ -755,11 +1114,10 @@ function reportProject(
           break;
         case SyntaxKind.NewExpression:
         case SyntaxKind.CallExpression:
-          recordCall(node);
-          break;
+        case SyntaxKind.TaggedTemplateExpression:
         case SyntaxKind.JsxOpeningElement:
         case SyntaxKind.JsxSelfClosingElement:
-          call(node, node.tagName);
+          recordCall(node);
           break;
         case SyntaxKind.TypeReference:
           recordTypeReference(node);

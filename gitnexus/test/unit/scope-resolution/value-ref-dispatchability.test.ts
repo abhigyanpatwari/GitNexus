@@ -45,10 +45,8 @@ import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  TSX_JSX_QUERY_SUFFIX,
-  TYPESCRIPT_SCOPE_QUERY,
-} from '../../../src/core/ingestion/languages/typescript/query.js';
+import { TSX_JSX_QUERY_SUFFIX } from '../../../src/core/ingestion/languages/typescript/jsx.js';
+import { TYPESCRIPT_SCOPE_QUERY } from '../../../src/core/ingestion/languages/typescript/query.js';
 import { JAVASCRIPT_SCOPE_QUERY } from '../../../src/core/ingestion/languages/javascript/query.js';
 import { ZIG_SCOPE_QUERY } from '../../../src/core/ingestion/languages/zig/query.js';
 import { PYTHON_SCOPE_QUERY } from '../../../src/core/ingestion/languages/python/query.js';

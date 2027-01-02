@@ -127,6 +127,9 @@ export interface CallableFlowCaptureOptions {
     | readonly { readonly destination: SyntaxNode; readonly source: SyntaxNode }[]
     | undefined;
   readonly extractFunctionParameters?: (node: SyntaxNode) => readonly SyntaxNode[] | undefined;
+  /** Identify the binding for the entire argument. Return undefined for patterns that
+   * only bind parts of it. Its slot still counts toward later parameter positions. */
+  readonly extractParameterBinding?: (parameter: SyntaxNode) => SyntaxNode | undefined;
   /**
    * Provider-owned call-argument extraction, for grammars whose call node
    * carries its arguments as DIRECT children with no argument-list wrapper
@@ -407,6 +410,17 @@ function collectAssignments(
   return out;
 }
 
+/** A provider can identify a literal member key without an identifier leaf. */
+function assignedMemberName(assignment: AssignmentParts, options: CallableFlowCaptureOptions) {
+  if (
+    !options.assignmentNodeTypes.has(assignment.container.type) ||
+    options.identifierNodeTypes.has(assignment.destination.type)
+  )
+    return;
+  const reference = options.extractCallableReference?.(assignment.destination);
+  return reference?.qualifiedName ? reference.name : undefined;
+}
+
 function buildValueBindingIndex(
   nodes: readonly SyntaxNode[],
   parentById: ReadonlyMap<number, SyntaxNode>,
@@ -449,32 +463,43 @@ function buildValueBindingIndex(
     // different nodes spans a member path (`o->run`, `self.slot.f`); a bare
     // name or a declarator (`void (*fp)(int)`) resolves both to the same leaf.
     const memberStoreName =
-      terminal !== undefined && terminal.id !== destination?.node.id ? terminal.text : undefined;
+      assignedMemberName(assignment, options) ??
+      (terminal !== undefined && terminal.id !== destination?.node.id ? terminal.text : undefined);
     const region = nearestLexicalRegion(
       assignment.container,
       parentById,
       lexicalRegionById,
       options,
     );
-    const functionOwner =
-      options.functionScopedValueBindings === true
-        ? nearestFunctionOwner(assignment.container, parentById, functionOwnerById, options)
-        : undefined;
-    const record = (index: Map<string, Set<number>>, name: string): void => {
+    const record = (
+      index: Map<string, Set<number>>,
+      name: string,
+      includeOwner = options.functionScopedValueBindings === true,
+    ): void => {
       let regionIds = index.get(name);
       if (regionIds === undefined) {
         regionIds = new Set();
         index.set(name, regionIds);
       }
       regionIds.add(region.id);
-      if (functionOwner !== undefined) regionIds.add(functionOwner.id);
+      if (includeOwner) {
+        const owner = nearestFunctionOwner(
+          assignment.container,
+          parentById,
+          functionOwnerById,
+          options,
+        );
+        if (owner) regionIds.add(owner.id);
+      }
     };
     for (const name of destinationNames) record(assignmentRegionIdsByName, name);
-    if (memberStoreName !== undefined) record(memberStoreRegionIdsByName, memberStoreName);
+    // A block may write a member of a receiver declared outside it. Keep
+    // the store visible for later reads. Resolution checks receiver identity.
+    if (memberStoreName !== undefined) record(memberStoreRegionIdsByName, memberStoreName, true);
   }
   for (const fn of functions) {
     for (const parameter of fn.parameters) {
-      const binding = bindingIdentifier(parameter, options);
+      const binding = parameterBinding(parameter, options);
       if (binding !== undefined) {
         add(formalByOwner, fn.node.id, binding.text);
         formalNames.add(binding.text);
@@ -903,6 +928,24 @@ function isBinaryOperatorExpression(node: SyntaxNode): boolean {
   return operator !== null && operator.startIndex > node.startIndex;
 }
 
+// A provider can normalize a member's spelling without fixing its value.
+// A stored member still needs a copy from the assignment at the read.
+function fixedCallableReference(
+  source: OperandSyntax,
+  stored: boolean,
+  options: CallableFlowCaptureOptions,
+) {
+  if (!source.callableReference) return false;
+  // A function literal defines a new value even when its declaration uses
+  // the destination's qualified name. A later read must follow that store.
+  return (
+    !stored ||
+    !source.qualifiedName ||
+    options.functionNodeTypes.has(source.node.type) ||
+    options.callableReferenceNodeTypes !== undefined
+  );
+}
+
 function emitAssignmentFact(
   assignment: AssignmentParts,
   knownCallableNames: ReadonlySet<string>,
@@ -933,12 +976,10 @@ function emitAssignmentFact(
   const signature =
     options.expectedSignature?.(assignment.container, assignment.destination) ??
     visibleCallableSignature(assignment.container, destination.name, valueBindings, options);
-  const sourceIsValueBinding = isVisibleValueBinding(
-    assignment.source,
-    source.name,
-    valueBindings,
-    options,
-  );
+  const sourceIsValueBinding =
+    isVisibleValueBinding(assignment.source, source.name, valueBindings, options) ||
+    (source.expressionKind === 'bound-member' &&
+      isVisibleMemberStore(assignment.source, source.name, valueBindings, options));
   if (
     options.bareNamesAreCalls === true &&
     source.directDesignator &&
@@ -950,7 +991,7 @@ function emitAssignmentFact(
     return;
   }
   const sourceIsKnownCallable =
-    source.callableReference ||
+    fixedCallableReference(source, sourceIsValueBinding, options) ||
     source.anonymousCallable ||
     (source.directDesignator &&
       !sourceIsValueBinding &&
@@ -1008,7 +1049,9 @@ function emitAssignmentFact(
     const match: Record<string, ReturnType<typeof nodeToCapture>> = {
       '@callable-flow.seed': nodeToCapture('@callable-flow.seed', assignment.container),
       '@callable-flow.destination': operandCapture('@callable-flow.destination', destination),
-      ...(destination.callableReference ? operandMetadataCaptures('destination', destination) : {}),
+      ...(destination.qualifiedName !== undefined
+        ? operandMetadataCaptures('destination', destination)
+        : {}),
       '@callable-flow.target': operandCapture('@callable-flow.target', flowSource),
       '@callable-flow.target-name': syntheticCapture(
         '@callable-flow.target-name',
@@ -1036,6 +1079,12 @@ function emitAssignmentFact(
   );
 }
 
+function parameterBinding(parameter: SyntaxNode, options: CallableFlowCaptureOptions) {
+  return options.extractParameterBinding
+    ? options.extractParameterBinding(parameter)
+    : bindingIdentifier(parameter, options);
+}
+
 function emitFormalFacts(
   fn: FunctionInfo,
   options: CallableFlowCaptureOptions,
@@ -1043,7 +1092,7 @@ function emitFormalFacts(
 ): void {
   for (let index = 0; index < fn.parameters.length; index++) {
     const parameter = fn.parameters[index]!;
-    const binding = bindingIdentifier(parameter, options);
+    const binding = parameterBinding(parameter, options);
     if (binding === undefined) continue;
     const mode = options.parameterPassingMode?.(parameter) ?? 'value';
     const match: Record<string, ReturnType<typeof nodeToCapture>> = {
@@ -1073,7 +1122,11 @@ function hasCalleeBinding(
   callee: OperandSyntax,
   bindings: ValueBindingIndex,
   options: CallableFlowCaptureOptions,
+  unresolvedMember: boolean,
 ): boolean {
+  // An opaque receiver cannot turn a member into a bare lexical call.
+  // A provider can still identify the complete qualified callee.
+  if (unresolvedMember && !callee.qualifiedName) return false;
   const { name } = callee;
   if (!callee.callableReference) return isVisibleValueBinding(call, name, bindings, options);
   if (bindings.qualifiedStoreNames.has(name)) return true;
@@ -1130,7 +1183,9 @@ function asValueBinding(
   node: SyntaxNode,
   options: CallableFlowCaptureOptions,
 ): OperandSyntax {
-  if (!operand.callableReference) return operand;
+  // A provider can normalize a member expression for its spelling alone.
+  // Only a declared reference syntax denotes a qualified variable here.
+  if (!operand.callableReference || !options.callableReferenceNodeTypes) return operand;
   // A root-qualified reference may have just one identifier leaf.
   const written = operand.qualifiedName ?? coreOperandNode(node, options).text;
   const raw = written.includes('/') ? qualifiedTokens(coreOperandNode(node, options)) : written;
@@ -1170,7 +1225,7 @@ function emitCallFacts(
   // Subscripts (`tbl[i]()`) and identifier cells (`fn(2)`) stay eligible.
   const calleeIsValueBinding =
     callee !== undefined &&
-    hasCalleeBinding(call, callee, valueBindings, options) &&
+    hasCalleeBinding(call, callee, valueBindings, options, member === null) &&
     !producesOtherValue(coreOperandNode(calleeNode, options), options);
   // A direct callee NAME exists only when the call spells its callee as a
   // designator (`f(x)`, `ns.f(x)`). A receiver-less member (Zig's decl
@@ -1275,7 +1330,7 @@ function emitCallFacts(
     });
   }
 
-  if (member !== undefined) {
+  if (member) {
     if (
       member.operator !== undefined &&
       options.memberPointerOperators?.has(member.operator) === true
@@ -1299,11 +1354,13 @@ function emitCallFacts(
     // pattern): when a visible assignment wrote this member's name-cell, the
     // member call is an indirect invoke through that cell (#2522 review, M3).
     // Gated on the store so plain accessor calls (`map.get(x)`) stay inert;
-    // name-keyed field collapse matches the solver's store/load model.
-    // ponytail: same-region joins only — cross-function vtable installs need
-    // a field-sensitive cell model.
+    // Keep a dotted receiver on both ends of a store. A wrapper or an
+    // indexed cell can instead name the binding inside the expression.
     if (isVisibleMemberStore(call, member.member.name, valueBindings, options)) {
-      emitInvoke(callSite, member.member, 'indirect', args.length, out, options, member.receiver);
+      const stored = callee?.qualifiedName?.endsWith('.' + member.member.name)
+        ? callee
+        : member.member;
+      emitInvoke(callSite, stored, 'indirect', args.length, out, options, member.receiver);
     }
     return;
   }
@@ -1423,12 +1480,14 @@ function directCallMemberParts(
   return receiver === undefined || member === undefined ? undefined : { receiver, member };
 }
 
+/** A member with an unresolved operand returns null. Other expressions return undefined. */
 function memberParts(
   input: SyntaxNode,
   bindings: ValueBindingIndex,
   options: CallableFlowCaptureOptions,
 ):
   | { readonly receiver: OperandSyntax; readonly member: OperandSyntax; readonly operator?: string }
+  | null
   | undefined {
   const providerParts = options.memberPointerParts?.(input);
   if (providerParts !== undefined) {
@@ -1459,7 +1518,7 @@ function memberParts(
   if (receiverNode === null || memberNode === null) return undefined;
   const receiver = operandSyntax(receiverNode, options, false, undefined, bindings);
   const member = operandSyntax(memberNode, options, false, undefined, bindings);
-  if (receiver === undefined || member === undefined) return undefined;
+  if (receiver === undefined || member === undefined) return null;
   const operator = node.children.find(
     (child) =>
       options.memberPointerOperators?.has(child.type) === true ||

@@ -1,8 +1,93 @@
 import { describe, expect, it, getRelationships, useFixture } from '../../../support/fixtures.js';
+import { assertCachedCalls, assertCallAt } from '../../../support/cached-calls.js';
 import {
   expectRefusal,
   methodTargets,
 } from '../../../../../test/helpers/parameter-destructuring.js';
+
+it('projects JSDoc tuple parameters by position and keeps unrelated methods separate', async () => {
+  const widget = 'Method:model.ts:Widget.draw#0';
+  const other = 'Method:model.ts:Other.draw#0';
+  await assertCachedCalls(
+    {
+      'model.ts': `export class Widget { draw() {return 1} }
+export class Other { draw() {return 2} }`,
+      'plain.js': `import { Widget, Other } from './model.js';
+/** @param {[Widget]} values */
+export function first([item]) { return item.draw() }
+/** @param {[Other, Widget]} values */
+export function skipped([, item]) { return item.draw() }
+/** @param {[a: Other, b: Widget]} values */
+export function labelled([, item]) { return item.draw() }
+/** @param {[Other, [Widget]]} values */
+export function nested([, [item]]) { return item.draw() }
+/** @param {[Widget?]} values */
+export function fallback([item = new Widget()]) { return item.draw() }
+/** @param {Other} head @param {[Widget]} tail */
+export function second(head, [item]) { return item.draw() }
+/** @param {{item: Other}} values */
+export function object({item}) { return item.draw() }
+/** @param {[any]} values */
+export function unknown([item]) { return item.draw() }`,
+    },
+    [
+      'Function:plain.js:first -> ' + widget,
+      'Function:plain.js:skipped -> ' + widget,
+      'Function:plain.js:labelled -> ' + widget,
+      'Function:plain.js:nested -> ' + widget,
+      'Function:plain.js:fallback -> Class:model.ts:Widget',
+      'Function:plain.js:fallback -> ' + widget,
+      'Function:plain.js:second -> ' + widget,
+      'Function:plain.js:object -> ' + other,
+    ],
+    ({ graph }) => {
+      assertCallAt(graph, 'Function:plain.js:first', widget, '3:39:3:50');
+      assertCallAt(graph, 'Function:plain.js:skipped', widget, '5:43:5:54');
+      assertCallAt(graph, 'Function:plain.js:labelled', widget, '7:44:7:55');
+      assertCallAt(graph, 'Function:plain.js:nested', widget, '9:44:9:55');
+      assertCallAt(graph, 'Function:plain.js:fallback', widget, '11:57:11:68');
+      assertCallAt(graph, 'Function:plain.js:second', widget, '13:46:13:57');
+      assertCallAt(graph, 'Function:plain.js:object', other, '15:40:15:51');
+    },
+  );
+});
+
+it('resolves parameters and array bindings named undefined without leaking their types', async () => {
+  const widget = 'Method:model.ts:Widget.draw#0';
+  const other = 'Method:model.ts:Other.draw#0';
+  await assertCachedCalls(
+    {
+      'model.ts': `export class Widget { draw() {return 1} }
+export class Other { draw() {return 2} }`,
+      'app.ts': `import type { Widget, Other } from './model.js';
+export function direct([undefined]: [Widget]) { return undefined.draw() }
+export function nested([, [undefined]]: [Widget, [Other]]) { return undefined.draw() }
+export function shadow(undefined: Other) { return undefined.draw() }
+export function unknown(undefined: any) { return undefined.draw() }`,
+      'plain.js': `import { Widget } from './model.js';
+export function local() { const [undefined] = [new Widget()]; return undefined.draw() }
+/** @param {Widget} undefined */
+export function shadow(undefined) { return undefined.draw() }
+/** @param {*} undefined */
+export function unknown(undefined) { return undefined.draw() }`,
+    },
+    [
+      'Function:app.ts:direct -> ' + widget,
+      'Function:app.ts:nested -> ' + other,
+      'Function:app.ts:shadow -> ' + other,
+      'Function:plain.js:local -> Class:model.ts:Widget',
+      'Function:plain.js:local -> ' + widget,
+      'Function:plain.js:shadow -> ' + widget,
+    ],
+    ({ graph }) => {
+      assertCallAt(graph, 'Function:app.ts:direct', widget, '2:55:2:71');
+      assertCallAt(graph, 'Function:app.ts:nested', other, '3:68:3:84');
+      assertCallAt(graph, 'Function:app.ts:shadow', other, '4:50:4:66');
+      assertCallAt(graph, 'Function:plain.js:local', widget, '2:69:2:85');
+      assertCallAt(graph, 'Function:plain.js:shadow', widget, '4:43:4:59');
+    },
+  );
+});
 
 describe('TS destructured parameter type bindings (#1646)', () => {
   const result = useFixture('ts-param-destructuring', {
@@ -281,6 +366,61 @@ export function guarded({item}: WithNull) { if (item) return item.ping(); }
   ])('keeps the initialized receiver in %s', (caller, owner) => {
     expect(methodTargets(result(), caller)).toEqual([`Method:${owner}.ping#0`]);
   });
+});
+
+describe('guarded optional union defaults', () => {
+  const result = useFixture('destructured-params', {
+    'guard.ts': `export class Left { left() { return 'left'; } }
+export class Right { right() { return 'right'; } }
+export class Decoy { left() {} right() {} }
+export class Wrong { wrong() {} }
+export class Custom {
+  static [Symbol.hasInstance](value: unknown): value is Right { return value instanceof Right; }
+  left() {}
+}
+export function either({item = new Left()}: {item?: Left | Right}) {
+  return item instanceof Left ? item.left() : item.right();
+}
+export function renamed({item: local = new Right()}: {item?: Left | Right}) {
+  if (local instanceof Right) return local.right();
+  else return local.left();
+}
+export function nested({box: {item = new Left()}}: {box: {item?: Left | Right}}) {
+  if (!(item instanceof Left)) return item.right();
+}
+export function invalid({item = new Wrong()}: {item?: Left | Right}) {
+  if (!(item instanceof Left)) return item.right();
+}
+export function shadow(Left: typeof Right, {item = new Right()}: {item?: Left | Right}) {
+  if (!(item instanceof Left)) return item.right();
+}
+export function custom({item = new Right()}: {item?: Custom | Right}) {
+  if (!(item instanceof Custom)) return item.right();
+}
+export function rewritten({item = new Right()}: {item?: Left | Right}) {
+  if (item instanceof Left) return;
+  item = new Left();
+  return item.right();
+}`,
+  });
+
+  it.each(['either', 'renamed'])('selects both owners in %s', (caller) => {
+    expect(methodTargets(result(), caller).sort()).toEqual([
+      'Method:guard.ts:Left.left#0',
+      'Method:guard.ts:Right.right#0',
+    ]);
+  });
+
+  it('tracks the nested member under a negated guard', () => {
+    expect(methodTargets(result(), 'nested')).toEqual(['Method:guard.ts:Right.right#0']);
+  });
+
+  it.each(['invalid', 'shadow', 'custom', 'rewritten'])(
+    'rejects an unsafe alternative in %s',
+    (caller) => {
+      expect(methodTargets(result(), caller)).toEqual([]);
+    },
+  );
 });
 
 describe('literal destructured keys', () => {

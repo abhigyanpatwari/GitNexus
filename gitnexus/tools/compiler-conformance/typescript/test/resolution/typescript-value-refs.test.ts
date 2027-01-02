@@ -32,6 +32,7 @@ import {
 } from '../../../../../dist/core/ingestion/scope-resolution/passes/property-dispatch.js';
 import { _captureLogger, type PinoLogRecord } from '../../../../../dist/core/logger.js';
 import { registerReceiverAllocations } from '../../../../../test/helpers/value-refs.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 
 function edgesFrom(edges: RelEdge[], sourceFile: string): RelEdge[] {
   return edges.filter((c) => c.sourceFilePath === sourceFile);
@@ -118,9 +119,14 @@ ${cappedFunctions}
 `,
       'src/dispatch-capped.ts': `
 import { holder0 } from './capped';
+import { emitHook } from './provider';
 export function runCap(): void {
   holder0.common();
 }
+namespace Hooks { export let common: () => void; }
+export function runAssigned() { Hooks.common = emitHook; Hooks.common(); }
+export function runUnassigned() { Hooks.common(); }
+export function runMixed(box: any) { box.common = emitHook; box.common(); }
 `,
       // JavaScript twins (separate query file, same patterns).
       'src/js/provider.js': `
@@ -284,7 +290,16 @@ export function runJsBridge() {
       lang: 'typescript',
       skippedKeys: 1,
       fanoutCap: MAX_PROPERTY_DISPATCH_FANOUT,
+      // Both ordinary calls see the full key. The mixed receiver adds its own target.
+      skippedEdgePairs: 2 * (MAX_PROPERTY_DISPATCH_FANOUT + 1) + 1,
     });
+  });
+
+  it('excludes generic registrations only for the owned namespace call', () => {
+    const dispatched = calls
+      .filter(({ source }) => ['runAssigned', 'runUnassigned', 'runMixed'].includes(source))
+      .map(({ source, target, rel }) => [source, target, rel.reason]);
+    expect(dispatched).toEqual([['runAssigned', 'emitHook', DISPATCH_REASON]]);
   });
 
   it('every property-dispatch edge targets a registered hook', () => {
@@ -784,6 +799,42 @@ export function insideJs() { const box = {}; (box).runJs = jsOne; box.runJs = js
   it('retains the registration reference for a dynamic owner', () => {
     expect(uses.some((edge) => edge.source === 'dynamic' && edge.target === 'first')).toBe(true);
   });
+});
+
+it('counts an added key toward fan-out without reviving an overwritten member', async () => {
+  const holders = Array.from(
+    { length: MAX_PROPERTY_DISPATCH_FANOUT },
+    (_, i) =>
+      `function decoy${i}() {} export const holder${i} = { own: decoy${i}, added: decoy${i} };`,
+  );
+  const source = `${holders.join('\n')}
+function original() {}
+function replacement() {}
+function added() {}
+export function update() {
+  const receiver: any = { own: original };
+  receiver.added = added;
+  receiver.own = replacement;
+  receiver.added();
+  receiver.own();
+}`;
+  await assertCachedCalls(
+    { 'app.ts': source },
+    ['Function:app.ts:update -> Function:app.ts:replacement'],
+    ({ graph }) => {
+      const reads = [...graph.iterRelationshipsByType('USES')]
+        .filter(
+          (edge) => edge.sourceId === 'Function:app.ts:update' && edge.reason === VALUE_REF_REASON,
+        )
+        .map((edge) => edge.targetId)
+        .sort();
+      expect(reads).toEqual([
+        'Function:app.ts:added',
+        'Function:app.ts:original',
+        'Function:app.ts:replacement',
+      ]);
+    },
+  );
 });
 
 registerReceiverAllocations(

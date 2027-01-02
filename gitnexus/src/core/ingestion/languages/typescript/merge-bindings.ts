@@ -47,19 +47,12 @@
  *   - `namespace Foo {}` (local, namespace+value) + `class Foo {}` (local,
  *     value+type) → both at tier 0 in their respective spaces, kept.
  *
- * ## Limitations
- *
- *   - We classify imports by their `def.type` just like locals. Without
- *     a space-annotation on `ParsedImport`, `import type { Foo }` looks
- *     the same as `import { Foo }` at this layer — the parse phase
- *     decomposer marks type-only imports so the extractor CAN annotate
- *     `def.type = 'Type'` downstream if desired. Today it doesn't, so
- *     `import type` imports and value imports fall in the same bucket
- *     per their target def's NodeLabel. Parity with legacy behavior
- *     (which also doesn't track type-only separately) is preserved.
+ * An import can publish a value and a separate type through one declaration
+ * path. Keep each target in its own namespace before applying precedence.
  */
 
-import type { BindingRef, NodeLabel } from 'gitnexus-shared';
+import type { BindingRef, NodeLabel, SymbolDefinition } from 'gitnexus-shared';
+import type { NamespaceMember } from '../../scope-resolution/scope/published-namespace-member.js';
 
 /** Declaration spaces a TypeScript binding can occupy. */
 type Space = 'value' | 'type' | 'namespace';
@@ -134,14 +127,95 @@ function spacesOf(type: NodeLabel): readonly Space[] {
   }
 }
 
+// Keep the erased declaration attached to its published value across
+// aliases and barrels. Two distinct export sources cannot form a pair.
+const exportedTypes = new WeakMap<SymbolDefinition, SymbolDefinition>();
+export function rememberExportedType(value: SymbolDefinition, type: SymbolDefinition): void {
+  if (
+    value.qualifiedName &&
+    value.qualifiedName === type.qualifiedName &&
+    value.filePath === type.filePath &&
+    !spacesOf(value.type).includes('type')
+  )
+    exportedTypes.set(value, type);
+}
+
+export function exportedTypeCompanion(value: SymbolDefinition | undefined) {
+  return value && exportedTypes.get(value);
+}
+
+function importTypeCompanions(bindings: readonly BindingRef[]): readonly BindingRef[] {
+  let expanded: BindingRef[] | undefined;
+  for (let i = 0; i < bindings.length; i++) {
+    const binding = bindings[i];
+    const via = binding.via;
+    const type = via && exportedTypes.get(binding.def);
+    if (!via || !type || via.bindingNamespaces || (via.kind !== 'named' && via.kind !== 'alias')) {
+      expanded?.push(binding);
+      continue;
+    }
+    expanded ??= bindings.slice(0, i);
+    if (!via.typeOnly) expanded.push({ ...binding, via: { ...via, bindingNamespaces: ['value'] } });
+    expanded.push({
+      ...binding,
+      def: type,
+      via: { ...via, targetDefId: type.nodeId, typeOnly: true, bindingNamespaces: ['type'] },
+    });
+  }
+  return expanded ?? bindings;
+}
+
+// Namespace type lookup ignores declarations that exist only as values.
+// Published parts of one interface or enum in a file share a graph node.
+// Keep the compiler's first declaration and reject competing type owners.
+export function selectNamespaceType(members: Iterable<NamespaceMember>): NamespaceMember | null {
+  let owner: NamespaceMember | null = null;
+  for (const member of members) {
+    const { def } = member;
+    if (!spacesOf(def.type).includes('type')) continue;
+    if (!owner) {
+      owner = member;
+      continue;
+    }
+    const prior = owner.def;
+    if (
+      (def.type !== 'Interface' && def.type !== 'Enum') ||
+      def.type !== prior.type ||
+      def.filePath !== prior.filePath ||
+      member.local !== owner.local ||
+      !def.qualifiedName ||
+      def.qualifiedName !== prior.qualifiedName ||
+      !def.declarationRange ||
+      !prior.declarationRange
+    )
+      return null;
+    const a = def.declarationRange;
+    const b = prior.declarationRange;
+    if (a.startLine < b.startLine || (a.startLine === b.startLine && a.startCol < b.startCol))
+      owner = member;
+  }
+  return owner;
+}
+
+function keepBestTier(bindings: readonly BindingRef[], selected: Set<BindingRef>) {
+  if (bindings.length === 1) {
+    selected.add(bindings[0]);
+    return;
+  }
+  let bestTier = Number.POSITIVE_INFINITY;
+  for (const binding of bindings) bestTier = Math.min(bestTier, tierOf(binding));
+  for (const binding of bindings) if (tierOf(binding) === bestTier) selected.add(binding);
+}
+
 export function typescriptMergeBindings(bindings: readonly BindingRef[]): readonly BindingRef[] {
-  if (bindings.length === 0) return bindings;
+  const candidates = importTypeCompanions(bindings);
+  if (candidates.length < 2) return candidates;
 
   // Partition bindings by space. A single binding occupying two spaces
   // (e.g. a class) is duplicated into both partitions; the final dedupe
   // by nodeId collapses it back.
   const perSpace = new Map<Space, BindingRef[]>();
-  for (const b of bindings) {
+  for (const b of candidates) {
     const spaces = spacesOf(b.def.type);
     for (const s of spaces) {
       const list = perSpace.get(s);
@@ -152,13 +226,9 @@ export function typescriptMergeBindings(bindings: readonly BindingRef[]): readon
 
   // Within each space, keep only the best-tier bindings.
   const survivorsSet = new Set<BindingRef>();
-  for (const list of perSpace.values()) {
-    let bestTier = Number.POSITIVE_INFINITY;
-    for (const b of list) bestTier = Math.min(bestTier, tierOf(b));
-    for (const b of list) {
-      if (tierOf(b) === bestTier) survivorsSet.add(b);
-    }
-  }
+  for (const list of perSpace.values()) keepBestTier(list, survivorsSet);
+
+  if (survivorsSet.size === 1) return [...survivorsSet];
 
   // Dedupe by def.nodeId. If the same binding survived in multiple
   // spaces (e.g. a class in both value + type) we keep a single entry.

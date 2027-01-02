@@ -1,7 +1,7 @@
 import path from 'node:path';
 
 import type { CaptureMatch } from 'gitnexus-shared';
-import { sourceRangeKey, type SyntaxNode } from './utils/ast-helpers.js';
+import { sourceRangeKey, syntheticCapture, type SyntaxNode } from './utils/ast-helpers.js';
 import { decodeIdentifierEscapes } from './utils/ecmascript-literals.js';
 
 // Member-expression callees that should never classify a callback-wrapped
@@ -115,22 +115,55 @@ export function clearRegistrationHandles(root: SyntaxNode, cachedTree?: unknown)
   }
 }
 
-/** Drop only the callable capture; the declaration's value and callback scopes remain. */
+/** Anonymous argument identities are positional. Their display names also
+ * pass through the identifier-only taint-path codec. */
+export function callbackDisplayName(node: SyntaxNode): string {
+  return (
+    node.childForFieldName('name')?.text ??
+    `fn_${node.startPosition.row}_${node.startPosition.column}`
+  );
+}
+
+export function isDetachedCallback(node: SyntaxNode) {
+  return (
+    registrationHandles.get(node.tree)?.has(node.startIndex) === true &&
+    node.parent?.type === 'arguments'
+  );
+}
+
+/** Keep a non-returned argument's body separate from the wrapper's binding.
+ * Registration handles retain their ordinary value capture. */
 export function omitRegistrationFunctions(
   root: SyntaxNode,
-  handles: ReadonlyMap<number, string>,
+  handles: ReadonlyMap<number, string> | undefined,
   captures: CaptureMatch[],
   cachedTree?: unknown,
+  detached?: ReadonlyMap<string, SyntaxNode>,
 ): void {
-  const positions = new Set(handles.keys());
+  const positions = new Set(handles?.keys());
   registrationHandles.set(root.tree, positions);
   const other = registrationStructureTree(root, cachedTree);
   if (other) registrationHandles.set(other, positions);
-  const ranges = new Set(handles.values());
+  const ranges = new Set(handles?.values());
   let kept = 0;
   for (const match of captures) {
     const name = match['@declaration.name'];
-    if (match['@declaration.function'] && name && ranges.has(sourceRangeKey(name.range))) continue;
+    const body = match['@declaration.function'];
+    const input = body && detached?.get(sourceRangeKey(body.range));
+    if (input) {
+      positions.add(input.startIndex);
+      captures[kept++] = {
+        ...match,
+        '@declaration.name': syntheticCapture(
+          '@declaration.name',
+          input,
+          callbackDisplayName(input),
+        ),
+        '@declaration.binding-name': syntheticCapture('@declaration.binding-name', input, ''),
+      };
+      continue;
+    }
+    if (body && name && ranges.has(sourceRangeKey(name.range))) continue;
     captures[kept++] = match;
   }
   captures.length = kept;
@@ -170,6 +203,12 @@ export const ARRAY_METHOD_NOT_ANY_OF_PREDICATE = buildNotAnyOfPredicate(
 
 // Keep the graph declaration on its binding and the identity on the wrapped callable.
 export const lexicalHocDefinitionQuery = `
+; A sibling of the returned callback may need its own caller identity.
+(lexical_declaration
+  (variable_declarator name: (identifier)
+    value: (call_expression function: [(identifier) (member_expression)]
+      arguments: (arguments [(arrow_function) (function_expression)] @definition.function @wrapper.argument))))
+
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name
@@ -197,14 +236,14 @@ export const DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE =
  * still bind the declared name: `const F = (fn)`, and each assertion
  * (`fn as T`, `fn satisfies T`, `fn!`) bare, around the parenthesized arrow it
  * needs (`((p) => …) as FC`), inside one more pair of parentheses
- * (`(fn as T)`), or both (`((() => …)!)`). A query has a fixed depth, so
- * stacked assertions and further redundant parentheses, which formatters
- * remove, are not followed: every extra nesting level multiplies the query.
- * JavaScript has only the parentheses.
+ * (`(fn as T)`), or both (`((() => …)!)`). Only direct initializers add a
+ * second `as` layer. Keep HOC patterns bounded and JavaScript parentheses-only.
  */
 export const TS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
   ['parenthesized_expression'],
-  ...['as_expression', 'satisfies_expression', 'non_null_expression'].flatMap(assertionChains),
+  ...['as_expression', 'satisfies_expression', 'non_null_expression', 'type_assertion'].flatMap(
+    assertionChains,
+  ),
 ];
 
 export function assertionChains(assertion: string) {
@@ -215,6 +254,17 @@ export function assertionChains(assertion: string) {
     ['parenthesized_expression', assertion, 'parenthesized_expression'],
   ];
 }
+export function wrapInitializer(value: string, wrapper: string) {
+  // TSX has no type_assertion kind. Its TypeScript counterpart has exactly
+  // two named children, the type arguments followed by the asserted value.
+  if (wrapper === 'type_assertion') return '(_ . (type_arguments) . (comment)* . ' + value + ' .)';
+  return '(' + wrapper + ' ' + value + ')';
+}
+
+export function wrapInitializerChain(value: string, chain: readonly string[]): string {
+  return chain.reduceRight((inner, wrapper) => wrapInitializer(inner, wrapper), value);
+}
+
 export const JS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
   ['parenthesized_expression'],
 ];
@@ -267,9 +317,13 @@ export function wrappedCallableDeclarationQueries(
   for (const { value, predicate } of values) {
     // One initializer has one wrapper chain. Share the declaration pattern
     // across those alternatives while keeping each callee predicate separate.
-    const alternatives = chains.map((chain) =>
-      chain.reduceRight((inner, wrapper) => `(${wrapper} ${inner})`, value),
-    );
+    const alternatives = chains.map((chain) => wrapInitializerChain(value, chain));
+    if (!predicate && chains === TS_INITIALIZER_WRAPPERS) {
+      for (const inner of assertionChains('as_expression')) {
+        const asserted = wrapInitializer(wrapInitializerChain(value, inner), 'as_expression');
+        alternatives.push(asserted, wrapInitializer(asserted, 'parenthesized_expression'));
+      }
+    }
     const wrapped =
       alternatives.length === 1 ? alternatives[0] : `[${alternatives.join('\n      ')}]`;
     const declarator = `(variable_declarator\n    name: (identifier) ${captures.name}\n    value: ${wrapped})`;
@@ -317,14 +371,7 @@ export function isBlockedDefaultExportHoc(node: SyntaxNode): boolean {
   if (callExpr === null || callExpr?.type !== 'call_expression') return false;
 
   const callee = callExpr.childForFieldName?.('function');
-  if (callee?.type === 'identifier' && DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET.has(callee.text))
-    return true;
-  // A component wrapper's first argument is the component; an inline function
-  // after it is a helper (a comparator), not the export: `memo(Card, cmp)`,
-  // `memo((p) => …, cmp)`, `memo(forwardRef((p, r) => …), cmp)`. Other calls
-  // (`hoc(options, () => …)`) keep the inline function as the default.
-  const [first] = callArguments(callExpr) ?? [];
-  return first !== undefined && first.id !== node.id && isComponentWrapperCallee(callee);
+  return callee?.type === 'identifier' && DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET.has(callee.text);
 }
 
 /** Expression wrappers that leave the exported value unchanged. */
@@ -364,19 +411,76 @@ function calleeName(callee: SyntaxNode | null): string | undefined {
  * Any other call may build a value from the argument (`createElement(Card)`,
  * `createApp(config)(App)`), which is not the argument itself.
  */
-function isComponentWrapperCallee(callee: SyntaxNode | null): boolean {
+function isComponentWrapperCallee(callee: SyntaxNode | null, allowConventions: boolean): boolean {
   if (callee?.type === 'call_expression') {
+    if (!allowConventions) return false;
     const factory = calleeName(callee.childForFieldName('function'));
     return factory !== undefined && (HOC_FACTORIES.has(factory) || HOC_NAME.test(factory));
   }
   const name = calleeName(callee);
-  return name !== undefined && (COMPONENT_WRAPPERS.has(name) || HOC_NAME.test(name));
+  return (
+    name !== undefined &&
+    (COMPONENT_WRAPPERS.has(name) || (allowConventions && HOC_NAME.test(name)))
+  );
 }
 
-function callArguments(call: SyntaxNode): SyntaxNode[] | undefined {
+/** Only a component wrapper's first argument can name the component.
+ * Other APIs may take options before the callback or group sibling callbacks. */
+function componentWrapperInput(call: SyntaxNode | null | undefined, exported = false) {
+  if (
+    call?.type !== 'call_expression' ||
+    !isComponentWrapperCallee(
+      call.childForFieldName('function'),
+      exported || call.parent?.type === 'export_statement',
+    )
+  )
+    return undefined;
   const args = call.childForFieldName('arguments');
-  if (args?.type !== 'arguments') return undefined;
-  return args.namedChildren.filter((arg) => arg.type !== 'comment');
+  return args?.type === 'arguments'
+    ? args.namedChildren.find((arg) => arg.type !== 'comment')
+    : undefined;
+}
+
+function isHelperArgument(node: SyntaxNode): boolean {
+  if (node.parent?.type !== 'arguments' || !node.previousNamedSibling) return false;
+  const input = componentWrapperInput(node.parent.parent);
+  return input !== undefined && input.id !== node.id;
+}
+
+export function isComponentHelper(node: SyntaxNode): boolean {
+  if (node.parent?.type !== 'arguments') return false;
+  const call = node.parent.parent;
+  // Object properties also capture nested helpers such as memo(Card, wrap(cmp)).
+  return (
+    isHelperArgument(node) ||
+    (call?.parent?.parent?.parent?.type === 'pair' && isHelperArgument(call))
+  );
+}
+
+/** The structure query groups callbacks by shape on the property. Test the
+ * same arguments as the scope emitter without registering a second owner. */
+export function isHelperOnlyWrapper(
+  call: SyntaxNode | null | undefined,
+  nested: boolean,
+  callbackType?: 'arrow_function' | 'function_expression',
+) {
+  if (call?.type !== 'call_expression') return false;
+  if (nested) {
+    const args = call.childForFieldName('arguments');
+    return !args?.namedChildren.some(
+      (inner) =>
+        inner.type === 'call_expression' &&
+        inner.childForFieldName('function')?.type === 'identifier' &&
+        inner
+          .childForFieldName('arguments')
+          ?.namedChildren.some((arg) => arg.type === callbackType && !isComponentHelper(arg)),
+    );
+  }
+  const input = componentWrapperInput(call);
+  if (!input) return false;
+  return callbackType
+    ? input.type !== callbackType
+    : input.type !== 'arrow_function' && input.type !== 'function_expression';
 }
 
 /**
@@ -384,12 +488,15 @@ function callArguments(call: SyntaxNode): SyntaxNode[] | undefined {
  * parentheses / `!`: `(memo(forwardRef(x)) as T)` → `x`. Undefined at any
  * other call, which may build a different value.
  */
-export function unwrapComponentWrappers(node: SyntaxNode): SyntaxNode | undefined {
+export function unwrapComponentWrappers(
+  node: SyntaxNode,
+  calls?: SyntaxNode[],
+): SyntaxNode | undefined {
   let current = unwrapTransparentExpression(node);
   while (current.type === 'call_expression') {
-    if (!isComponentWrapperCallee(current.childForFieldName('function'))) return undefined;
-    const [first] = callArguments(current) ?? [];
+    const first = componentWrapperInput(current, true);
     if (first === undefined) return undefined;
+    calls?.push(current);
     current = unwrapTransparentExpression(first);
   }
   return current;

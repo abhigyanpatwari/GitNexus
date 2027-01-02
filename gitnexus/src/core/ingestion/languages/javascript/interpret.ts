@@ -25,8 +25,12 @@
  * (DoD.md §2.2).
  */
 
-import type { CaptureMatch, ParsedImport, ParsedTypeBinding } from 'gitnexus-shared';
-import { interpretTsImport, interpretTsTypeBinding } from '../typescript/interpret.js';
+import type { CaptureMatch, ParsedTypeBinding } from 'gitnexus-shared';
+import {
+  interpretTsImport,
+  interpretTsTypeBinding,
+  type TsParsedImport,
+} from '../typescript/interpret.js';
 import { jsDocArrayElement } from './jsdoc-arrays.js';
 import {
   MAX_UNION_SPELLING_LENGTH,
@@ -69,11 +73,47 @@ function jsUnionTypeBinding(
   return { ...binding, rawTypeName, declaredSpelling: written };
 }
 
-export function interpretJsImport(captures: CaptureMatch): ParsedImport | null {
+function shadowedArrayBinding(binding: ParsedTypeBinding, written: string | undefined) {
+  // A custom container is neither an indexable array nor a receiver of
+  // the methods shared by its element types.
+  if (written?.includes('|')) {
+    const container = written.startsWith('ReadonlyArray') ? 'ReadonlyArray' : 'Array';
+    return { ...binding, rawTypeName: container, declaredSpelling: container };
+  }
+  // Nested applications can survive normalization. Do not let a later
+  // destructuring step reopen an array whose element is shadowed.
+  if (jsDocArrayElement(binding.rawTypeName)) return null;
+  return { ...binding, declaredSpelling: binding.rawTypeName };
+}
+
+export type JsParsedImport = TsParsedImport & {
+  /** The real source position is recorded by the inline JSDoc import. */
+  readonly forwardedType?: true;
+};
+
+export function interpretJsImport(captures: CaptureMatch): JsParsedImport | null {
+  if (captures['@import.forwarded-type']) {
+    const alias = interpretTsImport(captures);
+    return alias && { ...alias, forwardedType: true };
+  }
+  // A path naming a declaration file can provide JSDoc types, but cannot
+  // import a runtime value (TS2846). Package keys can redirect anywhere.
+  const path = captures['@import.source'];
+  if (path && /^(?:\.{1,2})?\/.*\.d\.[cm]?ts$/.test(path.text)) {
+    return interpretTsImport({ ...captures, '@import.type-only': path });
+  }
   return interpretTsImport(captures);
 }
 
 export function interpretJsTypeBinding(captures: CaptureMatch): ParsedTypeBinding | null {
+  // A method's selected declaration carries its return. Only a getter also
+  // supplies the value of a property access without an invocation.
+  if (
+    captures['@type-binding.return']?.text === 'method_definition' &&
+    !captures['@type.member-return']
+  )
+    return null;
+
   // @type-binding.class-field is a JS-only tag emitted by
   // synthesizeConstructorFieldBindings. Remap it to the standard
   // @type-binding.annotation tag so interpretTsTypeBinding assigns
@@ -94,14 +134,10 @@ export function interpretJsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   const binding = interpretTsTypeBinding(resolvedTags);
   if (!binding) return null;
   const written = typeCap?.text.trim();
-  if (captures['@jsdoc.shadowed-array']) {
-    // A custom container is neither an indexable array nor a receiver of
-    // the methods shared by its element types.
-    if (written?.includes('|')) {
-      const container = written.startsWith('ReadonlyArray') ? 'ReadonlyArray' : 'Array';
-      return { ...binding, rawTypeName: container, declaredSpelling: container };
-    }
-    return { ...binding, declaredSpelling: binding.rawTypeName };
+  const constructed = captures['@jsdoc.constructed-result'];
+  if (constructed && written?.includes('.')) {
+    return { ...binding, rawTypeName: constructed.text, declaredSpelling: written };
   }
+  if (captures['@jsdoc.shadowed-array']) return shadowedArrayBinding(binding, written);
   return written?.includes('|') ? jsUnionTypeBinding(binding, written, unionText) : binding;
 }

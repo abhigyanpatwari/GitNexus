@@ -32,6 +32,7 @@ import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { typescriptVariableConfig } from '../variable-extractors/configs/typescript-javascript.js';
 import { createCallExtractor } from '../call-extractors/generic.js';
 import { typescriptCallConfig } from '../call-extractors/configs/typescript-javascript.js';
+import { typescriptMethodConfig } from '../method-extractors/configs/typescript-javascript.js';
 import {
   interpretTsImport,
   interpretTsTypeBinding,
@@ -110,6 +111,8 @@ export const vueProvider = defineLanguage({
   resolveRouteFacts: typescriptProvider.resolveRouteFacts,
   resolveRouteMounts: typescriptProvider.resolveRouteMounts,
   mroStrategy: typescriptProvider.mroStrategy,
+  implementsIsContractOnly: typescriptProvider.implementsIsContractOnly,
+  separateStaticAndInstanceMethods: typescriptProvider.separateStaticAndInstanceMethods,
   typeConfig: typescriptConfig,
   exportChecker: tsExportChecker,
   callExtractor: createCallExtractor(typescriptCallConfig),
@@ -122,10 +125,16 @@ export const vueProvider = defineLanguage({
     extract: () => null,
     extractFunctionName: typescriptProvider.methodExtractor?.extractFunctionName,
   },
+  definitionPropertiesExtractor({ definitionNode, nodeLabel, filePath }) {
+    if (nodeLabel === 'Method')
+      return { isStatic: typescriptMethodConfig.isStatic(definitionNode, filePath) };
+  },
   variableExtractor: createVariableExtractor(typescriptVariableConfig),
   shouldSkipDefinitionCapture: typescriptProvider.shouldSkipDefinitionCapture,
+  isAssignmentOwnerShadowed: typescriptProvider.isAssignmentOwnerShadowed,
   classExtractor: vueClassExtractor,
   resolveContainerTypeOwner: resolveTsJsContainerTypeOwner,
+  resolveDetachedOwnerName: typescriptProvider.resolveDetachedOwnerName,
   builtInNames: VUE_BUILT_INS,
   // A `<script>` block runs on the same host as any other module.
   externalReceiverNames: TS_EXTERNAL_RECEIVER_NAMES,
@@ -141,6 +150,7 @@ export const vueProvider = defineLanguage({
     getTsParser(lang === 'jsx' || lang === 'tsx' ? 'embedded.tsx' : 'embedded.ts').getLanguage(),
   interpretImport: interpretTsImport,
   interpretTypeBinding: interpretTsTypeBinding,
+  elementTypeOf: typescriptProvider.elementTypeOf,
   bindingScopeFor: tsBindingScopeFor,
   importOwningScope: tsImportOwningScope,
   receiverBinding: tsReceiverBinding,

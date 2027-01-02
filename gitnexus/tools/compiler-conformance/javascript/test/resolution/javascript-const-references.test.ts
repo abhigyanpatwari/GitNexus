@@ -18,9 +18,11 @@ import {
   beforeAll,
   FIXTURES,
   getRelationships,
+  hasAccessesAtSite,
   runPipelineFromRepo,
   type PipelineResult,
 } from '../../../support/fixtures.js';
+import { assertCachedCalls } from '../../../support/cached-calls.js';
 import path from 'path';
 
 describe('JavaScript module-scope const references (A2)', () => {
@@ -144,3 +146,35 @@ describe('JavaScript module-scope const references (A2)', () => {
     }
   });
 });
+
+for (const ext of ['js', 'jsx', 'ts', 'tsx']) {
+  it(
+    'reads array elements at their own sites and excludes binding patterns in ' + ext,
+    async () => {
+      const reader = 'reader.' + ext;
+      const config = ext.startsWith('t') ? 'config.ts' : 'config.js';
+      await assertCachedCalls(
+        {
+          [config]: 'export const LIMIT = 3;',
+          'decoy.js': 'export const REMOTE = 1; export const LIMIT = 4;',
+          [reader]: String.raw`import { LIMIT as REMOTE } from './config.js';
+const LIMIT = 7;
+export function values() { return [LIMIT,, [REMOTE], REMOTE, \u0052EMOTE]; }
+export function shadow(REMOTE) { return [REMOTE]; }
+export function declared(input) { const [REMOTE] = input; return [REMOTE]; }
+export function assigned(input) { let REMOTE; [REMOTE] = input; }`,
+        },
+        [],
+        (graph) => {
+          const source = 'Function:' + reader + ':values';
+          const local = 'Const:' + reader + ':LIMIT';
+          const remote = 'Const:' + config + ':LIMIT';
+          expect(getRelationships(graph, 'ACCESSES')).toHaveLength(4);
+          expect(hasAccessesAtSite(graph, source, local, 3, 35)).toBe(true);
+          for (const col of [44, 53, 61])
+            expect(hasAccessesAtSite(graph, source, remote, 3, col)).toBe(true);
+        },
+      );
+    },
+  );
+}

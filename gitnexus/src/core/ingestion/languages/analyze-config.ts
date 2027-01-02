@@ -15,6 +15,12 @@ export interface ResolutionInputScan {
 }
 
 export interface ResolutionInputReader {
+  /** Suppress generated companions only after both paths survive scan policy. */
+  excludedCompanions?(
+    root: string,
+    files: ReadonlySet<string>,
+    loaded: readonly unknown[],
+  ): Promise<ReadonlySet<string>>;
   readonly providers: readonly SupportedLanguages[];
   read(
     root: string,
@@ -58,6 +64,10 @@ export const resolutionInputReaders: readonly ResolutionInputReader[] = [
       SupportedLanguages.TypeScript,
       SupportedLanguages.Vue,
     ],
+    async excludedCompanions(root, files, loaded) {
+      const { ignoredCompanions } = await import('./typescript/declaration-companions.js');
+      return ignoredCompanions(root, files, loaded);
+    },
     async read(root, loaded, scan) {
       const { readJsResolutionInputs } = await import('./typescript/resolution-config-files.js');
       return readJsResolutionInputs(root, loaded, scan);

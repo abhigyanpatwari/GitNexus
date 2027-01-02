@@ -1243,6 +1243,20 @@ describe('TypeScript MethodExtractor', () => {
       expect(printMethod!.returnType).toBe('void');
     });
 
+    it('distinguishes object type signatures from the methods that implement them', () => {
+      const tree = parseTypeScript(`
+        type Contract = { run(): void };
+        class Worker implements Contract { run() {} }
+      `);
+      const [contract, worker] = tree.rootNode.namedChildren;
+      expect(extractor.extract(contract, tsCtx)?.methods).toMatchObject([
+        { name: 'run', isAbstract: true },
+      ]);
+      expect(extractor.extract(worker, tsCtx)?.methods).toMatchObject([
+        { name: 'run', isAbstract: false },
+      ]);
+    });
+
     it('extracts private and protected visibility', () => {
       const tree = parseTypeScript(`
         class Account {

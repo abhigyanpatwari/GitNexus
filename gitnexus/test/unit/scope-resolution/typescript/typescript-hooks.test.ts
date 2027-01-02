@@ -12,6 +12,14 @@
 
 import { describe, it, expect } from 'vitest';
 import {
+  buildDefIndex,
+  buildMethodRegistry,
+  buildModuleScopeIndex,
+  buildQualifiedNameIndex,
+  buildScopeTree,
+} from 'gitnexus-shared';
+import { typescriptScopeResolver } from '../../../../src/core/ingestion/languages/typescript/scope-resolver.js';
+import {
   tsBindingScopeFor,
   tsImportOwningScope,
   tsReceiverBinding,
@@ -281,6 +289,21 @@ describe('synthesizeTsReceiverBinding — class methods', () => {
     const fn = parseFirstFunction(src, 'method_definition');
     const m = synthesizeTsReceiverBinding(fn);
     expect(m).toBeNull();
+  });
+
+  it('ignores this in a string or comment in an anonymous class', () => {
+    const src = 'const C = class { save() { /* this */ return "this"; } };';
+    expect(synthesizeTsReceiverBinding(parseFirstFunction(src, 'method_definition'))).toBeNull();
+  });
+
+  it.each([
+    ['method_definition', 'save() { return () => this; }'],
+    ['arrow_function', 'save = () => this;'],
+  ])('binds lexical this in a class expression %s to its immutable value', (kind, member) => {
+    const fn = parseFirstFunction(`const C = class { ${member} };`, kind);
+    const match = synthesizeTsReceiverBinding(fn);
+    expect(match?.['@type-binding.type'].text).toBe('C');
+    expect(match?.['@type-binding.value-owner']).toBeDefined();
   });
 });
 
@@ -558,6 +581,130 @@ describe('typescriptArityCompatibility', () => {
 
   it('unknown when both parameter counts are missing', () => {
     expect(typescriptArityCompatibility(def(), callsite(2))).toBe('unknown');
+  });
+
+  it.each([
+    ['done: void, ...args: []', 0, 'compatible'],
+    ['done: void | string, ...args: []', 0, 'compatible'],
+    ['done: (void), ...args: string[]', 0, 'compatible'],
+    ['done: ((string | void)), ...args: [(void)]', 0, 'compatible'],
+    ['done: void, ...args: [void | number]', 0, 'compatible'],
+    ['done: void | unknown, ...args: []', 0, 'incompatible'],
+    ['done: any | void, ...args: []', 0, 'incompatible'],
+    ['done: (void), ...args: [number]', 0, 'incompatible'],
+    ['done: () => string | void, ...args: []', 0, 'incompatible'],
+    ["done: 'x|void', ...args: []", 0, 'incompatible'],
+    ['x: number, done: void, ...args: []', 1, 'compatible'],
+    ['a: void, b: void, ...args: []', 0, 'compatible'],
+    ['done: void, ...args: string[]', 0, 'compatible'],
+    ['x: number, done: void, ...args: []', 0, 'incompatible'],
+    ['done: void, ...args: [number]', 0, 'incompatible'],
+    ['done: undefined, ...args: []', 0, 'incompatible'],
+    ['done: () => void, ...args: []', 0, 'incompatible'],
+  ] as const)('checks %s with %i supplied arguments', (parameters, arity, expected) => {
+    const node = parseFunctionNode(`function f(${parameters}): void;`, 'function_signature');
+    const { parameterCount, requiredParameterCount, parameterTypes } = computeTsArityMetadata(
+      node,
+      true,
+    );
+    const signature = def({
+      parameterCount,
+      requiredParameterCount,
+      parameterTypes: parameterTypes?.slice(),
+    });
+    expect(typescriptArityCompatibility(signature, callsite(arity))).toBe(expected);
+  });
+
+  it.each(['Array<string>', 'ReadonlyArray<string>', 'Args', '[...Args]'])(
+    'defers an omitted void before %s to the scoped rest check',
+    (rest) => {
+      const node = parseFunctionNode(
+        `function f(x: number, done: void, ...args: ${rest}): void;`,
+        'function_signature',
+      );
+      const metadata = computeTsArityMetadata(node, true);
+      const signature = def({
+        ...metadata,
+        parameterTypes: metadata.parameterTypes?.slice(),
+        declaredParameterTypes: metadata.declaredParameterTypes?.slice(),
+      });
+      expect(typescriptArityCompatibility(signature, callsite(0))).toBe('incompatible');
+      expect(typescriptArityCompatibility(signature, callsite(1))).toBe('unknown');
+      expect(typescriptArityCompatibility(signature, callsite(2))).toBe('compatible');
+    },
+  );
+
+  it.each([
+    ['Done', '[]', 'unknown'],
+    ['Done', 'Args', 'unknown'],
+    ['Done', '[number]', 'incompatible'],
+    ['Done | string', '[]', 'unknown'],
+    ['Done | unknown', '[]', 'incompatible'],
+    ['() => Done', '[]', 'incompatible'],
+    ['undefined', '[]', 'incompatible'],
+  ] as const)(
+    'checks an omitted %s before %s without assuming an alias is void',
+    (prefix, rest, expected) => {
+      const node = parseFunctionNode(
+        `function pick(done: ${prefix}, ...args: ${rest}): First;`,
+        'function_signature',
+      );
+      const metadata = computeTsArityMetadata(node, true);
+      const signature = def({
+        ...metadata,
+        parameterTypes: metadata.parameterTypes?.slice(),
+        declaredParameterTypes: metadata.declaredParameterTypes?.slice(),
+      });
+      expect(typescriptArityCompatibility(signature, callsite(0))).toBe(expected);
+      expect(typescriptArityCompatibility(signature, callsite(1))).toBe('compatible');
+    },
+  );
+
+  it('retains a possible void alias beside an empty overload in the registry', () => {
+    const tree = getTsParser().parse(`type Done = void;
+function pick(done: Done, ...args: []): First;
+function pick(): Second;
+function pick(done: number, ...args: []): Third;`);
+    const defs = tree.rootNode.namedChildren
+      .filter((node) => node.type === 'function_signature')
+      .map((node, i) => {
+        const metadata = computeTsArityMetadata(node, true);
+        return def({
+          ...metadata,
+          nodeId: ['alias', 'empty', 'required'][i],
+          qualifiedName: 'pick',
+          isOverloadSignature: true,
+          parameterTypes: metadata.parameterTypes?.slice(),
+          declaredParameterTypes: metadata.declaredParameterTypes?.slice(),
+        });
+      });
+    const scope = fakeScope({ kind: 'Module' });
+    const bindings = new Map([['pick', defs.map((def): BindingRef => ({ def, origin: 'local' }))]]);
+    const registry = buildMethodRegistry({
+      scopes: buildScopeTree([{ ...scope, bindings }]),
+      defs: buildDefIndex(defs),
+      qualifiedNames: buildQualifiedNameIndex(defs),
+      moduleScopes: buildModuleScopeIndex([{ filePath: scope.filePath, moduleScopeId: scope.id }]),
+      ownedMembersByOwner: () => [],
+      providers: { arityCompatibility: typescriptScopeResolver.arityCompatibility },
+    });
+    const retained = registry.lookup('pick', scope.id, { callsite: callsite(0) });
+    expect(retained).toHaveLength(2);
+    expect(new Set(retained.map(({ def }) => def.nodeId))).toEqual(new Set(['alias', 'empty']));
+  });
+
+  it('defers an omitted void union before a named tuple to scoped lookup', () => {
+    const node = parseFunctionNode(
+      'function f(done: (void | string), ...args: Args): void;',
+      'function_signature',
+    );
+    const metadata = computeTsArityMetadata(node, true);
+    const signature = def({
+      ...metadata,
+      parameterTypes: metadata.parameterTypes?.slice(),
+      declaredParameterTypes: metadata.declaredParameterTypes?.slice(),
+    });
+    expect(typescriptArityCompatibility(signature, callsite(0))).toBe('unknown');
   });
 
   it('compatible inside [required, total]', () => {

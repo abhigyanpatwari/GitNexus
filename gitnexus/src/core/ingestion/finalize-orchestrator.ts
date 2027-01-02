@@ -106,7 +106,9 @@ export function finalizeScopeModel(
   // scope + SCC condensation + stats.
   onProgress?.('input-start');
   const finalizeInput = {
-    files: parsedFiles.map((file) => toFinalizeFile(file, options.moduleExports?.(file))),
+    files: parsedFiles.map((file) =>
+      toFinalizeFile(file, options.moduleExports?.(file), hooks.ownedMembersBindAtModuleScope),
+    ),
     workspaceIndex,
     onProgress,
   };
@@ -191,17 +193,19 @@ export function finalizeScopeModel(
 /** Shape-reduce parse output and attach the provider's exact export surface. */
 function toFinalizeFile(
   file: ParsedFile,
-  localExports?: ReadonlyMap<string, SymbolDefinition>,
+  localExports: ReadonlyMap<string, SymbolDefinition> | undefined,
+  ownedMembersBindAtModuleScope = true,
 ): FinalizeFile {
   const moduleScope = file.scopes.find((scope) => scope.id === file.moduleScope);
   const moduleBindings = new Map(moduleScope?.bindings ?? []);
-  // Namespace members historically participate in the same-file unqualified
-  // fallback (notably C/C++ anonymous namespaces). Keep that language surface
-  // while excluding function/class-body bindings that caused #3499.
-  for (const scope of file.scopes) {
-    if (scope.kind !== 'Namespace') continue;
-    for (const [name, refs] of scope.bindings) {
-      moduleBindings.set(name, [...(moduleBindings.get(name) ?? []), ...refs]);
+  // Providers with lexical bare-name lookup keep namespace members in their
+  // own scope. Legacy lookup also exposes them at module scope (#3499).
+  if (ownedMembersBindAtModuleScope) {
+    for (const scope of file.scopes) {
+      if (scope.kind !== 'Namespace') continue;
+      for (const [name, refs] of scope.bindings) {
+        moduleBindings.set(name, [...(moduleBindings.get(name) ?? []), ...refs]);
+      }
     }
   }
   return {

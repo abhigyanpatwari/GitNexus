@@ -15,6 +15,12 @@ import type { ScopeResolutionIndexes } from './model/scope-resolution-indexes.js
 import type { ScopeResolver } from './scope-resolution/contract/scope-resolver.js';
 import type { SourceBindingResolution } from './scope-resolution/source-binding-resolution.js';
 
+/** Memory graphs carry columns that can be absent from stored projections. */
+export function indexedMemberColumn(properties: GraphNode['properties'] | undefined) {
+  if (properties && 'startColumn' in properties && typeof properties.startColumn === 'number')
+    return properties.startColumn;
+}
+
 /** One written name may have several spans (for example a multipart selector). */
 export interface RenameOccurrence {
   readonly name: string;
@@ -96,14 +102,21 @@ export interface RenameProvider {
   readonly boundaryNames?: (name: string, peer: LanguageProvider) => readonly string[];
   /** Opaque source names unavailable as semantic occurrences; refusal evidence only. */
   readonly additionalInteropNames?: (source: RenameSource) => readonly string[];
-  /** Validate provider qualification after the graph bridge and source range agree. */
+  /** Derive missing column or receiver evidence from a qualified owner.
+   * The planner checks the indexed source snapshot before using either. */
+  readonly graphMember?: (
+    node: GraphNode,
+    source: RenameSource,
+  ) => { readonly startColumn: number; readonly isStatic?: boolean } | undefined;
+  /** Validate provider qualification after the graph bridge and source range agree.
+   * Return undefined to require the planner's ordinary qualified-name check. */
   readonly matchesGraphIdentity?: (context: {
     readonly definition: SymbolDefinition;
     readonly node: GraphNode;
     readonly definitions: readonly SymbolDefinition[];
     readonly graph: KnowledgeGraph;
     readonly files: ReadonlyMap<string, RenameSource>;
-  }) => boolean;
+  }) => boolean | undefined;
   readonly parseSource: (input: RenameParseInput) => RenameSource | Promise<RenameSource>;
   readonly canonicalName?: (
     name: string,

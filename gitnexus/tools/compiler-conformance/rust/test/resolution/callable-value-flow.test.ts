@@ -26,10 +26,20 @@ fn main() {
   },
 ] as const;
 
-const { runSource } = createCallableFixtures(runPipelineFromRepo);
+const { runSource, runSources } = createCallableFixtures(runPipelineFromRepo);
 
 describe('callable value flow', () => {
   registerCallableCases(PROVIDER_FLOW_CASES);
+  it('preserves an imported struct as the owner of an associated function', async () => {
+    const { graph } = await runSources({
+      'model.rs': 'pub struct Widget; impl Widget { pub fn start() {} }',
+      'lib.rs':
+        'mod model; use model::Widget; pub fn run(){ let handler = Widget::start; handler(); }',
+    });
+    expect(
+      Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => [edge.sourceId, edge.targetId]),
+    ).toEqual([['Function:lib.rs:run', 'Function:model.rs:Widget.start#0']]);
+  });
   it('does not resolve a Rust unit enum variant seeded as a callable value (#2522 review)', async () => {
     const result = await runSource(
       'rs',

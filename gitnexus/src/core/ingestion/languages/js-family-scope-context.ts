@@ -21,7 +21,7 @@
  * language is a parameter — each provider passes its own sibling.
  */
 
-import type { ParsedFile } from 'gitnexus-shared';
+import type { ParsedFile, ParsedImport } from 'gitnexus-shared';
 import { getLanguageFromFilename, SupportedLanguages } from 'gitnexus-shared';
 import { extractParsedFile } from '../scope-extractor-bridge.js';
 import type { LanguageProvider } from '../language-provider.js';
@@ -47,6 +47,12 @@ export interface JsFamilyScopeContextOptions {
   readonly entryFileContents: ReadonlyMap<string, string>;
   readonly allScannedPaths: ReadonlySet<string>;
   readonly resolutionConfig: unknown;
+  /** Visit project roots first, promoting dependencies as they are discovered. */
+  readonly project?: {
+    readonly queue: string[];
+    readonly deferred: Set<string>;
+    follow(from: string, target: string): void;
+  };
 }
 
 /**
@@ -59,15 +65,19 @@ export interface JsFamilyScopeContextOptions {
 function enqueueSiblingTargets(
   parsed: ParsedFile,
   current: string,
-  resolveTargets: (targetRaw: string, fromFile: string) => readonly string[],
+  resolveTargets: (
+    parsedImport: ParsedImport,
+    fromFile: string,
+    owner: ParsedFile,
+  ) => readonly string[],
   allScannedPaths: ReadonlySet<string>,
   siblingLanguage: SupportedLanguages.TypeScript | SupportedLanguages.JavaScript,
   visited: Set<string>,
   queue: string[],
 ): void {
   for (const parsedImport of parsed.parsedImports) {
-    if (parsedImport.targetRaw.trim().length === 0) continue;
-    for (const targetPath of resolveTargets(parsedImport.targetRaw, current)) {
+    if (!parsedImport.targetRaw?.trim()) continue;
+    for (const targetPath of resolveTargets(parsedImport, current, parsed)) {
       if (!allScannedPaths.has(targetPath)) continue;
       if (getLanguageFromFilename(targetPath) !== siblingLanguage) continue;
       if (visited.has(targetPath)) continue;
@@ -96,13 +106,27 @@ export function collectJsFamilyScopeContextPaths(
     entryFileContents,
     allScannedPaths,
     resolutionConfig,
+    project,
   } = options;
-
-  const resolveTargets = (targetRaw: string, fromFile: string): readonly string[] => {
-    const resolved = resolveImportTarget(targetRaw, fromFile, allScannedPaths, resolutionConfig);
+  const resolveTargets = (
+    parsedImport: ParsedImport,
+    fromFile: string,
+    owner: ParsedFile,
+  ): readonly string[] => {
+    const resolved = resolveImportTarget(
+      parsedImport.targetRaw,
+      fromFile,
+      allScannedPaths,
+      resolutionConfig,
+      {
+        parsedFiles: [owner],
+        parsedImport,
+      },
+    );
     if (resolved === null) return [];
-    if (typeof resolved === 'string') return [resolved];
-    return resolved;
+    if (typeof resolved !== 'string') return resolved;
+    if (project && allScannedPaths.has(resolved)) project.follow(fromFile, resolved);
+    return [resolved];
   };
 
   const getParsed = (filePath: string): ParsedFile | undefined => {
@@ -119,11 +143,16 @@ export function collectJsFamilyScopeContextPaths(
   };
 
   const visited = new Set<string>(primaryFilePaths);
-  const queue = [...primaryFilePaths];
-  // for...of reads the array length on every step, so files appended to
-  // the queue while traversing are visited in order — the same order
-  // the previous head-index loop visited them, without the O(n) shift().
-  for (const current of queue) {
+  const queue = project?.queue ?? [...primaryFilePaths];
+  const deferred = project?.deferred;
+  // Follow selected roots and their dependencies before resolving unrelated
+  // files as standalone scripts. Every file is still visited exactly once.
+  for (let i = 0; i < queue.length || deferred?.size; i++) {
+    if (i === queue.length && deferred) {
+      for (const file of deferred) queue.push(file);
+      deferred.clear();
+    }
+    const current = queue[i];
     const parsed = getParsed(current);
     if (parsed === undefined) continue;
     enqueueSiblingTargets(

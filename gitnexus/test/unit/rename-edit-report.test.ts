@@ -1,5 +1,6 @@
 /** Backend regressions for #3486; retain preview/apply fidelity from #2605. */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import fsPromises from 'fs/promises';
 import os from 'node:os';
@@ -144,7 +145,14 @@ describe('semantic rename reports exact applied occurrences (#3486, #2605)', () 
     await fs.mkdir(path.join(tmpDir, '.gitnexus'));
     await fs.writeFile(
       path.join(tmpDir, '.gitnexus', 'gitnexus.json'),
-      JSON.stringify({ contentRetention: 'full', indexedAt: '2024-06-01T12:00:00Z' }),
+      JSON.stringify({
+        contentRetention: 'full',
+        indexedAt: '2024-06-01T12:00:00Z',
+        fileHashes: {
+          'src/writer.ts': createHash('sha256').update(SOURCE).digest('hex'),
+          'src/caller.ts': createHash('sha256').update(CALLER).digest('hex'),
+        },
+      }),
     );
     await fs.mkdir(path.join(tmpDir, 'src'));
     await fs.writeFile(path.join(tmpDir, 'src/writer.ts'), SOURCE);
@@ -203,6 +211,32 @@ describe('semantic rename reports exact applied occurrences (#3486, #2605)', () 
       CALLER.replace('writer.close()', 'writer.closeWriter()'),
     );
   });
+
+  it.each(['missing', 'stale'])(
+    'blocks a member preview with a %s source snapshot',
+    async (state) => {
+      if (state === 'missing') {
+        await fs.writeFile(
+          path.join(tmpDir, '.gitnexus', 'gitnexus.json'),
+          JSON.stringify({ contentRetention: 'full', indexedAt: '2024-06-01T12:00:00Z' }),
+        );
+      } else {
+        await fs.writeFile(
+          path.join(tmpDir, 'src/writer.ts'),
+          SOURCE.replace('close()', 'static close()'),
+        );
+      }
+      const result = await callRename(stubbedBackend(), tmpDir);
+      expect(result).toMatchObject({
+        status: 'error',
+        code: 'stale_graph',
+        applied: false,
+        total_edits: 0,
+        changes: [],
+      });
+      expect(result.plan_token).toBeUndefined();
+    },
+  );
 
   it('refuses targets missing from the indexed graph', async () => {
     const rust = 'fn close() {}\nfn use_it() { close(); }\n';

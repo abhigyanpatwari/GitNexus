@@ -5,7 +5,14 @@ import {
   nodeIdsContaining,
 } from '../../../support/worker.js';
 import { describe, expect, it } from '../../../support/fixtures.js';
+import { compilerReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { assertThisMethodCallSources } from '../../../../../test/helpers/this-method-call-sources.js';
+
+it('attributes deferred instance methods and direct constructor calls in .ts', async () => {
+  await assertThisMethodCallSources('widget.ts', assertCachedCalls);
+}, 120_000);
+
 describe('closure bindings emit a single Function node in every language', () => {
   it('TypeScript: a NON-closure class field stays a Property', async () => {
     // The closure rule must key on the initializer, not the field syntax —
@@ -179,6 +186,62 @@ class Box {
     );
   }, 120_000);
 
+  it('leaves indirect field signatures unknown while preserving ownership on replay', async () => {
+    await assertCachedCalls(
+      {
+        'app.ts': `type Handler = (value: string) => void;
+interface Indirect { (value: string): void }
+function send() {}
+class C {
+  handle: Handler = () => {};
+  static asserted = (() => send()) as Handler;
+  indirect: Indirect = function (s: string, extra?: number): number { return 1; };
+  direct: (s: string) => void = () => {};
+  plain = (): number => 42;
+  use() { this.handle('x'); C.asserted('a'); this.indirect('y'); this.direct('a'); this.plain(); }
+}
+class Pair { static field: Handler = (x: string) => {}; field: Handler = () => {}; }
+function usePair(p: Pair) { p.field('s'); Pair.field('s'); }`,
+        'js.js': 'class JS { event = (n) => 42; }',
+      },
+      [
+        ...['handle', 'asserted', 'indirect', 'direct', 'plain'].map(
+          (field) => `Method:app.ts:C.use#0 -> Method:app.ts:C.${field}`,
+        ),
+        'Method:app.ts:C.asserted -> Function:app.ts:send',
+        'Function:app.ts:usePair -> Method:app.ts:Pair.field#0@12:56',
+        'Function:app.ts:usePair -> Method:app.ts:Pair.field#1@12:13',
+      ],
+      ({ graph }) => {
+        for (const [field, isStatic] of [
+          ['C.handle', false],
+          ['C.asserted', true],
+          ['C.indirect', false],
+          ['Pair.field#0@12:56', false],
+          ['Pair.field#1@12:13', true],
+        ] as const) {
+          const props = graph.getNode(`Method:app.ts:${field}`)?.properties;
+          expect(props?.isStatic).toBe(isStatic);
+          expect(props?.visibility).toBe('public');
+          expect(props?.parameterCount).toBeUndefined();
+          expect(props?.requiredParameterCount).toBeUndefined();
+          expect(props?.parameterTypes).toBeUndefined();
+          expect(props?.returnType).toBeUndefined();
+        }
+        expect(graph.getNode('Method:app.ts:C.direct')?.properties).toMatchObject({
+          parameterCount: 1,
+          parameterTypes: ['string'],
+          returnType: 'void',
+        });
+        expect(graph.getNode('Method:app.ts:C.plain')?.properties).toMatchObject({
+          parameterCount: 0,
+          returnType: 'number',
+        });
+        expect(graph.getNode('Method:js.js:JS.event')?.properties.parameterCount).toBe(1);
+      },
+    );
+  }, 120_000);
+
   it('uses the public signature of a callable field before inferring from its body', async () => {
     await assertCachedCalls(
       {
@@ -260,4 +323,28 @@ class Form {
 
     expect(targets).toEqual(['Method:save.ts:Second.save']);
   });
+});
+
+it('propagates callbacks only into accepted calls at the complete expression range', async () => {
+  const source = `function bad() {}
+function good() {}
+function third() {}
+function first(callback: () => void) { callback(); }
+function second(callback: () => void) { callback(); }
+function inner(callback: () => void) { callback(); return () => 1; }
+export function invalid() { first<string>(bad); }
+export function valid() { second(good); }
+export function nested() { inner(third)<string>(); }`;
+  await assertCachedCalls(
+    { 'app.ts': source },
+    [
+      'Function:app.ts:valid -> Function:app.ts:second',
+      'Function:app.ts:second -> Function:app.ts:good',
+      'Function:app.ts:nested -> Function:app.ts:inner',
+      'Function:app.ts:inner -> Function:app.ts:third',
+    ],
+    ({ repoPath, usedWorkerPool }) => {
+      if (usedWorkerPool) compilerReport(repoPath, ['app.ts:7:34 TS2558', 'app.ts:9:40 TS2558']);
+    },
+  );
 });

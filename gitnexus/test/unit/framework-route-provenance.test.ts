@@ -142,6 +142,21 @@ function handler() {} function other() {}`);
     expect(result[0].handlerName).toBeUndefined();
   });
 
+  it.each(['js', 'ts'])(
+    'uses the outer receiver immediately after a closing brace in %s',
+    (ext) => {
+      const result = resolve({
+        ['server.' + ext]: `import express from 'express';
+        function handler() {}
+        const app = express();
+        function closed(app) { app.get('/shadow', handler); }app.get('/users', handler);
+        const store = new Map();
+        function inner() { const store = express(); }store.get('/phantom', handler);`,
+      });
+      expect(result.registrations.map(({ route }) => route.routePath)).toEqual(['/users']);
+    },
+  );
+
   it('respects parameter, block, catch, destructuring, and require shadows', () => {
     expect(
       urls(`

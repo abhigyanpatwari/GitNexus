@@ -1,5 +1,11 @@
 [
   {
+    "project": "csharp-type-parameter-receivers",
+    "families": ["Run"],
+    "sites": 2,
+    "edges": 2
+  },
+  {
     "project": "csharp-partial-indexers",
     "families": ["Save"],
     "sites": 2,

@@ -5,7 +5,11 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { setupMiniRepo } from '../helpers/mini-repo.js';
 import { createTempDir } from '../helpers/test-db.js';
-import { analyzeRuntime, copyAnalysisRuntime } from '../helpers/parse-identity-runtime.js';
+import {
+  analyzeRuntime,
+  copyAnalysisRuntime,
+  changeTypeScriptFunctionCapture,
+} from '../helpers/parse-identity-runtime.js';
 
 async function fixture(
   probe = {
@@ -118,14 +122,7 @@ describe('parser identity across real analysis processes', () => {
       expect(a.error).toBeUndefined();
       expect(a.meta?.parseCacheIdentity).toBeUndefined();
       expect(a.facts).toContainEqual({ kind: 'Function', name: 'parserProbe' });
-      const query = path.join(f.runtime, 'dist/core/ingestion/tree-sitter-queries.js');
-      const original = await readFile(query, 'utf8');
-      const modified = original.replace(
-        '(function_declaration\n  name: (identifier) @name) @definition.function',
-        '(function_declaration\n  name: (identifier) @name) @definition.class',
-      );
-      expect(modified).not.toBe(original);
-      await writeFile(query, modified);
+      await changeTypeScriptFunctionCapture(f.runtime, 'dist');
       const b = await analyzeRuntime(f.runtime, f.sibling, f.home, {
         source: true,
         sharedStore: true,
@@ -244,14 +241,7 @@ describe('parser identity across real analysis processes', () => {
         cwd: f.repoPath,
       });
       const runtimeB = await copyAnalysisRuntime(path.join(path.dirname(f.runtime), 'runtime-b'));
-      const query = path.join(runtimeB, 'dist/core/ingestion/tree-sitter-queries.js');
-      const original = await readFile(query, 'utf8');
-      const modified = original.replace(
-        '(function_declaration\n  name: (identifier) @name) @definition.function',
-        '(function_declaration\n  name: (identifier) @name) @definition.class',
-      );
-      expect(modified).not.toBe(original);
-      await writeFile(query, modified);
+      await changeTypeScriptFunctionCapture(runtimeB, 'dist');
       pending = f.run({ sharedStore: true, barrier });
       const paused = await waitForBarrier(barrier);
       const b = await analyzeRuntime(runtimeB, f.sibling, f.home, {
@@ -294,6 +284,15 @@ describe('parser identity across real analysis processes', () => {
   it('invalidates source edits before rebuild, rebuilt worker facts, and compiled shared inputs', async () => {
     const f = await fixture();
     try {
+      const rebuild = () =>
+        execFileSync(process.execPath, ['scripts/build.js'], {
+          cwd: f.runtime,
+          stdio: 'pipe',
+          timeout: 120_000,
+        });
+      // TypeScript can emit different declaration imports after a move.
+      // Build the baseline and both revisions in the same runtime directory.
+      rebuild();
       const cold = await f.run();
       expect(cold.error).toBeUndefined();
       expect(cold.reparsed).toBeGreaterThan(0);
@@ -305,14 +304,7 @@ describe('parser identity across real analysis processes', () => {
       expect(warm.facts).toEqual(cold.facts);
       expect((await f.run()).alreadyUpToDate).toBe(true);
 
-      const query = path.join(f.runtime, 'src/core/ingestion/tree-sitter-queries.ts');
-      const original = await readFile(query, 'utf8');
-      const modified = original.replace(
-        '(function_declaration\n  name: (identifier) @name) @definition.function',
-        '(function_declaration\n  name: (identifier) @name) @definition.class',
-      );
-      expect(modified).not.toBe(original);
-      await writeFile(query, modified);
+      const { query, original } = await changeTypeScriptFunctionCapture(f.runtime, 'src');
       const oldWorker = await f.run();
       expect(oldWorker.error).toBeUndefined();
       expect(oldWorker.alreadyUpToDate).toBe(false);
@@ -324,12 +316,6 @@ describe('parser identity across real analysis processes', () => {
       // Source edits invalidate immediately; they do not compile the worker.
       expect(oldWorker.facts).toEqual(cold.facts);
 
-      const rebuild = () =>
-        execFileSync(process.execPath, ['scripts/build.js'], {
-          cwd: f.runtime,
-          stdio: 'pipe',
-          timeout: 120_000,
-        });
       rebuild();
       const rebuilt = await f.run();
       expect(rebuilt.error).toBeUndefined();
@@ -370,15 +356,7 @@ describe('parser identity across real analysis processes', () => {
       const a = await f.run({ sharedStore: true });
       expect(a.error).toBeUndefined();
       expect(a.meta?.graphPath).toBeTruthy();
-      const query = path.join(f.runtime, 'dist/core/ingestion/tree-sitter-queries.js');
-      const original = await readFile(query, 'utf8');
-      await writeFile(
-        query,
-        original.replace(
-          '(function_declaration\n  name: (identifier) @name) @definition.function',
-          '(function_declaration\n  name: (identifier) @name) @definition.class',
-        ),
-      );
+      const { query, original } = await changeTypeScriptFunctionCapture(f.runtime, 'dist');
       const b = await analyzeRuntime(f.runtime, f.sibling, f.home, {
         source: true,
         sharedStore: true,

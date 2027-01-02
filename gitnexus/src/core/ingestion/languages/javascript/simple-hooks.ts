@@ -45,5 +45,8 @@ export function jsBindingScopeFor(
   if (decl['@type-binding.class-field'] !== undefined) {
     return walkToScope(innermost, tree, 'Class');
   }
+  // JSDoc returns are anchored on the declaration. The extractor already
+  // places them in its lexical parent, including for nested factories.
+  if (decl['@type-binding.return'] && !decl['@type.member-return']) return null;
   return tsBindingScopeFor(decl, innermost, tree);
 }

@@ -3,6 +3,7 @@ import type { SymbolDefinition } from './symbol-definition.js';
 import type { ImportEdge, ParsedImport } from './types.js';
 
 export interface PublishedExport {
+  readonly bindingKey?: string;
   readonly def: SymbolDefinition;
   readonly via: readonly string[];
   readonly typeOnly?: true;
@@ -10,11 +11,17 @@ export interface PublishedExport {
 }
 
 interface AmbiguousExport {
-  readonly candidates: readonly [string, string];
+  readonly candidates: readonly [PublishedExport, PublishedExport];
   readonly typeOnly?: true;
 }
 
-type ExportState = PublishedExport | AmbiguousExport;
+/** An opaque export can hide one known binding without proving a collision. */
+interface UnresolvedExport {
+  readonly candidates: readonly [] | readonly [PublishedExport];
+  readonly typeOnly?: true;
+}
+
+type ExportState = PublishedExport | AmbiguousExport | UnresolvedExport;
 type Exports = ReadonlyMap<string, SymbolDefinition>;
 
 export interface ExclusiveModuleExports {
@@ -24,7 +31,7 @@ export interface ExclusiveModuleExports {
   readonly ambiguities: ReadonlyArray<{
     readonly filePath: string;
     readonly name: string;
-    /** Two lexicographically smallest conflicting declaration IDs. */
+    /** Up to two distinct declaration IDs. Separate bindings can refer to one declaration. */
     readonly candidateDefIds: readonly string[];
   }>;
 }
@@ -36,9 +43,13 @@ interface ExportDraft {
 }
 
 interface Forwarding {
+  readonly bindingKey?: string;
   readonly file: string;
-  readonly exported?: string;
   readonly typeOnly?: true;
+}
+
+interface NamedForwarding extends Forwarding {
+  readonly exported: string;
 }
 
 const EMPTY_VIA: readonly string[] = Object.freeze([]);
@@ -56,24 +67,60 @@ function getOrCreate<K, V>(map: Map<K, V>, key: K, create: () => V): V {
   return value;
 }
 
-function isWeakVariable(state: ExportState): state is PublishedExport {
+function isWeakVariable(state: ExportState, sameBinding = false): state is PublishedExport {
   return (
-    !('candidates' in state) && state.def.type === 'Variable' && state.def.isExported === undefined
+    !('candidates' in state) &&
+    (sameBinding || !state.bindingKey) &&
+    state.def.type === 'Variable' &&
+    state.def.isExported === undefined
   );
 }
 
-function witnessesOf(state: ExportState): readonly string[] {
-  return 'candidates' in state ? state.candidates : [state.def.nodeId];
+function witnessesOf(state: ExportState): readonly PublishedExport[] {
+  return 'candidates' in state ? state.candidates : [state];
+}
+
+function exportBindingKey(file: string, name: string): string {
+  return JSON.stringify([file, name]);
+}
+
+function localBinding(
+  file: string,
+  name: string,
+  def: SymbolDefinition,
+  definitions: Exports,
+): PublishedExport | undefined {
+  if (def.typeOnlyExports?.includes(name)) return { def, via: EMPTY_VIA, typeOnly: true };
+  const key = def.independentExport;
+  if (key === undefined) return;
+  const owner = definitions.get(key);
+  if (owner?.independentExport !== key) return;
+  // The initializer keeps its own named exports. A second declaration
+  // identifying the same binding supplies additional names of the copy.
+  if (key !== name && owner.nodeId === def.nodeId) return;
+  return { def: owner, via: EMPTY_VIA, bindingKey: exportBindingKey(file, key) };
 }
 
 function identity(exported: PublishedExport): string {
+  if (exported.bindingKey) return exported.bindingKey;
   return exported.namespaceTargetFile === undefined
     ? exported.def.nodeId
     : `namespace:${exported.namespaceTargetFile}`;
 }
 
-/** A deterministic refusal needs two witnesses, regardless of how many paths repeat them. */
-function merge(previous: ExportState | undefined, next: ExportState): ExportState {
+/** A copy keeps its identity when a longer path improves its declaration.
+ * Equal weak claims choose a stable owner, even across repeated cycles. */
+function preferredDeclaration(previous: PublishedExport, next: PublishedExport) {
+  if (!isWeakVariable(previous, true)) return previous;
+  if (!isWeakVariable(next, true)) return next;
+  return compareCodeUnits(previous.def.nodeId, next.def.nodeId) <= 0 ? previous : next;
+}
+
+function merge(
+  previous: ExportState | undefined,
+  next: ExportState,
+  conflictedCopies?: ReadonlySet<string>,
+): ExportState {
   if (previous === undefined) return next;
   if (!!previous.typeOnly !== !!next.typeOnly) return previous.typeOnly ? next : previous;
   if (
@@ -81,28 +128,66 @@ function merge(previous: ExportState | undefined, next: ExportState): ExportStat
     !('candidates' in next) &&
     identity(previous) === identity(next)
   )
-    return previous;
+    return preferredDeclaration(previous, next);
 
-  // An unmarked variable (including an ambient declaration) is weaker than a
-  // marked export. Equal weak claims use a stable owner across file orders.
+  // A distinct independent binding is explicit, even if its initializer is weak.
   const weakPrevious = isWeakVariable(previous);
   const weakNext = isWeakVariable(next);
-  if (weakPrevious && weakNext)
-    return compareCodeUnits(previous.def.nodeId, next.def.nodeId) <= 0 ? previous : next;
+  if (weakPrevious && weakNext) return preferredDeclaration(previous, next);
   if (weakPrevious || weakNext) return weakPrevious ? next : previous;
 
-  return mergeAmbiguity(previous, next);
+  return mergeAmbiguity(previous, next, conflictedCopies);
 }
 
-function mergeAmbiguity(previous: ExportState, next: ExportState): ExportState {
-  const witnesses = new Set([...witnessesOf(previous), ...witnessesOf(next)]);
-  const [first, second] = [...witnesses].sort(compareCodeUnits);
+/** A copied name can become ambiguous upstream. Prefer the source's
+ * final declarations over an earlier weak value or copies of that value. */
+function compareWitnesses(a: PublishedExport, b: PublishedExport): number {
+  return (
+    Number(isWeakVariable(a, true)) - Number(isWeakVariable(b, true)) ||
+    Number(!!a.bindingKey) - Number(!!b.bindingKey) ||
+    compareCodeUnits(identity(a), identity(b))
+  );
+}
+
+function hasOpaqueExport(state: ExportState) {
+  return 'candidates' in state && state.candidates.length < 2;
+}
+
+/** Keep two binding identities until their declarations have converged. */
+function mergeAmbiguity(
+  previous: ExportState,
+  next: ExportState,
+  conflictedCopies?: ReadonlySet<string>,
+): ExportState {
+  // Queued updates can deliver the same final state more than once.
+  if (previous === next && !conflictedCopies) return previous;
+  const witnesses = new Map<string, PublishedExport>();
+  for (const value of [...witnessesOf(previous), ...witnessesOf(next)]) {
+    const key = identity(value);
+    const known = witnesses.get(key);
+    witnesses.set(key, known ? preferredDeclaration(known, value) : value);
+  }
+  // A provisional copy can already be downstream when its source conflicts.
+  // Prefer live witnesses, retaining two identities even in a cycle.
+  const ranked = [...witnesses.values()].sort(compareWitnesses);
+  const current =
+    conflictedCopies &&
+    ranked.filter((value) => !value.bindingKey || !conflictedCopies.has(value.bindingKey));
+  // An opaque source may retract the copy's sole witness. The provisional
+  // binding and that witness cannot prove a second, independent export.
+  const candidates =
+    current && (current.length >= 2 || hasOpaqueExport(previous) || hasOpaqueExport(next))
+      ? current
+      : ranked;
+  const [first, fallback] = candidates;
+  const second = candidates.find((value) => value.def.nodeId !== first.def.nodeId) ?? fallback;
   if (
     'candidates' in previous &&
     previous.candidates[0] === first &&
     previous.candidates[1] === second
   )
     return previous;
+  if (!second) return { candidates: first ? [first] : [], typeOnly: previous.typeOnly };
   return { candidates: [first, second], typeOnly: previous.typeOnly };
 }
 
@@ -123,9 +208,10 @@ export function buildExclusiveModuleExports(
 ): ExclusiveModuleExports {
   const explicit = new Map<string, Set<string>>();
   const byStar = new Map<string, Forwarding[]>();
-  const byName = new Map<string, Map<string, Forwarding[]>>();
+  const byName = new Map<string, Map<string, NamedForwarding[]>>();
   const states = new Map<string, Map<string, ExportState>>();
   const changes: Array<readonly [string, string]> = [];
+  let conflictedCopies: Set<string> | undefined;
 
   const read = (file: string, name: string): ExportState | undefined => {
     const state = states.get(file)?.get(name);
@@ -136,7 +222,7 @@ export function buildExclusiveModuleExports(
   const publish = (file: string, name: string, next: ExportState) => {
     const names = getOrCreate(states, file, () => new Map<string, ExportState>());
     const previous = names.get(name);
-    const picked = merge(previous, next);
+    const picked = merge(previous, next, conflictedCopies);
     if (picked === previous) return;
     names.set(name, picked);
     if (byStar.has(file) || byName.get(file)?.has(name)) changes.push([file, name]);
@@ -144,7 +230,7 @@ export function buildExclusiveModuleExports(
 
   const namespaceSeeds: Array<readonly [string, string, PublishedExport]> = [];
   function registerDraft(file: string, { source, targetFile, base }: ExportDraft): void {
-    const typeOnly = base.typeOnly === true ? true : undefined;
+    const typeOnly = base.typeOnly || undefined;
     if (source.kind === 'wildcard' && source.reexportsName !== false) {
       if (targetFile !== null && targetFile !== file && locals.has(targetFile)) {
         getOrCreate(byStar, targetFile, () => []).push({ file, typeOnly });
@@ -160,19 +246,25 @@ export function buildExclusiveModuleExports(
     const exported = source.localName;
     getOrCreate(explicit, file, () => new Set<string>()).add(exported);
     if (targetFile === null || !locals.has(targetFile)) return;
+    const bindingKey = source.createsExportBinding ? exportBindingKey(file, exported) : undefined;
     if (namespace) {
       const def = locals.get(file)?.get(exported);
       if (def?.type === 'Namespace') {
         namespaceSeeds.push([
           file,
           exported,
-          { def, via: [targetFile], namespaceTargetFile: targetFile, typeOnly },
+          { def, via: [targetFile], namespaceTargetFile: targetFile, typeOnly, bindingKey },
         ]);
       }
       return;
     }
-    const names = getOrCreate(byName, targetFile, () => new Map<string, Forwarding[]>());
-    getOrCreate(names, source.importedName, () => []).push({ file, exported, typeOnly });
+    const names = getOrCreate(byName, targetFile, () => new Map<string, NamedForwarding[]>());
+    getOrCreate(names, source.importedName, () => []).push({
+      file,
+      exported,
+      typeOnly,
+      bindingKey,
+    });
   }
 
   for (const [file, drafts] of draftsByFile) {
@@ -180,13 +272,15 @@ export function buildExclusiveModuleExports(
   }
 
   function seedExplicitExports(): void {
-    // A type-only local reserves its public spelling and propagates the same
-    // erasure evidence as an explicit type-only forward.
+    // Reserve explicit local bindings before propagating stars. Independent
+    // bindings preserve the value's declaration for calls and get their own
+    // identity for conflicts, just like expressions initialized by imports.
     for (const [file, definitions] of locals) {
       for (const [name, def] of definitions) {
-        if (!def.typeOnlyExports?.includes(name)) continue;
+        const binding = localBinding(file, name, def, definitions);
+        if (!binding) continue;
         getOrCreate(explicit, file, () => new Set<string>()).add(name);
-        publish(file, name, { def, via: EMPTY_VIA, typeOnly: true });
+        publish(file, name, binding);
       }
     }
     for (const [file, name, seed] of namespaceSeeds) publish(file, name, seed);
@@ -204,7 +298,23 @@ export function buildExclusiveModuleExports(
     }
   }
 
+  // A name excluded from stars can only come from a local or an explicit
+  // forward. A request for an opaque expression still reserves its new
+  // spelling, even when we cannot publish a declaration for that value.
+  function reserveUnresolvedForwards() {
+    if (!excluded?.size) return;
+    for (const [file, names] of byName) {
+      for (const name of excluded) {
+        const readers = names.get(name);
+        if (!readers || locals.get(file)?.has(name) || explicit.get(file)?.has(name)) continue;
+        for (const reader of readers)
+          publish(reader.file, reader.exported, { candidates: [], typeOnly: reader.typeOnly });
+      }
+    }
+  }
+
   seedExplicitExports();
+  reserveUnresolvedForwards();
   queueLocalExports();
   function forwardName(source: string, name: string): void {
     const state = read(source, name);
@@ -215,13 +325,20 @@ export function buildExclusiveModuleExports(
         ? state
         : { ...state, via: extendVia(source, state.via), typeOnly: state.typeOnly };
     const deliver = (reader: Forwarding, exported: string) => {
-      const next =
-        reader.typeOnly && !forwarded.typeOnly
-          ? { ...forwarded, typeOnly: true as const }
-          : forwarded;
+      let next = forwarded;
+      if (reader.typeOnly && !forwarded.typeOnly) next = { ...next, typeOnly: true };
+      if (reader.bindingKey) {
+        if ('candidates' in next) {
+          conflictedCopies ??= new Set();
+          conflictedCopies.add(reader.bindingKey);
+        } else {
+          conflictedCopies?.delete(reader.bindingKey);
+          next = { ...next, bindingKey: reader.bindingKey };
+        }
+      }
       publish(reader.file, exported, next);
     };
-    for (const reader of byName.get(source)?.get(name) ?? []) deliver(reader, reader.exported!);
+    for (const reader of byName.get(source)?.get(name) ?? []) deliver(reader, reader.exported);
     if (excluded?.has(name)) return;
     for (const reader of byStar.get(source) ?? []) {
       if (explicit.get(reader.file)?.has(name) || locals.get(reader.file)?.has(name)) continue;
@@ -270,11 +387,17 @@ function collectAmbiguities(
   const ambiguities: ExclusiveModuleExports['ambiguities'][number][] = [];
   for (const [filePath, names] of states) {
     for (const [name, state] of names) {
-      if ('candidates' in state && !explicit.get(filePath)?.has(name)) {
+      if (
+        'candidates' in state &&
+        state.candidates.length === 2 &&
+        !explicit.get(filePath)?.has(name)
+      ) {
         ambiguities.push({
           filePath,
           name,
-          candidateDefIds: state.candidates,
+          candidateDefIds: [...new Set(state.candidates.map(({ def }) => def.nodeId))].sort(
+            compareCodeUnits,
+          ),
         });
       }
     }

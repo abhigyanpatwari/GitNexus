@@ -1,25 +1,47 @@
+import type { SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
-  assertionChains,
+  wrapInitializerChain,
   JS_INITIALIZER_WRAPPERS,
   TS_INITIALIZER_WRAPPERS,
 } from '../../ts-js-hoc-utils.js';
-import { methodPropertyKeyQuery } from './identifiers.js';
+import { graphMethodKeyQuery, methodPropertyKeyQuery, unwrappedType } from './identifiers.js';
+import { callableKinds as functions } from './default-factory.js';
 
 type FieldKind = 'public_field_definition' | 'field_definition';
-const functions = new Set(['arrow_function', 'function_expression', 'generator_function']);
-const fieldChains = [...TS_INITIALIZER_WRAPPERS, ...assertionChains('type_assertion')];
-const wrappers = new Set(fieldChains.flat());
+const wrappers = new Set(TS_INITIALIZER_WRAPPERS.flat());
 
-function initializerChains(kind: FieldKind) {
-  return kind === 'field_definition' ? JS_INITIALIZER_WRAPPERS : fieldChains;
+export function isClassField(node: SyntaxNode): node is SyntaxNode & { type: FieldKind } {
+  return node.type === 'public_field_definition' || node.type === 'field_definition';
 }
 
-function wrapInitializer(value: string, wrapper: string) {
-  // TSX has no type_assertion kind. Its TypeScript counterpart has exactly
-  // two named children, the type arguments followed by the asserted value.
-  if (wrapper === 'type_assertion') return '(_ . (type_arguments) . ' + value + ' .)';
-  return '(' + wrapper + ' ' + value + ')';
+/** The field query captures the initializer as the method declaration. The
+ * key precedes that range, whereas a method definition encloses its key. */
+export function isCallableFieldDefinition(def: SymbolDefinition): boolean {
+  const { nameRange: key, declarationRange: value } = def;
+  if (def.type !== 'Method' || !def.ownerId || !key || !value) return false;
+  return (
+    key.endLine < value.startLine ||
+    (key.endLine === value.startLine && key.endCol <= value.startCol)
+  );
+}
+
+/** Keys and arrow parameters can spell modifiers. Only the grammar token counts. */
+export function hasMethodModifier(node: SyntaxNode, token: string): boolean {
+  for (let i = 0, count = node.childCount; i < count; i++) {
+    const type = node.child(i)?.type;
+    if (type === token) return true;
+    if (type === 'property_identifier') break;
+  }
+  return false;
+}
+
+export function isStaticField(field: SyntaxNode): boolean {
+  return hasMethodModifier(field, 'static');
+}
+
+function initializerChains(kind: FieldKind) {
+  return kind === 'field_definition' ? JS_INITIALIZER_WRAPPERS : TS_INITIALIZER_WRAPPERS;
 }
 
 /** Both passes match the same initializer. The graph uses the field's range
@@ -39,13 +61,13 @@ export function callableFieldQuery(kind: FieldKind, phase: 'graph' | 'scope'): s
   const dataKey = '[(string) (number) (computed_property_name [(string) (number)])]';
   const values = [
     ...direct,
-    ...initializerChains(kind).map((chain) =>
-      chain.reduceRight((value, wrapper) => wrapInitializer(value, wrapper), inner),
-    ),
+    ...initializerChains(kind).map((chain) => wrapInitializerChain(inner, chain)),
   ];
-  // Capture the key in each alternative so the grammar compiles the
-  // initializer chains once, while only literal keys get the extra tag.
-  const callableKeys = `[
+  // Capture the key in each alternative to compile the initializer chains once.
+  const callableKeys =
+    phase === 'graph'
+      ? graphMethodKeyQuery
+      : `[
     (property_identifier) ${name}
     (private_property_identifier) ${name}
     (string) ${name}${literal}
@@ -60,7 +82,7 @@ export function callableFieldQuery(kind: FieldKind, phase: 'graph' | 'scope'): s
 
 /** Drop the property twin only for a wrapper chain declared by the query. */
 export function closureFieldInitializer(field: SyntaxNode | undefined): SyntaxNode | undefined {
-  if (field?.type !== 'public_field_definition' && field?.type !== 'field_definition') return;
+  if (!field || !isClassField(field)) return;
   let value = field.childForFieldName('value');
   if (!value) return;
   if (functions.has(value.type)) return value;
@@ -78,20 +100,56 @@ export function closureFieldInitializer(field: SyntaxNode | undefined): SyntaxNo
   return matched ? value : undefined;
 }
 
+/** Locate the declaration even when the initializer is parenthesized or asserted. */
+export function initializerParent(fn: SyntaxNode): SyntaxNode | null {
+  let parent = fn.parent;
+  while (parent && wrappers.has(parent.type)) parent = parent.parent;
+  return parent;
+}
+
 /** The field carries its written signature even when the body is parenthesized. */
 export function enclosingCallableField(fn: SyntaxNode): SyntaxNode | undefined {
   if (!functions.has(fn.type)) return;
-  let parent = fn.parent;
-  while (parent && wrappers.has(parent.type)) parent = parent.parent;
-  if (parent?.type === 'public_field_definition' || parent?.type === 'field_definition')
-    return parent;
+  const parent = initializerParent(fn);
+  if (parent && isClassField(parent)) return parent;
 }
 
-function writtenFunctionType(type: SyntaxNode | null | undefined): SyntaxNode | undefined {
-  while (type?.type === 'parenthesized_type') {
-    type = type.namedChildren.find((child) => child && !child.isExtra);
+/** A declaration annotation takes precedence over the outermost assertion.
+ * Parentheses, non-null assertions and satisfies all preserve the callable type. */
+export function assignedCallableType(owner: SyntaxNode, initializer: SyntaxNode) {
+  const annotation = owner.childForFieldName('type')?.lastNamedChild;
+  if (annotation) return unwrappedType(annotation);
+  let assertion: SyntaxNode | undefined;
+  for (let node = initializer.parent; node && wrappers.has(node.type); node = node.parent) {
+    if (node.type === 'as_expression' || node.type === 'type_assertion') assertion = node;
   }
-  return type?.type === 'function_type' ? type : undefined;
+  if (assertion) return unwrappedType(castTarget(assertion));
+}
+
+/** The asserted type ignores comments on either side of the angle brackets. */
+export function castTarget(node: SyntaxNode): SyntaxNode | undefined {
+  if (node.type === 'as_expression') {
+    const parts = node.namedChildren;
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const type = parts[i];
+      if (type && !type.isExtra) return type;
+    }
+    return;
+  }
+  if (node.type !== 'type_assertion') return;
+  const args = node.namedChildren.find((child) => child?.type === 'type_arguments');
+  return args?.namedChildren.find((child) => !!child && !child.isExtra) ?? undefined;
+}
+
+// Only one function arm and one nullish literal can share a single signature.
+export function nullableCallable(type: SyntaxNode | undefined) {
+  if (type?.type !== 'union_type') return;
+  const arms = type.namedChildren.filter((part) => !part.isExtra).map(unwrappedType);
+  if (arms.length !== 2) return;
+  const signature = arms.find((part) => part?.type === 'function_type');
+  const missing = arms.find((part) => part?.type === 'literal_type')?.firstNamedChild?.type;
+  if (signature && (missing === 'undefined' || missing === 'null'))
+    return { signature, missing } as const;
 }
 
 /** An assigned function may ignore arguments required by its field or assertion.
@@ -101,14 +159,7 @@ export function callableFieldSignature(
   initializer: SyntaxNode,
 ): SyntaxNode | undefined {
   if (field.type !== 'public_field_definition') return;
-  const annotation = field.childForFieldName('type')?.lastNamedChild;
-  if (annotation) return writtenFunctionType(annotation);
-  for (let node = initializer.parent; node && wrappers.has(node.type); node = node.parent) {
-    if (node.type === 'as_expression' || node.type === 'type_assertion') {
-      const type =
-        node.type === 'as_expression' ? node.lastNamedChild : node.firstNamedChild?.firstNamedChild;
-      return writtenFunctionType(type);
-    }
-  }
-  return initializer;
+  const type = assignedCallableType(field, initializer);
+  if (!type) return initializer;
+  return type.type === 'function_type' ? type : nullableCallable(type)?.signature;
 }

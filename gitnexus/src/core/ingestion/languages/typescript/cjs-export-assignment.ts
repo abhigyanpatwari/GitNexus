@@ -34,7 +34,9 @@
  * root node it derives from, so it cannot outlive its tree.
  */
 
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import type { Capture } from 'gitnexus-shared';
+import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { propertyValueNode } from './property-assignment-loop.js';
 import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
 
 /**
@@ -211,6 +213,14 @@ export function isCommonJsModule(root: SyntaxNode, filePath?: string): boolean {
   const cached = isCommonJsByRoot.get(root);
   if (cached !== undefined) return cached;
 
+  // A body without any of the three spellings cannot contain a CommonJS
+  // signal. Only the tree can distinguish a reference from a string or comment.
+  const source = root.text;
+  if (source && !/exports|module|require/.test(source)) {
+    isCommonJsByRoot.set(root, false);
+    return false;
+  }
+
   let sawCjsSignal = false;
   let sawEsmSignal = false;
   const pending = [root];
@@ -249,7 +259,7 @@ function isCompilerPropertyKey(key: SyntaxNode | null): boolean {
 }
 
 /** `exports`, `module.exports` or a literal subscript naming the same object. */
-function isExportsObject(node: SyntaxNode | null): boolean {
+export function isExportsObject(node: SyntaxNode | null): boolean {
   if (node === null) return false;
   if (node.type === 'identifier') return canonicalTypeScriptName(node.text) === 'exports';
   if (node.type !== 'member_expression' && node.type !== 'subscript_expression') return false;
@@ -304,10 +314,23 @@ function isCompilerCommonJsIndicator(node: SyntaxNode): boolean {
  * of `module` and `exports` only inform the separate wrapper check in
  * {@link isCommonJsModule}.
  */
-export function hasCompilerCommonJsIndicator(root: SyntaxNode): boolean {
-  return root
-    .descendantsOfType(['assignment_expression', 'call_expression'])
-    .some(isCompilerCommonJsIndicator);
+export function hasCompilerCommonJsIndicator(root: SyntaxNode, objectExport?: () => void): boolean {
+  let found = false;
+  for (const node of root.descendantsOfType(['assignment_expression', 'call_expression'])) {
+    if (found && node.type === 'call_expression') continue;
+    if (!isCompilerCommonJsIndicator(node)) continue;
+    found = true;
+    if (!objectExport) return true;
+    // Equality and compound writes have different grammar nodes.
+    if (node.type !== 'assignment_expression' || node.parent?.parent?.id !== root.id) continue;
+    const left = node.childForFieldName('left');
+    if (left?.type === 'identifier' || !isExportsObject(left)) continue;
+    if (propertyValueNode(node.childForFieldName('right') ?? undefined)?.type === 'object') {
+      objectExport();
+      return true;
+    }
+  }
+  return found;
 }
 
 /**
@@ -486,21 +509,38 @@ export function cjsExportedNameFor(node: SyntaxNode, root: SyntaxNode): string |
 }
 
 /**
- * True when `node` is the value of a `this.X = fn` assignment that declares
- * NOTHING at module scope — either because a function encloses it (an instance
- * member, which gets a Method + owner edge instead) or because the file is not
- * CommonJS (top-level `this` is undefined in ESM).
+ * Keep `this.X = fn` as a Method on its function scope, with no bare-name
+ * binding. Module-level assignments retain their CommonJS export rules.
  */
-export function isUndeclarableThisMemberValue(node: SyntaxNode, root: SyntaxNode): boolean {
+export function keepThisMemberDeclaration(
+  node: SyntaxNode,
+  root: SyntaxNode,
+  captures: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  keepFunctionLabel = false,
+): boolean {
   const assignment = node.parent;
-  if (assignment === null || assignment.type !== 'assignment_expression') return false;
-  if (assignment.childForFieldName('right')?.id !== node.id) return false;
+  if (assignment === null || assignment.type !== 'assignment_expression') return true;
+  if (assignment.childForFieldName('right')?.id !== node.id) return true;
 
   const left = assignment.childForFieldName('left');
-  if (left === null || left.type !== 'member_expression') return false;
-  if (left.childForFieldName('object')?.type !== 'this') return false;
+  if (left === null || left.type !== 'member_expression') return true;
+  if (left.childForFieldName('object')?.type !== 'this') return true;
 
-  return !isModuleLevelThisExport(assignment, root);
+  if (isModuleLevelThisAssignment(assignment)) return isCommonJsModule(root);
+
+  if (!keepFunctionLabel) {
+    captures['@declaration.method'] = {
+      ...captures['@declaration.function'],
+      name: '@declaration.method',
+    };
+    nodes['@declaration.method'] = node;
+    delete captures['@declaration.function'];
+    delete nodes['@declaration.function'];
+  }
+  // Emit the binding override after the declaration anchor when their ranges match.
+  captures['@declaration.binding-name'] = syntheticCapture('@declaration.binding-name', node, '');
+  return true;
 }
 
 /**

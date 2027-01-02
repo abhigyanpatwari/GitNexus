@@ -349,6 +349,33 @@ describe('Step 5: arity filter', () => {
 // ─── §4.2 Step 6 — global-qualified fallback ───────────────────────────────
 
 describe('Step 6: global-qualified fallback', () => {
+  it('keeps a dotted member of a receiver separate from a qualified name', () => {
+    const mod = mkScope({ id: 'scope:m', parent: null });
+    const qualified = mkDef({ nodeId: 'def:Keys.run', type: 'Method', qualifiedName: 'Keys.run' });
+    const owner = mkDef({ nodeId: 'def:Owner', qualifiedName: 'Owner' });
+    const literal = mkDef({
+      nodeId: 'def:Owner.Keys.run',
+      ownerId: owner.nodeId,
+      type: 'Method',
+      qualifiedName: 'Owner.Keys.run',
+      literalMemberName: 'Keys.run',
+    });
+    const methods = buildMethodRegistry(makeCtx([mod], [owner, qualified, literal]));
+    expect(methods.lookup('Keys.run', mod.id).map((hit) => hit.def)).toEqual([qualified]);
+    for (const name of ['obj', 'this', 'self']) {
+      const explicitReceiver = { name };
+      expect(methods.lookup('Keys.run', mod.id, { explicitReceiver })).toEqual([]);
+      const bound = methods.lookup('Keys.run', mod.id, {
+        explicitReceiver,
+        ownerScopedContributor: {
+          ownerDefId: owner.nodeId,
+          byName: (member) => (member === literal.literalMemberName ? [literal] : []),
+        },
+      });
+      expect(bound.map((hit) => hit.def)).toEqual([literal]);
+    }
+  });
+
   it('falls back to the qualified-name index when no lexical candidate is found', () => {
     const cls = mkDef({ nodeId: 'def:app.User', qualifiedName: 'app.User', type: 'Class' });
     const mod = mkScope({ id: 'scope:m', parent: null }); // no lexical binding
@@ -589,6 +616,34 @@ describe('Step 3: owner-scoped contributor', () => {
 // ─── Step 2: type-binding / MRO walk ───────────────────────────────────────
 
 describe('Step 2: type-binding + MRO walk', () => {
+  it('separates lexical names from explicit members when implicit lookup is disabled', () => {
+    const owner = mkDef({ nodeId: 'def:Box', type: 'Class', qualifiedName: 'Box' });
+    const member = mkDef({
+      nodeId: 'def:Box.run',
+      type: 'Method',
+      qualifiedName: 'Box.run',
+      ownerId: owner.nodeId,
+    });
+    const free = mkDef({ nodeId: 'def:run', type: 'Function', qualifiedName: 'run' });
+    const scope = mkScope({
+      id: 'scope:read',
+      parent: null,
+      bindings: { run: [mkBinding(free, 'local')] },
+      typeBindings: { self: typeRef('Box', 'scope:read') },
+    });
+    const registry = buildMethodRegistry(
+      makeCtx(
+        [{ ...scope, lookupPolicy: { allowImplicitReceiver: false } }],
+        [owner, member, free],
+      ),
+    );
+    const lookup = (name: string) =>
+      registry.lookup('run', scope.id, { explicitReceiver: { name } }).map((hit) => hit.def);
+    expect(lookup('self')).toEqual([member]);
+    expect(lookup('$this')).toEqual([]);
+    expect(registry.lookup('run', scope.id).map((hit) => hit.def)).toEqual([free]);
+  });
+
   it('can disable implicit member lookup without disabling explicit receivers', () => {
     const owner = mkDef({ nodeId: 'def:Box', type: 'Class', qualifiedName: 'Box' });
     const member = mkDef({

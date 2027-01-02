@@ -11,10 +11,12 @@ const SKIP_TYPE_HASH_LANGUAGES: ReadonlySet<SupportedLanguages> = new Set([
 
 /**
  * Compute arity for ID-generation purposes.
- * Returns `undefined` when any parameter is variadic (arity is indeterminate).
+ * A variadic or unknown signature has no fixed arity.
  */
 export function arityForIdFromInfo(info: MethodInfo): number | undefined {
-  return info.parameters.some((p) => p.isVariadic) ? undefined : info.parameters.length;
+  return info.signatureUnknown || info.parameters.some((p) => p.isVariadic)
+    ? undefined
+    : info.parameters.length;
 }
 
 /**
@@ -52,8 +54,9 @@ export function buildCollisionGroups(
 ): Map<string, MethodInfo[]> {
   const groups = new Map<string, MethodInfo[]>();
   for (const info of methodMap.values()) {
-    if (info.parameters.some((p) => p.isVariadic)) continue;
-    const key = `${info.name}#${info.parameters.length}`;
+    const arity = arityForIdFromInfo(info);
+    if (arity === undefined) continue;
+    const key = `${info.name}#${arity}`;
     let group = groups.get(key);
     if (!group) {
       group = [];
@@ -127,8 +130,7 @@ function _buildGroup(
   const group: MethodInfo[] = [];
   for (const info of methodMap.values()) {
     if (info.name !== methodName) continue;
-    if (info.parameters.some((p) => p.isVariadic)) continue;
-    if (info.parameters.length !== arity) continue;
+    if (arityForIdFromInfo(info) !== arity) continue;
     group.push(info);
   }
   return group;
@@ -228,22 +230,23 @@ export function parameterShapeIdTag(
 
 /** Convert MethodInfo from methodExtractor into flat properties for a graph node. */
 export function buildMethodProps(info: MethodInfo): Record<string, unknown> {
-  const types = declarationParameterTypes(info.parameters);
+  const parameters = info.signatureUnknown ? [] : info.parameters;
+  const types = declarationParameterTypes(parameters);
   const typeClasses: ParameterTypeClass[] = [];
   let optionalCount = 0;
-  let hasVariadic = false;
-  for (const p of info.parameters) {
+  let fixedArity = !info.signatureUnknown;
+  for (const p of parameters) {
     if (p.typeClass !== undefined) typeClasses.push(p.typeClass);
     if (p.isOptional) optionalCount++;
-    if (p.isVariadic) hasVariadic = true;
+    if (p.isVariadic) fixedArity = false;
   }
   return {
-    parameterCount: hasVariadic ? undefined : info.parameters.length,
-    ...(!hasVariadic && optionalCount > 0
-      ? { requiredParameterCount: info.parameters.length - optionalCount }
+    parameterCount: fixedArity ? parameters.length : undefined,
+    ...(fixedArity && optionalCount > 0
+      ? { requiredParameterCount: parameters.length - optionalCount }
       : {}),
     ...(types.length > 0 ? { parameterTypes: types } : {}),
-    ...(typeClasses.length === info.parameters.length && typeClasses.length > 0
+    ...(typeClasses.length === parameters.length && typeClasses.length > 0
       ? { parameterTypeClasses: typeClasses }
       : {}),
     returnType: info.returnType ?? undefined,

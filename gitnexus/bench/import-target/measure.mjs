@@ -498,8 +498,7 @@ import { resolveSwiftImportTarget } from '../../src/core/ingestion/languages/swi
 import { resolveRustImportTarget } from '../../src/core/ingestion/languages/rust/import-target.ts';
 import { resolveZigImportInternal } from '../../src/core/ingestion/languages/zig/import-helpers.ts';
 import { resolvePythonImportTarget } from '../../src/core/ingestion/languages/python/import-target.ts';
-import { makeJsResolveImportTarget } from '../../src/core/ingestion/languages/javascript/import-target.ts';
-import { makeVueResolveImportTarget } from '../../src/core/ingestion/languages/vue/import-target.ts';
+import { makeTsResolveImportTarget } from '../../src/core/ingestion/languages/typescript/import-target.ts';
 // The two `ScopeResolver`s, not their inner resolvers — see `RESOLVE_HOOK`.
 import { typescriptScopeResolver } from '../../src/core/ingestion/languages/typescript/scope-resolver.ts';
 import { cScopeResolver } from '../../src/core/ingestion/languages/c/scope-resolver.ts';
@@ -513,11 +512,9 @@ import { csharpScopeResolver } from '../../src/core/ingestion/languages/csharp/s
 // registry pulls in every registered provider and everything under them, and it
 // is wanted by one `--check` arm that runs after the last measurement.
 
-/** The JS and Vue adapter FACTORIES return a closure; the memo they read is
- *  module-level, so one instance per process is both correct and what the
- *  registry does (`resolveImportTarget: makeJsResolveImportTarget()`). */
-const jsResolveImportTarget = makeJsResolveImportTarget();
-const vueResolveImportTarget = makeVueResolveImportTarget();
+// Match the registry, which creates one resolver per provider.
+const jsResolveImportTarget = makeTsResolveImportTarget();
+const vueResolveImportTarget = makeTsResolveImportTarget();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BASELINE_PATH = path.resolve(__dirname, 'baselines.json');

@@ -6,7 +6,7 @@ import type {
   BarrierWrite,
 } from '../../taint/value-refinement.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { propertyValueNode } from './property-assignment-loop.js';
+import { lastOperand, propertyValueNode } from './property-assignment-loop.js';
 
 interface Operands {
   resolve(node: SyntaxNode): number;
@@ -227,12 +227,6 @@ function collectPassed(arg: SyntaxNode | null, context: PassedContext, out: Pass
   }
 }
 
-/** The last of the nodes that is not a comment. */
-function lastOperand(nodes: SyntaxNode[]): SyntaxNode | null {
-  for (let i = nodes.length - 1; i >= 0; i--) if (!nodes[i].isExtra) return nodes[i];
-  return null;
-}
-
 /** Expressions whose value is one of the values they are made of. */
 function collectWrapped(
   value: SyntaxNode | undefined,
@@ -244,7 +238,7 @@ function collectWrapped(
       collectPassed(value.namedChild(0), context, out);
       break;
     case 'sequence_expression':
-      collectPassed(lastOperand(value.namedChildren), context, out);
+      collectPassed(lastOperand(value), context, out);
       break;
     case 'assignment_expression':
       collectPassed(value.childForFieldName('right'), context, out);

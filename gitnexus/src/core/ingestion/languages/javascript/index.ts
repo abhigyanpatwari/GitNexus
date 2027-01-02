@@ -1,8 +1,8 @@
 /**
  * JavaScript scope-resolution hooks (RFC #909 Ring 3, issue #928).
  *
- * Public API barrel. Consumers should import from this file rather
- * than the individual modules.
+ * The scope resolver shares the TypeScript import resolver, including
+ * tsconfig path mappings and package resolution.
  *
  * Module layout (each file is a single concern):
  *
@@ -21,14 +21,14 @@
  *                           (all delegate to TypeScript counterparts)
  *   - `merge-bindings.ts` — `jsMergeBindings` (LEGB via typescriptMergeBindings)
  *   - `arity.ts`          — `jsArityCompatibility` (delegates to TS function)
- *   - `import-target.ts`  — `makeJsResolveImportTarget` (memoized adapter)
  *   - `scope-resolver.ts` — `javascriptScopeResolver` wiring object
  *
  * ## Known limitations
  *
  *   1. **JSDoc coverage** — `@param {T} name`, `@returns {T}` / `@return {T}`,
- *      and `@type {T}` on variable declarations are synthesized. `@typedef`
- *      is not yet synthesized (tracked in #1646).
+ *      and `@type {T}` on variable declarations are synthesized. Local
+ *      `@typedef` supports named aliases and flat, required `@property`
+ *      declarations. Nested and optional property paths remain opaque.
  *   2. **CJS chained destructuring** — `const { X: { Y } } = require(...)`
  *      (nested destructuring) creates no imported alias; `Y` is not
  *      resolved.
@@ -47,9 +47,6 @@
  *      needs the finalize layer to treat a called namespace binding as the
  *      target module's default export. `const mod = require('./mod'); mod()`
  *      happens to resolve because the names coincide.
- *   7. **Anonymous ESM default** — `export default function () {}` (no name)
- *      is not indexed either. Same class as the CJS default above, different
- *      construct; not addressed by #2723.
  *
  * ## CommonJS export forms (#2723)
  *
@@ -92,5 +89,4 @@ export { emitJsScopeCaptures } from './captures.js';
 export { interpretJsImport, interpretJsTypeBinding } from './interpret.js';
 export { jsMergeBindings } from './merge-bindings.js';
 export { jsArityCompatibility } from './arity.js';
-export { makeJsResolveImportTarget } from './import-target.js';
 export { jsBindingScopeFor, jsImportOwningScope, jsReceiverBinding } from './simple-hooks.js';

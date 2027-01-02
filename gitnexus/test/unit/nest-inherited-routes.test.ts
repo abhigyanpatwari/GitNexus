@@ -6,10 +6,9 @@
  * resolved together by `resolveNestInheritedRoutes`.
  *
  * Where a case describes code NestJS can run, the expectation was checked
- * against a running NestJS 12.5.0 application: the listed URLs answer and the
- * absent ones return 404. The remaining cases — an import nothing resolves, two
- * candidates for one name, files that extend each other, a class the grammar
- * does not parse — pin what the join does with input it cannot prove.
+ * against a running NestJS 12.5.0 application. The listed URLs answer and the
+ * absent ones return 404. The remaining cases cover unresolved imports,
+ * ambiguous names and cycles in the inheritance chain.
  */
 import { describe, expect, it, vi } from 'vitest';
 import { parseNestFixture as parse, parseTypeScriptTree } from '../helpers/nest-fixture-parser.js';
@@ -703,6 +702,11 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
       imports: "import Base from './base';",
     },
     {
+      label: 'an anonymous abstract default class',
+      base: "export default abstract class { @Get('ping') ping() {} }",
+      imports: "import Base from './base';",
+    },
+    {
       label: 'an anonymous default with a block comment after export',
       base: "export /* controller base */ default class { @Get('ping') ping() {} }",
       imports: "import Base from './base';",
@@ -1277,21 +1281,6 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
         `,
         'index.ts': "export * from './base';",
         'x.controller.ts': controller("import Base from './index';", 'Base'),
-      }),
-    ).toEqual([]);
-  });
-
-  it('inherits nothing from an anonymous class declared abstract', () => {
-    // NestJS serves `GET /x/ping` here. tree-sitter-typescript has no rule for
-    // an abstract class without a name and puts an error node where the class
-    // would be, so there is nothing to read. The named form is followed above.
-    expect(
-      inheritedUrls({
-        'base.ts': `
-          import { Get } from '@nestjs/common';
-          export default abstract class { @Get('ping') ping() {} }
-        `,
-        'x.controller.ts': controller("import Base from './base';", 'Base'),
       }),
     ).toEqual([]);
   });

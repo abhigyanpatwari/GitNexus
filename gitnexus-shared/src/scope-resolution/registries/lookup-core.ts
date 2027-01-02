@@ -51,7 +51,7 @@
  *   will rank them lower but they remain in the result).
  *
  * **Step 6 — Global fallback.** When Steps 1-3 produced **no**
- *   candidates and the name contains a `.`, consult the
+ *   candidates, the name contains a `.` and no receiver was given, consult the
  *   `QualifiedNameIndex` via `lookupQualified` — see §4.5. The `scope`
  *   argument is NOT passed here because global lookup is scope-agnostic.
  *
@@ -131,9 +131,12 @@ export function lookupCore(
   // for every explicit receiver dropped 711 edges, of which 43 were
   // `this.member` reads reaching their own owner. Exempting the self names
   // keeps those and still removes the 668 named-receiver false positives.
+  // When members require explicit qualification, even a receiver spelled
+  // like an implicit one cannot select a bare lexical declaration.
   const skipLexical =
     params.explicitReceiver !== undefined &&
-    !IMPLICIT_RECEIVERS.includes(params.explicitReceiver.name);
+    (!IMPLICIT_RECEIVERS.includes(params.explicitReceiver.name) ||
+      ctx.scopes.getScope(startScope)?.lookupPolicy?.allowImplicitReceiver === false);
   const lexicalShadowed = skipLexical
     ? false
     : walkLexicalChain(name, startScope, acceptedKinds, ctx, perCandidate, params);
@@ -169,7 +172,14 @@ export function lookupCore(
   }
 
   // ── Step 6: global fallback (only when Steps 1-3 produced nothing) ──
-  if (perCandidate.size === 0 && !lexicalShadowed && name.includes('.')) {
+  // With an explicit receiver the name is one member key. A dot in that
+  // key cannot qualify it with an unrelated global owner.
+  if (
+    perCandidate.size === 0 &&
+    !lexicalShadowed &&
+    params.explicitReceiver === undefined &&
+    name.includes('.')
+  ) {
     const globals = lookupQualified(name, { acceptedKinds: params.acceptedKinds }, ctx);
     if (globals.length > 0) return globals;
   }

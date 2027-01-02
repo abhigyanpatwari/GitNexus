@@ -19,6 +19,7 @@
 
 import { skipsReferenceSite } from '../reference-site-skip.js';
 import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
+import { soleBindingDefinition } from 'gitnexus-shared/scope-resolution/name-claims.js';
 import type {
   DefId,
   NameClaimResult,
@@ -416,9 +417,7 @@ export function emitFreeCallFallback(
                 b.def.type === 'Function' ||
                 b.def.type === 'Method' ||
                 b.def.type === 'Constructor' ||
-                b.def.type === 'Class' ||
-                b.def.type === 'Struct' ||
-                b.def.type === 'Record',
+                isConstructionTarget(b.def),
             )));
       // Opt-in (`qualifiedFreeCallOutranksNameClaim`): a module-qualified free call
       // (`mod::fn()`) names its module explicitly, so the path is evidence the lexical name
@@ -995,12 +994,8 @@ export function emitFreeCallFallback(
       // every binding of it is one class, so the call constructs it. A value
       // sharing the name (`Plain = 1` from another star import) leaves it open.
       if (fnDef === undefined && options.bareCallConstructs === true) {
-        const [cls, ...others] = classBindingsOf(nameClaim.bindings);
-        if (
-          cls !== undefined &&
-          others.length === 0 &&
-          nameClaim.bindings.every((binding) => binding.def.nodeId === cls.nodeId)
-        ) {
+        const cls = soleBindingDefinition(nameClaim.bindings);
+        if (cls && isConstructionTarget(cls)) {
           writtenDefinition = cls;
           // Drop the callable lookup's empty list, which would otherwise record
           // the site as an incompatible free call.
@@ -1409,17 +1404,16 @@ function constructionBinding(
   return { status: 'ambiguous', targetDefIds: [...types.keys()], basis: 'construction' };
 }
 
+function isConstructionTarget(def: SymbolDefinition): boolean {
+  return def.type === 'Class' || def.type === 'Struct' || def.type === 'Record';
+}
+
 /** The distinct class-like definitions among a name claim's bindings. */
 function classBindingsOf(bindings: NameClaimResult['bindings']): SymbolDefinition[] {
   return [
     ...new Map(
       bindings
-        .filter(
-          (binding) =>
-            binding.def.type === 'Class' ||
-            binding.def.type === 'Struct' ||
-            binding.def.type === 'Record',
-        )
+        .filter((binding) => isConstructionTarget(binding.def))
         .map((binding) => [binding.def.nodeId, binding.def]),
     ).values(),
   ];
@@ -1846,7 +1840,7 @@ export function pickImplicitThisOverload(
   let classScopeId: ScopeId | undefined;
   while (curId !== null) {
     const sc = scopes.scopeTree.getScope(curId);
-    if (sc === undefined) break;
+    if (sc === undefined || sc.lookupPolicy?.allowImplicitReceiver === false) return undefined;
     if (sc.kind === 'Class') {
       classScopeId = sc.id;
       break;

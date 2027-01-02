@@ -40,9 +40,10 @@ function withGraphPositions(
   sourceLineMap?: readonly number[],
 ): readonly CaptureMatch[] {
   return matches.map((match) => {
-    const anchor = DECLARATION_ANCHORS.map((name) => match[name]).find(
-      (capture) => capture !== undefined,
-    );
+    // A TypeScript overload signature may already point to its implementation.
+    const anchor =
+      match['@declaration.graph-position'] ??
+      DECLARATION_ANCHORS.map((name) => match[name]).find((capture) => capture !== undefined);
     if (anchor === undefined) return match;
     const startLine =
       (sourceLineMap?.[anchor.range.startLine - 1] ?? anchor.range.startLine - 1 + lineOffset) + 1;
@@ -115,7 +116,8 @@ export function emitVueScopeCaptures(
         sourceText,
         filePath,
         isJavaScript ? undefined : cachedTree,
-        sourceMeta,
+        // Vue's structural graph labels callable `this` assignments as Functions.
+        { ...sourceMeta, thisMemberUsesFunctionLabel: true },
         jsSubscriptSelectsElement,
       ),
       sourceMeta.lineOffset ?? 0,
@@ -136,7 +138,7 @@ export function emitVueScopeCaptures(
       extracted.scriptContent,
       filePath,
       cachedTree,
-      { scriptLanguage: extracted.lang },
+      { scriptLanguage: extracted.lang, thisMemberUsesFunctionLabel: true },
       jsSubscriptSelectsElement,
     ),
     extracted.lineOffset,

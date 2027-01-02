@@ -46,8 +46,16 @@ export interface PositionIndex {
    * is the rightmost match in the start-position-sorted array — both siblings
    * land before the upper-bound cursor, and the right sibling wins. Queries at non-boundary positions between them naturally
    * fall to the unique containing scope.
+   *
+   * Use an exclusive end for the start of a nonempty source token. A scope
+   * ending at that point contains no part of the token.
    */
-  atPosition(filePath: string, line: number, col: number): ScopeId | undefined;
+  atPosition(
+    filePath: string,
+    line: number,
+    col: number,
+    endBoundary?: 'inclusive' | 'exclusive',
+  ): ScopeId | undefined;
 }
 
 /**
@@ -215,17 +223,24 @@ function wrapIndex(files: ReadonlyMap<string, FileIndex>, size: number): Positio
     get size() {
       return size;
     },
-    atPosition(filePath: string, line: number, col: number): ScopeId | undefined {
+    atPosition(
+      filePath: string,
+      line: number,
+      col: number,
+      endBoundary = 'inclusive',
+    ): ScopeId | undefined {
       const file = files.get(filePath);
       if (file === undefined) return undefined;
 
       const endIdx = findLastStartLteIndex(file.entries, line, col);
       if (endIdx < 0) return undefined;
+      // Keep the start bound at col so a scope starting one column later cannot win.
+      const requiredEnd = endBoundary === 'exclusive' ? col + 1 : col;
       // The innermost scope usually starts last; it is then the rightmost match.
       const latest = file.entries[endIdx];
-      if (latest && endIsAtOrAfter(latest.range, line, col)) return latest.id;
+      if (latest && endIsAtOrAfter(latest.range, line, requiredEnd)) return latest.id;
 
-      const match = findLastContainingEntry(file, endIdx, line, col);
+      const match = findLastContainingEntry(file, endIdx, line, requiredEnd);
       return match < 0 ? undefined : file.entries[match]!.id;
     },
   };

@@ -7,7 +7,11 @@
 import { describe, it, expect } from 'vitest';
 import { emitTsScopeCaptures } from '../../../src/core/ingestion/languages/typescript/captures.js';
 import { emitJsScopeCaptures } from '../../../src/core/ingestion/languages/javascript/captures.js';
-import { typescriptModuleExports } from '../../../src/core/ingestion/languages/typescript/module-exports.js';
+import {
+  isChangedModuleValue,
+  typescriptModuleExports,
+} from '../../../src/core/ingestion/languages/typescript/module-exports.js';
+import { exportedTypeCompanion } from '../../../src/core/ingestion/languages/typescript/merge-bindings.js';
 import { extract } from '../../../src/core/ingestion/scope-extractor.js';
 import {
   javascriptProvider,
@@ -96,6 +100,29 @@ describe('@declaration.is-exported (TypeScript emitter)', () => {
     expect(v.a).toBeUndefined();
     expect(v.b).toBeUndefined();
   });
+
+  it.each([
+    ['x.js', emitJsScopeCaptures, javascriptProvider],
+    ['x.ts', emitTsScopeCaptures, typescriptProvider],
+  ] as const)(
+    'publishes CommonJS object slots without exporting the local declaration in %s',
+    (file, emit, provider) => {
+      const source = `function run() {}
+function hidden() {}
+module.exports = { run, launch: run, removed: hidden };
+module.exports.removed = undefined;`;
+      const parsed = extract(emit(source, file), file, provider);
+      const captureSideChannel = provider.collectCaptureSideChannel?.(file);
+      const local = parsed.localDefs.find((def) => def.qualifiedName === 'run');
+      expect(local?.namedExports).toEqual(['run', 'launch']);
+      expect(local?.isExported).toBeUndefined();
+      const published = typescriptModuleExports({ ...parsed, captureSideChannel });
+      expect(published.get('run')).toBe(local);
+      expect(published.get('launch')).toBe(local);
+      expect(published.has('removed')).toBe(false);
+      expect(published.has('hidden')).toBe(false);
+    },
+  );
 
   it('emits NO verdict for an ambient .d.ts', () => {
     const v = verdicts(emitTsScopeCaptures, 'declare function a(): void;\n', 'lib.d.ts');
@@ -1093,6 +1120,24 @@ describe('CommonJS callable default exports', () => {
     expect(privateFn?.isExported).toBe(false);
     expect(privateFn?.isDefaultExport).toBeUndefined();
   });
+});
+
+it.each([
+  ['interface User { ping(): void }', 'Interface'],
+  ['type User = { ping(): void }', 'TypeAlias'],
+])('retains the exported %s when the live function changes', (type, kind) => {
+  const source = 'export ' + type + '\nexport function User() {}\nUser = function () {};';
+  const file = 'app.ts';
+  const parsed = extract(emitTsScopeCaptures(source, file), file, typescriptProvider);
+  const captureSideChannel = typescriptProvider.collectCaptureSideChannel?.(file);
+  const value = typescriptModuleExports({ ...parsed, captureSideChannel }).get('User');
+  expect(value?.type).toBe('Function');
+  if (!value) throw new Error('Missing User export');
+  expect(isChangedModuleValue(value)).toBe(true);
+  expect(exportedTypeCompanion(value)).toBe(
+    parsed.localDefs.find((def) => def.type === kind && def.qualifiedName === 'User'),
+  );
+  expect(exportedTypeCompanion(value)?.type).toBe(kind);
 });
 
 describe('SymbolDefinition.isExported through the extractor', () => {

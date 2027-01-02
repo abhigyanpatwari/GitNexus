@@ -1,6 +1,7 @@
 import { describe, it, expect } from '../../../support/fixtures.js';
 import { callTargetsFor, callEdgeIdsFor, nodeIdsContaining } from '../../../support/worker.js';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { assertThisMethodCallSources } from '../../../../../test/helpers/this-method-call-sources.js';
 describe('closure bindings resolve in the remaining languages (#2693)', () => {
   it('keeps literal data fields separate from callable fields', async () => {
     const source = `class Form {
@@ -99,4 +100,59 @@ describe('a closure binding as a call SOURCE (#2699 part B)', () => {
       'rel:CALLS:Method:C.js:C.onClick->Function:C.js:target',
     ]);
   });
+});
+
+describe('call sources for functions assigned to this', () => {
+  it('attributes deferred instance methods and direct constructor calls in .js', async () => {
+    await assertThisMethodCallSources('widget.js', assertCachedCalls);
+  }, 120_000);
+
+  it('distinguishes a nested assignment with the same property name', async () => {
+    const assignment = 'function Widget() {                                 this.layout =';
+    await assertCachedCalls(
+      {
+        'widget.js': `function outerCall() {}
+function innerCall() {}
+${assignment}
+  function () { this.layout = () => innerCall(); outerCall(); };
+}
+`,
+      },
+      [
+        `Method:widget.js:Widget.layout@2:${assignment.indexOf('this.layout')} -> Function:widget.js:outerCall`,
+        'Method:widget.js:Widget.fn@3:2.layout@3:16 -> Function:widget.js:innerCall',
+      ],
+    );
+  }, 120_000);
+
+  it('keeps nested functions and callbacks as separate call sources', async () => {
+    const nested = 'Function:widget.js:Widget.constructor.fn@6:18.nested@8:6#0';
+    const method = 'Method:widget.js:Widget.constructor.layout@6:4';
+    await assertCachedCalls(
+      {
+        'widget.js': `function direct() {}
+function insideNested() {}
+function insideCallback() {}
+function register(callback) {}
+class Widget {
+  constructor() {
+    this.layout = () => {
+      direct();
+      function nested() { insideNested(); }
+      nested();
+      register(() => insideCallback());
+    };
+  }
+}
+`,
+      },
+      [
+        `${nested} -> Function:widget.js:insideNested`,
+        'Function:widget.js:Widget.constructor.fn@6:18.fn@10:15 -> Function:widget.js:insideCallback',
+        `${method} -> Function:widget.js:direct`,
+        `${method} -> ${nested}`,
+        `${method} -> Function:widget.js:register`,
+      ],
+    );
+  }, 120_000);
 });

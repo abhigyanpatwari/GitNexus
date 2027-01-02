@@ -70,10 +70,13 @@ describe('the sources the lexical-binding benchmark hashes', () => {
       'src/core/ingestion/languages/typescript.ts',
       'src/core/ingestion/scope-extractor-bridge.ts',
       'src/core/ingestion/languages/typescript/captures.ts',
-      'src/core/ingestion/languages/typescript/js-const-resolver.ts',
+      'src/core/ingestion/languages/typescript/framework-constant-paths.ts',
+      'src/core/ingestion/languages/typescript/js-const-operands.ts',
       'src/core/ingestion/route-extractors/route-path.ts',
       'src/core/ingestion/route-extractors/lexical-bindings.ts',
       '../gitnexus-shared/src/scope-resolution/name-claims.ts',
+      '../gitnexus-shared/src/scope-resolution/partition-point.ts',
+      '../gitnexus-shared/src/scope-resolution/scope-tree.ts',
     ]) {
       expect(hashed.has(file), file).toBe(true);
     }

@@ -21,7 +21,20 @@ describe.each([['JavaScript', javascriptProvider, JavaScript, 'js', 'cjs', 'mjs'
   '%s module-kind capture',
   (_, provider, grammar, extension, commonJsExtension, esmExtension) => {
     it.each([
+      ['function load() { return require("./dep"); }', extension, true],
+      ['const label = "require module exports";', extension, false],
+      ['function load() { return 1; }', extension, false],
+      ['this.value = 1;', commonJsExtension, true],
+    ] as const)('classifies %j in .%s as %s', (source, suffix, expected) => {
+      const parser = new Parser();
+      parser.setLanguage(grammar);
+      const { rootNode } = parser.parse(source);
+      expect(isCommonJsModule(rootNode, `module.${suffix}`)).toBe(expected);
+    });
+
+    it.each([
       ['module.exports.value = 1;', extension, true],
+      ['exports.value = 1;', extension, true],
       ['export {}; module.exports.value = 1;', extension, false],
       ['import "./dep"; module.exports.value = 1;', extension, false],
       ['export {}; module.exports.value = 1;', commonJsExtension, true],

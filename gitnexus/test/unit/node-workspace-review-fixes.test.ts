@@ -5,7 +5,7 @@
  *    and test trees are never roots
  *  - the package map is memoised per repo root and can be invalidated
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -58,9 +58,7 @@ describe('B2 — rootless `exports` refuses the bare specifier', () => {
       JSON.stringify({ name: '@repo/rooted', exports: { '.': './src/index.ts' } }),
     );
     r.w('packages/rooted/src/index.ts', 'export const ok = 1;\n');
-    // exports as a bare STRING — Node's shorthand for `{".": "<string>"}`. The
-    // walker's `currentSubpath === ''` default treats a top-level string as the
-    // root export directly.
+    // A bare string is Node's shorthand for the root export.
     r.w(
       'packages/stringform/package.json',
       JSON.stringify({ name: '@repo/stringform', exports: './src/index.ts' }),
@@ -84,21 +82,21 @@ describe('B2 — rootless `exports` refuses the bare specifier', () => {
     expect(pkgs!.byName.get('@repo/subonly')?.entries).toEqual([]);
     expect(pkgs!.byName.get('@repo/submain')?.entries).toEqual([]);
     // The subpath the map DOES declare still resolves.
-    // Entries are extension-less stems.
+    // Keep the declared extension so it can select the right source family.
     expect(pkgs!.byName.get('@repo/subonly')?.subpathExports.get('feature')).toEqual([
-      'packages/subonly/src/feature',
+      'packages/subonly/src/feature.ts',
     ]);
   });
 
   it('a `"."` export still resolves the root', async () => {
     const pkgs = await loadNodeWorkspacePackages(dir);
-    expect(pkgs!.byName.get('@repo/rooted')?.entries).toEqual(['packages/rooted/src/index']);
+    expect(pkgs?.byName.get('@repo/rooted')?.entries).toEqual(['packages/rooted/src/index.ts']);
   });
 
   it('a string-form `exports` (Node shorthand for `{".": "..."}`) resolves the root', async () => {
     const pkgs = await loadNodeWorkspacePackages(dir);
     expect(pkgs!.byName.get('@repo/stringform')?.entries).toEqual([
-      'packages/stringform/src/index',
+      'packages/stringform/src/index.ts',
     ]);
   });
 
@@ -110,7 +108,7 @@ describe('B2 — rootless `exports` refuses the bare specifier', () => {
     expect(pkg!.entries).toEqual([]);
     // The pattern itself IS recorded (so `@repo/patternonly/anything` still
     // resolves) — the refusal is scoped to the bare specifier only.
-    expect(pkg!.subpathExports.get('*')).toEqual(['packages/patternonly/src/*']);
+    expect(pkg?.subpathExports.get('*')).toEqual(['packages/patternonly/src/*.ts']);
     expect(
       resolveNodeWorkspaceImport(
         '@repo/patternonly/anything',
@@ -247,6 +245,102 @@ describe('test/ is never a nested workspace root', () => {
   });
 });
 
+it('lists a shared installation once across linked consumers and scopes', async () => {
+  const { dir, w } = mkRepo('gn-installations-');
+  const root = fs.realpathSync.native(dir);
+  const file = (name: string) => path.join(root, name);
+  try {
+    const name = '@demo/host';
+    w('package.json', JSON.stringify({ name, exports: './chosen.js' }));
+    w('chosen.ts', 'export function draw() {return 1}\n');
+    for (const owner of ['one', 'two', 'other']) w(owner + '/package.json', '{}');
+    const modules = file('shared/node_modules');
+    const scope = path.join(modules, '@demo');
+    const mounted = file('mounted/node_modules');
+    fs.mkdirSync(scope, { recursive: true });
+    fs.mkdirSync(mounted, { recursive: true });
+    fs.symlinkSync(root, path.join(scope, 'host'), 'junction');
+    fs.symlinkSync(scope, path.join(mounted, '@demo'), 'junction');
+    for (const owner of ['one', 'two'])
+      fs.symlinkSync(mounted, file(owner + '/node_modules'), 'junction');
+    const reads = vi.spyOn(fs.promises, 'readdir');
+    try {
+      const packages = await loadNodeWorkspacePackages(root, { fresh: true });
+      const from = (owner: string) =>
+        resolveNodeWorkspaceImport(name, packages, new Set(['chosen.ts']), {
+          loader: 'require',
+          typescript: true,
+          node: true,
+          selfReferenceFrom: owner + '/view.cts',
+        });
+      expect(from('one')).toBe('chosen.ts');
+      expect(from('two')).toBe('chosen.ts');
+      expect(from('other')).toBeNull();
+      const installed = reads.mock.calls
+        .map(([p]) => String(p))
+        .filter((p) => p.startsWith(root) && p.split(path.sep).includes('node_modules'));
+      expect(installed.sort()).toEqual([modules, scope, mounted].sort());
+    } finally {
+      reads.mockRestore();
+    }
+  } finally {
+    rm(dir);
+  }
+});
+
+it.each(['node_modules', 'node_modules/@demo'])(
+  'distinguishes an unreadable shared %s from a missing directory',
+  async (parent) => {
+    const { dir, w } = mkRepo('gn-unreadable-');
+    const root = fs.realpathSync.native(dir);
+    const hidden = path.join(root, 'shared', parent);
+    const name = parent === 'node_modules' ? 'host' : '@demo/host';
+    const chosen = 'packages/lib/chosen.ts';
+    const readdir = fs.promises.readdir;
+    const reads = vi.spyOn(fs.promises, 'readdir');
+    try {
+      w('package.json', JSON.stringify({ workspaces: ['packages/*'] }));
+      w('packages/lib/package.json', JSON.stringify({ name, exports: './chosen.js' }));
+      w(chosen, 'export function draw() {return 1}\n');
+      for (const owner of ['', 'alias/near']) {
+        const modules = path.join(root, owner, parent);
+        fs.mkdirSync(modules, { recursive: true });
+        fs.symlinkSync(path.join(root, 'packages/lib'), path.join(modules, 'host'), 'junction');
+      }
+      fs.mkdirSync(hidden, { recursive: true });
+      fs.symlinkSync(
+        path.join(root, 'shared/node_modules'),
+        path.join(root, 'alias/node_modules'),
+        'junction',
+      );
+      // A directory can be traversable without being listable. Inject the error
+      // at enumeration so this works under elevated privileges and on Windows.
+      for (const code of ['EACCES', 'ENOENT']) {
+        reads.mockImplementation(async (entry, options) => {
+          if (String(entry) === hidden) throw Object.assign(new Error(code), { code });
+          return readdir(entry, options);
+        });
+        const packages = await loadNodeWorkspacePackages(root, { fresh: true });
+        const from = (owner: string) =>
+          resolveNodeWorkspaceImport(name, packages, new Set([chosen]), {
+            loader: 'require',
+            typescript: true,
+            node: true,
+            selfReferenceFrom: owner + '/use.cts',
+          });
+        const expected = code === 'ENOENT' ? chosen : null;
+        expect(from('shared')).toBe(expected);
+        expect(from('alias')).toBe(expected);
+        expect(from('alias/near')).toBe(chosen);
+        expect(from('other')).toBe(chosen);
+      }
+    } finally {
+      reads.mockRestore();
+      rm(dir);
+    }
+  },
+);
+
 describe('M9 — per-repo memo', () => {
   let dir: string;
   beforeAll(() => {
@@ -363,7 +457,7 @@ describe('M6 — name collision: the root package always wins over an admitted n
     const winner = pkgs!.byName.get('@repo/dup');
     expect(winner).toBeDefined();
     expect(winner!.dir).toBe('');
-    expect(winner!.entries).toEqual(['root-src/index']);
+    expect(winner?.entries).toEqual(['root-src/index.ts']);
     // Repeated scans (memo invalidated each time) keep picking the same winner.
     invalidateNodeWorkspacePackages(dir);
     const second = await loadNodeWorkspacePackages(dir);

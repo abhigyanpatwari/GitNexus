@@ -3,6 +3,7 @@
     "ambiguous.ts:4:0 TS2308",
     "direct-mixed.ts:1:34 TS2308",
     "entry.ts:102:12 TS2339",
+    "entry.ts:108:6 TS1362",
     "entry.ts:11:2 TS1362",
     "entry.ts:13:13 TS2339",
     "entry.ts:15:17 TS2339",

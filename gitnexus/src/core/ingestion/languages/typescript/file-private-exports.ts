@@ -24,11 +24,10 @@ export function hasFilePrivateExportSemantics(filePath: string, content: string)
     if (tree.rootNode.hasError) return false;
     const evidence = collectEsmExportEvidence(
       tree.rootNode,
-      filePath,
       content,
       fixedNodeModuleFormat(filePath),
     );
-    if (!evidence || evidence.commonJs) return false;
+    if (evidence.commonJs) return false;
     let isModule = false;
     for (const statement of tree.rootNode.namedChildren) {
       // Ambient modules and global augmentations publish otherwise unexported types.

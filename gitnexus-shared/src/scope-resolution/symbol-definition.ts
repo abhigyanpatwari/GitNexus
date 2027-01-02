@@ -231,6 +231,8 @@ export interface SymbolDefinition {
   isDefaultExport?: boolean;
   /** Explicit names of an aliased or default binding. Empty for default-only bindings. */
   namedExports?: readonly string[];
+  /** Public name with its own binding, even when initialized from this declaration. */
+  independentExport?: string;
   /** Canonical public names that bind this declaration only in type positions. */
   typeOnlyExports?: readonly string[];
   /** Links Method/Constructor/Property to owning Class/Struct/Trait nodeId */

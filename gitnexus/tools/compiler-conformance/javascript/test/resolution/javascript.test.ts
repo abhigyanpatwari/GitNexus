@@ -1132,6 +1132,14 @@ try { rejectedSibling([new T()]); } catch (error) {
   console.log(error.name);
 }
 console.log(...outer(), sibling([new T()]));
+function unproved() {
+  /** @typedef {unknown} T */
+  /** @param {T[]} xs */
+  function opaqueAlias(xs) {
+    // @ts-expect-error The local typedef makes the element unknown.
+    return xs[0].save();
+  }
+}
 `,
     'keys.cjs': `class User { save() { return 'User'; } }
 class Decoy { save() { return 'Decoy'; } }
@@ -1188,8 +1196,9 @@ console.log(localArray(new Array(new T())), templateArray([new Actual()]), array
     ['viaField', 'save', []],
     ['templateArray', 'save', []],
     ['arraySugar', 'save', ['Method:names.cjs:T.save#0']],
-    ['localAlias', 'save', []],
-    ['uniqueAlias', 'actualOnly', []],
+    ['localAlias', 'save', ['Method:local-alias.cjs:Actual.save#0']],
+    ['uniqueAlias', 'actualOnly', ['Method:local-alias.cjs:Actual.actualOnly#0']],
+    ['opaqueAlias', 'save', []],
     ['rejectedLocal', 'nominalOnly', []],
     ['rejectedSibling', 'actualOnly', []],
     ['sibling', 'save', ['Method:local-alias.cjs:T.save#0']],
@@ -1202,6 +1211,34 @@ console.log(localArray(new Array(new T())), templateArray([new Actual()]), array
     expect(targets).toEqual(expected);
   });
 
+  it.each<readonly [OutcomeSite, string, readonly string[]]>([
+    [
+      ['local-alias.cjs', 6, 35, 'save', 'call'],
+      'outer.localAlias@5:2',
+      ['Actual.save#0:6:35:6:47'],
+    ],
+    [
+      ['local-alias.cjs', 8, 36, 'actualOnly', 'call'],
+      'outer.uniqueAlias@7:2',
+      ['Actual.actualOnly#0:8:36:8:54'],
+    ],
+    [['local-alias.cjs', 12, 11, 'nominalOnly', 'call'], 'outer.rejectedLocal@9:2', []],
+    [['local-alias.cjs', 21, 30, 'save', 'call'], 'sibling', ['T.save#0:21:30:21:42']],
+    [['local-alias.cjs', 25, 9, 'actualOnly', 'call'], 'rejectedSibling', []],
+  ])(
+    'checks the declaration and call span for the visible JSDoc type at %j',
+    (site, caller, expected) => {
+      const source = 'Function:local-alias.cjs:' + caller;
+      const calls = getRelationships(result(), 'CALLS')
+        .filter(({ rel }) => rel.sourceId === source)
+        .map(({ rel }) => rel.id);
+      expect(calls).toEqual(
+        expected.map((target) => 'rel:CALLS:' + source + '->Method:local-alias.cjs:' + target),
+      );
+      expect(suppressionReasonsAt(result(), site)).toEqual([]);
+    },
+  );
+
   it.each<readonly [OutcomeSite]>([
     [['keys.cjs', 6, 31, 'save', 'call']],
     [['keys.cjs', 8, 33, 'save', 'call']],
@@ -1210,9 +1247,7 @@ console.log(localArray(new Array(new T())), templateArray([new Actual()]), array
     [['names.cjs', 18, 9, 'nominalOnly', 'call']],
     [['names.cjs', 23, 9, 'nominalOnly', 'call']],
     [['names.cjs', 30, 22, 'save', 'call']],
-    [['local-alias.cjs', 6, 35, 'save', 'call']],
-    [['local-alias.cjs', 8, 36, 'actualOnly', 'call']],
-    [['local-alias.cjs', 12, 11, 'nominalOnly', 'call']],
+    [['local-alias.cjs', 37, 11, 'save', 'call']],
   ])('retains the unresolved call at %j', (site) => {
     expect(suppressionReasonsAt(result(), site)).toEqual(['receiver-unresolved']);
   });

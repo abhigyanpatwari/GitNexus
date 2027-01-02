@@ -29,7 +29,7 @@ import { classifyBinaryHeader } from '../../src/core/lbug/extension-load-error.j
  *     entry symbol `napi_register_module_v1` (a node-ABI-pinned binary would
  *     not) — this works cross-platform because the symbol name is an ASCII
  *     string in the binary on linux/macOS/Windows alike.
- *   - tree-sitter language ABI: pinned `tree-sitter@0.21.1` (#1922) — verified
+ *   - tree-sitter language ABI: pinned `tree-sitter@0.25.1` — verified
  *     by the load+parse smoke in parser-loader-abi.test.ts.
  *
  * Two cohorts:
@@ -384,6 +384,42 @@ describe('prebuild workflow rebuild loop guard', () => {
   );
 });
 
+describe('JavaScript and TypeScript grammar binaries', () => {
+  it.each(TUPLES)(
+    'installs the audited JavaScript and native TypeScript grammars for %s',
+    (tuple) => {
+      const [platform, arch] = tuple.split('-');
+      const js = 'tree-sitter-javascript.node';
+      const bundled = path.join(GITNEXUS_ROOT, 'prebuilds/bundled/tree-sitter-javascript@0.25.0');
+      const direct = readFileSync(
+        path.join(NODE_MODULES, 'tree-sitter-javascript/prebuilds', tuple, js),
+      );
+      expect(direct.equals(readFileSync(path.join(bundled, tuple, js)))).toBe(true);
+      const ts = readFileSync(
+        path.join(
+          NODE_MODULES,
+          'tree-sitter-typescript/prebuilds',
+          tuple,
+          'tree-sitter-typescript-next.node',
+        ),
+      );
+      for (const bytes of [direct, ts]) {
+        expect(classifyBinaryHeader(bytes, bytes.length, platform as NodeJS.Platform, arch)).toBe(
+          'valid',
+        );
+        expect(bytes.includes(NAPI_SYMBOL)).toBe(true);
+      }
+      if (platform === 'linux') {
+        expect(direct.includes('GLIBCXX_')).toBe(false);
+        const versions = direct.toString('latin1').match(/GLIBC_[\d.]+/g) ?? [];
+        expect(
+          versions.filter((v) => v.localeCompare('GLIBC_2.17', 'en', { numeric: true }) > 0),
+        ).toEqual([]);
+      }
+    },
+  );
+});
+
 describe('bundled Linux repairs', () => {
   const dir = path.join(GITNEXUS_ROOT, 'prebuilds/bundled');
   const manifest = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
@@ -394,7 +430,6 @@ describe('bundled Linux repairs', () => {
     ['tree-sitter-java', '0.23.5', 'arm64'],
     ['tree-sitter-ruby', '0.23.1', 'arm64'],
     ['tree-sitter-javascript', '0.23.1', 'arm64'],
-    ['tree-sitter-typescript', '0.23.2', 'arm64'],
   ];
 
   it.each(repairs)('%s@%s linux-%s: installed bytes, architecture and ABI limit', (...repair) => {
@@ -422,7 +457,7 @@ describe('bundled Linux repairs', () => {
     // Independent audit pin: review regenerated artifacts and their provenance
     // before updating this hash. Parse/stringify ignores formatting-only changes.
     expect(createHash('sha256').update(JSON.stringify(manifest)).digest('hex')).toBe(
-      '7ef5c49d00210c02d36d60978c4468a46b3474956765b71afb64accd88229676',
+      'ce591420b4460653eb6c2e7e18e25df1ec238377e8275d748293ad4419abc53f',
     );
     expect(manifest.schemaVersion).toBe(2);
     expect(

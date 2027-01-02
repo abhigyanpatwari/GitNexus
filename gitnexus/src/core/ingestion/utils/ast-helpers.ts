@@ -1570,47 +1570,44 @@ export const findObjectLiteralBindingInfo = (
     readonly includeOwnerName?: boolean;
   },
 ): ObjectLiteralBindingInfo | null => {
-  // ── Phase A: walk up from node, count `object` ancestors, find declarator
-  let current: SyntaxNode | null = node;
-  let objectDepth = 0;
-  let declarator: SyntaxNode | null = null;
+  const nameNode = findObjectLiteralBindingName(node);
+  if (!nameNode) return null;
 
-  while (current) {
+  const declaration = nameNode.parent?.parent;
+  const ownerLabel = declaration?.type === 'variable_declaration' ? 'Variable' : 'Const';
+  return {
+    ownerId: generateId(ownerLabel, `${filePath}:${nameNode.text}`),
+    ...(options?.includeOwnerName === true ? { ownerName: nameNode.text } : {}),
+  };
+};
+
+function objectLiteralDeclarator(node: SyntaxNode): SyntaxNode | null {
+  let sawObject = false;
+  for (let current: SyntaxNode | null = node; current; current = current.parent) {
     if (current.type === 'object') {
-      objectDepth += 1;
+      // A nested object does not publish its members on the outer binding.
+      if (sawObject) return null;
+      sawObject = true;
     }
-
-    if (current !== node && current.type === 'array') {
-      // `const handlers = [{ run() {} }]` has no `handlers.run` member.
-      // Crossing the array would mint a confident but false owner edge; keep
-      // the existing conservative under-approximation used for nested objects.
-      return null;
-    }
-
-    if (current.type === 'variable_declarator' && objectDepth >= 1) {
-      if (objectDepth > 1) {
-        // Method belongs to a nested object literal; safe under-approximation.
-        return null;
-      }
-      declarator = current;
-      break;
-    }
-
+    if (sawObject && current.type === 'variable_declarator') return current;
+    // An array, IIFE or class cannot pass a member up to the binding.
     if (
       current !== node &&
-      (FUNCTION_NODE_TYPES.has(current.type) || CLASS_CONTAINER_TYPES.has(current.type))
-    ) {
-      // Function/class container encountered before owning declarator
-      // (e.g. IIFE-wrapped object literal). Bail out.
+      (current.type === 'array' ||
+        FUNCTION_NODE_TYPES.has(current.type) ||
+        CLASS_CONTAINER_TYPES.has(current.type))
+    )
       return null;
-    }
-
-    current = current.parent;
   }
+  return null;
+}
 
+/** Return the file-scope identifier that owns the object literal or its member. */
+export function findObjectLiteralBindingName(node: SyntaxNode): SyntaxNode | null {
+  const declarator = objectLiteralDeclarator(node);
   if (!declarator) return null;
 
-  // ── Phase B: declarator must live at file scope (program / export_statement)
+  // The declarator must live at file scope (program / export_statement)
   // with no function, class, or block-statement ancestor in between.
   let anc: SyntaxNode | null = declarator.parent;
   while (anc) {
@@ -1627,15 +1624,8 @@ export const findObjectLiteralBindingInfo = (
   }
 
   const nameNode = declarator.childForFieldName?.('name');
-  if (!nameNode || nameNode.type !== 'identifier') return null;
-
-  const declaration = declarator.parent;
-  const ownerLabel = declaration?.type === 'variable_declaration' ? 'Variable' : 'Const';
-  return {
-    ownerId: generateId(ownerLabel, `${filePath}:${nameNode.text}`),
-    ...(options?.includeOwnerName === true ? { ownerName: nameNode.text } : {}),
-  };
-};
+  return nameNode?.type === 'identifier' ? nameNode : null;
+}
 
 /**
  * Find the owner of a member assigned by `<Owner>.prototype.<member> = fn`
@@ -1654,17 +1644,45 @@ export const findObjectLiteralBindingInfo = (
 export const findMemberAssignmentOwnerInfo = (
   node: SyntaxNode,
   filePath: string,
+  context: {
+    readonly provider?: Pick<
+      LanguageProvider,
+      'isAssignmentOwnerShadowed' | 'rename' | 'resolveContainerTypeOwner'
+    >;
+    readonly callableBindings?: ReadonlyMap<number, string>;
+    owners?: ReturnType<typeof assignmentOwners>;
+  } = {},
 ): ObjectLiteralBindingInfo | null => {
-  const ownerName = prototypeAssignmentOwnerName(node) ?? thisAssignmentOwnerName(node);
-  if (ownerName === null) return null;
+  const { provider } = context;
+  const canonical = provider?.isAssignmentOwnerShadowed
+    ? provider.rename?.canonicalName
+    : undefined;
+  const prototype = prototypeAssignmentOwnerName(node, canonical);
+  // A lexical receiver belongs to its enclosing function, even inside a
+  // same-named local declaration. Use the exact published binding when available.
+  if (prototype === null && context.callableBindings) {
+    const binding = thisAssignmentOwnerBinding(node);
+    if (!binding) return null;
+    const ownerId = context.callableBindings.get(binding.id);
+    return ownerId ? { ownerId, ownerName: binding.text } : null;
+  }
+  const receiver = prototype ?? thisAssignmentOwnerName(node);
+  if (receiver === null) return null;
 
   const root = (node as { tree?: { rootNode?: SyntaxNode } }).tree?.rootNode;
-  if (!root) return null;
+  const name = canonical?.(receiver) ?? receiver;
+  if (!root || (prototype !== null && provider?.isAssignmentOwnerShadowed?.(node, name, root)))
+    return null;
 
-  const ownerLabel = prototypeOwnerLabel(root, ownerName);
-  if (ownerLabel === null) return null;
-
-  return { ownerId: generateId(ownerLabel, `${filePath}:${ownerName}`), ownerName };
+  context.owners ??= assignmentOwners(
+    root,
+    filePath,
+    canonical,
+    provider?.resolveContainerTypeOwner,
+  );
+  const owner = context.owners.get(name);
+  if (!owner) return null;
+  return { ownerId: generateId(owner.label, `${filePath}:${owner.name}`), ownerName: owner.name };
 };
 
 /** Right-hand-side node types that make an assignment a callable binding. */
@@ -1682,14 +1700,18 @@ const CALLABLE_ASSIGNMENT_VALUE_TYPES: ReadonlySet<string> = new Set([
  * `getClass().prototype.c = …` name an owner this layer cannot resolve to a
  * definition, so they are left alone rather than attributed to a guess.
  */
-export const prototypeAssignmentOwnerName = (assignment: SyntaxNode): string | null => {
+export const prototypeAssignmentOwnerName = (
+  assignment: SyntaxNode,
+  canonical?: (name: string) => string,
+): string | null => {
   const left = callableAssignmentTarget(assignment);
   if (left === null) return null;
 
   const protoRef = left.childForFieldName('object');
   if (protoRef === null || protoRef.type !== 'member_expression') return null;
 
-  if (protoRef.childForFieldName('property')?.text !== 'prototype') return null;
+  const property = protoRef.childForFieldName('property')?.text;
+  if (!property || (canonical?.(property) ?? property) !== 'prototype') return null;
 
   const owner = protoRef.childForFieldName('object');
   if (owner === null || owner.type !== 'identifier') return null;
@@ -1697,15 +1719,14 @@ export const prototypeAssignmentOwnerName = (assignment: SyntaxNode): string | n
   return owner.text;
 };
 
-/** The `member_expression` being assigned a function value, or null. */
+/** The target of a callable assignment. Callers check its receiver. */
 const callableAssignmentTarget = (assignment: SyntaxNode): SyntaxNode | null => {
   if (assignment.type !== 'assignment_expression') return null;
 
   const right = assignment.childForFieldName('right');
   if (right === null || !CALLABLE_ASSIGNMENT_VALUE_TYPES.has(right.type)) return null;
 
-  const left = assignment.childForFieldName('left');
-  return left !== null && left.type === 'member_expression' ? left : null;
+  return assignment.childForFieldName('left');
 };
 
 /**
@@ -1720,7 +1741,10 @@ const callableAssignmentTarget = (assignment: SyntaxNode): SyntaxNode | null => 
  * method never reaches here: parse-worker resolves its owner from the
  * enclosing class container first.
  */
-export const thisAssignmentOwnerName = (assignment: SyntaxNode): string | null => {
+export const thisAssignmentOwnerName = (assignment: SyntaxNode): string | null =>
+  thisAssignmentOwnerBinding(assignment)?.text ?? null;
+
+function thisAssignmentOwnerBinding(assignment: SyntaxNode): SyntaxNode | null {
   const left = callableAssignmentTarget(assignment);
   if (left === null) return null;
   if (left.childForFieldName('object')?.type !== 'this') return null;
@@ -1729,7 +1753,7 @@ export const thisAssignmentOwnerName = (assignment: SyntaxNode): string | null =
     if (anc.type === 'arrow_function') continue;
     if (anc.type === 'function_declaration') {
       const name = anc.childForFieldName('name');
-      return name !== null && name.type === 'identifier' ? name.text : null;
+      return name !== null && name.type === 'identifier' ? name : null;
     }
     // Any other receiver-binding form (function_expression, method_definition,
     // generator) owns the `this` but gives this layer no module-scope name to
@@ -1737,17 +1761,20 @@ export const thisAssignmentOwnerName = (assignment: SyntaxNode): string | null =
     if (FUNCTION_NODE_TYPES.has(anc.type) || CLASS_CONTAINER_TYPES.has(anc.type)) return null;
   }
   return null;
-};
+}
 
 /**
  * True when `node` is a `X.prototype.Y = <function>` or `this.Y = <function>`
  * assignment — i.e. a callable MEMBER rather than a free function.
  *
- * Takes the ASSIGNMENT node, because that is what the `@definition.function`
- * capture is anchored on and therefore what `provider.labelOverride` receives.
+ * The graph query captures the assignment, which retains both the receiver
+ * and the callable being installed.
  */
-export const isPrototypeMemberAssignmentNode = (node: SyntaxNode): boolean =>
-  prototypeAssignmentOwnerName(node) !== null || isThisMemberAssignmentNode(node);
+export const isPrototypeMemberAssignmentNode = (
+  node: SyntaxNode,
+  canonical?: (name: string) => string,
+): boolean =>
+  prototypeAssignmentOwnerName(node, canonical) !== null || isThisMemberAssignmentNode(node);
 
 /**
  * True when `node` is `module.exports = <anonymous function>` (#2723).
@@ -1786,45 +1813,45 @@ export const isThisMemberAssignmentNode = (node: SyntaxNode): boolean => {
   return left !== null && left.childForFieldName('object')?.type === 'this';
 };
 
-/**
- * The label the owner named by {@link prototypeAssignmentOwnerName} carries in
- * the graph, so the owner edge points at the node that actually exists.
- * Returns null when the file declares no such module-scope name.
- */
-const prototypeOwnerLabel = (root: SyntaxNode, ownerName: string): 'Class' | 'Function' | null => {
+/** A callable binding emits a Function node. A class expression or imported
+ * value can have another graph label, so those bindings provide no owner. */
+const prototypeOwnerLabel = (decl: SyntaxNode): 'Class' | 'Function' | null => {
+  if (decl.type === 'class_declaration') return 'Class';
+  if (decl.type === 'function_declaration' || decl.type === 'generator_function_declaration')
+    return 'Function';
+  if (decl.type !== 'variable_declarator') return null;
+  const value = decl.childForFieldName('value');
+  return value && CALLABLE_ASSIGNMENT_VALUE_TYPES.has(value.type) ? 'Function' : null;
+};
+
+/** Build once per file with assigned members. Compare binding names but
+ * retain declaration spellings for graph IDs. Two declarations are ambiguous. */
+function assignmentOwners(
+  root: SyntaxNode,
+  filePath: string,
+  canonical?: (name: string) => string,
+  resolveType?: LanguageProvider['resolveContainerTypeOwner'],
+) {
+  const owners = new Map<string, { name: string; label: NodeLabel } | null>();
+  function record(decl: SyntaxNode) {
+    const label = prototypeOwnerLabel(decl);
+    if (!label) return;
+    const name = decl.childForFieldName('name')?.text;
+    if (!name) return;
+    const key = canonical?.(name) ?? name;
+    // Class definitions can qualify an escaped spelling differently from functions.
+    const type = label === 'Class' && name !== key ? resolveType?.(decl, filePath) : null;
+    owners.set(key, owners.has(key) || type === false ? null : (type ?? { name, label }));
+  }
   for (const child of root.namedChildren) {
     const decl = child.type === 'export_statement' ? child.childForFieldName('declaration') : child;
-    if (decl === null) continue;
-
-    if (decl.childForFieldName('name')?.text === ownerName) {
-      if (decl.type === 'class_declaration') return 'Class';
-      if (decl.type === 'function_declaration' || decl.type === 'generator_function_declaration')
-        return 'Function';
-    }
-
-    // `var Foo = function () {}` / `const Foo = () => {}` / `const Foo = class {}`.
-    // The dominant pre-ES6 constructor form, and the population this whole
-    // change targets. Without it `prototypeOwnerLabel` returned null, the
-    // member fell back to an UNQUALIFIED `Method:<file>:<member>` id, and two
-    // constructors defining the same member name in one file collapsed onto a
-    // single node with no owner edges at all (#2729 review F6).
-    if (!VARIABLE_DECLARATION_NODE_TYPES.has(decl.type)) continue;
-    for (const declarator of decl.namedChildren) {
-      if (declarator.type !== 'variable_declarator') continue;
-      if (declarator.childForFieldName('name')?.text !== ownerName) continue;
-      const value = declarator.childForFieldName('value');
-      if (value === null) continue;
-      // Only a callable value is claimed. A closure binding reliably emits
-      // `Function:<file>:<name>` (the #2687/#2693 convention), so the owner id
-      // resolves to a node that exists. A class EXPRESSION or a require()-bound
-      // value names an owner whose node label this layer cannot predict —
-      // claim none rather than point an edge at a node that may not exist,
-      // which is the same defect class this fix exists to remove.
-      if (CALLABLE_ASSIGNMENT_VALUE_TYPES.has(value.type)) return 'Function';
-    }
+    if (!decl) continue;
+    if (VARIABLE_DECLARATION_NODE_TYPES.has(decl.type)) {
+      for (const declarator of decl.namedChildren) record(declarator);
+    } else record(decl);
   }
-  return null;
-};
+  return owners;
+}
 
 /** Declaration nodes carrying `variable_declarator` children (JS/TS). */
 const VARIABLE_DECLARATION_NODE_TYPES: ReadonlySet<string> = new Set([
@@ -2251,29 +2278,22 @@ export const createLeadingDocDescriptionExtractor = (
 /** Convert a tree-sitter node to a `Capture` with 1-based line numbers
  *  (matching RFC §2.1). The tag includes the leading `@`. */
 export function nodeToCapture(name: string, node: SyntaxNode): Capture {
-  return {
-    name,
-    range: {
-      startLine: node.startPosition.row + 1,
-      startCol: node.startPosition.column,
-      endLine: node.endPosition.row + 1,
-      endCol: node.endPosition.column,
-    },
-    text: node.text,
-  };
+  return syntheticCapture(name, node, node.text);
 }
 
 /** Build a `Capture` whose range mirrors `atNode` but whose `text` is
  *  caller-supplied. Used to synthesize markers that don't have a
  *  corresponding source token. */
 export function syntheticCapture(name: string, atNode: SyntaxNode, text: string): Capture {
+  const start = atNode.startPosition;
+  const end = atNode.endPosition;
   return {
     name,
     range: {
-      startLine: atNode.startPosition.row + 1,
-      startCol: atNode.startPosition.column,
-      endLine: atNode.endPosition.row + 1,
-      endCol: atNode.endPosition.column,
+      startLine: start.row + 1,
+      startCol: start.column,
+      endLine: end.row + 1,
+      endCol: end.column,
     },
     text,
   };

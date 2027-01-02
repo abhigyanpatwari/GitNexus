@@ -10,8 +10,9 @@
  *     `undefined`, which `typescriptArityCompatibility` treats as
  *     "max unknown" — the candidate stays eligible at
  *     `argCount >= required` (mirrors Python `*args` / C# `params`).
- *   - Optional (`p?: T`) and defaulted (`p: T = …`) parameters both
- *     contribute to `optionalCount`;
+ *   - Optional (`p?: T`) and trailing defaulted (`p: T = …`) parameters
+ *     contribute to `optionalCount`. Defaults preceding a required slot
+ *     can receive undefined but still count toward the minimum.
  *     `requiredParameterCount = total − optionalCount`.
  *   - `parameterTypes` collects declared type-annotation text for
  *     overload narrowing; TypeScript supports function overloading
@@ -55,6 +56,8 @@ import type { ParameterInfo } from '../../method-types.js';
 import { typescriptMethodConfig } from '../../method-extractors/configs/typescript-javascript.js';
 import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
 import { callableFieldSignature, enclosingCallableField } from './callable-fields.js';
+import { writtenVoidParameter } from './argument-evidence.js';
+import { isWrittenTuple, writtenRestAllowsEmpty } from './tuple-elements.js';
 
 interface TsArityMetadata {
   readonly parameterCount: number | undefined;
@@ -65,6 +68,7 @@ interface TsArityMetadata {
 
 function overloadParameterType(parameter: ParameterInfo): string {
   if (parameter.rawType != null) return parameter.rawType;
+  if (parameter.type) return parameter.type;
   // An unannotated identifier is implicit any. A binding pattern constrains the
   // argument's shape, and a rest parameter represents a sequence of arguments.
   if (parameter.isVariadic || parameter.name.startsWith('{') || parameter.name.startsWith('['))
@@ -92,12 +96,20 @@ export function computeTsArityMetadata(
   const { hasRest, optionalCount, requiredPrefix, types, needsWrittenTypes } = parameterMetadata(
     params,
     isOverloadSignature,
+    signature.type === 'method_definition',
   );
   const markedTypes = hasRest ? [...types, 'params'] : types;
 
-  // A field has one public signature. A rest tail leaves its required prefix
-  // intact, and a default before the last required parameter still takes a slot.
+  // Check the required prefix separately from the slots in a tuple rest.
+  // Keep the unbounded maximum and the existing graph identity.
+  const rest = hasRest ? params.at(-1)?.rawType : undefined;
+  const checkedRest =
+    hasRest &&
+    (isOverloadSignature ||
+      isWrittenTuple(rest) ||
+      (!!rest && signature.type === 'method_definition'));
   const minimum = hasRest ? undefined : params.length - optionalCount;
+  const prefix = checkedRest && rest ? restPrefix(params, requiredPrefix, rest) : requiredPrefix;
 
   // Only emit parameterTypes when at least one param carries a non-
   // empty type name. An array of all empty strings adds noise to the
@@ -108,17 +120,33 @@ export function computeTsArityMetadata(
 
   return {
     parameterCount: hasRest ? undefined : params.length,
-    requiredParameterCount: field ? requiredPrefix : minimum,
+    requiredParameterCount: field || checkedRest ? prefix : minimum,
     parameterTypes,
-    ...(isOverloadSignature && (needsWrittenTypes || hasRest)
+    // An assigned field signature may have parameters the initializer omits.
+    // Its scope cannot supply their types during invocation validation.
+    ...(needsWrittenTypes || checkedRest || signature.id !== fnNode.id
       ? { declaredParameterTypes: params.map(overloadParameterType) }
       : {}),
   };
 }
 
+// The registry checks arity before aliases can be resolved. A written void
+// can be omitted only if no required position follows it in the rest tuple.
+// Keep the declared types for the full argument check (including type aliases).
+function restPrefix(params: readonly ParameterInfo[], count: number, rest: string) {
+  if (!count || !params[count - 1].rawType?.includes('void')) return count;
+  if (!writtenRestAllowsEmpty(rest)) return count;
+  while (count && writtenVoidParameter(params[count - 1].rawType)) count--;
+  return count;
+}
+
 /** Collect parameter counts and normalized types together so overload
  * narrowing and field bounds agree on the same parameter positions. */
-function parameterMetadata(params: readonly ParameterInfo[], isOverloadSignature: boolean) {
+function parameterMetadata(
+  params: readonly ParameterInfo[],
+  isOverloadSignature: boolean,
+  method: boolean,
+) {
   let hasRest = false;
   let optionalCount = 0;
   let requiredPrefix = 0;
@@ -131,8 +159,17 @@ function parameterMetadata(params: readonly ParameterInfo[], isOverloadSignature
     else if (p.isOptional) optionalCount++;
     else requiredPrefix = index + 1;
     const t = stripGenericsAndArraySuffix(p.type ?? '');
-    if (isOverloadSignature && overloadParameterType(p) !== t) needsWrittenTypes = true;
-    if (t !== sharedTypes[index]) {
+    // The receiver-oriented projection can erase a void arm or the
+    // undefined accepted by a default before a later required argument.
+    // A single class method can implement an overloaded interface. Keep
+    // its written annotation when lookup erases a generic or array suffix.
+    if ((isOverloadSignature || (method && p.rawType)) && overloadParameterType(p) !== t)
+      needsWrittenTypes = true;
+    if ((!p.rawType && p.type) || p.rawType?.includes('void') || p.rawType?.includes('undefined'))
+      needsWrittenTypes = true;
+    // A missing annotation is a wildcard for overload selection. Keep this
+    // projection separate even when the graph preserves the same empty slot.
+    if (t === '' || t !== sharedTypes[index]) {
       normalized ??= sharedTypes.slice();
       normalized[index] = t;
     }

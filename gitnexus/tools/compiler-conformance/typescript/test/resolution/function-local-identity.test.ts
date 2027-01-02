@@ -80,6 +80,26 @@ describe('a function-local callable does not collide with a file-level one', () 
     ]);
   });
 
+  it('distinguishes recursion from a call touching the end of a local declaration', async () => {
+    const { calls } = await analyze(
+      'touch.ts',
+      [
+        'function save() {}',
+        'export function run(flag = false) {',
+        '  function save() { if (flag) save(); }save();',
+        '}',
+        'export function next() {',
+        '  function local() {}save();',
+        '}',
+      ].join('\n'),
+    );
+    expect(calls).toEqual([
+      'Function:touch.ts:next -> Function:touch.ts:save',
+      'Function:touch.ts:run -> Function:touch.ts:run.save@2:2',
+      'Function:touch.ts:run.save@2:2 -> Function:touch.ts:run.save@2:2',
+    ]);
+  });
+
   it('a closure inside a METHOD is qualified by the method, not just the class', async () => {
     // Before this, both closures qualified as `S.h` and collapsed — the class
     // was the only qualifier, so two methods' locals still collided.

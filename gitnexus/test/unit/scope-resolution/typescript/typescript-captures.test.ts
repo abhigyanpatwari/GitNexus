@@ -16,10 +16,15 @@
 import { describe, it, expect, vi } from 'vitest';
 import { parseSourceSafe } from '../../../../src/core/tree-sitter/safe-parse.js';
 import { getTsParser } from '../../../../src/core/ingestion/languages/typescript/query.js';
+import { propertyToken } from '../../../../src/core/ingestion/languages/typescript/index-signatures.js';
 import { synthesizeTsLocalImports } from '../../../../src/core/ingestion/languages/typescript/local-loaders.js';
 import { isRegistrationHandle } from '../../../../src/core/ingestion/ts-js-hoc-utils.js';
 import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
-import { emitTsScopeCaptures } from '../../../../src/core/ingestion/languages/typescript/captures.js';
+import {
+  dropRebindingFacts,
+  emitTsScopeCaptures,
+} from '../../../../src/core/ingestion/languages/typescript/captures.js';
+import { sourceRangeKey } from '../../../../src/core/ingestion/utils/ast-helpers.js';
 
 function tagsFor(src: string): string[][] {
   const matches = emitTsScopeCaptures(src, 'test.ts');
@@ -326,6 +331,42 @@ describe('emitTsScopeCaptures — imports (decomposed)', () => {
     expect(count).toBe(0);
   });
 
+  it.each(['test.ts', 'test.tsx'])(
+    'keeps inline import types separate from values in %s',
+    (file) => {
+      const type = 'import("./api", { with: { "resolution-mode": "require" } }).A.B.Item<T>';
+      const source = `let x: ${type}; let y: typeof import("./api").Item; const z = import("./api");`;
+      const matches = emitTsScopeCaptures(source, file);
+      const imports = matches.filter((m) => m['@import.statement']);
+      expect(imports.map((m) => [m['@import.kind'].text, !!m['@import.type-only']])).toEqual([
+        ['side-effect', true],
+        ['side-effect', true],
+        ['dynamic', false],
+      ]);
+      expect(imports[0]['@import.loader'].text).toBe('require');
+      const refs = matches.filter((m) => m['@reference.lookup-purpose']?.text === 'type');
+      expect(refs).toHaveLength(1);
+      expect(refs[0]['@reference.name'].text).toBe('Item');
+      expect(refs[0]['@reference.qualified-name'].text).toBe('A.B.Item');
+      expect(refs[0]['@reference.type_reference'].text).toBe(type);
+      const request = imports[0]['@import.statement'];
+      expect(request.text).toBe(type.slice(0, type.indexOf('.A.B')));
+      expect(request.range.startCol).toBe(source.indexOf('import('));
+      expect(request.range.endCol).toBe(source.indexOf('.A.B'));
+      expect(refs[0]['@reference.type_reference'].range.endCol).toBe(source.indexOf(';'));
+      expect(matches.some((m) => m['@reference.read.member'])).toBe(false);
+    },
+  );
+
+  it('captures deferred imports with comments and leaves import.meta alone', () => {
+    const source =
+      'import /* module */ . /* phase */ defer("./api"); import.meta.resolve("./other");';
+    const imports = emitTsScopeCaptures(source, 'test.ts').filter((m) => m['@import.statement']);
+    expect(imports.map((m) => [m['@import.kind'].text, m['@import.source'].text])).toEqual([
+      ['dynamic', './api'],
+    ]);
+  });
+
   it('decomposes dynamic `import()` calls into @import.statement + kind=dynamic', () => {
     const src = "const m = import('./m');";
     const m = findMatch(src, (t) => t.includes('@import.statement'));
@@ -354,6 +395,14 @@ describe('emitTsScopeCaptures — imports (decomposed)', () => {
     expect(m).toBeDefined();
     expect(m!['@declaration.name'].text).toBe('Models');
   });
+});
+
+it('captures resource bindings while preserving an ordinary use of the name using', () => {
+  const source = 'async function f() { using a = open(); await using b = open(); using[0] = a; }';
+  const matches = emitTsScopeCaptures(source, 'test.ts');
+  expect(
+    matches.filter((m) => m['@declaration.variable']).map((m) => m['@declaration.name'].text),
+  ).toEqual(['a', 'b']);
 });
 
 describe('emitTsScopeCaptures — type bindings', () => {
@@ -598,6 +647,18 @@ describe('emitTsScopeCaptures — type bindings', () => {
       expect.objectContaining({ isParameter: true }),
     ]);
     expect(claims('function inner').filter((c) => c.name === 'x')).toHaveLength(1);
+  });
+
+  it('filters additional parameter writes even with no var redeclarations', () => {
+    const src = 'function f(x: Base, y: Base) { x = new Sub(); y = new Sub(); }';
+    const matches = [...emitTsScopeCaptures(src, 'test.ts')];
+    const writes = matches.filter((match) => match['@type-binding.write']);
+    expect(writes).toHaveLength(2);
+    const first = sourceRangeKey(writes[0]['@type-binding.name'].range);
+    dropRebindingFacts(matches, new Set(), new Set([first]));
+    expect(matches.filter((match) => match['@type-binding.write'])).toEqual([writes[1]]);
+    expect(matches.filter((match) => match['@type-binding.parameter'])).toHaveLength(2);
+    expect(matches.filter((match) => match['@reference.call.constructor'])).toHaveLength(2);
   });
 
   it('preserves typed destructured parameters while dropping their assignment facts', () => {
@@ -1015,6 +1076,19 @@ export async function run(token: string) {
   });
 });
 
+it('keeps a qualified type reference without reading its namespace prefixes as values', () => {
+  const name = 'api.lib.Models.More.User';
+  const matches = emitTsScopeCaptures(`type T = ${name};\nconst value = ${name};`, 'test.ts');
+  expect(matches.flatMap((m) => m['@reference.type_reference']?.text ?? [])).toEqual([name]);
+  const reads = matches.flatMap((m) => m['@reference.read.member'] ?? []);
+  expect(reads.map((read) => [read.range.startLine, read.text])).toEqual([
+    [2, 'api.lib'],
+    [2, 'api.lib.Models'],
+    [2, 'api.lib.Models.More'],
+    [2, name],
+  ]);
+});
+
 describe('emitTsScopeCaptures — member reads under `await obj.m<T>()`', () => {
   // `await svc.verify<string>(t)` parses as
   // `call_expression(function: await_expression(member_expression))`, so the
@@ -1068,6 +1142,51 @@ it('shares registration facts across a same-source grammar fallback and clears t
   expect(isRegistrationHandle(binding)).toBe(false);
 });
 
+it('canonicalizes escaped names only in template type substitutions', () => {
+  for (const [written, expected] of [
+    ['<T extends `x${F\\u006fo}`>', '<T extends `x${Foo}`>'],
+    [
+      '<T extends `raw\\u0061\\${F\\u006fo}${F\\u006fo | "F\\u006fo"}end`>',
+      '<T extends `raw\\u0061\\${F\\u006fo}${Foo | "F\\u006fo"}end`>',
+    ],
+    [
+      '<T extends `a${`b${F\\u{6f}o}`}c${{id: F\\u006fo}["id"]}`>',
+      '<T extends `a${`b${Foo}`}c${{id: Foo}["id"]}`>',
+    ],
+    ['<T extends `a${F\\u006fo /* } F\\u006fo */}c`>', '<T extends `a${Foo /* } F\\u006fo */}c`>'],
+  ] as const) {
+    const start = 'type Foo = "x"; class Box';
+    const capture = findMatch(start + written + ' {}', (tags) =>
+      tags.includes('@declaration.type-parameters'),
+    )?.['@declaration.type-parameters'];
+    expect(capture?.text).toBe(expected);
+    expect(capture?.range).toMatchObject({
+      startCol: start.length,
+      endCol: start.length + written.length,
+    });
+  }
+});
+
+it.each([
+  ['Foo[] | undefined', '', '[0]', 'index-loose'],
+  ['(Foo[] | undefined)', '', '[0]', 'index-loose'],
+  ['((Foo[] | null))', '', '?.[0]', 'index-access-loose'],
+  ['Foo[] | (undefined)', '', '[0]', 'index-loose'],
+  ['(Foo[] | (null | undefined))', 'if (xs === null) return;', '[0]', 'index-loose'],
+  ['(/* list */ Foo[] | null)', 'if (xs === null) return;', '[0]', 'index'],
+  ['(Foo[] | undefined)', 'if (!xs) return;', '?.[0]', 'index-access'],
+  ['Foo[] | undefined', 'if (xs) {} else return;', '[0]', 'index'],
+  ['Foo[] | null', 'if (xs !== null) { /* present */ } else { throw 1; }', '?.[0]', 'index-access'],
+  ['Foo[] | undefined', 'if (xs) { xs = undefined; } else return;', '[0]', 'index-loose'],
+  ['Foo[] | null', 'if (xs) {} else {}', '[0]', 'index-loose'],
+  ['Foo[] | null | undefined', 'if (xs !== null) {} else return;', '[0]', 'index-loose'],
+  ['(Foo | undefined)[]', '', '[0]', 'index'],
+])('classifies a saved read on %s after "%s" via %s as %s', (type, guard, access, route) => {
+  const source = `function read(xs: ${type}) { ${guard} const item = xs.slice()${access}; }`;
+  const assignment = findMatch(source, (tags) => tags.includes('@call-result-assignment.element'));
+  expect(assignment?.['@call-result-assignment.element'].text).toBe(route);
+});
+
 describe('TypeScript index keys captured from module declarations', () => {
   const declarations = `
     class Box {}
@@ -1095,6 +1214,11 @@ describe('TypeScript index keys captured from module declarations', () => {
 
   it.each([
     ['slot', 'n:p:2'],
+    // A sign preserves a numeric literal but widens an identifier to number.
+    ['-2', 'n:' + propertyToken('-2')],
+    ['+2', 'n:p:2'],
+    ['-slot', 'number'],
+    ['+slot', 'number'],
     ['flag', 'boolean'],
     ['object', 'object'],
     ['list', 'object'],
@@ -1116,8 +1240,7 @@ describe('TypeScript index keys captured from module declarations', () => {
     },
   );
 
-  it('preserves a signed numeric constant and the binding that shadows a module value', () => {
-    expect(operand('return rows[-slot].save();')).toEqual(operand('return rows[-2].save();'));
+  it('preserves the binding that shadows a module value', () => {
     expect(operand('const other = 1; return (() => rows[flag].save())();')).toEqual({
       kind: 'literal',
       value: 'boolean',

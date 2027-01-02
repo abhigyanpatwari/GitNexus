@@ -297,6 +297,7 @@ import type {
   Callsite,
   ConstraintContext,
   GroupedImportKind,
+  MixedChainStep,
   ImportEdge,
   ParsedFile,
   ParsedImport,
@@ -335,6 +336,10 @@ export type LinearizeStrategy = (
 /** Result of `ScopeResolver.arityCompatibility` — mirrors `RegistryProviders.arityCompatibility`. */
 export type ArityVerdict = 'compatible' | 'unknown' | 'incompatible';
 
+/** Resolve one free type operand at its source offset. Undefined leaves the
+ * declaration's own name intact. Null rejects an unprovable substitution. */
+export type HeritageOperandResolver = (name: string, offset: number) => string | null | undefined;
+
 export interface UnionReceiverContext {
   readonly declaredAtScope: ScopeId;
   readonly position: TypeRef['lookupPosition'];
@@ -364,6 +369,9 @@ export type ReceiverMemberResolution =
   | {
       readonly kind: 'resolved';
       readonly definition: SymbolDefinition;
+      /** When reading a member produces a different callable, check the
+       * dispatch side on the member and emit the call to the callable. */
+      readonly dispatchMember?: SymbolDefinition;
       /** A selected member's result may be declared outside its receiver's scope. */
       readonly resultType?: { readonly spelling: string; readonly scope: ScopeId };
     }
@@ -779,6 +787,14 @@ export interface ScopeResolver {
    */
   readonly isCallableValueTarget?: (def: SymbolDefinition) => boolean;
 
+  /** Restrict targets of an indirect call when its written signature rules
+   * out a candidate. Return nothing when the site supplies no such evidence. */
+  readonly callableValueFilter?: (
+    site: ReferenceSite,
+    filePath: string,
+    scopes: ScopeResolutionIndexes,
+  ) => ((definition: SymbolDefinition) => boolean) | undefined;
+
   /**
    * Restrict this provider's scope-resolution graph mutations to callable-value
    * CALLS edges. Providers with an existing structural edge pipeline can use
@@ -1030,6 +1046,13 @@ export interface ScopeResolver {
     },
   ) => void;
 
+  /** Select callable operands once their imported declarations are known.
+   * Replacements belong to this resolution run. Leave cached captures intact. */
+  readonly refineCallableFlow?: (
+    file: ParsedFile,
+    scopes: ScopeResolutionIndexes,
+  ) => ParsedFile['callableFlowSites'];
+
   /** Refine ambiguous expressions once their imported declarations are known.
    * Return replacements for the current resolution run; extraction snapshots stay reusable. */
   readonly refineImportedReferences?: (
@@ -1276,13 +1299,15 @@ export interface ScopeResolver {
    * exactly selected callee and its declared return type, so the answer can
    * depend on what that return type meant where it was written. `undefined`,
    * or no hook, leaves the name unbound; such sites are skipped when no exact
-   * callee selection exists.
+   * callee selection exists. The assignment identifies the exact source use
+   * for routes that need evidence captured at the caller.
    */
   readonly callResultElementType?: (
     callee: SymbolDefinition,
     returned: TypeRef,
     route: string,
     scopes: ScopeResolutionIndexes,
+    assignment?: CallResultAssignmentSite,
   ) => TypeRef | undefined;
 
   /**
@@ -1403,6 +1428,17 @@ export interface ScopeResolver {
    * `default`. Forwarded to `FinalizeHooks.wildcardReexportExcludedNames`.
    */
   readonly wildcardReexportExcludedNames?: ReadonlySet<string>;
+
+  /** Return a host name proven by the annotation and its lexical bindings.
+   * Null blocks generic dispatch for ambiguous receivers. Program-wide
+   * declarations and receiver-specific assignments still apply. */
+  readonly declaredReceiverType?: (
+    binding: TypeRef,
+    steps: readonly MixedChainStep[] | undefined,
+    indexes: ScopeResolutionIndexes,
+    externalNames: ReadonlySet<string>,
+    site: ReferenceSite,
+  ) => string | null | undefined;
 
   /**
    * Check whether another file can replace a host receiver in the caller's
@@ -2305,6 +2341,14 @@ export interface ScopeResolver {
       }
     | undefined;
 
+  /** Select a signature from a single namespace publication using the
+   * consumer's argument evidence. Undefined retains the published target. */
+  readonly resolveNamespaceCall?: (
+    published: SymbolDefinition,
+    callsite: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+  ) => ReceiverMemberResolution | undefined;
+
   /** Resolve an unqualified call before implicit-receiver owner pruning.
    * Undefined declines handling; every returned result is authoritative and
    * must not resume first-match or global-name fallback. */
@@ -2518,7 +2562,12 @@ export interface ScopeResolver {
   /** Canonical comparison spelling, or null when a declaration cannot establish its type identity. */
   readonly normalizeNullableHeritageSignature?: (
     type: string,
-    declaration?: { scope: ScopeId; indexes: ScopeResolutionIndexes },
+    declaration?: {
+      scope: ScopeId;
+      indexes: ScopeResolutionIndexes;
+      /** Only for captured operands in a default that refers to earlier formals. */
+      specializeDefault?: HeritageOperandResolver;
+    },
   ) => string | null;
 
   /**
@@ -2820,6 +2869,23 @@ export interface ScopeResolver {
   }) => Set<string>;
 
   /**
+   * Read facts from additional scanned files without adding their declarations
+   * to this resolver's scope. Cached inputs take precedence, in store order.
+   * Keep the latest facts for each path. Uncached source is read in batches.
+   */
+  readonly inspectProjectFiles?: (options: {
+    readonly primaryFilePaths: readonly string[];
+    readonly preExtractedByPath: ReadonlyMap<string, ParsedFile>;
+    readonly allScannedPaths: ReadonlySet<string>;
+    readonly resolutionConfig: unknown;
+  }) =>
+    | {
+        readonly paths: readonly string[];
+        visit(filePath: string, parsed?: ParsedFile, source?: string): void;
+      }
+    | undefined;
+
+  /**
    * Optional post-resolution hook for emitting language-specific graph edges
    * that cannot be derived from scope captures or import resolution alone.
    *
@@ -2861,6 +2927,25 @@ export interface ScopeResolver {
 
   /** Select exact references whose binding is needed even when graph edges are streamed. */
   readonly postResolutionBindingSites?: (files: readonly ParsedFile[]) => Iterable<ReferenceSite>;
+
+  /** Bind property calls to supplied values before generic registrations.
+   * A private registration still records its value read. */
+  readonly resolveBoundPropertyCalls?: (
+    files: readonly ParsedFile[],
+    indexes: ScopeResolutionIndexes,
+    sourceBindings?: ReadonlyMap<ReferenceSite, SourceBindingResolution>,
+  ) =>
+    | {
+        readonly calls: ReadonlyMap<ReferenceSite, ReadonlyMap<string, SymbolDefinition>>;
+        readonly privateRegistrations: ReadonlyMap<ReferenceSite, { name: string }>;
+        /** Reuse candidates already selected by the registration pass. */
+        readonly register: (
+          filePath: string,
+          site: ReferenceSite,
+          candidates: readonly Pick<BindingRef, 'def'>[],
+        ) => void;
+      }
+    | undefined;
 
   /**
    * Optional post-resolution pass: emit CALLS edges for member-call sites

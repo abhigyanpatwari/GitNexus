@@ -30,91 +30,211 @@ import {
   recordCommonJsModuleKind,
   recordConditionalEsmExports,
   recordIndexedInvocationFacts,
+  recordGenericResults,
+  recordReturnedCallables,
+  recordAwaitedValue,
 } from './module-kind.js';
+import {
+  captureFactoryReturn,
+  captureResultCall,
+  type ReturnedCallables,
+} from './returned-callables.js';
 import { enumConstants, type EnumValues } from './enum-arguments.js';
+import {
+  captureGenericCall,
+  captureGenericResult,
+  type GenericResults,
+} from './generic-results.js';
+import {
+  namedUnion,
+  positionOf,
+  recordGuardDeclaration,
+  type ReceiverGuards,
+} from './receiver-guards.js';
+import {
+  importTypePath,
+  recordObjectConstraint,
+  recordParameterProjection,
+  recordProjection,
+  recordConstructorMember,
+  type TypeProjections,
+} from './type-projections.js';
 import {
   recordEnumIndexKeys,
   recordIndexSignature,
   type IndexSignatures,
 } from './index-signatures.js';
-import { createTsIndexOperandClassifier } from './index-operand.js';
-import { argumentEvidence, callRangeKey, type CallEvidence } from './argument-evidence.js';
-import type { Capture, CaptureMatch, SymbolDefinition } from 'gitnexus-shared';
-import { anonymousDefaultClassKeyword } from '../../class-extractors/configs/typescript-javascript.js';
+import {
+  createTsIndexOperandClassifier,
+  createInvocationGuard,
+  recordEarlierFieldClear,
+  recordFieldReceiverGuard,
+  savedIndexRoute,
+} from './index-operand.js';
+import {
+  argumentEvidence,
+  inferArgType,
+  callRangeKey,
+  constructionTypes,
+  tsJsCallArguments,
+  argumentOperand,
+  assertedArgument,
+} from './argument-evidence.js';
+import {
+  makeScopeId,
+  type Capture,
+  type CaptureMatch,
+  type IndexOperand,
+  type ReferenceSite,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
+import { classNameAnchor } from '../../class-extractors/configs/typescript-javascript.js';
 import { synthesizeTsJsClassIdentity } from './class-identity.js';
 import {
   findNodeAtRange,
+  findObjectLiteralBindingInfo,
   nodeToCapture,
+  outerParenthesizedExpression,
   syntheticCapture,
   type SyntaxNode,
   sourceRangeKey,
 } from '../../utils/ast-helpers.js';
-import { interpretTsTypeBinding } from './interpret.js';
 import {
-  collectEsmExportEvidence,
-  localExportSpecifiers,
-  addEsmExportMarkerCaptures,
-  recordEsmDefault,
-} from '../../ts-js-export-marker.js';
-import { splitImportStatement } from './import-decomposer.js';
+  interpretTsTypeBinding,
+  isNamedType,
+  reducesToContainedType,
+  stripNullableUnion,
+} from './interpret.js';
+import {
+  collectTsExportEvidence,
+  isDeclarationFileTree,
+  namespacePublications,
+} from './namespace-exports.js';
+import { addEsmExportMarkerCaptures, recordEsmDefault } from '../../ts-js-export-marker.js';
+import { splitImportStatement, validImportTypeArguments } from './import-decomposer.js';
 import { getTsParser, getTsScopeQueryForTree, tsCachedTreeMatchesGrammar } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
-import { synthesizeTsReceiverBinding } from './receiver-binding.js';
+import { literalAccessKey, synthesizeTsReceiverBinding } from './receiver-binding.js';
+import { recoverJsTsSyntax } from './syntax-recovery.js';
+import { validResourceDeclaration } from './resource-declarations.js';
+import { inferenceBranch } from './conditional-inference.js';
 import {
+  arrayBindings,
+  arrayParameterPattern,
   captureDestructuredParamNames,
+  captureIndexedBinding,
+  guardedAccess,
+  guardedExpression,
+  type PreviousStatement,
+  leadingStatement,
   recordParamAccessGuards,
   synthesizeTsDestructuredParamBindings,
 } from './param-destructuring.js';
+import { tupleBinding } from './tuple-elements.js';
 import {
-  canonicalModuleExportName,
   canonicalTypeScriptName,
+  canonicalTypeSpelling,
+  unwrappedType,
+  isLexicalPropertyKey,
+  unwrapLiteral,
+  qualifiedHeritageName,
+  assertionTypeTail,
   isSymbolShadowed,
+  isValueIdentifier,
+  literalMethodName,
   methodPropertyName,
+  SIMPLE_IDENT_RE,
   patternDeclaresName,
-  signedNumericLiteral,
 } from './identifiers.js';
-import { defaultFactoryResult } from './default-factory.js';
-import { unboundCallableName } from './unbound-callables.js';
+import { declaredSymbolKey } from './index-values.js';
+import { callableKinds, defaultFactoryResult, outerReference } from './default-factory.js';
 import {
+  captureIteration,
+  captureIterationCall,
+  forAwait,
+  tsIterationSource,
+} from './iteration.js';
+import { callableFlowName, unboundCallableName } from './unbound-callables.js';
+import {
+  constructedOperand,
   recordIndexedInvocation,
   recordIndexedInvocationMember,
   type IndexedInvocations,
 } from './indexed-invocations.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
-import { closureFieldInitializer } from './callable-fields.js';
+import { overloadImplementation } from './overload-implementation.js';
+import {
+  assignedCallableType,
+  callableFieldSignature,
+  castTarget,
+  closureFieldInitializer,
+  enclosingCallableField,
+  hasMethodModifier,
+  initializerParent,
+  isStaticField,
+} from './callable-fields.js';
 import { isArrayMethodCallbackArrow } from './array-callback.js';
 import {
   cjsExportedName,
-  fixedNodeModuleFormat,
   isShadowedCjsExportAssignment,
   isUnexportedMemberAssignmentValue,
-  isUndeclarableThisMemberValue,
+  keepThisMemberDeclaration,
 } from './cjs-export-assignment.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
-import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import {
+  synthesizeCallableFlowCaptures,
+  type CallableFlowCaptureOptions,
+} from '../../utils/callable-flow-captures.js';
+import { jsxCallableSites } from './jsx.js';
+import { expressionBranch, guardedAssignment } from './write-paths.js';
 import { indexNamedTree } from '../../utils/named-tree.js';
-import { synthesizeCjsModuleExports } from './cjs-module-exports.js';
-import { synthesizeTsLocalImports } from './local-loaders.js';
+import { synthesizeCjsModuleExports, wrapperThisBinding } from './cjs-module-exports.js';
+import {
+  constFunctionResult,
+  embeddedMemberWrite,
+  explicitConstructor,
+  synthesizeTsLocalImports,
+} from './local-loaders.js';
+import {
+  applyCallableAliases,
+  constructionText,
+  choiceOperator,
+  selectedOperand,
+  tsJsCallableAlternatives,
+  type CallableSelector,
+  directlyConsumedPropertyAlias,
+  prototypeMutation,
+  namedObjectAssignment,
+  freshAssignArguments,
+  immediateObjectResult,
+  literalBindings,
+  literalCondition,
+  captureObjectArgument,
+} from './callable-aliases.js';
+import { preservePromiseShadows, type CallableAnnotation, type ReceiverFacts } from './awaited.js';
 import {
   synthesizePropertyAssignmentLoop,
-  callableAssignment,
   propertyValueNode,
   isDefinitePropertyBody,
   type PropertyLoopContext,
 } from './property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
-import { unwrapTransparentReceiver, type ElementIndexEvidence } from '../../utils/call-analysis.js';
+import {
+  MAX_CHAIN_DEPTH,
+  unwrapTransparentReceiver,
+  type ElementIndexEvidence,
+} from '../../utils/call-analysis.js';
 import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
   isBlockedPairCallbackRegistration,
+  isComponentHelper,
   isDefaultExportHocFunctionNode,
 } from '../../ts-js-hoc-utils.js';
-
-type NamespaceAliases = Map<string, { values: Set<string>; types: Set<string> }>;
 
 const TS_JS_NESTED_SCOPE_TYPES = new Set([
   'function_declaration',
@@ -253,6 +373,62 @@ function classifyTsJsUntypedMethodReturn(
   return kind ?? 'unknown';
 }
 
+// A field's public signature can differ from the function assigned to it.
+// Only a direct, non-generic declaration supplies a closed result here.
+function callableFieldReturn(fn: SyntaxNode) {
+  const field = enclosingCallableField(fn);
+  if (!field) return;
+  const signature = callableFieldSignature(field, fn);
+  const result = signature?.childForFieldName('return_type');
+  if (!signature || !result || signature.childForFieldName('type_parameters')) return;
+  return result.type === 'type_annotation'
+    ? result.namedChildren.find((node) => !node.isExtra)
+    : result;
+}
+
+// Objects and large or complex classes can lack a complete shape. Keep
+// access information on the declaration when a shape cannot supply it.
+export function recordTsJsMethodAccess(
+  node: SyntaxNode,
+  grouped: CaptureMatch,
+  filePath: string,
+  facts?: TypeProjections,
+  access?: 'private' | 'protected',
+) {
+  if (!grouped['@declaration.method']) return facts;
+  const name = grouped['@declaration.name']?.text;
+  if (access || node.firstChild?.type !== 'property_identifier') {
+    const accessor = hasMethodModifier(node, 'get') || hasMethodModifier(node, 'set');
+    if (access || accessor)
+      facts = additionalMethodAccess(node, name, filePath, facts, accessor, access);
+  }
+  return name === 'constructor' ? recordConstructorMember(node, facts) : facts;
+}
+
+function additionalMethodAccess(
+  node: SyntaxNode,
+  name: string | undefined,
+  filePath: string,
+  facts: TypeProjections | undefined,
+  accessor: boolean,
+  access?: 'private' | 'protected',
+) {
+  const { row, column } = node.startPosition;
+  const key = row + 1 + ':' + column;
+  const owner = node.parent?.parent?.startPosition;
+  const shape = owner && facts?.[owner.row + 1 + ':' + owner.column];
+  if (!access && shape?.kind === 'shape' && shape.accessors?.[key]) return facts;
+  facts ??= {};
+  facts[key] = { kind: 'method-access', access, accessor };
+  // A graph-selected object method can omit its range. Use the parser's
+  // owner, which can differ from the name used to invoke a copied object.
+  if (name && node.parent?.type === 'object') {
+    const binding = findObjectLiteralBindingInfo(node, filePath);
+    if (binding) facts[literalAccessKey(binding.ownerId, name)] = facts[key];
+  }
+  return facts;
+}
+
 export function captureTsJsMethodReturn(
   node: SyntaxNode,
   grouped: Record<string, Capture>,
@@ -260,6 +436,15 @@ export function captureTsJsMethodReturn(
 ): void {
   const anchor = grouped['@declaration.method'];
   if (!anchor || grouped['@declaration.overload-signature']) return;
+  const result = documentedType ?? grouped['@declaration.return-type']?.text;
+  if (!result) {
+    const type = callableFieldReturn(node);
+    if (type)
+      grouped['@declaration.return-type'] = tsJsScopeCapture('@declaration.return-type', type);
+  }
+  if (result && hasMethodModifier(node, 'get')) {
+    grouped['@declaration.field-type'] = syntheticCapture('@declaration.field-type', node, result);
+  }
   const kind = classifyTsJsUntypedMethodReturn(
     node,
     grouped['@declaration.name']?.text,
@@ -275,46 +460,155 @@ export function captureTsJsMethodReturn(
   }
 }
 
-function collectNamespaceAliases(
-  statement: SyntaxNode,
-  clause: SyntaxNode,
-  aliases: NamespaceAliases,
-) {
-  for (const { name, publicName, typeOnly } of localExportSpecifiers(statement, clause)) {
-    const key = canonicalModuleExportName(publicName.text);
-    if (key === null) continue;
-    let entry = aliases.get(name);
-    if (!entry) {
-      entry = { values: new Set(), types: new Set() };
-      aliases.set(name, entry);
-    }
-    (typeOnly ? entry.types : entry.values).add(key);
-  }
-}
-
-/** Each ambient namespace block owns its export list, even when declarations merge. */
-function namespaceExportEvidence(body: SyntaxNode, filePath: string) {
-  const ambient = /\.d\.[cm]?ts$/i.test(filePath) || body.closest('ambient_declaration') !== null;
-  const aliases: NamespaceAliases = new Map();
-  if (!ambient) return { implicit: false, aliases };
-  let implicit = true;
-  for (const statement of body.namedChildren) {
-    if (statement.type !== 'export_statement' || statement.childForFieldName('declaration'))
-      continue;
-    implicit = false;
-    const clause = statement.namedChildren.find((child) => child.type === 'export_clause');
-    if (clause && !statement.childForFieldName('source'))
-      collectNamespaceAliases(statement, clause, aliases);
-  }
-  return { implicit, aliases };
-}
-
 function memberNameCaptureTag(grouped: CaptureMatch) {
-  if (grouped['@declaration.method'] || grouped['@declaration.property'] || grouped['@enum.member'])
+  if (grouped['@computed.key']) return;
+  if (
+    grouped['@declaration.method'] ||
+    grouped['@declaration.property'] ||
+    grouped['@enum.member'] ||
+    grouped['@literal.key']
+  )
     return '@declaration.name';
   if (grouped['@reference.call.member'] || grouped['@reference.literal-key'])
     return '@reference.name';
   if (grouped['@type-binding.return']) return '@type-binding.name';
+}
+
+function constructorIdentifier(node: SyntaxNode | null | undefined) {
+  const value = node && unwrapTransparentReceiver(node);
+  // Both grammars give undefined its own kind even when it names a local value.
+  if (value?.type === 'identifier' || value?.type === 'undefined')
+    return canonicalTypeScriptName(value.text);
+}
+
+/** Every possible result must name the same lexical binding. */
+function constructorBranch(node: SyntaxNode) {
+  const conditional = node.type === 'ternary_expression';
+  const op = conditional ? '?' : node.childForFieldName('operator')?.type;
+  if (op !== '?' && op !== '&&' && op !== '||' && op !== '??') return;
+  let left = node.childForFieldName(conditional ? 'consequence' : 'left');
+  const right = node.childForFieldName(conditional ? 'alternative' : 'right');
+  // The left of || can only win when both operands of its && are truthy.
+  if (op === '||' && left?.childForFieldName('operator')?.type === '&&')
+    left = left.childForFieldName('right');
+  const name = constructorIdentifier(left);
+  return name && name === constructorIdentifier(right) ? name : undefined;
+}
+
+function constructorNamespace(node: SyntaxNode) {
+  if (node.type === 'member_expression' && !node.hasError && node.text.includes('!'))
+    return constructorNamespaceChain(node);
+  const identifier = constructorIdentifier(node);
+  if (identifier) return identifier;
+  if (node.type === 'ternary_expression' || node.type === 'binary_expression')
+    return constructorBranch(node);
+  const operand = castOperand(node);
+  if (!operand) return;
+  if (node.type === 'satisfies_expression') return constructorIdentifier(operand);
+  const query = castTarget(node);
+  if (query?.type !== 'type_query') return;
+  const name = constructorIdentifier(propertyValueNode(operand));
+  return name && name === constructorIdentifier(codeChildren(query)[0]) ? name : undefined;
+}
+
+// Non-null assertions can occur between any two namespace components.
+// Require an identifier root, so a cast to any cannot supply a binding.
+function constructorNamespaceChain(node: SyntaxNode) {
+  const path: string[] = [];
+  let current = node;
+  while (current.type === 'member_expression') {
+    const object = current.childForFieldName('object');
+    const member = constructorMember(current);
+    if (!object || !member || current.childForFieldName('optional_chain')) return;
+    path.push(member.name);
+    current = unwrapTransparentReceiver(object);
+  }
+  const root = constructorIdentifier(current);
+  if (!root) return;
+  path.push(root);
+  path.reverse();
+  return path.join('.');
+}
+
+function constructorMember(target: SyntaxNode) {
+  const property = target.childForFieldName('property');
+  if (property?.type === 'property_identifier')
+    return { property, name: canonicalTypeScriptName(property.text) };
+  const index = target.childForFieldName('index');
+  const name = literalMethodName(index);
+  // A literal dot belongs to the key and cannot introduce a namespace.
+  if (index && name && SIMPLE_IDENT_RE.test(name)) return { property: index, name };
+}
+
+function constructorPath(node: SyntaxNode) {
+  const value = unwrapTransparentReceiver(node);
+  const target = value.type === 'instantiation_expression' ? codeChildren(value)[0] : value;
+  if (!target) return;
+  const path =
+    constructorIdentifier(target) ??
+    qualifiedHeritageName(target) ??
+    tsJsCallableReference(target)?.qualifiedName;
+  if (path) return { target, path };
+  if (target.type !== 'member_expression' && target.type !== 'subscript_expression') return;
+  const object = target.childForFieldName('object');
+  const member = constructorMember(target);
+  if (!object || !member) return;
+  const base = unwrapTransparentReceiver(object);
+  const { name } = member;
+  if (base.type === 'object') {
+    const field = literalBindings(base)?.get(name);
+    if (field?.type === 'shorthand_property_identifier') return { target, path: name };
+    const value = field?.childForFieldName('value');
+    const binding = value && qualifiedHeritageName(value);
+    if (binding) return { target, path: binding };
+    return;
+  }
+  const namespace = constructorNamespace(base) ?? qualifiedHeritageName(base);
+  if (namespace) return { target, path: namespace + '.' + name };
+}
+
+/** Parentheses and non-null assertions are not part of the constructor's lookup name. */
+function groupedConstructionReceiver(operand: SyntaxNode): string | undefined {
+  const target = operand.childForFieldName('constructor');
+  if (
+    !target ||
+    (target.type !== 'parenthesized_expression' &&
+      target.type !== 'non_null_expression' &&
+      target.type !== 'subscript_expression' &&
+      !(target.type === 'member_expression' && /[(!]/.test(target.text)))
+  )
+    return;
+  const name = constructorPath(target);
+  // A lexical key may change the length of the receiver later. Keep its
+  // original producer range just as for a literal index.
+  if (!name)
+    return unwrapLiteral(target)?.type === 'subscript_expression' ? operand.text : undefined;
+  return constructionText(operand, name.path, appliedCallTypes(operand));
+}
+
+/** Decode identifier escapes in property names and type parameters before shared parsing. */
+export function tsJsScopeCapture(tag: string, node: SyntaxNode): Capture {
+  const capture = nodeToCapture(tag, node);
+  if (node.type === 'type_parameters' && capture.text.includes('\\'))
+    return { ...capture, text: canonicalTypeSpelling(capture.text) };
+  // A new-expression can contain trivia or assertions between namespace components.
+  // Keep the written range and use the same path for the call and its result.
+  if (
+    (tag === '@reference.qualified-name' || tag === '@type-binding.type') &&
+    node.type === 'member_expression' &&
+    /[(!\s/\\]/.test(capture.text) &&
+    node.parent?.type === 'new_expression'
+  ) {
+    const path = constructorPath(node)?.path;
+    if (path) return { ...capture, text: path };
+  }
+  if (
+    (tag === '@declaration.name' || tag === '@reference.name' || tag === '@type-binding.name') &&
+    capture.text.includes('\\') &&
+    (node.type === 'property_identifier' || node.type === 'private_property_identifier')
+  )
+    return { ...capture, text: canonicalTypeScriptName(capture.text) };
+  return capture;
 }
 
 /** tree-sitter-typescript node types for function-like scopes that may
@@ -368,13 +662,15 @@ const BLOCK_BINDING_CHILD_TYPES: ReadonlySet<string> = new Set([
  *  exactly nothing. Only DIRECT children count: a declaration in a nested block
  *  belongs to that block, which gets its own scope by the same rule. */
 const blockDeclaresBinding = (block: SyntaxNode): boolean => {
-  // Module and ambient declaration bodies contribute members to their owning namespace.
   const owner = block.parent?.type;
-  if (owner === 'module' || owner === 'internal_module' || owner === 'ambient_declaration')
-    return false;
+  // An explicit export list makes unlisted declarations private to that
+  // ambient module block. Implicit exports still participate in augmentation.
+  if (owner === 'module') return !namespacePublications(block).implicit;
+  if (owner === 'internal_module' || owner === 'ambient_declaration') return false;
   for (let i = 0; i < block.namedChildCount; i++) {
     const child = block.namedChild(i);
     if (child !== null && BLOCK_BINDING_CHILD_TYPES.has(child.type)) return true;
+    if (child?.type === 'using_declaration' && validResourceDeclaration(child)) return true;
   }
   return false;
 };
@@ -389,9 +685,117 @@ const CALL_TAGS = [
   '@reference.call.constructor',
 ] as const;
 
+function selectedIdentifier(node: SyntaxNode, select: CallableSelector) {
+  const operand = node.type === 'parenthesized_expression' ? unwrapTransparentReceiver(node) : node;
+  const selected = select(operand);
+  if (selected !== operand && selected.type === 'identifier') return selected;
+}
+
+function indexedCallableReference(
+  member: SyntaxNode,
+  assigned: SyntaxNode | undefined,
+  select: CallableSelector,
+) {
+  const write = member.parent;
+  if (
+    write?.type !== 'assignment_expression' &&
+    write?.type !== 'variable_declarator' &&
+    !(write?.type === 'augmented_assignment_expression' && guardedAssignment(write))
+  )
+    return;
+  const anchor = member.childForFieldName('index');
+  const name = methodPropertyName(anchor && select(anchor));
+  const object = member.childForFieldName('object');
+  const receiver = object && unwrapTransparentReceiver(object);
+  if (!anchor || !name || name.includes('.') || receiver?.type !== 'identifier') return;
+  const qualifiedName = canonicalTypeScriptName(receiver.text) + '.' + name;
+  return { anchor: assigned ?? anchor, name, qualifiedName };
+}
+
+/** A computed store with no proven key must not seed the receiver as a
+ * callable. Only logical compound assignments can store the RHS itself. */
+export function callableAssignment(
+  node: SyntaxNode,
+  select: CallableSelector = selectedOperand,
+): readonly [] | undefined {
+  if (node.type === 'augmented_assignment_expression' && !guardedAssignment(node)) return [];
+  if (node.type === 'variable_declarator') return;
+  const left = propertyValueNode(node.childForFieldName('left') ?? undefined);
+  if (left?.type === 'subscript_expression' && !indexedCallableReference(left, undefined, select))
+    return [];
+}
+
+// The module's this can name an export. Inside a method only the write
+// destination needs qualification, so this.run cannot seed a lexical run.
+function qualifiedThisMember(receiver: SyntaxNode, member: SyntaxNode, assigned: boolean) {
+  if (wrapperThisBinding(receiver)) return true;
+  const write = member.parent;
+  return (
+    !assigned &&
+    (write?.type === 'assignment_expression' ||
+      write?.type === 'augmented_assignment_expression') &&
+    write.childForFieldName('left')?.id === member.id
+  );
+}
+
+// Preserve the property span while normalizing the receiver path. A call,
+// index expression or other computed receiver cannot identify a module here.
+export function tsJsCallableReference(
+  node: SyntaxNode,
+  select: CallableSelector = selectedOperand,
+): ReturnType<NonNullable<CallableFlowCaptureOptions['extractCallableReference']>> {
+  const selected = selectedIdentifier(node, select);
+  if (selected) return { anchor: selected, name: canonicalTypeScriptName(selected.text) };
+  // A function installed on a member is a qualified target with its own
+  // declaration span. Its key alone is not a lexical reference.
+  const assigned = callableKinds.has(node.type) && node.parent?.type === 'assignment_expression';
+  const member = assigned ? node.parent.childForFieldName('left') : node;
+  if (member?.type === 'subscript_expression')
+    return indexedCallableReference(member, assigned ? node : undefined, select);
+  if (member?.type !== 'member_expression') return;
+  const text = member.text;
+  if (!assigned && !text.startsWith('this.') && !/[?(\s/\\]/.test(text)) return;
+  const object = member.childForFieldName('object');
+  const anchor = member.childForFieldName('property');
+  if (!object || anchor?.type !== 'property_identifier') return;
+  const receiver = unwrapTransparentReceiver(object);
+  if (receiver.type === 'this' && !qualifiedThisMember(receiver, member, assigned)) return;
+  const owner =
+    receiver.type === 'identifier' || receiver.type === 'this'
+      ? canonicalTypeScriptName(receiver.text)
+      : qualifiedHeritageName(receiver);
+  if (!owner) return;
+  const name = canonicalTypeScriptName(anchor.text);
+  return { anchor: assigned ? node : anchor, name, qualifiedName: owner + '.' + name };
+}
+
+export function scopedCallableOptions(
+  defaults: CallableFlowCaptureOptions,
+  select?: CallableSelector,
+): CallableFlowCaptureOptions {
+  if (!select) return defaults;
+  return {
+    ...defaults,
+    extractCallCallee(call) {
+      const callee = defaults.extractCallCallee?.(call) ?? call.childForFieldName('function');
+      if (callee?.type !== 'parenthesized_expression') return callee ?? undefined;
+      // Return the identifier itself so local copies use the binding path.
+      return selectedIdentifier(callee, select) ?? callee;
+    },
+    extractAssignment: (node) => callableAssignment(node, select),
+    extractCallableReference: (node) => tsJsCallableReference(node, select),
+    valueAlternatives: (node) => tsJsCallableAlternatives(node, select),
+  };
+}
+
 const TS_CALLABLE_CAPTURE_OPTIONS = {
+  extractCallableReference: tsJsCallableReference,
+  functionName: callableFlowName,
+  extractFunctionParameters: tsJsCallableParameters,
+  extractParameterBinding: tsJsParameterBinding,
   functionNodeTypes: new Set<string>(FUNCTION_NODE_TYPES),
-  callNodeTypes: new Set(['call_expression']),
+  ...jsxCallableSites,
+  extractCallArguments: tsJsCallArguments,
   parameterListNodeTypes: new Set(['formal_parameters', 'arguments']),
   parameterNodeTypes: new Set([
     'required_parameter',
@@ -402,6 +806,7 @@ const TS_CALLABLE_CAPTURE_OPTIONS = {
   bindingNodeTypes: new Set(['variable_declarator']),
   assignmentNodeTypes: new Set(['assignment_expression', 'augmented_assignment_expression']),
   extractAssignment: callableAssignment,
+  valueAlternatives: tsJsCallableAlternatives,
   identifierNodeTypes: new Set([
     'identifier',
     'property_identifier',
@@ -409,6 +814,259 @@ const TS_CALLABLE_CAPTURE_OPTIONS = {
     'private_property_identifier',
   ]),
 } as const;
+
+/** Match runtime argument slots, including bare arrows and excluding the
+ * compile-time-only TypeScript receiver annotation. */
+export function tsJsFunctionParameters(node: SyntaxNode): SyntaxNode[] {
+  const list = node.childForFieldName('parameters');
+  if (!list) {
+    const parameter = node.childForFieldName('parameter');
+    return parameter ? [parameter] : [];
+  }
+  return list.namedChildren.filter(
+    (p) =>
+      !p.isExtra &&
+      !(p.type === 'required_parameter' && p.childForFieldName('pattern')?.type === 'this'),
+  );
+}
+
+/** Each top-level binding in a destructured rest tuple receives one actual argument. */
+export function tsJsCallableParameters(node: SyntaxNode): SyntaxNode[] {
+  const slots = tsJsFunctionParameters(node);
+  const last = slots.at(-1);
+  const rest = last?.type === 'required_parameter' ? last.childForFieldName('pattern') : last;
+  const tuple = rest?.type === 'rest_pattern' && arrayParameterPattern(rest);
+  if (!tuple) return slots;
+  const start = slots.length - 1;
+  for (const { path, local, rest } of arrayBindings(tuple)) {
+    if (rest || path.length !== 1) continue;
+    const index = start + path[0];
+    while (slots.length <= index) slots.push(tuple);
+    slots[index] = local;
+  }
+  return slots;
+}
+
+/** A destructured field or a rest array cannot stand for the argument itself. */
+export function tsJsParameterBinding(parameter: SyntaxNode): SyntaxNode | undefined {
+  if (isValueIdentifier(parameter)) return parameter;
+  const name = parameter.childForFieldName(
+    parameter.type === 'assignment_pattern' ? 'left' : 'pattern',
+  );
+  return isValueIdentifier(name) ? name : undefined;
+}
+
+function callbackArgumentSite(
+  facts: ReturnedCallables,
+  call: SyntaxNode,
+  args: readonly SyntaxNode[],
+  grouped: Record<string, Capture>,
+) {
+  const free = grouped['@reference.call.free'];
+  if (free) {
+    if (args.length === 1 && args[0].type === 'identifier')
+      captureParameterCall(facts, free, call, args[0]);
+    return free;
+  }
+  const member = grouped['@reference.call.member'];
+  if (!member) return;
+  const callee = call.childForFieldName('function');
+  const name = callee?.childForFieldName('property')?.text;
+  if (args.length && (name === 'call' || name === 'apply')) {
+    facts.callbackInvocations ??= {};
+    facts.callbackInvocations[sourceRangeKey(member.range)] = null;
+    return member;
+  }
+  captureParameterCall(facts, member, call, callee?.childForFieldName('object'));
+}
+
+/** A single plain assignment may replace the receiver before the invocation. */
+function assignedReceiver(block: SyntaxNode, receiver: SyntaxNode) {
+  const statement = block.firstNamedChild;
+  const write = statement?.firstNamedChild;
+  if (
+    block.namedChildCount !== 2 ||
+    statement?.type !== 'expression_statement' ||
+    write?.type !== 'assignment_expression'
+  )
+    return;
+  const left = write.childForFieldName('left');
+  const right = write.childForFieldName('right');
+  if (
+    left?.type === 'identifier' &&
+    right?.type === 'identifier' &&
+    canonicalTypeScriptName(left.text) === canonicalTypeScriptName(receiver.text)
+  )
+    return right;
+}
+
+function directConsumer(call: SyntaxNode, receiver: SyntaxNode) {
+  const parent = outerReference(call).parent;
+  const block =
+    parent?.type === 'return_statement' || parent?.type === 'expression_statement'
+      ? parent.parent
+      : undefined;
+  const fn = block?.type === 'statement_block' ? block.parent : parent;
+  if (
+    fn?.type !== 'arrow_function' &&
+    fn?.type !== 'function_declaration' &&
+    fn?.type !== 'function_expression'
+  )
+    return;
+  const source =
+    block && block.namedChildCount !== 1 ? assignedReceiver(block, receiver) : receiver;
+  if (source) return { fn, source };
+}
+
+/** Defaults and patterns can modify a sibling parameter. */
+function captureParameterCall(
+  facts: ReturnedCallables,
+  at: Capture,
+  call: SyntaxNode,
+  receiver: SyntaxNode | null | undefined,
+) {
+  if (receiver?.type !== 'identifier') return;
+  const consumer = directConsumer(call, receiver);
+  if (!consumer) return;
+  const name = canonicalTypeScriptName(consumer.source.text);
+  const current = canonicalTypeScriptName(receiver.text);
+  let owned = false;
+  let slot = -1;
+  for (const [i, parameter] of tsJsFunctionParameters(consumer.fn).entries()) {
+    if (parameter.type === 'assignment_pattern' || parameter.childForFieldName('value')) return;
+    const binding = tsJsParameterBinding(parameter);
+    if (!binding) return;
+    const identifier = canonicalTypeScriptName(binding.text);
+    if (identifier === current) owned = true;
+    if (identifier === name) {
+      if (slot !== -1) return;
+      slot = i;
+    }
+  }
+  if (!owned || slot === -1) return;
+  facts.callbackInvocations ??= {};
+  facts.callbackInvocations[sourceRangeKey(at.range)] = slot;
+}
+
+function assignedObjectKeys(
+  grouped: Record<string, Capture>,
+  index: number,
+  object: SyntaxNode,
+  freeTarget: boolean,
+  captured?: ReturnType<typeof captureObjectArgument>,
+) {
+  if (!index || object.type !== 'object') return null;
+  const name = grouped['@reference.name']?.text;
+  if (!freeTarget && name !== 'assign' && name !== 'defineProperties') return null;
+  // Callback capture already inspected a free call's object in reverse.
+  if (captured !== undefined) return captured && { assignedKeys: [...captured.keys()].reverse() };
+  const fields = literalBindings(object);
+  return fields ? { assignedKeys: [...fields.keys()] } : null;
+}
+
+// This only gates key capture. The resolver still checks the value at
+// the alias declaration. An escape can spell part of either identifier.
+export function mayCopyMutator(text: string) {
+  return (
+    text.includes('import') ||
+    text.includes('require') ||
+    text.includes(String.raw`\u`) ||
+    text.includes(String.raw`\x`) ||
+    (text.includes('Object') && (text.includes('assign') || text.includes('defineProperties')))
+  );
+}
+
+export function captureTsJsArguments(
+  grouped: Record<string, Capture>,
+  call: SyntaxNode,
+  facts: ReturnedCallables,
+  jsDocCast?: (node: SyntaxNode) => string | undefined,
+  copiedMutator = false,
+) {
+  const args = tsJsCallArguments(call);
+  const tagged = args[0]?.type === 'template_string' && args[0].parent?.id === call.id;
+  const free = grouped['@reference.call.free'];
+  const supplied = !tagged && callbackArgumentSite(facts, call, args, grouped);
+  let details: NonNullable<ReferenceSite['argumentDetails']>[number][] | undefined;
+  let spreadCount = 0;
+  const types = args.map((arg, index) => {
+    if (tagged && index === 0) return 'TemplateStringsArray';
+    if (arg.type === 'spread_element' && spreadCount++ === 0)
+      grouped['@reference.first-positional-spread'] = syntheticCapture(
+        '@reference.first-positional-spread',
+        call,
+        String(index),
+      );
+    const ctor = arg.type === 'new_expression' ? arg.childForFieldName('constructor') : null;
+    if (ctor?.type === 'identifier') {
+      // Array and RegExp literals have the same type spelling as a direct
+      // construction. Only a written callee requires a value lookup.
+      details ??= args.map(() => ({}));
+      details[index] = { lookup: { kind: 'call', name: canonicalTypeScriptName(ctor.text) } };
+      return ctor.text;
+    }
+    return inferArgType(arg);
+  });
+  if (details)
+    grouped['@reference.argument-details'] = syntheticCapture(
+      '@reference.argument-details',
+      call,
+      JSON.stringify(details),
+    );
+  const evidence = args.map((arg, index) => {
+    if (tagged && index === 0) return { templateObject: true as const };
+    const value = argumentOperand(arg, jsDocCast);
+    if (typeof value === 'string') return assertedArgument(value);
+    if (!value) return null;
+    // The grammar names this identifier like a literal. It can still be
+    // bound by a parameter, import or local declaration.
+    if (value.type === 'undefined') {
+      types[index] = '';
+      return { binding: 'undefined' };
+    }
+    if (value.type === 'unary_expression' && value.childForFieldName('operator')?.type === 'void') {
+      types[index] = 'undefined';
+      return null;
+    }
+    if (!types[index] && value.type === 'identifier')
+      return { binding: canonicalTypeScriptName(value.text) };
+    const fact = argumentEvidence(value, inferArgType);
+    let captured: ReturnType<typeof captureObjectArgument> | undefined;
+    if (!fact && value.type === 'object' && supplied && !spreadCount && (free || !index))
+      captured = captureObjectArgument(facts, supplied.range, index, value);
+    if (value.type === 'template_string' && fact === null) {
+      types[index] = '';
+      return { deferredTemplate: true as const };
+    }
+    return (
+      fact ??
+      assignedObjectKeys(
+        grouped,
+        index,
+        value,
+        copiedMutator && !types[0] && (!!free || !!grouped['@reference.call.member']),
+        captured,
+      )
+    );
+  });
+  if (spreadCount)
+    grouped['@reference.spread-count'] = syntheticCapture(
+      '@reference.spread-count',
+      call,
+      String(spreadCount),
+    );
+  grouped['@reference.arity'] = syntheticCapture('@reference.arity', call, String(args.length));
+  grouped['@reference.parameter-types'] = syntheticCapture(
+    '@reference.parameter-types',
+    call,
+    JSON.stringify(types),
+  );
+  return {
+    args,
+    tagged,
+    evidence: evidence.some((value) => value !== null) ? evidence : undefined,
+  };
+}
 
 function pickFirstCapture(grouped: CaptureMatch, tags: readonly string[]): Capture | undefined {
   for (const tag of tags) {
@@ -443,18 +1101,234 @@ const MEMBER_TARGETS = new Map<
   ['jsx_opening_element', ['name', null]],
 ]);
 
+// A satisfaction check keeps the operand's signature. A cast can replace it,
+// so require a type query on the very same property path.
+function preservesMemberCall(
+  wrapper: SyntaxNode,
+  member: SyntaxNode,
+  operand: SyntaxNode,
+): boolean {
+  const kind = wrapper.type;
+  if (kind === 'instantiation_expression') return codeChildren(wrapper)[0]?.id === operand.id;
+  if (kind !== 'satisfies_expression' && kind !== 'as_expression' && kind !== 'type_assertion')
+    return false;
+  if (castOperand(wrapper)?.id !== operand.id) return false;
+  if (kind === 'satisfies_expression') return true;
+  const type = castTarget(wrapper);
+  if (type?.type !== 'type_query') return false;
+  const path = qualifiedHeritageName(member);
+  const query = codeChildren(type)[0];
+  return path !== undefined && !!query && qualifiedHeritageName(query) === path;
+}
+
+function appliedCallTypes(call: SyntaxNode) {
+  const direct = call.childForFieldName('type_arguments');
+  if (direct) return direct;
+  const callee = call.childForFieldName('function') ?? call.childForFieldName('constructor');
+  if (callee?.type !== 'parenthesized_expression') return;
+  const value = unwrapTransparentReceiver(callee);
+  return value.type === 'instantiation_expression'
+    ? value.childForFieldName('type_arguments')
+    : undefined;
+}
+
+// Defer an identifier key until lexical binding proves its constant value.
+// The index expression remains a separate lexical read.
+function deferConstructorKey(
+  callee: SyntaxNode | null,
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+) {
+  const target = unwrapLiteral(callee);
+  if (target?.type !== 'subscript_expression' || callee?.parent?.type !== 'new_expression')
+    return false;
+  const key = unwrapLiteral(target.childForFieldName('index'));
+  const object = target.childForFieldName('object');
+  if (key?.type !== 'identifier' || object?.type !== 'identifier') return false;
+  grouped['@computed.constructor'] = syntheticCapture('@computed.constructor', callee.parent, '');
+  if (grouped['@reference.call.constructor']) {
+    grouped['@reference.name'] = nodeToCapture('@reference.name', key);
+    nodes['@reference.name'] = key;
+    grouped['@reference.qualified-name'] = nodeToCapture('@reference.qualified-name', target);
+    nodes['@reference.qualified-name'] = target;
+  }
+  return true;
+}
+
+// A construction can supply another constructor. Keep the outer operand's
+// written range. Its identity comes from the inner invocation, never its name.
+function captureGroupedConstructor(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+): boolean {
+  const tag = grouped['@type-binding.constructor'] ? '@type-binding.type' : '@reference.name';
+  const operand = nodes[tag];
+  // Only a proven constructor path can supply an inferred type. Stripping an
+  // opaque qualifier would turn (api as any).Group into the local Group.
+  if (tag === '@type-binding.type' && operand?.type === 'member_expression')
+    return isNamedType(grouped[tag].text);
+  if (
+    operand?.type !== 'parenthesized_expression' &&
+    operand?.type !== 'non_null_expression' &&
+    operand?.type !== 'subscript_expression'
+  )
+    return true;
+  const value =
+    operand.parent?.type === 'variable_declarator' ? unwrapTransparentReceiver(operand) : undefined;
+  const callee = value ? value.childForFieldName('constructor') : operand;
+  const qualified = callee && constructorPath(callee);
+  if (!qualified)
+    return (
+      deferConstructorKey(callee, grouped, nodes) ||
+      (tag === '@reference.name' &&
+        operand.parent?.type === 'new_expression' &&
+        !tsJsCallArguments(operand.parent).length &&
+        !!constructedOperand(operand))
+    );
+  const { target, path } = qualified;
+  if (
+    tag === '@reference.name' &&
+    (target.type === 'member_expression' || target.type === 'subscript_expression')
+  ) {
+    const member = constructorMember(target);
+    if (!member) return false;
+    grouped['@reference.qualified-name'] = syntheticCapture(
+      '@reference.qualified-name',
+      target,
+      path,
+    );
+    nodes['@reference.qualified-name'] = target;
+    grouped[tag] = syntheticCapture(tag, member.property, member.name);
+    nodes[tag] = member.property;
+  } else {
+    grouped[tag] = syntheticCapture(tag, target, path);
+    nodes[tag] = target;
+  }
+  return true;
+}
+
+// Only the terminal member of an inline import denotes a type. Route it
+// through ordinary type capture so signature and alias owners are preserved.
+function captureImportType(
+  member: SyntaxNode,
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+) {
+  // A written typeof queries a value, not its instance type.
+  if (member.parent?.type === 'type_query') return false;
+  const target = importTypePath(member);
+  const qualifier = member.childForFieldName('qualifier');
+  const terminal = qualifier?.childForFieldName('name') ?? qualifier;
+  if (!target || !terminal || !validImportTypeArguments(target.call)) return false;
+  grouped['@reference.name'] = tsJsScopeCapture('@reference.name', terminal);
+  nodes['@reference.name'] = terminal;
+  grouped['@reference.qualified-name'] = syntheticCapture(
+    '@reference.qualified-name',
+    member,
+    target.path,
+  );
+  grouped['@reference.lookup-purpose'] = syntheticCapture(
+    '@reference.lookup-purpose',
+    member,
+    'type',
+  );
+  return true;
+}
+
+function captureGroupedCall(
+  callee: SyntaxNode,
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  groupedChoices?: Map<Capture, SyntaxNode>,
+): boolean {
+  const value = selectedOperand(unwrapTransparentReceiver(callee));
+  const name = value.type === 'instantiation_expression' ? codeChildren(value)[0] : value;
+  // Member calls have their own match. A grouped call result is not another call of its producer.
+  if (name?.type !== 'identifier') {
+    if (!groupedChoices || !choiceOperator(value)) return false;
+    // Capture the arguments now. The lexical pass decides whether this call
+    // has a unique name, or should be dropped with the other opaque callees.
+    groupedChoices.set(grouped['@reference.name'], value);
+    return true;
+  }
+  grouped['@reference.name'] = nodeToCapture('@reference.name', name);
+  nodes['@reference.name'] = name;
+  return true;
+}
+
 /**
  * Classify the access by the operation using its value. Grouping and a non-null
  * assertion preserve a member reference: `(s.run)()` and `this.onChange!(v)` call it.
  */
-function classifyMemberAccess(
+export function classifyMemberAccess(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  groupedChoices?: Map<Capture, SyntaxNode>,
+  superCallBoundaries: readonly string[] = FUNCTION_NODE_TYPES,
+): boolean {
+  const imported = nodes['@reference.type_reference'];
+  if (imported?.type === 'import_type') return captureImportType(imported, grouped, nodes);
+  // super() invokes the inherited constructor. Keep the keyword's original
+  // range and reuse the extends-only dispatch used for super.method().
+  const receiver = nodes['@reference.receiver'];
+  if (
+    grouped['@reference.call.member'] &&
+    receiver?.type === 'super' &&
+    !grouped['@reference.name']
+  ) {
+    const method = findSelfOrAncestorOfTypes(receiver, superCallBoundaries);
+    if (!method || method.parent?.type !== 'class_body' || !explicitConstructor(method))
+      return false;
+    grouped['@reference.name'] = syntheticCapture('@reference.name', receiver, 'constructor');
+    return true;
+  }
+  const callee = nodes['@reference.name'];
+  if (grouped['@reference.call.free'] && callee?.type === 'parenthesized_expression') {
+    if (!captureGroupedCall(callee, grouped, nodes, groupedChoices)) return false;
+  }
+  if (
+    (grouped['@reference.call.constructor'] || grouped['@type-binding.constructor']) &&
+    !captureGroupedConstructor(grouped, nodes)
+  )
+    return false;
+  const member = nodes['@reference.read.member'];
+  // Tree-sitter aliases inner qualifiers of a type like api.lib.Models.User to
+  // member expressions. A read of api.lib would claim the type's start offset.
+  if (!member) return true;
+  if (
+    assertionTypeTail(receiver) ||
+    (member.grammarType === 'nested_identifier' && member.closest('nested_type_identifier'))
+  )
+    return false;
+  return classifyMemberOperation(member, grouped, nodes);
+}
+
+/** The colliding export has no callable declaration in the graph (#2723).
+ * Its write cannot target the unrelated lexical callable of the same name. */
+function shadowedExportWrite(assignment: SyntaxNode): boolean {
+  if (assignment.type !== 'assignment_expression') return false;
+  const value = assignment.childForFieldName('right');
+  return (
+    !!value &&
+    callableKinds.has(value.type) &&
+    isShadowedCjsExportAssignment(value, assignment.tree.rootNode)
+  );
+}
+
+function classifyMemberOperation(
+  member: SyntaxNode,
   grouped: Record<string, Capture>,
   nodes: Record<string, SyntaxNode>,
 ): boolean {
-  let operand = nodes['@reference.read.member'];
-  if (!operand) return true;
+  let operand = member;
   let parent = operand.parent;
-  while (parent?.type === 'parenthesized_expression' || parent?.type === 'non_null_expression') {
+  let asserted = false;
+  while (parent) {
+    const kind = parent.type;
+    if (kind !== 'parenthesized_expression' && kind !== 'non_null_expression') {
+      if (!preservesMemberCall(parent, member, operand)) break;
+      asserted = true;
+    }
     operand = parent;
     parent = parent.parent;
   }
@@ -464,11 +1338,11 @@ function classifyMemberAccess(
     parent = parent.parent;
     if (parent?.type !== 'call_expression') return true;
   }
-  if (!parent) return true;
+  if (!parent || (asserted && parent.type !== 'call_expression')) return true;
   const target = MEMBER_TARGETS.get(parent.type);
   if (!target || parent.childForFieldName(target[0])?.id !== operand.id) return true;
   const tag = target[1];
-  if (tag === null) return false;
+  if (tag === null || shadowedExportWrite(parent)) return false;
   delete grouped['@reference.read.member'];
   delete nodes['@reference.read.member'];
   grouped[tag] = nodeToCapture(tag, parent);
@@ -494,8 +1368,8 @@ function classifyMemberAccess(
  * `name` field so a method literally called `static()` is not misread.
  *
  * Text, not node type: `static` reaches the tree as an anonymous token in some
- * grammar versions and as a keyword node in others (see `isStaticMember` in
- * `receiver-binding.ts`), so a `child.type === 'static'` test silently stops
+ * grammar versions and as a keyword node in others, so a
+ * `child.type === 'static'` test silently stops
  * firing on a grammar bump and every static `this.x = new Y()` starts typing the
  * instance field of that name. `hasKeyword` scans the whole `method_definition`
  * rather than stopping at the name, which is safe here because a
@@ -549,12 +1423,28 @@ function markParameterRedeclarations(out: CaptureMatch[], sites: ReadonlySet<str
 /**
  * Drop assignment facts for names in annotated parameter patterns (#4483).
  * In `function f({ value }: { value: Base }) { value = new Sub(); }` the
- * parameter still declares Base. Keep the pattern's own facts, even when
+ * parameter still declares Base. For-of bindings likewise retain their
+ * own element type across writes. Keep the pattern's own facts, even when
  * resolving a named property type needs a later pass.
  * `sites` are the written names' ranges (`synthesizeTsLocalImports`).
  */
-function dropOpaqueParameterWrites(out: CaptureMatch[], sites: ReadonlySet<string>): void {
-  if (sites.size === 0) return;
+function dropOpaqueParameterWrites(
+  out: CaptureMatch[],
+  sites: ReadonlySet<string>,
+  vars?: ReadonlySet<string>,
+): void {
+  if (!vars) return dropRebindingFacts(out, sites);
+  dropRebindingFacts(out, vars, sites);
+}
+
+/** Filter only standalone type facts. A co-located declaration, call or
+ * initializer still contributes independent evidence to the graph. */
+export function dropRebindingFacts(
+  out: CaptureMatch[],
+  sites: ReadonlySet<string>,
+  additional?: ReadonlySet<string>,
+): void {
+  if (!sites.size && !additional?.size) return;
   let kept = 0;
   for (const match of out) {
     const name = match['@type-binding.name'];
@@ -563,7 +1453,11 @@ function dropOpaqueParameterWrites(out: CaptureMatch[], sites: ReadonlySet<strin
       Object.keys(match).every(
         (tag) => tag.startsWith('@type-binding.') || tag.startsWith('@type.'),
       );
-    if (!typeFactOnly || !sites.has(sourceRangeKey(name.range))) out[kept++] = match;
+    if (typeFactOnly) {
+      const key = sourceRangeKey(name.range);
+      if (sites.has(key) || additional?.has(key)) continue;
+    }
+    out[kept++] = match;
   }
   out.length = kept;
 }
@@ -581,84 +1475,10 @@ export const TS_CLASS_FIELD_DEFINITION_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Is this type-binding anchored on a **`static`** class field?
- *
- * A static member belongs to the CLASS OBJECT; an instance field belongs to
- * instances. JavaScript and TypeScript keep the two in separate namespaces, so
- * one class may legally declare both under one name:
- *
- *     class Host {
- *       p = new Right();
- *       static p = new Wrong();      // legal — a different member
- *       hit() { return this.p.hit(); }   // `this.p` is Right
- *     }
- *
- * Both field patterns anchor their binding on the same CLASS scope with the
- * same `constructor-inferred` source, and `scope-extractor` breaks a
- * same-strength tie with `>=` — last match wins. So the static field silently
- * RETYPED the instance field of that name and `this.p.hit()` resolved to
- * `Wrong.hit`: not a missing edge but a wrong one, the failure mode
- * `scope-resolution/passes/compound-receiver.ts` exists to avoid. The scope
- * tree has one `typeBindings` map per scope with no static/instance split, so a
- * static field cannot be recorded separately — it is dropped instead.
- *
- * WHAT THAT COSTS, MEASURED rather than assumed (#2807 review, S7). An earlier
- * version of this comment called the cost "a missed edge beats a wrong one".
- * Only half of that is true, and the false half is the one that matters:
- *
- *   shape                       with the drop     without it
- *   --------------------------  ----------------  ----------------
- *   `this.p` (instance twin)    Right  ✓          Wrong  ✗
- *   `Host.p` (static twin)      Right  ✗ WRONG    Wrong  ✓
- *   `Host.q` (static, no twin)  — none, missed    Wrong  ✓
- *
- * For a class declaring BOTH twins the wrong edge does not disappear, it MOVES:
- * `Host.p` now reads the INSTANCE twin's binding, because that is what is left
- * in the map under that name. Only the no-twin case — the common static shape —
- * is a true missed edge, and its first hop no longer is: the field extractor
- * records the type the initializer constructs on the static Property NODE
- * (`initializerType`), and the class-level receiver route in
- * `receiver-bound-calls.ts` reads it there, so `Host.q.m()` resolves `Wrong.m`
- * without the binding ever entering the shared map. A longer chain off it
- * (`Host.q.m().n()`) still goes through the fold and is still missed.
- *
- * The trade is still the right one, since `this.p` is overwhelmingly the more
- * common access and a `Host.p` static chain is the cheaper place to be wrong.
- * It is recorded here as a wrong edge rather than described as a missing one so
- * that the next person weighing it is weighing the real thing. Closing it
- * properly needs a static/instance split that the shared receiver fold cannot
- * express today — `foldReceiverChain` in
- * `scope-resolution/passes/compound-receiver.ts` explicitly discards whether a
- * chain's base was a class reference or a value — so it is a separate change
- * with automatic parser-cache invalidation. Both shapes are pinned by rows in
- * `test/integration/resolvers/inferred-field-receiver-matrix.test.ts`
- * (`static-read-of-a-same-name-twin-picks-up-the-instance-type`,
- * `static-read-without-a-twin-types-from-its-initializer`), so the cost moves
- * visibly.
- *
- * Sibling of {@link isStaticMethodThis}, which drops the ASSIGNMENT form
- * (`this.x = new Y()` inside a static method). Together they cover both ways a
- * static member can reach the field-typing path. This is an emit-side filter
- * for the same reason that one is: `static` is an ANONYMOUS token on the
- * declaration node, and a tree-sitter pattern cannot negate one.
- *
- * Detection is the shared `hasKeyword` — matching on child TEXT, never
- * `child.type === 'static'`, because the token reaches the tree as an anonymous
- * token in some grammar versions and a keyword node in others (see
- * `isStaticMember` in `receiver-binding.ts`); a node-type test silently stops
- * firing on a grammar bump and every static field starts retyping its instance
- * twin again. Verified against both grammars in use here: `static` is an
- * anonymous direct child of the caller's field-definition node —
- * `public_field_definition` in TypeScript, `field_definition` in JavaScript —
- * ahead of the name. Each language passes its OWN node-type set rather than the
- * predicate holding both: a literal is only valid in the grammar of the file it
- * appears in, and `grammar-literal-validation` fails a dead one.
- *
- * One deliberate over-fire: `hasKeyword` skips the node's `name` FIELD, and the
- * JavaScript grammar names a field's name `property:`, not `name:` — so the
- * legal-but-rare JavaScript field literally called `static`
- * (`class C { static = new Right(); }`) reads as static and goes untyped. That
- * is a declined binding, the safe direction of the same trade.
+ * Keep class-scope type bindings for instances. Class-value chains start from
+ * the static Property on the declaring owner, even for same-named fields.
+ * Each grammar supplies its own field node types. A key named `static` is
+ * an identifier, only the modifier token selects the class side.
  */
 export function isStaticClassFieldBinding(
   anchorNode: SyntaxNode | undefined,
@@ -666,7 +1486,7 @@ export function isStaticClassFieldBinding(
 ): boolean {
   if (anchorNode === undefined) return false;
   if (!fieldDefinitionTypes.has(anchorNode.type)) return false;
-  return hasKeyword(anchorNode, 'static');
+  return isStaticField(anchorNode);
 }
 
 function propertyOwnerName(node: SyntaxNode): string | undefined {
@@ -674,14 +1494,39 @@ function propertyOwnerName(node: SyntaxNode): string | undefined {
   return value?.type === 'identifier' ? canonicalTypeScriptName(value.text) : undefined;
 }
 
+// Mark both identifier arms for the lexical pass, which already tracks
+// escapes and writes. A choice itself does not allocate a new receiver.
+function captureObjectChoice(
+  grouped: Record<string, Capture>,
+  kind: string,
+  value: SyntaxNode | undefined,
+) {
+  // Collect receiver uses now. A call can only be marked fresh once the
+  // lexical pass has ruled out a locally defined Object.assign.
+  if (kind !== 'const' || !value) return;
+  if (
+    freshAssignArguments(value) ||
+    (value.type === 'ternary_expression' &&
+      propertyValueNode(value.childForFieldName('consequence') ?? undefined)?.type ===
+        'identifier' &&
+      propertyValueNode(value.childForFieldName('alternative') ?? undefined)?.type === 'identifier')
+  )
+    grouped['@declaration.object-choice'] = syntheticCapture(
+      '@declaration.object-choice',
+      value,
+      '',
+    );
+}
+
 function captureFreshObject(
   grouped: Record<string, Capture>,
   nodes: Record<string, SyntaxNode>,
+  facts: ReceiverFacts,
 ): void {
-  const declaration =
-    (nodes['@declaration.variable'] ?? nodes['@declaration.const']) &&
-    nodes['@declaration.name']?.parent?.parent;
-  const kind = declaration?.firstChild?.type;
+  const name = nodes['@declaration.name'];
+  const declaration = name?.parent;
+  if (declaration?.type !== 'variable_declarator') return;
+  const kind = declaration.parent?.firstChild?.type;
   if (kind === 'var')
     grouped['@declaration.var-owner'] = syntheticCapture(
       '@declaration.var-owner',
@@ -691,10 +1536,34 @@ function captureFreshObject(
   if (kind === 'const' || kind === 'let' || kind === 'var') {
     // A constructor can explicitly return an existing object. Only literal allocations
     // establish a new receiver on each evaluation, including under TS wrappers.
-    const value = propertyValueNode(
-      nodes['@declaration.name']?.parent?.childForFieldName('value') ?? undefined,
-    );
-    if (value?.type === 'object' || value?.type === 'array') {
+    const initializer = declaration.childForFieldName('value');
+    const value = propertyValueNode(initializer ?? undefined);
+    captureObjectChoice(grouped, kind, value);
+    // Grouping preserves an identifier alias. Assertions and other
+    // expressions have their own binding precedence.
+    if (
+      kind === 'const' &&
+      initializer?.type === 'parenthesized_expression' &&
+      value?.type === 'identifier' &&
+      outerParenthesizedExpression(value).id === initializer.id
+    ) {
+      Object.assign(grouped, typeBindingMatch(declaration, name, value, '@type-binding.alias'));
+      return captureValueAlias(declaration, grouped, facts, value);
+    }
+    if (
+      value &&
+      (value.type === 'object' ||
+        value.type === 'array' ||
+        (kind === 'const' && immediateObjectResult(value)))
+    ) {
+      // The graph records a const object under Const. Position joins are
+      // label-scoped, so a Variable def can otherwise fall back to a
+      // same-named object in an outer scope.
+      const variable = grouped['@declaration.variable'];
+      if (kind === 'const' && value.type === 'object' && variable) {
+        grouped['@declaration.const'] = { ...variable, name: '@declaration.const' };
+        delete grouped['@declaration.variable'];
+      }
       grouped['@declaration.fresh-object'] = syntheticCapture(
         '@declaration.fresh-object',
         value,
@@ -704,33 +1573,40 @@ function captureFreshObject(
   }
 }
 
+function captureValueIdentifier(
+  grouped: Record<string, Capture>,
+  value: SyntaxNode,
+  range = value,
+) {
+  const name = canonicalTypeScriptName(value.text);
+  grouped['@reference.value-ref'] = syntheticCapture('@reference.value-ref', range, name);
+  grouped['@reference.name'] = syntheticCapture('@reference.name', value, name);
+  return name;
+}
+
 function captureAssignmentValue(
   grouped: Record<string, Capture>,
   assignment: SyntaxNode,
   right: SyntaxNode | null | undefined,
 ): string | null | undefined {
   const identifier = propertyValueNode(right ?? undefined);
-  const valueName =
-    identifier?.type === 'identifier' ? canonicalTypeScriptName(identifier.text) : undefined;
-  if (right && identifier && valueName) {
-    const value = syntheticCapture('@reference.value-ref', right, valueName);
-    grouped['@reference.value-ref'] = value;
-    grouped['@reference.name'] = syntheticCapture('@reference.name', identifier, valueName);
-  } else {
-    // Keep the RHS range for evaluation order. An opaque expression has no
-    // referenced function name; the written property key is already separate.
-    if (right)
-      grouped['@reference.value-ref'] = syntheticCapture('@reference.value-ref', right, '');
-    grouped['@reference.property-owner-clobber'] = syntheticCapture(
-      '@reference.property-owner-clobber',
-      assignment,
-      'true',
-    );
+  if (right && identifier?.type === 'identifier')
+    return captureValueIdentifier(grouped, identifier, right);
+  if (!grouped['@reference.property-key']) {
+    delete grouped['@reference.value-ref'];
+    return;
   }
-  return valueName;
+  // Keep the RHS range for evaluation order. An opaque expression has no
+  // referenced function name. The written property key is already separate.
+  if (right) grouped['@reference.value-ref'] = syntheticCapture('@reference.value-ref', right, '');
+  grouped['@reference.property-owner-clobber'] = syntheticCapture(
+    '@reference.property-owner-clobber',
+    assignment,
+    'true',
+  );
 }
 
-function previousPropertyStatement(
+export function previousPropertyStatement(
   statement: SyntaxNode,
   previousStatements: Map<number, SyntaxNode | null>,
 ): SyntaxNode | null | undefined {
@@ -755,36 +1631,85 @@ function previousMemberAssignment(
   previousStatements: Map<number, SyntaxNode | null>,
 ) {
   const prior = previousPropertyStatement(statement, previousStatements);
-  const write = prior?.type === 'expression_statement' ? prior.firstNamedChild : null;
-  if (
-    write?.type === 'assignment_expression' &&
-    write.childForFieldName('left')?.type === 'member_expression'
-  )
-    return write;
+  if (prior?.type !== 'expression_statement') return;
+  const write = propertyValueNode(prior.firstNamedChild ?? undefined);
+  // A call may install a property. The read checks the operation and source.
+  if (write?.type === 'call_expression') return write;
+  if (write?.type !== 'assignment_expression') return;
+  const left = propertyValueNode(write.childForFieldName('left') ?? undefined);
+  if (left?.type === 'member_expression' || left?.type === 'subscript_expression') return write;
 }
 
-/** Only a direct invocation or the first declarator's initializer begins
- * immediately after its preceding statement. A nested call can run other code first. */
+/** A direct invocation, return operand or first declarator's initializer
+ * begins immediately after its preceding statement. In a chain only the
+ * receiver is evaluated first, never an argument or computed property. */
 function precedingMemberWrite(
   call: SyntaxNode,
   previousStatements: Map<number, SyntaxNode | null>,
 ): SyntaxNode | null | undefined {
-  const parent = call.parent;
-  const statement =
-    parent?.type === 'variable_declarator' &&
-    parent.childForFieldName('value')?.id === call.id &&
-    parent.parent?.firstNamedChild?.id === parent.id
-      ? parent.parent
-      : parent;
-  if (
-    !statement ||
-    !['expression_statement', 'lexical_declaration', 'variable_declaration'].includes(
-      statement.type,
+  let first = call;
+  let parent = first.parent;
+  while (
+    parent?.type === 'member_expression' &&
+    parent.childForFieldName('object')?.id === first.id
+  ) {
+    const invoke = parent.parent;
+    if (
+      invoke?.type !== 'call_expression' ||
+      invoke.childForFieldName('function')?.id !== parent.id
     )
-  )
-    return;
+      return;
+    first = invoke;
+    parent = first.parent;
+  }
+  const statement = leadingStatement(first, parent);
+  if (!statement) return;
   if (statement.parent?.type !== 'statement_block' && statement.parent?.type !== 'program') return;
-  return previousMemberAssignment(statement, previousStatements)?.childForFieldName('right');
+  const write = previousMemberAssignment(statement, previousStatements);
+  if (write?.type === 'call_expression') return precedingAssignedValue(write, call);
+  return write?.childForFieldName('right');
+}
+
+/** The dispatch pass matches this range only within the same receiver and key.
+ * A shadowed Object.assign contributes no registration at the range. */
+function precedingAssignedValue(write: SyntaxNode, call: SyntaxNode) {
+  const assignment = namedObjectAssignment(write.childForFieldName('arguments'));
+  if (!assignment) return;
+  const source = propertyValueNode(assignment.args.at(-1));
+  const member = call.childForFieldName('function');
+  const key =
+    member?.childForFieldName('property')?.text ??
+    methodPropertyName(member?.childForFieldName('index') ?? null);
+  if (!key || source?.type !== 'object') return;
+  const field = literalBindings(source)?.get(key);
+  return field?.type === 'shorthand_property_identifier'
+    ? field
+    : field?.childForFieldName('value');
+}
+
+// The grouped target can wrap a member at any depth. A grouped variable
+// assignment remains the responsibility of the lexical pass.
+function groupedPropertyOwner(nodes: Record<string, SyntaxNode>, grouped: Record<string, Capture>) {
+  const target = nodes['@reference.property-owner'];
+  if (target?.type !== 'parenthesized_expression' || nodes['@reference.property-key'])
+    return target;
+  const member = propertyValueNode(target);
+  const owner = member?.childForFieldName('object');
+  const key = member?.childForFieldName('property') ?? member?.childForFieldName('index');
+  if (!owner || !key) {
+    delete grouped['@reference.property-owner'];
+    delete nodes['@reference.property-owner'];
+    return;
+  }
+  nodes['@reference.property-owner'] = owner;
+  nodes['@reference.property-key'] = key;
+  grouped['@reference.property-key'] = nodeToCapture('@reference.property-key', key);
+  return owner;
+}
+
+function propertyWriteExpression(owner: SyntaxNode) {
+  const member = owner.parent;
+  return member && outerParenthesizedExpression(member).parent;
 }
 
 export function capturePropertyOwner(
@@ -795,9 +1720,132 @@ export function capturePropertyOwner(
   propertyLoops: Map<number, PropertyLoopContext | null>,
   out: CaptureMatch[],
 ): void {
-  captureFreshObject(grouped, nodes);
+  const wrapped = nodes['@reference.value-ref'];
+  const assignment = groupedPropertyOwner(nodes, grouped);
+  if (!assignment && wrapped?.type === 'parenthesized_expression') {
+    const identifier = propertyValueNode(wrapped);
+    if (identifier?.type !== 'identifier') {
+      delete grouped['@reference.value-ref'];
+      delete grouped['@reference.property-key'];
+      return;
+    }
+    captureValueIdentifier(grouped, identifier);
+  }
+  const key = nodes['@reference.property-key'];
+  if (key && key.type !== 'property_identifier' && key.type !== 'shorthand_property_identifier') {
+    const name = methodPropertyName(key);
+    if (!name && !(assignment && isLexicalPropertyKey(key))) {
+      // The key is unknown, but evaluating the RHS still reads its binding.
+      delete grouped['@reference.property-key'];
+      delete grouped['@reference.property-owner'];
+      if (assignment)
+        captureAssignmentValue(
+          grouped,
+          assignment,
+          propertyWriteExpression(assignment)?.childForFieldName('right'),
+        );
+      return;
+    }
+    // A blank key reserves the write for the lexical pass. Never register
+    // the identifier's spelling as the property that it might select.
+    grouped['@reference.property-key'] = syntheticCapture(
+      '@reference.property-key',
+      key,
+      name ?? '',
+    );
+    // Computed pairs do not imply a global registration by spelling. A private
+    // literal can supply the receiver later, at its declaration.
+    if (!nodes['@reference.property-owner'])
+      grouped['@reference.property-owner'] = syntheticCapture('@reference.property-owner', key, '');
+  }
   capturePropertyReference(grouped, nodes, previousStatements, definiteBodies);
   synthesizePropertyAssignmentLoop(grouped, nodes, propertyLoops, out);
+}
+
+function precedingConstDeclarator(
+  node: SyntaxNode,
+  previousStatements: Map<number, SyntaxNode | null>,
+) {
+  if (node.type === 'variable_declarator') {
+    const declaration = node.parent;
+    if (!declaration) return;
+    if (declaration.namedChildCount > 1) {
+      const sibling = previousPropertyStatement(node, previousStatements);
+      if (sibling) return sibling;
+    }
+    node = declaration;
+  }
+  const prior = previousPropertyStatement(node, previousStatements);
+  if (prior?.type === 'lexical_declaration' && prior.firstChild?.type === 'const')
+    return prior.lastNamedChild;
+}
+
+function followsPropertyWrite(
+  statement: SyntaxNode,
+  previousStatements: Map<number, SyntaxNode | null>,
+  owner: string,
+  key: string,
+) {
+  const left = propertyValueNode(
+    previousMemberAssignment(statement, previousStatements)?.childForFieldName('left') ?? undefined,
+  );
+  const priorOwner = left?.childForFieldName('object');
+  if (priorOwner)
+    return (
+      propertyOwnerName(priorOwner) === owner &&
+      (left.childForFieldName('property')?.text ??
+        methodPropertyName(left.childForFieldName('index'))) === key
+    );
+  // No reader can observe the new object between its const initializer
+  // and adjacent copies of that same binding. Stop at any other operation,
+  // including a later declarator that could already invoke a reader.
+  let expected: string | undefined;
+  let matches = false;
+  for (
+    let current = precedingConstDeclarator(statement, previousStatements);
+    current;
+    current = precedingConstDeclarator(current, previousStatements)
+  ) {
+    const id = current.childForFieldName('name');
+    const name = id && propertyOwnerName(id);
+    if (!name) return false;
+    matches ||= owner === name;
+    const value = propertyValueNode(current.childForFieldName('value') ?? undefined);
+    if (value?.type === 'object') return matches && (!expected || expected === name);
+    const source = value && propertyOwnerName(value);
+    if (!source || (expected && expected !== name && expected !== source)) return false;
+    expected = source;
+  }
+  return false;
+}
+
+function definitePropertyStatement(expression: SyntaxNode, bodies: Map<number, boolean>) {
+  const outer = outerParenthesizedExpression(expression);
+  const statement = outer.parent;
+  if (statement?.type !== 'expression_statement') {
+    // Eager operands inside an initializer take effect before the next
+    // statement. Other operands can still observe the previous value.
+    if (expression.type !== 'assignment_expression') return;
+    const owner = embeddedMemberWrite(expression)?.parent?.parent;
+    if (owner && isDefinitePropertyBody(owner, bodies)) return 'standalone';
+    return;
+  }
+  if (isDefinitePropertyBody(statement.parent, bodies)) return statement;
+  if (expression.type !== 'assignment_expression') return;
+  const path = expressionBranch(outer);
+  if (!path) return;
+  // A primitive test cannot observe the receiver before the store. Only
+  // the chosen arm can replace the preceding registration unconditionally.
+  const test = propertyValueNode(path.statement.childForFieldName('condition') ?? undefined);
+  if (!test || !LITERAL_PROPERTY_VALUES.has(test.type)) return;
+  const value = literalCondition(test);
+  if (value === undefined || Boolean(value) === path.alternate) return;
+  if (!isDefinitePropertyBody(path.statement.parent, bodies)) return;
+  // Only the first statement in the arm can be consecutive with an
+  // assignment outside the conditional.
+  return path.branch.type === 'statement_block' && path.branch.firstNamedChild?.id !== statement.id
+    ? statement
+    : path.statement;
 }
 
 function capturePropertyReference(
@@ -807,6 +1855,9 @@ function capturePropertyReference(
   definiteBodies: Map<number, boolean>,
 ): void {
   const assignment = nodes['@reference.property-owner'];
+  const key = nodes['@reference.property-key'];
+  if (!assignment && key && directlyConsumedPropertyAlias(key))
+    delete grouped['@reference.property-key'];
   const receiver = nodes['@reference.call.member'] && nodes['@reference.receiver'];
   if (!assignment && receiver?.type === 'identifier') {
     const value = precedingMemberWrite(nodes['@reference.call.member'], previousStatements);
@@ -818,8 +1869,8 @@ function capturePropertyReference(
       );
     return;
   }
-  if (!assignment && !receiver) return;
   const owner = assignment ?? receiver;
+  if (!owner) return;
   const name = propertyOwnerName(owner);
   grouped['@reference.property-owner'] = syntheticCapture(
     '@reference.property-owner',
@@ -827,20 +1878,21 @@ function capturePropertyReference(
     name ?? '',
   );
   if (!assignment) return;
-  const expression = assignment.parent?.parent;
+  const expression = propertyWriteExpression(assignment);
   const right = expression?.childForFieldName('right');
   const valueName = captureAssignmentValue(grouped, assignment, right);
-  const statement = expression?.parent;
-  if (statement?.type !== 'expression_statement') return;
-  if (!isDefinitePropertyBody(statement.parent, definiteBodies)) return;
-  const left = previousMemberAssignment(statement, previousStatements)?.childForFieldName('left');
-  const priorOwner = left?.childForFieldName('object');
+  const statement = expression && definitePropertyStatement(expression, definiteBodies);
+  if (!statement) return;
   const consecutive =
+    statement !== 'standalone' &&
     name &&
     (valueName || LITERAL_PROPERTY_VALUES.has(right?.type ?? '')) &&
-    priorOwner &&
-    propertyOwnerName(priorOwner) === name &&
-    left?.childForFieldName('property')?.text === nodes['@reference.property-key'].text;
+    followsPropertyWrite(
+      statement,
+      previousStatements,
+      name,
+      grouped['@reference.property-key'].text,
+    );
   grouped['@reference.property-owner-straight'] = syntheticCapture(
     '@reference.property-owner-straight',
     assignment,
@@ -880,6 +1932,357 @@ function castOperand(node: SyntaxNode): SyntaxNode | undefined {
   return undefined;
 }
 
+/** A destructuring pattern has no object binding to receive these fields.
+ * Its parameter pass already projects each property onto its local name. */
+function isParameterPatternField(field: SyntaxNode | undefined) {
+  if (field?.type !== 'property_signature') return false;
+  let parent = field.parent?.parent;
+  while (parent?.type === 'parenthesized_type' || parent?.type === 'union_type')
+    parent = parent.parent;
+  const parameter = parent?.type === 'type_annotation' && parent.parent;
+  if (
+    !parameter ||
+    (parameter.type !== 'required_parameter' && parameter.type !== 'optional_parameter')
+  )
+    return false;
+  const pattern = parameter.childForFieldName('pattern');
+  return pattern?.type === 'object_pattern' || pattern?.type === 'array_pattern';
+}
+
+/** Preserve the public type separately from the scope owning the function body. */
+function recordAssignedCallable(
+  fn: SyntaxNode,
+  anchor: Capture,
+  facts: ReceiverFacts,
+  returned: ReturnedCallables,
+) {
+  const owner = callableKinds.has(fn.type) ? initializerParent(fn) : undefined;
+  const assigned =
+    owner?.type === 'variable_declarator' ? assignedCallableType(owner, fn) : undefined;
+  if (assigned) recordCallableType(assigned, anchor, facts);
+  const signature = assigned?.type === 'function_type' ? assigned : fn;
+  const type = callableReturnType(signature);
+  if (type?.type !== 'function_type') return;
+  returned.signatures ??= {};
+  returned.signatures[sourceRangeKey(anchor.range)] = callableSignature(type);
+}
+
+function callableReturnType(signature: SyntaxNode) {
+  const annotation = signature.childForFieldName('return_type');
+  return unwrappedType(
+    annotation?.type === 'type_annotation' ? annotation.lastNamedChild : annotation,
+  );
+}
+
+function callableSignature(type: SyntaxNode, depth = 1): CallableAnnotation {
+  if (type.type === 'predefined_type') return type.text === 'any' ? 'untyped' : 'noncallable';
+  if (type.type !== 'function_type') return 'indirect';
+  const result = callableReturnType(type);
+  return {
+    range: nodeToCapture('@scope.function', type).range,
+    arity: computeTsArityMetadata(type, true),
+    returned: result && depth < MAX_CHAIN_DEPTH ? callableSignature(result, depth + 1) : undefined,
+  };
+}
+
+function recordCallableType(
+  type: SyntaxNode | null | undefined,
+  anchor: Capture,
+  facts: ReceiverFacts,
+) {
+  if (!type) return;
+  const key = sourceRangeKey(anchor.range);
+  facts.annotatedCallables ??= {};
+  facts.annotatedCallables[key] = callableSignature(type);
+}
+
+function valueAliasName(target: SyntaxNode) {
+  return target.type === 'identifier'
+    ? canonicalTypeScriptName(target.text)
+    : qualifiedHeritageName(target);
+}
+
+function recordValueAlias(target: SyntaxNode, anchor: Capture, facts: ReceiverFacts) {
+  const name = valueAliasName(target);
+  if (!name) return;
+  facts.valueAliases ??= {};
+  facts.valueAliases[sourceRangeKey(anchor.range)] = name;
+  return name;
+}
+
+function captureClassQuery(annotation: SyntaxNode, grouped: Record<string, Capture>) {
+  // Constructor resolution follows the immutable initializer above. An
+  // instance inferred through this alias sees the declared type instead.
+  const operand = codeChildren(annotation)[0];
+  const query = operand && constructorPath(operand);
+  if (!query) return;
+  const args = operand.childForFieldName('type_arguments');
+  grouped['@type-binding.type'] = syntheticCapture(
+    '@type-binding.type',
+    annotation,
+    'typeof ' + query.path + (args?.text ?? ''),
+  );
+  grouped['@type.constructor-value'] = syntheticCapture(
+    '@type.constructor-value',
+    query.target,
+    query.path,
+  );
+}
+
+/** Record candidate value aliases before the chain walk loses the distinction
+ * from inferred bindings. Local write analysis discards reassigned variables. */
+function captureValueAlias(
+  declared: SyntaxNode,
+  grouped: Record<string, Capture>,
+  facts: ReceiverFacts,
+  value = declared.childForFieldName('value'),
+) {
+  const anchor = grouped['@type-binding.alias'] ?? grouped['@type-binding.member-alias'];
+  if (!anchor || declared.type !== 'variable_declarator') return;
+  const kind = declared.parent?.firstChild?.type;
+  if (kind !== 'const' && kind !== 'let') return;
+  const target = value?.type === 'instantiation_expression' ? codeChildren(value)[0] : value;
+  const alias = target && recordValueAlias(target, anchor, facts);
+  const annotation = declared.childForFieldName('type');
+  if (!annotation) return;
+  const type = unwrappedType(annotation.lastNamedChild);
+  const source = type?.type === 'type_query' && codeChildren(type)[0];
+  if (
+    source &&
+    kind === 'const' &&
+    (target?.type === 'identifier' || target?.type === 'member_expression')
+  )
+    captureClassQuery(type, grouped);
+  if (!alias && target?.type !== 'call_expression') return;
+  // `const copy: typeof fn = fn` preserves the source signature.
+  if (alias && target === value && source && alias === valueAliasName(source)) return;
+  recordCallableType(type, anchor, facts);
+}
+
+function awaitReceiverChain(
+  operand: SyntaxNode,
+  member: Capture | undefined,
+  facts: ReceiverFacts,
+) {
+  const value = codeChildren(operand)[0];
+  const call = value && unwrapTransparentReceiver(value);
+  if (member && call?.type === 'identifier') {
+    facts.awaitedValues ??= {};
+    facts.awaitedValues[sourceRangeKey(member.range)] = canonicalTypeScriptName(call.text);
+  }
+  if (call?.type !== 'call_expression') return;
+  const callee = call.childForFieldName('function');
+  // A free call stores its return binding under the function name.
+  if (callee?.type === 'identifier')
+    return encodeReceiverChain(canonicalTypeScriptName(callee.text), [{ kind: 'await' }]);
+  const target = callee && unwrapTransparentReceiver(callee);
+  if (member && (target?.type === 'member_expression' || target?.type === 'subscript_expression')) {
+    facts.awaitedReceiverCalls ??= {};
+    facts.awaitedReceiverCalls[sourceRangeKey(member.range)] = sourceRangeKey(
+      syntheticCapture('@reference.call.member', call, '').range,
+    );
+  }
+}
+
+function receiverChainForOperand(
+  operand: SyntaxNode,
+  member: Capture | undefined,
+  facts: ReceiverFacts,
+) {
+  if (operand.type === 'await_expression') return awaitReceiverChain(operand, member, facts);
+  // A quoted prototype is the same named property as .prototype. Preserve
+  // that key before the array element classifier can decline the subscript.
+  if (
+    operand.type === 'subscript_expression' &&
+    methodPropertyName(operand.childForFieldName('index')) === 'prototype'
+  ) {
+    const base = operand.childForFieldName('object');
+    if (base?.type === 'identifier')
+      return encodeReceiverChain(canonicalTypeScriptName(base.text), [
+        { kind: 'field', name: 'prototype' },
+      ]);
+  }
+}
+
+/** A call below a saved subscript or a fresh allocation has no lexical
+ * receiver chain. Preserve only the subscripts attached to that exact call. */
+function captureIndexedCall(
+  value: SyntaxNode,
+  facts: ReceiverFacts,
+  index: ReturnType<typeof createTsIndexOperandClassifier>,
+  operands: IndexOperand[] = [],
+) {
+  if (!index || value.type !== 'subscript_expression') return;
+  let node = value;
+  while (node.type === 'subscript_expression') {
+    const object = node.childForFieldName('object');
+    if (!object || operands.length >= MAX_CHAIN_DEPTH) return;
+    const operand = index(node);
+    if (!operand) return;
+    operands.push(operand);
+    node = unwrapTransparentReceiver(object);
+  }
+  const callee = node.type === 'call_expression' && node.childForFieldName('function');
+  if (!callee || unwrapTransparentReceiver(callee).type !== 'member_expression') return;
+  const call = syntheticCapture('@call-result-assignment.call', node, '');
+  facts.indexedResults ??= {};
+  operands.reverse();
+  facts.indexedResults[sourceRangeKey(call.range)] = operands;
+  return { call, producer: node };
+}
+
+function captureAwaitedValue(
+  grouped: Record<string, Capture>,
+  alias: Capture | undefined,
+  facts: ReceiverFacts,
+) {
+  if (alias && grouped['@type-binding.awaited']) {
+    facts.awaitedValues ??= {};
+    const value = grouped['@type.awaited-value'];
+    facts.awaitedValues[sourceRangeKey(alias.range)] = value
+      ? canonicalTypeScriptName(value.text)
+      : null;
+  }
+}
+
+/** A literal source limits Object.assign to its own enumerable keys.
+ * An opaque spread or computed key can replace any method. */
+function prototypeSourceKeys(args: readonly SyntaxNode[]) {
+  const keys: string[] = [];
+  for (let i = 1; i < args.length; i++) {
+    const source = propertyValueNode(args[i]);
+    const fields = source?.type === 'object' && literalBindings(source);
+    if (!fields) return;
+    for (const key of fields.keys()) keys.push(key);
+  }
+  return keys;
+}
+
+function prototypeAssignmentKeys(member: SyntaxNode) {
+  const target = outerParenthesizedExpression(member);
+  const list = target.parent;
+  const operation = prototypeMutation(list);
+  if (!list || !operation) return true;
+  const { receiver, method } = operation;
+  const args = list.namedChildren.filter((c) => !c.isExtra);
+  if (receiver === 'Object' && method === 'assign' && args[0]?.id !== target.id)
+    return { receiver, keys: [] };
+  if (args[0]?.id !== target.id) return true;
+  if (receiver === 'Object' && (method === 'assign' || method === 'defineProperties')) {
+    const keys = prototypeSourceKeys(args);
+    return keys ? { receiver, keys } : true;
+  }
+  if (
+    method === 'defineProperty' ||
+    (receiver === 'Reflect' && (method === 'set' || method === 'deleteProperty'))
+  ) {
+    const key = methodPropertyName(args[1] ?? null);
+    return key === undefined ? true : { receiver, keys: [key] };
+  }
+  if (
+    /^(?:getOwnPropertyDescriptor|getPrototypeOf|isExtensible)$/.test(method) ||
+    (receiver === 'Object' &&
+      /^(?:create|freeze|getOwnPropertyDescriptors|getOwnPropertyNames|getOwnPropertySymbols|hasOwn|is|isFrozen|isSealed|keys|seal)$/.test(
+        method,
+      )) ||
+    (receiver === 'Reflect' && method === 'ownKeys')
+  )
+    return { receiver, keys: [] };
+  return true;
+}
+
+function capturePrototypeAccess(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  facts: ReceiverFacts,
+) {
+  if (grouped['@reference.name']?.text !== 'prototype') return;
+  // Index writes before binding any consumer, even when the importing
+  // file sorts before the file containing the assignment.
+  facts.prototypeEscapes ??= {};
+  const member = nodes['@reference.read.member'];
+  if (member && exposesPrototype(member))
+    facts.prototypeEscapes[sourceRangeKey(grouped['@reference.read.member'].range)] =
+      prototypeAssignmentKeys(member);
+}
+
+function exposesPrototype(member: SyntaxNode) {
+  const parent = outerParenthesizedExpression(member).parent;
+  if (!parent) return false;
+  if (
+    parent.type === 'arguments' ||
+    parent.type === 'variable_declarator' ||
+    parent.type === 'assignment_expression'
+  )
+    return true;
+  if (parent.type !== 'member_expression' && parent.type !== 'subscript_expression') return false;
+  const group = outerParenthesizedExpression(parent);
+  const operation = group.parent;
+  if (operation?.type === 'unary_expression' && operation.firstChild?.type === 'delete')
+    return true;
+  return (
+    parent.type === 'subscript_expression' &&
+    operation?.childForFieldName('left')?.id === group.id &&
+    methodPropertyName(parent.childForFieldName('index')) === undefined
+  );
+}
+
+/** Keep the receiver's written range and use the operand for lookup. A grouped
+ * bare name like `(s)` or `s!` has no chain steps to identify the binding. */
+export function captureTsJsReceiver(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  facts: ReceiverFacts,
+): void {
+  const receiver = nodes['@reference.receiver'];
+  const alias = grouped['@type-binding.alias'];
+  const declared = nodes['@type-binding.alias'] ?? nodes['@type-binding.member-alias'];
+  if (declared) captureValueAlias(declared, grouped, facts);
+  else if (nodes['@declaration.variable'] || nodes['@declaration.const'])
+    captureFreshObject(grouped, nodes, facts);
+  const queried = nodes['@type.constructor-value'];
+  const parameter = grouped['@type-binding.parameter'];
+  if (queried && parameter) recordValueAlias(queried, parameter, facts);
+  captureAwaitedValue(grouped, alias, facts);
+  if (!receiver || !grouped['@reference.receiver']) return;
+  capturePrototypeAccess(grouped, nodes, facts);
+  const operand = unwrapTransparentReceiver(receiver);
+  const constructed =
+    operand.type === 'new_expression' ? groupedConstructionReceiver(operand) : undefined;
+  const wrapped = receiver.id !== operand.id || constructed !== undefined;
+  const member = grouped['@reference.call.member'];
+  // Keep the exact producer range across wrappers and decoded escapes.
+  // Explicit type arguments need it to specialize a directly chained call.
+  if (
+    member &&
+    (operand.type === 'call_expression' || operand.type === 'new_expression') &&
+    (wrapped ||
+      grouped['@reference.receiver'].text.includes('\\') ||
+      (operand.type === 'call_expression' && operand.childForFieldName('type_arguments')))
+  ) {
+    facts.wrappedReceiverCalls ??= {};
+    facts.wrappedReceiverCalls[sourceRangeKey(member.range)] = sourceRangeKey(
+      syntheticCapture('@reference.call.member', operand, '').range,
+    );
+  }
+  const encoded = receiverChainForOperand(operand, member, facts);
+  if (encoded)
+    grouped['@reference.receiver-chain'] = syntheticCapture(
+      '@reference.receiver-chain',
+      receiver,
+      encoded,
+    );
+  // Resolve the written namespace at the call position even with optional access or trivia.
+  const path =
+    operand.type === 'member_expression' && /[?(\s/\\]/.test(grouped['@reference.receiver'].text)
+      ? tsJsCallableReference(operand)?.qualifiedName
+      : undefined;
+  const text =
+    constructed ?? castReceiverText(operand) ?? path ?? (wrapped ? operand.text : undefined);
+  if (text !== undefined)
+    grouped['@reference.receiver'] = syntheticCapture('@reference.receiver', receiver, text);
+}
+
 /** Bound on stacked casts such as `x as unknown as Svc`; nothing real nests deeper. */
 const MAX_CAST_DEPTH = 8;
 
@@ -891,12 +2294,7 @@ const MAX_CAST_DEPTH = 8;
  * qualified or array targets, a non-cast, casts stacked past `MAX_CAST_DEPTH`).
  */
 function castReceiverText(node: SyntaxNode): string | undefined {
-  let typeNode: SyntaxNode | undefined;
-  if (node.type === 'as_expression') typeNode = codeChildren(node).at(-1);
-  else if (node.type === 'type_assertion') {
-    const typeArguments = node.namedChildren.find((c) => c?.type === 'type_arguments');
-    typeNode = typeArguments ? codeChildren(typeArguments)[0] : undefined;
-  } else return undefined;
+  const typeNode = castTarget(node);
   if (typeNode?.type !== 'type_identifier') return undefined;
   let operand = castOperand(node);
   for (let i = 0; operand !== undefined && i < MAX_CAST_DEPTH; i++) {
@@ -952,11 +2350,159 @@ export function findSelfOrAncestorOfTypes(
   return null;
 }
 
+/** Look up an inferred name only inside its own true branch. Inner mapped
+ * keys and generic function parameters use ordinary lexical lookup. */
+function inferredTypeScope(ref: SyntaxNode, scopes: ReadonlyMap<number, Capture>) {
+  const name = canonicalTypeScriptName(ref.text);
+  for (let node: SyntaxNode | null = ref; node; node = node.parent) {
+    const params = node.childForFieldName('type_parameters');
+    if (
+      params?.namedChildren.some(
+        (p) => canonicalTypeScriptName(p.childForFieldName('name')?.text ?? '') === name,
+      )
+    )
+      return;
+    if (node.type === 'object_type') {
+      const clause = node.firstNamedChild?.firstNamedChild;
+      if (
+        clause?.type === 'mapped_type_clause' &&
+        canonicalTypeScriptName(clause.childForFieldName('name')?.text ?? '') === name
+      )
+        return;
+    }
+    const lookup = scopes.get(node.id);
+    if (lookup) return lookup;
+  }
+}
+
+type TypeAliasScope = { owner: SyntaxNode; caller: Capture };
+
+function bindTypeReferenceScope(
+  grouped: Record<string, Capture>,
+  ref: SyntaxNode,
+  mappedAlias: TypeAliasScope | undefined,
+  inferred: ReadonlyMap<string, ReadonlyMap<number, Capture>> | undefined,
+) {
+  const qualified = grouped['@reference.qualified-name'];
+  if (qualified) {
+    const tail = assertionTypeTail(ref.parent);
+    if (tail) {
+      const name = tsJsScopeCapture('@reference.name', tail);
+      grouped[name.name] = name;
+      const text = (qualifiedHeritageName(ref) ?? qualified.text) + '.' + name.text;
+      const range = { ...qualified.range, endLine: name.range.endLine, endCol: name.range.endCol };
+      grouped[qualified.name] = { name: qualified.name, text, range };
+      grouped['@reference.type_reference'] = { name: '@reference.type_reference', text, range };
+    }
+  }
+  // Both TS grammars expose bare bigint as a type identifier.
+  if (!qualified && grouped['@reference.name']?.text === 'bigint' && ref.type === 'type_identifier')
+    return false;
+  if (
+    mappedAlias &&
+    ref.startIndex >= mappedAlias.owner.startIndex &&
+    ref.endIndex <= mappedAlias.owner.endIndex &&
+    !ref.closest('method_signature')
+  ) {
+    grouped['@reference.caller-scope'] = mappedAlias.caller;
+  }
+  const scopes = !qualified && inferred?.get(canonicalTypeScriptName(ref.text));
+  if (scopes) {
+    const lookup = inferredTypeScope(ref, scopes);
+    if (lookup) grouped['@reference.lookup-scope'] = lookup;
+  }
+  return true;
+}
+
+/** A nullable parameter may still have one exact module query. Keep the
+ * full annotation on the binding so each use must prove the receiver. */
+function annotationProjection(nodes: Record<string, SyntaxNode>) {
+  const captured = nodes['@type.projection'];
+  if (captured || !nodes['@type-binding.parameter']) return captured;
+  const type = nodes['@type-binding.type'];
+  if (type?.type !== 'union_type' || type.hasError || type.endIndex - type.startIndex > 4096)
+    return;
+  let arm: SyntaxNode | null = type;
+  while (arm?.type === 'union_type') {
+    const last: SyntaxNode | null = arm.lastNamedChild;
+    arm = last?.type === 'type_query' ? last : arm.firstNamedChild;
+  }
+  if (
+    arm?.type === 'type_query' &&
+    arm.lastNamedChild?.type === 'import_type' &&
+    !arm.lastNamedChild.childForFieldName('qualifier') &&
+    stripNullableUnion(type.text) === arm.text
+  )
+    return arm;
+}
+
+export function recordPropertyGuard(
+  guards: ReceiverGuards,
+  nodes: Record<string, SyntaxNode>,
+  memberAccess: SyntaxNode | undefined,
+  previous: PreviousStatement,
+) {
+  const alias = nodes['@type-binding.member-alias'];
+  const access = alias ? nodes['@type-binding.type'] : memberAccess;
+  if (!access) return;
+  if (alias && access.type === 'member_expression')
+    recordEarlierFieldClear(access, alias, previous, guards);
+  const guard = alias
+    ? guardedExpression(access, access, previous)
+    : nodes['@reference.call.member'] && guardedAccess(access, previous, guards);
+  if (guard) {
+    guards.optionalAccess ??= {};
+    guards.optionalAccess[positionOf(alias ?? nodes['@reference.name'])] = guard;
+    // In y?.read().info(), the continuation still uses y. Keep the guard
+    // at the shared chain start without implying that read() is non-null.
+    const producer = access.parent;
+    if (
+      !alias &&
+      producer?.type === 'call_expression' &&
+      producer.parent?.type === 'member_expression'
+    ) {
+      const base = access.childForFieldName('object');
+      if (base && unwrapTransparentReceiver(base).type === 'identifier')
+        guards.optionalAccess[positionOf(access)] = guard;
+    }
+  }
+}
+
+function nullablePropertyType(value: SyntaxNode) {
+  return (
+    value.type === 'union_type' &&
+    !value.hasError &&
+    value.endIndex - value.startIndex <= 4096 &&
+    (isNamedType(stripNullableUnion(value.text)) || !!namedUnion(value, false, 'skip')?.length)
+  );
+}
+
+function fieldTypeCapture(property: SyntaxNode) {
+  // Any and unknown do not bind a class receiver. Assignment still needs
+  // the written type to distinguish a broad field from an untyped one.
+  if (property.type === 'public_field_definition') {
+    const type = unwrappedType(property.childForFieldName('type')?.lastNamedChild);
+    if (type?.type === 'predefined_type' && (type.text === 'any' || type.text === 'unknown'))
+      return type;
+    return;
+  }
+  if (property.type !== 'property_signature') return;
+  const value = property.childForFieldName('type')?.firstNamedChild;
+  if (
+    value &&
+    (value.type === 'type_identifier' ||
+      (value.type === 'generic_type' &&
+        value.childForFieldName('name')?.type === 'type_identifier') ||
+      nullablePropertyType(value))
+  )
+    return value;
+}
+
 export function emitTsScopeCaptures(
   sourceText: string,
   filePath: string,
   cachedTree?: unknown,
-  sourceMeta?: { scriptLanguage?: string },
+  sourceMeta?: { scriptLanguage?: string; thisMemberUsesFunctionLabel?: boolean },
   isElementIndex?: ElementIndexEvidence,
 ): readonly CaptureMatch[] {
   const grammarPath = sourceMeta?.scriptLanguage === 'tsx' ? `${filePath}.tsx` : filePath;
@@ -985,37 +2531,47 @@ export function emitTsScopeCaptures(
   } else {
     recordCacheHit();
   }
+  tree = recoverJsTsSyntax(tree, sourceText);
 
   const out: CaptureMatch[] = [];
+  const groupedChoices = new Map<Capture, SyntaxNode>();
   const propertyLoops = new Map<number, PropertyLoopContext | null>();
   const previousStatements = new Map<number, SyntaxNode | null>();
+  const previousStatement = (node: SyntaxNode) =>
+    previousPropertyStatement(node, previousStatements);
   const definiteBodies = new Map<number, boolean>();
   const rawMatches = getTsScopeQueryForTree(grammarPath, tree.rootNode).matches(tree.rootNode);
   // Export evidence, read once per file (see `ts-js-export-marker.ts`).
-  const exportEvidence = collectEsmExportEvidence(
-    tree.rootNode,
-    filePath,
-    sourceText,
-    fixedNodeModuleFormat(filePath),
-  );
+  const exportEvidence = collectTsExportEvidence(tree.rootNode, filePath, sourceText);
   const returnedDefault = sourceText.includes('default')
     ? defaultFactoryResult(tree.rootNode)
     : undefined;
   const returnedDefaultId = returnedDefault?.value.id;
   let defaultDeclaration: Record<string, Capture> | undefined;
-  const namespaceExports = new Map<number, ReturnType<typeof namespaceExportEvidence>>();
+  let typeBodies: Set<number> | undefined;
   let awaitedCalls: Map<string, Capture> | undefined;
-  let bracketReceivers: Map<string, string> | undefined;
-  let callArguments: CallEvidence | undefined;
+  let lastResource: { id: number; valid: boolean } | undefined;
   let enumValues: EnumValues | undefined;
   let indexSignatures: IndexSignatures | undefined;
+  let projections: TypeProjections | undefined;
+  let mappedAlias: TypeAliasScope | undefined;
+  let inferred: Map<string, Map<number, Capture>> | undefined;
   const indexedInvocations: IndexedInvocations = { calls: {}, members: {} };
-  const indexOperand = createTsIndexOperandClassifier(sourceMeta?.scriptLanguage);
+  const returnedCallables: ReturnedCallables = {};
+  const copiedMutator = mayCopyMutator(sourceText);
+  const genericResults: GenericResults = {};
+  const receiverFacts: ReceiverFacts = {};
+  const receiverGuards: ReceiverGuards = {};
+  const invocationGuard = createInvocationGuard(sourceText, previousStatement, receiverGuards);
+  const indexOperand = createTsIndexOperandClassifier(sourceMeta?.scriptLanguage, receiverGuards);
   // The operand classified here is the stronger evidence: it is checked against the
   // container later. Where it says nothing, a provider that embeds this grammar may
   // still refuse the subscript.
+  // The same subscript can feed both an inner call and a grouped outer
+  // access. Keep the root of the current synchronous receiver walk.
+  let receiverRoot: SyntaxNode | undefined;
   const indexEvidence: ElementIndexEvidence = (subscript) =>
-    indexOperand?.(subscript) ?? isElementIndex?.(subscript);
+    indexOperand?.(subscript, receiverRoot) ?? isElementIndex?.(subscript);
 
   for (const m of rawMatches) {
     // Group captures by their tag name. Tree-sitter strips the leading
@@ -1025,17 +2581,87 @@ export function emitTsScopeCaptures(
     const groupedNodes: Record<string, SyntaxNode> = {};
     for (const c of m.captures) {
       const tag = '@' + c.name;
-      grouped[tag] = nodeToCapture(tag, c.node);
+      grouped[tag] = tsJsScopeCapture(tag, c.node);
       groupedNodes[tag] = c.node;
     }
+    const memberAccess = groupedNodes['@reference.read.member'];
     if (
       Object.keys(grouped).length === 0 ||
+      // A projected decorator expression has no actual outer call.
+      (grouped['@reference.name']?.text === '' &&
+        groupedNodes['@reference.call.free']?.parent?.type === 'decorator') ||
       closureFieldInitializer(groupedNodes['@declaration.property']) ||
-      !classifyMemberAccess(grouped, groupedNodes)
+      isParameterPatternField(groupedNodes['@type-binding.annotation']) ||
+      !classifyMemberAccess(grouped, groupedNodes, groupedChoices)
     )
       continue;
+    const resource = groupedNodes['@declaration.variable'];
+    if (resource?.type === 'using_declaration') {
+      if (lastResource?.id !== resource.id)
+        lastResource = { id: resource.id, valid: validResourceDeclaration(resource) };
+      if (!lastResource.valid) continue;
+    }
     indexSignatures = recordIndexSignature(groupedNodes, indexSignatures);
+    const literal = groupedNodes['@scope.object'];
+    if (literal?.type === 'object_type') projections = recordObjectConstraint(literal, projections);
+    const alias = groupedNodes['@declaration.type_alias'];
+    const shape = groupedNodes['@declaration.interface'] ?? groupedNodes['@declaration.class'];
+    const projected = annotationProjection(groupedNodes);
+    const type = projected ?? groupedNodes['@type-binding.type'];
+    const annotation =
+      groupedNodes['@type-binding.parameter'] ?? groupedNodes['@type-binding.annotation'];
+    if (alias) {
+      projections = recordProjection(alias, alias.childForFieldName('value'), projections);
+    } else if (shape) {
+      projections = recordProjection(shape, shape.childForFieldName('body'), projections);
+    } else if (
+      annotation &&
+      type &&
+      (type.type === 'lookup_type' ||
+        projected?.type === 'type_query' ||
+        type.type === 'import_type' ||
+        type.type === 'member_expression' ||
+        type.type === 'intersection_type' ||
+        (type.type === 'generic_type' && type.childForFieldName('name')?.text === 'Pick'))
+    ) {
+      // Recovery can end a variable declaration after Item in import('m').Item[].
+      // The inserted semicolon belongs to the declaration, outside the annotation.
+      if (
+        type.type === 'member_expression' &&
+        (annotation.hasError ||
+          (!annotation.nextSibling && annotation.parent?.lastChild?.isMissing))
+      )
+        continue;
+      projections = recordProjection(annotation, type, projections);
+      if (type.type !== 'generic_type')
+        grouped['@type.projection'] ??= syntheticCapture('@type.projection', type, '');
+    }
+    const property =
+      groupedNodes['@declaration.property'] ??
+      (groupedNodes['@type.optional-member'] ? annotation : undefined);
+    if (property) {
+      const value = fieldTypeCapture(property);
+      if (value) {
+        if (property.type === 'property_signature' && property.children.some((c) => c.type === '?'))
+          projections = recordProjection(property, value, projections);
+        else
+          grouped['@declaration.field-type'] = syntheticCapture(
+            '@declaration.field-type',
+            value,
+            canonicalTypeSpelling(value.text),
+          );
+      }
+    }
     recordIndexedInvocationMember(indexedInvocations, groupedNodes);
+    if (grouped['@declaration.function'])
+      captureGenericResult(
+        genericResults,
+        groupedNodes['@declaration.function'],
+        grouped['@declaration.function'].range,
+      );
+    if (invocationGuard && (memberAccess || groupedNodes['@type-binding.member-alias']))
+      recordPropertyGuard(receiverGuards, groupedNodes, memberAccess, previousStatement);
+    recordGuardDeclaration(receiverGuards, groupedNodes);
     const enumeration = groupedNodes['@declaration.enum'];
     if (enumeration) {
       const values = enumConstants(enumeration);
@@ -1046,6 +2672,11 @@ export function emitTsScopeCaptures(
           values;
       }
     }
+    const method = groupedNodes['@type-binding.return'];
+    if (method?.type === 'method_definition' && hasMethodModifier(method, 'get')) {
+      if (hasMethodModifier(method, 'static')) continue;
+      grouped['@type.member-return'] = syntheticCapture('@type.member-return', method, '');
+    }
     const nameTag = memberNameCaptureTag(grouped);
     const nameNode = nameTag && groupedNodes[nameTag];
     if (
@@ -1055,20 +2686,15 @@ export function emitTsScopeCaptures(
       nameNode.type !== 'property_identifier' &&
       nameNode.type !== 'private_property_identifier'
     ) {
-      const key = methodPropertyName(nameNode);
+      const literal = methodPropertyName(nameNode);
+      const key = literal ?? declaredSymbolKey(nameNode);
       if (key === undefined) continue;
       grouped[nameTag] = { ...grouped[nameTag], text: key };
       if (nameTag === '@type-binding.name') {
         // Same-named methods on different owners may return different types.
         grouped['@type.member-return'] = syntheticCapture('@type.member-return', nameNode, key);
-      } else if (nameTag === '@reference.name' && grouped['@reference.call.member']) {
-        bracketReceivers ??= new Map();
-        bracketReceivers.set(
-          callRangeKey(grouped['@reference.call.member'].range),
-          callRangeKey(grouped['@reference.receiver'].range),
-        );
-      } else if (nameTag === '@declaration.name' && key.includes('.')) {
-        // A dot inside the property key cannot be recovered by splitting its qualified name.
+      } else if (nameTag === '@declaration.name' && (literal === undefined || key.includes('.'))) {
+        // Inheritance needs the resolved key for aliases and names containing dots.
         grouped['@declaration.literal-member-name'] = syntheticCapture(
           '@declaration.literal-member-name',
           nameNode,
@@ -1080,6 +2706,8 @@ export function emitTsScopeCaptures(
     const qualified = grouped['@reference.qualified-name'];
     if (qualified?.text.includes('\\'))
       grouped[qualified.name] = { ...qualified, text: canonicalTypeScriptName(qualified.text) };
+    const ref = groupedNodes['@reference.type_reference'];
+    if (ref && !bindTypeReferenceScope(grouped, ref, mappedAlias, inferred)) continue;
 
     // Decompose each `import_statement` / re-export `export_statement`
     // so `interpretTsImport` sees the kind/source/name/alias markers
@@ -1090,6 +2718,7 @@ export function emitTsScopeCaptures(
       const stmtCapture = grouped['@import.statement'];
       const stmtNode =
         findSelfOrAncestorOfTypes(groupedNodes['@import.statement'], [
+          'import_type',
           'import_statement',
           'export_statement',
         ]) ??
@@ -1121,18 +2750,68 @@ export function emitTsScopeCaptures(
       continue;
     }
 
-    // A `statement_block` that IS a function body adds nothing: the enclosing
-    // Function scope already provides that environment record, so emitting one
-    // here just puts a redundant level inside EVERY function for every
-    // scope-chain walk to step through. Measured on a 762-file TypeScript
-    // corpus, keeping them cost ~6% of total analyze wall time; dropping them
-    // keeps the block scopes that matter (if/else/for/while/try/bare blocks,
-    // where `let`/`const` genuinely shadow) at no measurable cost.
-    //
-    // Semantically safe: nothing can be declared between a function and its
-    // own body, so a binding in either resolves identically.
+    // A body-local type can hide a name in the signature. Keep a distinct
+    // block only for these bodies, using the existing type capture. Keeping
+    // all function body blocks cost ~6% on the 762-file corpus.
+    const typeScope = groupedNodes['@scope.class'];
+    // The scope match precedes references even when the declaration match
+    // follows them. A signature owns its parameters, the alias owns type uses.
+    if (typeScope?.type === 'type_alias_declaration') {
+      const scope = makeScopeId({ filePath, range: grouped['@scope.class'].range, kind: 'Class' });
+      mappedAlias = {
+        owner: typeScope,
+        caller: syntheticCapture('@reference.caller-scope', typeScope, scope),
+      };
+    }
+    const typeBody = typeScope?.parent;
+    if (
+      typeBody?.type === 'statement_block' &&
+      FUNCTION_BODY_OWNER_TYPES.has(typeBody.parent?.type ?? '') &&
+      !typeBodies?.has(typeBody.id)
+    ) {
+      typeBodies ??= new Set();
+      typeBodies.add(typeBody.id);
+      out.push({ '@scope.block': nodeToCapture('@scope.block', typeBody) });
+    }
     if (grouped['@scope.block'] !== undefined) {
       const blockNode = groupedNodes['@scope.block'];
+      const key = groupedNodes['@scope.type-parameters'];
+      if (key) {
+        // Both binders write one bare parameter. Only the true branch sees an
+        // inferred parameter, even if the false branch uses the same name.
+        const name = canonicalTypeScriptName(key.text);
+        grouped['@scope.type-parameters'] = syntheticCapture(
+          '@scope.type-parameters',
+          key,
+          '<' + name + '>',
+        );
+        if (blockNode.type === 'infer_type') {
+          const branch = inferenceBranch(blockNode);
+          if (!branch) continue;
+          // Only the binder introduces a scope. The constraint belongs to the enclosing type.
+          if (key.endIndex < blockNode.endIndex) {
+            const binding = grouped['@scope.block'];
+            const { endLine, endCol } = grouped['@scope.type-parameters'].range;
+            grouped['@scope.block'] = {
+              ...binding,
+              range: { ...binding.range, endLine, endCol },
+              text: sourceText.slice(blockNode.startIndex, key.endIndex),
+            };
+          }
+          const scope = makeScopeId({
+            filePath,
+            range: grouped['@scope.block'].range,
+            kind: 'Block',
+          });
+          inferred ??= new Map();
+          const scopes = inferred.get(name) ?? new Map<number, Capture>();
+          if (!scopes.has(branch.id))
+            scopes.set(branch.id, syntheticCapture('@reference.lookup-scope', key, scope));
+          inferred.set(name, scopes);
+        }
+        out.push(grouped);
+        continue;
+      }
       const parentType = blockNode?.parent?.type;
       if (parentType !== undefined && FUNCTION_BODY_OWNER_TYPES.has(parentType)) continue;
       if (blockNode === undefined || !blockDeclaresBinding(blockNode)) continue;
@@ -1144,6 +2823,18 @@ export function emitTsScopeCaptures(
     // note on it in `query.ts`; `static` is an anonymous token, so no pattern
     // can negate it and the last case is dropped here.
     const thisFieldNode = groupedNodes['@type-binding.this-field'];
+    const factory = groupedNodes['@type-binding.return'];
+    const returnedType = groupedNodes['@type-binding.type'];
+    // A free generic's own T has no meaning in its enclosing scope. Keep
+    // the declaration's return metadata, and specialize at individual calls.
+    if (
+      (factory?.type === 'function_declaration' || factory?.type === 'function_signature') &&
+      returnedType?.type === 'type_identifier' &&
+      factory
+        .childForFieldName('type_parameters')
+        ?.namedChildren.some((param) => param.childForFieldName('name')?.text === returnedType.text)
+    )
+      continue;
     if (thisFieldNode !== undefined && isStaticMethodThis(thisFieldNode)) {
       continue;
     }
@@ -1169,6 +2860,28 @@ export function emitTsScopeCaptures(
       continue;
     }
 
+    const bound =
+      groupedNodes['@type-binding.assertion'] ?? groupedNodes['@type-binding.constructor'];
+    if (bound?.hasError && brokenImportCast(bound.childForFieldName('value'))) continue;
+
+    // Read generic arguments on the existing match. An optional capture
+    // defers the whole pattern past the constructor reference for plain new.
+    if (groupedNodes['@type-binding.constructor']?.type === 'variable_declarator') {
+      if (groupedNodes['@type-binding.constructor'].childForFieldName('type')) {
+        genericResults.annotatedConstructors ??= {};
+        genericResults.annotatedConstructors[
+          sourceRangeKey(grouped['@type-binding.constructor'].range)
+        ] = true;
+      }
+      const args = type?.parent?.childForFieldName('type_arguments');
+      if (args)
+        grouped['@type.constructor-arguments'] = tsJsScopeCapture(
+          '@type.constructor-arguments',
+          args,
+        );
+    }
+    captureIteration(grouped, groupedNodes['@type-binding.alias']);
+
     // `repo = new Value()` and `for (repo of values)` write a variable that
     // keeps its declared type, so they never take over a parameter (#4483).
     const writeNode =
@@ -1187,6 +2900,7 @@ export function emitTsScopeCaptures(
     const fnDeclAnchor = grouped['@declaration.function'];
     const unbound = groupedNodes['@callable.unbound'];
     if (unbound !== undefined) {
+      captureFactoryReturn(returnedCallables, unbound, grouped['@callable.unbound'].range);
       grouped['@declaration.name'] = syntheticCapture(
         '@declaration.name',
         unbound,
@@ -1209,7 +2923,10 @@ export function emitTsScopeCaptures(
       if (unbound === undefined && arrowNode !== null && isArrayMethodCallbackArrow(arrowNode)) {
         continue;
       }
-      if (arrowNode !== null && isBlockedDefaultExportHoc(arrowNode)) {
+      if (
+        arrowNode !== null &&
+        (isBlockedDefaultExportHoc(arrowNode) || isComponentHelper(arrowNode))
+      ) {
         continue;
       }
       // Pair-value built-in registrations (`{ timer: setTimeout(() => …) }`,
@@ -1234,11 +2951,16 @@ export function emitTsScopeCaptures(
         continue;
       }
 
-      // A `this.X = fn` declares a module symbol ONLY at the top level of a
-      // CommonJS file, where `this` is `module.exports`. Inside a function it
-      // is an instance member (a Method with an owner, no module binding), and
-      // in ESM top-level `this` is undefined and exports nothing.
-      if (arrowNode !== null && isUndeclarableThisMemberValue(arrowNode, tree.rootNode)) {
+      if (
+        arrowNode !== null &&
+        !keepThisMemberDeclaration(
+          arrowNode,
+          tree.rootNode,
+          grouped,
+          groupedNodes,
+          sourceMeta?.thisMemberUsesFunctionLabel,
+        )
+      ) {
         continue;
       }
       const name = groupedNodes['@declaration.name'];
@@ -1255,10 +2977,11 @@ export function emitTsScopeCaptures(
       }
     }
 
-    if (fnDeclAnchor !== undefined) {
+    const exportAnchor = grouped['@declaration.function'];
+    if (exportAnchor !== undefined) {
       const fnNode = findFunctionNode(
         tree.rootNode,
-        fnDeclAnchor.range,
+        exportAnchor.range,
         groupedNodes['@declaration.function'],
       );
       if (fnNode !== null && isDefaultExportHocFunctionNode(fnNode)) {
@@ -1297,7 +3020,15 @@ export function emitTsScopeCaptures(
     if (declAnchor !== undefined) {
       const fnNode = findFunctionNode(tree.rootNode, declAnchor.range, declAnchorNode);
       if (fnNode !== null) {
+        recordAssignedCallable(fnNode, declAnchor, receiverFacts, returnedCallables);
         const arity = computeTsArityMetadata(fnNode, !!grouped['@declaration.overload-signature']);
+        if (grouped['@declaration.overload-signature']) {
+          const position = overloadImplementation(fnNode, {
+            facts: receiverFacts,
+            declaration: declAnchor.range,
+          });
+          if (position) grouped['@declaration.graph-position'] = position;
+        }
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
             '@declaration.parameter-count',
@@ -1326,7 +3057,14 @@ export function emitTsScopeCaptures(
             JSON.stringify(arity.declaredParameterTypes),
           );
         }
+        const result = grouped['@declaration.function'] && constFunctionResult(fnNode);
+        if (result)
+          grouped['@declaration.return-type'] = tsJsScopeCapture(
+            '@declaration.return-type',
+            result,
+          );
         captureTsJsMethodReturn(fnNode, grouped);
+        projections = recordTsJsMethodAccess(fnNode, grouped, filePath, projections);
       }
     }
 
@@ -1386,33 +3124,34 @@ export function emitTsScopeCaptures(
             awaitedCalls.set(callRangeKey(callAnchor.range), grouped[callAnchor.name]);
           }
         }
-        const argList = callNode.childForFieldName('arguments');
-        const args: SyntaxNode[] =
-          argList === null
-            ? []
-            : argList.namedChildren.filter(
-                (c): c is SyntaxNode => c !== null && c.type !== 'comment',
-              );
-        grouped['@reference.arity'] = syntheticCapture(
-          '@reference.arity',
+        const { args, tagged, evidence } = captureTsJsArguments(
+          grouped,
           callNode,
-          String(args.length),
+          returnedCallables,
+          undefined,
+          copiedMutator,
         );
-
-        recordIndexedInvocation(indexedInvocations, callNode, grouped[callAnchor.name].range, args);
-        const argTypes = args.map((arg) => inferArgType(arg));
-        if (args.length && callNode.type === 'call_expression') {
-          const evidence = args.map((arg) => argumentEvidence(arg, inferArgType));
-          if (evidence.some((value) => value !== null)) {
-            callArguments ??= {};
-            callArguments[callRangeKey(grouped[callAnchor.name].range)] = evidence;
-          }
+        if (grouped['@reference.call.free'] && !tagged) {
+          captureResultCall(returnedCallables, callNode, grouped[callAnchor.name].range);
+          captureGenericCall(genericResults, callNode, grouped[callAnchor.name].range, args);
         }
-        grouped['@reference.parameter-types'] = syntheticCapture(
-          '@reference.parameter-types',
+        recordIndexedInvocation(
+          indexedInvocations,
           callNode,
-          JSON.stringify(argTypes),
+          grouped[callAnchor.name].range,
+          args,
+          invocationGuard?.(groupedNodes['@reference.call.member']),
         );
+        const applied = appliedCallTypes(callNode);
+        if (applied) {
+          receiverFacts.explicitCallTypes ??= {};
+          receiverFacts.explicitCallTypes[callRangeKey(grouped[callAnchor.name].range)] =
+            constructionTypes(applied, callNode.type !== 'new_expression');
+        }
+        if (evidence) {
+          receiverFacts.callArguments ??= {};
+          receiverFacts.callArguments[callRangeKey(grouped[callAnchor.name].range)] = evidence;
+        }
       }
     }
 
@@ -1440,15 +3179,18 @@ export function emitTsScopeCaptures(
       // The enclosing namespace owns this export list. File-level visibility
       // is recorded independently by addEsmExportMarkerCaptures.
       const body = statement.parent;
-      let publications = namespaceExports.get(body.id);
-      if (!publications) {
-        publications = namespaceExportEvidence(body, filePath);
-        namespaceExports.set(body.id, publications);
-      }
+      const publications = namespacePublications(body);
       const local = canonicalTypeScriptName(declaredName.text);
       const aliases = publications.aliases.get(local);
-      const names = new Set(aliases?.values);
-      if (statement.type === 'export_statement' || publications.implicit) names.add(local);
+      // One const initializer has both a variable and a callable capture.
+      // Publishing both would make the exported function ambiguous.
+      const callableVariable =
+        grouped['@declaration.variable'] &&
+        declaration?.firstChild?.type === 'const' &&
+        callableKinds.has(declarator?.childForFieldName('value')?.type ?? '');
+      const names = new Set(callableVariable ? undefined : aliases?.values);
+      if (!callableVariable && (statement.type === 'export_statement' || publications.implicit))
+        names.add(local);
       const erased = aliases && [...aliases.types].filter((name) => !names.has(name));
       if (erased?.length) {
         grouped['@declaration.type-only-exports'] = syntheticCapture(
@@ -1464,31 +3206,16 @@ export function emitTsScopeCaptures(
       );
     }
 
-    // A receiver that is only a transparent wrapper around a bare name (`s!.run()`,
-    // `(s).run()`) carries the wrapper in its text, so the text lookup finds no
-    // binding named `s!`. The chain synthesizer mints nothing for a wrapper with no
-    // chain steps, so hand the resolver the operand's text instead.
-    const receiverNode = groupedNodes['@reference.receiver'];
-    if (receiverNode !== undefined && receiverNode !== null) {
-      const operand = unwrapTransparentReceiver(receiverNode);
-      // `(x as Svc).run()` / `(<Svc>x).run()`: the cast names the receiver's type, so
-      // hand the resolver the `(Svc) x` shape its cast peeler reads. Only a plain
-      // type name is rewritten; any other target leaves the receiver text unchanged.
-      const receiverText = castReceiverText(operand) ?? operand.text;
-      if (receiverText !== receiverNode.text && grouped['@reference.receiver'] !== undefined) {
-        grouped['@reference.receiver'] = syntheticCapture(
-          '@reference.receiver',
-          receiverNode,
-          receiverText,
-        );
-      }
-    }
-    synthesizeReceiverChainCapture(
-      grouped,
-      groupedNodes['@reference.receiver'],
-      methodPropertyName,
-      indexEvidence,
-    );
+    captureTsJsReceiver(grouped, groupedNodes, receiverFacts);
+    receiverRoot = groupedNodes['@reference.receiver'];
+    recordFieldReceiverGuard(receiverGuards, receiverRoot);
+    synthesizeReceiverChainCapture(grouped, receiverRoot, methodPropertyName, indexEvidence);
+    if (
+      grouped['@reference.call.member'] &&
+      !grouped['@reference.receiver-chain'] &&
+      receiverRoot?.type === 'subscript_expression'
+    )
+      captureIndexedCall(receiverRoot, receiverFacts, indexOperand);
     // Fresh allocations and receiver evidence must precede loop classification.
     capturePropertyOwner(
       grouped,
@@ -1508,6 +3235,12 @@ export function emitTsScopeCaptures(
     // lookup instead of synthesis — covered by `tsReceiverBinding`.
     const scopeFnAnchor = grouped['@scope.function'];
     if (scopeFnAnchor !== undefined) {
+      projections = recordParameterProjection(
+        groupedNodes['@scope.function'],
+        scopeFnAnchor.range,
+        tsJsFunctionParameters,
+        projections,
+      );
       const fnNode = findFunctionNode(
         tree.rootNode,
         scopeFnAnchor.range,
@@ -1529,53 +3262,57 @@ export function emitTsScopeCaptures(
   // bindings keyed to the receiver-path `rhsName.fieldName`. The
   // compound-receiver resolver's Case 3b then walks that path when the
   // destructured local is used as a receiver (e.g. `address.save()`).
-  synthesizeDestructuringBindings(tree.rootNode, out);
+  synthesizeDestructuringBindings(tree.rootNode, out, receiverFacts, indexOperand);
   synthesizeTsDestructuredParamBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeTsInheritanceReferences(tree.rootNode, out);
   const namedTree = indexNamedTree(tree.rootNode);
-  const callableFlows = synthesizeCallableFlowCaptures(namedTree, TS_CALLABLE_CAPTURE_OPTIONS);
-  if (awaitedCalls || bracketReceivers) {
+  // CommonJS module-export declarations (#2723). Shared with the JavaScript
+  // emitter: a `.ts` file in a CommonJS package uses the same forms, and
+  // without this the default-export NODE was emitted with nothing declaring it
+  // — the "found, zero callers" state this work exists to remove (#2729 F7).
+  const localImports = synthesizeTsLocalImports(namedTree, filePath, out, {
+    wrappedConstructors: true,
+    exportSpecifiers: exportEvidence?.localSpecifiers,
+    onModuleBindingWrite:
+      returnedDefault && defaultDeclaration
+        ? (written, write) => {
+            if (
+              defaultDeclaration &&
+              written === returnedDefault.name &&
+              returnedDefault.isPriorWrite(write)
+            ) {
+              defaultDeclaration = undefined;
+            }
+          }
+        : undefined,
+    cachedTree,
+    receiverGuards,
+    results: genericResults,
+    receiverFacts,
+    returnedCallables,
+  });
+  const callableFlows = synthesizeCallableFlowCaptures(
+    namedTree,
+    scopedCallableOptions(TS_CALLABLE_CAPTURE_OPTIONS, localImports.selectCallable),
+  );
+  if (awaitedCalls) {
     // Argument and invocation facts join the reference by its entire call range.
     for (const match of callableFlows) {
-      const invoke = match['@callable-flow.invoke'];
-      const callee = match['@callable-flow.callee'];
-      // value[key]() invokes the property, never the binding used as its receiver.
-      if (
-        bracketReceivers &&
-        invoke &&
-        callee &&
-        bracketReceivers.get(callRangeKey(invoke.range)) === callRangeKey(callee.range)
-      )
-        continue;
       const site = match['@callable-flow.argument'] ?? match['@callable-flow.invoke'];
-      const call = site && awaitedCalls?.get(callRangeKey(site.range));
+      const call = site && awaitedCalls.get(callRangeKey(site.range));
       out.push(call ? { ...match, [site.name]: { ...call, name: site.name } } : match);
     }
   } else {
     out.push(...callableFlows);
   }
 
-  // CommonJS module-export declarations (#2723). Shared with the JavaScript
-  // emitter: a `.ts` file in a CommonJS package uses the same forms, and
-  // without this the default-export NODE was emitted with nothing declaring it
-  // — the "found, zero callers" state this work exists to remove (#2729 F7).
-  const localImports = synthesizeTsLocalImports(
-    namedTree,
-    filePath,
+  applyCallableAliases(
     out,
-    returnedDefault && defaultDeclaration
-      ? (written, write) => {
-          if (
-            defaultDeclaration &&
-            written === returnedDefault.name &&
-            returnedDefault.isPriorWrite(write)
-          ) {
-            defaultDeclaration = undefined;
-          }
-        }
-      : undefined,
-    cachedTree,
+    localImports.callableAliases,
+    localImports.indexedCalls,
+    groupedChoices,
+    localImports.selectCallable,
   );
   if (returnedDefault && defaultDeclaration) {
     const { value } = returnedDefault;
@@ -1584,6 +3321,13 @@ export function emitTsScopeCaptures(
       '@declaration.is-exported',
       value,
       'true',
+    );
+    // The default is the result of this invocation. Later factory writes
+    // cannot replace an already exported function.
+    defaultDeclaration['@declaration.independent-export'] = syntheticCapture(
+      '@declaration.independent-export',
+      value,
+      'default',
     );
     defaultDeclaration['@declaration.is-default-export'] = syntheticCapture(
       '@declaration.is-default-export',
@@ -1596,23 +3340,38 @@ export function emitTsScopeCaptures(
       '[]',
     );
   }
+  const declarationFacts = { enumValues, indexSignatures, receiverGuards, projections };
+  const declaredCastSites = synthesizeWrappedConstructorBindings(
+    tree.rootNode,
+    out,
+    declarationFacts,
+  );
   recordCommonJsModuleKind(
     tree.rootNode,
     filePath,
     sourceText,
     out,
-    callArguments,
-    enumValues,
-    indexSignatures,
+    receiverFacts.callArguments,
+    declarationFacts,
   );
   recordIndexedInvocationFacts(filePath, indexedInvocations);
+  recordReturnedCallables(filePath, returnedCallables);
+  recordGenericResults(filePath, genericResults);
   recordParamAccessGuards(tree.rootNode, filePath, out);
-  synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
+  // A declaration file describes the public API. It has no runtime stores
+  // to module.exports, even when its extension specifies CommonJS.
+  if (!isDeclarationFileTree(tree))
+    synthesizeCjsModuleExports(namedTree, filePath, out, localImports);
 
-  recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
-  const declaredCastSites = synthesizeWrappedConstructorBindings(tree.rootNode, out);
-  dropOpaqueParameterWrites(out, localImports.opaqueParameterWrites);
+  recordConditionalEsmExports(filePath, exportEvidence, out);
+  dropOpaqueParameterWrites(
+    out,
+    localImports.opaqueParameterWrites,
+    localImports.varRedeclarations,
+  );
   markParameterRedeclarations(out, localImports.parameterRedeclarations);
+  preservePromiseShadows(out, tree.rootNode, localImports, receiverFacts);
+  recordAwaitedValue(filePath, receiverFacts);
   return preferDeclaredTypesInConstructorCasts(out, declaredCastSites);
 }
 
@@ -1673,7 +3432,7 @@ function synthesizeTsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
     'abstract_class_declaration',
     'class',
   ])) {
-    if (node.type === 'class' && !anonymousDefaultClassKeyword(node)) continue;
+    if (node.type === 'class' && !classNameAnchor(node)) continue;
     // `interface B extends A, C` hangs its bases off an `extends_type_clause`
     // DIRECTLY on the interface — there is no `class_heritage` wrapper, so the
     // class path below cannot reach them (#2842 review). The clause's `type`
@@ -1720,19 +3479,20 @@ function synthesizeTsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
   }
 }
 
-/** Emit one `@reference.inherits` match for a TS heritage base, normalizing
- *  the lookup name to its bare simple identifier. No-ops on null / non-type
- *  nodes or when the bare name can't be derived. */
+/** Keep the written qualifier even when the base is parenthesized. */
 function emitTsInheritanceBase(
   base: SyntaxNode | null,
   out: CaptureMatch[],
   purpose: 'value' | 'type',
 ): void {
   if (base === null) return;
-  const nameNode = terminalTsTypeNameNode(base);
+  const operand = purpose === 'value' ? unwrapTransparentReceiver(base) : base;
+  const nameNode = terminalTsTypeNameNode(operand);
   if (nameNode === null) return;
-  const namedBase = base.type === 'generic_type' ? base.childForFieldName('name') : base;
+  const namedBase = operand.type === 'generic_type' ? operand.childForFieldName('name') : operand;
   const qualified = namedBase && qualifiedHeritageName(namedBase);
+  // An opaque receiver cannot establish an unqualified class of the same name.
+  if (!qualified && namedBase?.type === 'member_expression') return;
   let argumentsNode: SyntaxNode | null = null;
   if (base.type === 'generic_type') argumentsNode = base.childForFieldName('type_arguments');
   else if (base.parent?.type === 'extends_clause')
@@ -1764,23 +3524,6 @@ function emitTsInheritanceBase(
   });
 }
 
-function qualifiedHeritageName(node: SyntaxNode): string | undefined {
-  if (node.type !== 'member_expression' && node.type !== 'nested_type_identifier') return undefined;
-  const parts: string[] = [];
-  let current: SyntaxNode | null = node;
-  while (current?.type === 'member_expression' || current?.type === 'nested_type_identifier') {
-    const member = current.childForFieldName('property') ?? current.childForFieldName('name');
-    if (!member || !['type_identifier', 'property_identifier', 'identifier'].includes(member.type))
-      return undefined;
-    parts.push(canonicalTypeScriptName(member.text));
-    current = current.childForFieldName('object') ?? current.childForFieldName('module');
-  }
-  if (!current || !['identifier', 'type_identifier'].includes(current.type)) return undefined;
-  parts.push(canonicalTypeScriptName(current.text));
-  parts.reverse();
-  return parts.join('.');
-}
-
 /** Resolve a TypeScript heritage base node to its bare simple-identifier node.
  *  `Foo` → `Foo`, `Foo<T>` (generic_type) → `Foo`, `models.Base`
  *  (nested_type_identifier / member_expression) → `Base`. Mirrors C#'s
@@ -1810,6 +3553,40 @@ function terminalTsTypeNameNode(node: SyntaxNode): SyntaxNode | null {
   }
 }
 
+function captureIndexedAssignment(
+  local: SyntaxNode,
+  value: SyntaxNode,
+  out: CaptureMatch[],
+  facts: ReceiverFacts,
+  index: ReturnType<typeof createTsIndexOperandClassifier>,
+) {
+  const declaration = local.parent;
+  if (
+    declaration?.parent?.childForFieldName('kind')?.type !== 'const' ||
+    declaration.childForFieldName('type')
+  )
+    return;
+  const operands: IndexOperand[] = [];
+  const indexed = captureIndexedCall(value, facts, index, operands);
+  if (!indexed) return captureIndexedBinding(local, value, out, operands);
+  const route = savedIndexRoute(indexed.producer, declaration.parent);
+  if (!route) return;
+  out.push({
+    '@call-result-assignment.call': indexed.call,
+    '@call-result-assignment.lhs': syntheticCapture(
+      '@call-result-assignment.lhs',
+      local,
+      local.text,
+    ),
+    '@call-result-assignment.scope': syntheticCapture('@call-result-assignment.scope', local, ''),
+    '@call-result-assignment.element': syntheticCapture(
+      '@call-result-assignment.element',
+      value,
+      route,
+    ),
+  });
+}
+
 /**
  * Walk the AST and synthesize type-binding captures for object
  * destructuring of the form `const { field } = rhs` or
@@ -1820,63 +3597,86 @@ function terminalTsTypeNameNode(node: SyntaxNode): SyntaxNode | null {
  *   - `@type-binding.type` → the compound path `rhs.field`
  *   - `@type-binding.destructured` anchor
  *
- * Only fires when the RHS is a bare identifier — more complex RHS
- * shapes (call_expression, member_expression) resolve via the normal
- * type-alias + chain-follow paths on the RHS first, then the field
- * walk catches the destructured identifier on a second fixpoint pass.
- * Left as a follow-up optimization.
+ * For array patterns, record immutable slots alongside the positional bindings.
+ *
+ * For a saved subscript, retain the indexed read before projecting any
+ * position selected by an array pattern.
  */
-function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]): void {
+function synthesizeDestructuringBindings(
+  root: SyntaxNode,
+  out: CaptureMatch[],
+  facts: ReceiverFacts,
+  index: ReturnType<typeof createTsIndexOperandClassifier>,
+): void {
   for (const node of relevantNodesRightFirst(root, ['variable_declarator'])) {
-    if (node.type !== 'variable_declarator') continue;
     const nameNode = node.childForFieldName('name');
     const valueNode = node.childForFieldName('value');
     if (nameNode === null || valueNode === null) continue;
-    if (nameNode.type !== 'object_pattern') continue;
-    if (valueNode.type !== 'identifier') continue;
-    const rhsName = valueNode.text;
-    for (const fieldNode of nameNode.namedChildren) {
-      if (fieldNode === null) continue;
-      if (fieldNode.type === 'shorthand_property_identifier_pattern') {
-        // `const { address } = user`
-        const localName = fieldNode.text;
-        out.push({
-          '@type-binding.name': syntheticCapture('@type-binding.name', fieldNode, localName),
-          '@type-binding.type': syntheticCapture(
-            '@type-binding.type',
-            fieldNode,
-            `${rhsName}.${localName}`,
-          ),
-          '@type-binding.destructured': syntheticCapture(
-            '@type-binding.destructured',
-            fieldNode,
-            fieldNode.text,
-          ),
-        });
-      } else if (fieldNode.type === 'pair_pattern') {
-        // `const { address: addr } = user`
-        const key = fieldNode.childForFieldName('key');
-        const value = fieldNode.childForFieldName('value');
-        if (key === null || value === null) continue;
-        if (value.type !== 'identifier') continue;
-        const fieldName = key.text;
-        const localName = value.text;
-        out.push({
-          '@type-binding.name': syntheticCapture('@type-binding.name', value, localName),
-          '@type-binding.type': syntheticCapture(
-            '@type-binding.type',
-            fieldNode,
-            `${rhsName}.${fieldName}`,
-          ),
-          '@type-binding.destructured': syntheticCapture(
-            '@type-binding.destructured',
-            fieldNode,
-            fieldNode.text,
-          ),
-        });
-      }
+    const kind = nameNode.type;
+    if (kind === 'identifier' && valueNode.type === 'subscript_expression') {
+      captureIndexedAssignment(nameNode, valueNode, out, facts, index);
+    } else if (
+      valueNode.type === 'identifier' &&
+      (kind === 'object_pattern' || kind === 'array_pattern')
+    ) {
+      captureDestructuredAliases(node, nameNode, valueNode.text, facts, out);
+    } else if (kind === 'array_pattern' && index) {
+      const source = unwrapLiteral(valueNode);
+      if (source?.type === 'subscript_expression')
+        captureIndexedBinding(nameNode, source, out, index);
     }
   }
+}
+
+export function captureDestructuredAliases(
+  node: SyntaxNode,
+  pattern: SyntaxNode,
+  source: string,
+  facts: ReceiverFacts,
+  out: CaptureMatch[],
+) {
+  const immutable =
+    node.parent?.childForFieldName('kind')?.type === 'const' && !node.childForFieldName('type');
+  if (pattern.type === 'object_pattern') {
+    for (const field of pattern.namedChildren) {
+      if (field) captureObjectSlot(field, source, immutable, facts, out);
+    }
+    return;
+  }
+  // The positional pass binds mutable locals too. Retain the exact source
+  // of an immutable slot before its binding is replaced by the element type.
+  if (!immutable) return;
+  for (const { local, path, rest, defaulted, parentDefaults } of arrayBindings(pattern)) {
+    if (rest || defaulted !== undefined || parentDefaults?.some(Boolean)) continue;
+    const anchor = nodeToCapture('@type-binding.destructured', local);
+    facts.valueAliases ??= {};
+    facts.valueAliases[sourceRangeKey(anchor.range)] = tupleBinding(source, path, false, undefined);
+  }
+}
+
+function captureObjectSlot(
+  field: SyntaxNode,
+  source: string,
+  immutable: boolean,
+  facts: ReceiverFacts,
+  out: CaptureMatch[],
+) {
+  const pair = field.type === 'pair_pattern';
+  if (!pair && field.type !== 'shorthand_property_identifier_pattern') return;
+  const local = pair ? field.childForFieldName('value') : field;
+  const key = pair ? field.childForFieldName('key') : field;
+  if (!local || !key || (pair && local.type !== 'identifier')) return;
+  const path = `${source}.${key.text}`;
+  const anchor = syntheticCapture('@type-binding.destructured', field, field.text);
+  if (immutable && (!pair || key.type === 'property_identifier')) {
+    facts.valueAliases ??= {};
+    facts.valueAliases[sourceRangeKey(anchor.range)] = path;
+  }
+  out.push({
+    '@type-binding.name': syntheticCapture('@type-binding.name', local, local.text),
+    '@type-binding.type': syntheticCapture('@type-binding.type', field, path),
+    '@type-binding.destructured': anchor,
+  });
 }
 
 /** Expression wrappers peeled to reach the `new` expression of an initializer. */
@@ -1884,6 +3684,7 @@ const CONSTRUCTOR_WRAPPER_TYPES: ReadonlySet<string> = new Set([
   'parenthesized_expression',
   'satisfies_expression',
   'as_expression',
+  'type_assertion',
   'non_null_expression',
 ]);
 
@@ -1911,10 +3712,10 @@ const ASSERTION_TARGET_TYPES: ReadonlySet<string> = new Set([
  * `const u = (new User())`, `((new User()))`, `new User() satisfies Shape`,
  * `(new User() satisfies Shape)!` — bind `u` to the constructed class.
  *
- * Parentheses, `satisfies` and `!` never change the value's type. An `as`
- * does, so the stack is given the same two bindings the query gives an
+ * Parentheses, `satisfies` and `!` preserve the owner. An assertion can
+ * change it, so the stack gets the same two bindings the query gives an
  * unwrapped `new X() as T`: the constructor (`constructor-inferred`) and,
- * for the outermost `as`, its target (`@type-binding.assertion`, which
+ * for the outermost assertion, its target (`@type-binding.assertion`, which
  * outranks it). interpretTsTypeBinding drops a non-discriminating target
  * (`any`, `unknown`), so `(new X() as any)` still binds X while
  * `(new X() as Y)` binds Y. A query pattern matches one fixed nesting depth,
@@ -1924,7 +3725,11 @@ const ASSERTION_TARGET_TYPES: ReadonlySet<string> = new Set([
  * equal-strength bindings for one name resolve last-wins, so an appended
  * `let x = (new A())` would override a later `x = new B()`.
  */
-function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatch[]): Set<string> {
+function synthesizeWrappedConstructorBindings(
+  root: SyntaxNode,
+  out: CaptureMatch[],
+  facts: { projections?: TypeProjections },
+): Set<string> {
   const additions: CaptureMatch[] = [];
   const wrappedNames = new Set<string>();
   const declaredCastSites = new Set<string>();
@@ -1933,7 +3738,7 @@ function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatc
     const wrapped = nameNode?.type === 'identifier' ? peelConstructorWrappers(node) : null;
     if (nameNode === null || wrapped === null) continue;
     wrappedNames.add(canonicalTypeScriptName(nameNode.text));
-    const { stack, constructorNode, outermostAs } = wrapped;
+    const { stack, constructorNode } = wrapped;
     const queryBound =
       constructorNode.type === 'identifier' && QUERY_BOUND_WRAPPER_STACKS.has(stack.join('>'));
     if (!queryBound) {
@@ -1947,17 +3752,47 @@ function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatc
         ),
       );
     }
-    // A directly `as`-valued declarator already gets its assertion from the query.
-    const target = stack[0] === 'as_expression' ? null : assertionTarget(outermostAs);
-    if (target !== null) {
-      additions.push(typeBindingMatch(node, nameNode, target, '@type-binding.assertion'));
-    }
-    if (outermostAs && node.childForFieldName('type')) {
+    if (captureConstructorCast(node, nameNode, wrapped, additions, facts))
       declaredCastSites.add(sourceRangeKey(nodeToCapture('@type-binding.name', nameNode).range));
-    }
   }
   mergeWrappedBindings(out, additions, wrappedNames);
   return declaredCastSites;
+}
+
+/** Emit the unqueried targets. Return true when the existing captures need
+ * a declared-type precedence check or a container's full spelling. */
+function captureConstructorCast(
+  node: SyntaxNode,
+  name: SyntaxNode,
+  wrapped: WrappedConstructor,
+  additions: CaptureMatch[],
+  facts: { projections?: TypeProjections },
+) {
+  const written = wrapped.outermostAs && castTarget(wrapped.outermostAs);
+  if (!written) return false;
+  const target = assertionTarget(written);
+  const declared = node.childForFieldName('type');
+  const imported = target?.type === 'import_type';
+  if (!declared && imported) {
+    // The terminal name needs the import's module and exact source range.
+    // A missing export must never fall back to a same-named local class.
+    const qualifier = target.childForFieldName('qualifier');
+    const terminal = qualifier?.childForFieldName('name') ?? qualifier ?? target;
+    facts.projections = recordProjection(node, target, facts.projections);
+    additions.push({
+      ...typeBindingMatch(node, name, terminal, '@type-binding.assertion'),
+      '@type.projection': syntheticCapture('@type.projection', target, ''),
+    });
+    return false;
+  }
+  const queried = wrapped.stack[0] === 'as_expression' && ASSERTION_TARGET_TYPES.has(written.type);
+  if (target && !queried && !imported)
+    additions.push(typeBindingMatch(node, name, target, '@type-binding.assertion'));
+  if (!declared) return target?.type === 'generic_type' || target?.type === 'array_type';
+  const annotation = declared.lastNamedChild;
+  const type = annotation?.type === 'parenthesized_type' && assertionTarget(annotation);
+  if (type) additions.push(typeBindingMatch(node, name, type, '@type-binding.annotation'));
+  return true;
 }
 
 /** Distinguish a written variable type from an equally strong cast on its initializer. */
@@ -1967,12 +3802,20 @@ function preferDeclaredTypesInConstructorCasts(
 ): CaptureMatch[] {
   if (sites.size === 0) return matches;
   const informative = new Set<string>();
-  for (const match of matches) {
+  for (const [index, match] of matches.entries()) {
     const name = match['@type-binding.name'];
-    if (!name || !match['@type-binding.annotation']) continue;
+    const annotation = match['@type-binding.annotation'];
+    if (!name || (!annotation && !match['@type-binding.assertion'])) continue;
     const site = sourceRangeKey(name.range);
-    if (sites.has(site) && interpretTsTypeBinding(match)) informative.add(site);
+    if (!sites.has(site)) continue;
+    // Preserve a collection until element access. Readonly and Awaited
+    // project a value's members without introducing a container.
+    const type = match['@type-binding.type'];
+    if (type && !/^(?:Readonly|Awaited)</u.test(type.text) && reducesToContainedType(type.text))
+      matches[index] = { ...match, '@type.projection': { ...type, name: '@type.projection' } };
+    if (annotation && interpretTsTypeBinding(matches[index])) informative.add(site);
   }
+  if (!informative.size) return matches;
   return matches.filter((match) => {
     const name = match['@type-binding.assertion'] && match['@type-binding.name'];
     return !name || !informative.has(sourceRangeKey(name.range));
@@ -1988,6 +3831,16 @@ interface WrappedConstructor {
   readonly outermostAs: SyntaxNode | null;
 }
 
+// An invalid import(path).T can parse as an ERROR followed by an ordinary
+// type identifier. Neither the local T nor the constructor proves its type.
+function brokenImportCast(value: SyntaxNode | null): boolean {
+  return (
+    value?.type === 'as_expression' &&
+    value.hasError &&
+    value.namedChildren.some((part) => part.isError && part.firstNamedChild?.type === 'import')
+  );
+}
+
 /** Peel the declarator's value down to a wrapped `new X()`; null otherwise. */
 function peelConstructorWrappers(declarator: SyntaxNode): WrappedConstructor | null {
   let value = declarator.childForFieldName('value');
@@ -1995,45 +3848,58 @@ function peelConstructorWrappers(declarator: SyntaxNode): WrappedConstructor | n
   let outermostAs: SyntaxNode | null = null;
   while (value !== null && CONSTRUCTOR_WRAPPER_TYPES.has(value.type)) {
     stack.push(value.type);
-    if (value.type === 'as_expression') outermostAs ??= value;
-    value = value.namedChildren.find((child) => !child.isExtra) ?? null;
+    if (value.type === 'as_expression' || value.type === 'type_assertion') outermostAs ??= value;
+    value =
+      value.type === 'type_assertion'
+        ? (castOperand(value) ?? null)
+        : (value.namedChildren.find((child) => !child.isExtra) ?? null);
   }
-  if (stack.length === 0 || value?.type !== 'new_expression') return null;
+  if (stack.length === 0 || value?.type !== 'new_expression' || brokenImportCast(outermostAs))
+    return null;
   const constructorNode = value.childForFieldName('constructor');
   if (!constructorNode) return null;
-  const typeName =
-    constructorNode.type === 'identifier'
-      ? constructorNode.text
-      : qualifiedHeritageName(constructorNode);
+  const typeName = constructorPath(constructorNode)?.path;
   return typeName ? { stack, constructorNode, typeName, outermostAs } : null;
 }
 
-/** The target type of `asNode` when the query's assertion patterns accept it. */
-function assertionTarget(asNode: SyntaxNode | null): SyntaxNode | null {
-  if (asNode === null) return null;
-  let target = asNode.lastNamedChild;
-  if (target?.isExtra) {
-    // A previous-sibling lookup scans from the start of the parent in Tree-sitter.
-    const children = asNode.namedChildren;
-    let i = children.length - 1;
-    while (i >= 0 && children[i].isExtra) i--;
-    target = children[i] ?? null;
+/** Only discard arms that contribute no member. Keep competing owners
+ * together for the existing union and intersection resolution policies. */
+function assertionTarget(written: SyntaxNode): SyntaxNode | null {
+  let target = unwrappedType(written);
+  while (target?.type === 'union_type' || target?.type === 'intersection_type') {
+    const union = target.type === 'union_type';
+    const arms = codeChildren(target).filter((node) => {
+      if (!union) return node.type !== 'object_type' || codeChildren(node).length > 0;
+      return node.type !== 'literal_type' || (node.text !== 'null' && node.text !== 'undefined');
+    });
+    if (arms.length !== 1) return target;
+    target = unwrappedType(arms[0]);
   }
-  return target && ASSERTION_TARGET_TYPES.has(target.type) ? target : null;
+  if (!target) return null;
+  if (target.type === 'import_type') return target;
+  return target.type === 'array_type' || ASSERTION_TARGET_TYPES.has(target.type) ? target : null;
 }
 
 function typeBindingMatch(
   declarator: SyntaxNode,
   nameNode: SyntaxNode,
   typeNode: SyntaxNode,
-  anchor: '@type-binding.constructor' | '@type-binding.assertion',
+  anchor:
+    | '@type-binding.constructor'
+    | '@type-binding.assertion'
+    | '@type-binding.annotation'
+    | '@type-binding.alias',
   typeText = typeNode.text,
 ): CaptureMatch {
-  return {
+  const match: Record<string, Capture> = {
     '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
     '@type-binding.type': syntheticCapture('@type-binding.type', typeNode, typeText),
     [anchor]: syntheticCapture(anchor, declarator, declarator.text),
   };
+  // A qualifier in a compound type belongs to one arm, not the whole binding.
+  if (typeNode.type === 'union_type' || typeNode.type === 'intersection_type')
+    match['@type.projection'] = syntheticCapture('@type.projection', typeNode, '');
+  return match;
 }
 
 /**
@@ -2126,73 +3992,44 @@ export function synthesizeForOfMapTupleBindings(root: SyntaxNode, out: CaptureMa
   for (const node of relevantNodesRightFirst(root, ['for_in_statement'])) {
     if (node.childForFieldName('operator')?.type !== 'of') continue;
     const left = node.childForFieldName('left');
-    const right = node.childForFieldName('right');
-    if (left?.type !== 'array_pattern' || right?.type !== 'identifier') continue;
-    const rhs = right.text;
-    const prefix = node.children.some((child) => child.type === 'await')
-      ? '__ASYNC_MAP_TUPLE_'
-      : '__MAP_TUPLE_';
-    let slot = 0;
-    // Top-level separators mark slots even when a slot has no simple binding.
-    for (const child of left.children) {
-      if (child.type === ',') {
-        slot++;
-        continue;
-      }
-      if (child.type !== 'identifier') continue;
-      const localName = child.text;
-      out.push({
-        '@type-binding.name': syntheticCapture('@type-binding.name', child, localName),
-        '@type-binding.type': syntheticCapture(
-          '@type-binding.type',
-          child,
-          `${prefix}${slot}__:${rhs}`,
-        ),
-        '@type-binding.map-tuple-entry': syntheticCapture(
-          '@type-binding.map-tuple-entry',
-          child,
-          String(slot),
-        ),
-      });
-    }
+    if (left?.type !== 'array_pattern') continue;
+    const rhs = tsIterationSource(node);
+    if (rhs) emitMapTupleBindings(node, left, rhs, out);
   }
 }
 
-/** Infer a TypeScript argument expression's static type from literal
- *  shapes. Returns `''` when the arg has no statically-derivable type
- *  (identifiers, member accesses, etc.) — consumers treat unknown as
- *  any-match during overload narrowing. */
-function inferArgType(argNode: SyntaxNode): string {
-  switch (argNode.type) {
-    case 'number':
-      return argNode.text.endsWith('n') ? 'bigint' : 'number';
-    case 'unary_expression': {
-      const number = signedNumericLiteral(argNode);
-      if (number === undefined) return '';
-      return number.endsWith('n') ? 'bigint' : 'number';
-    }
-    case 'string':
-    case 'template_string':
-      return 'string';
-    case 'true':
-    case 'false':
-      return 'boolean';
-    case 'null':
-      return 'null';
-    case 'undefined':
-      return 'undefined';
-    case 'array':
-      return 'Array';
-    case 'object':
-      return 'object';
-    case 'regex':
-      return 'RegExp';
-    case 'new_expression': {
-      const ctor = argNode.childForFieldName('constructor');
-      return ctor?.text ?? '';
-    }
-    default:
-      return '';
+function emitMapTupleBindings(
+  node: SyntaxNode,
+  left: SyntaxNode,
+  rhs: string,
+  out: CaptureMatch[],
+) {
+  const prefix = forAwait(node) ? '__ASYNC_MAP_TUPLE_' : '__MAP_TUPLE_';
+  for (const {
+    local: child,
+    path: [slot, ...nested],
+    rest,
+    defaulted,
+  } of arrayBindings(left)) {
+    if (rest && !nested.length) continue;
+    const localName = child.text;
+    const item = `${prefix}${slot}__:${rhs}`;
+    const projected = nested.length > 0 || defaulted !== undefined;
+    const group: Record<string, Capture> = {
+      '@type-binding.name': syntheticCapture('@type-binding.name', child, localName),
+      '@type-binding.type': syntheticCapture(
+        '@type-binding.type',
+        child,
+        projected ? tupleBinding(item, nested, rest, defaulted) : item,
+      ),
+      '@type-binding.map-tuple-entry': syntheticCapture(
+        '@type-binding.map-tuple-entry',
+        child,
+        String(slot),
+      ),
+    };
+    if (!projected) captureIterationCall(group, node, item);
+    out.push(group);
   }
 }
 

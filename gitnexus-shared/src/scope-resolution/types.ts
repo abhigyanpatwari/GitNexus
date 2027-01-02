@@ -124,6 +124,8 @@ export type ParsedImport = ParsedImportSyntax & {
   readonly bindsAtLexicalScope?: boolean;
   /** An export dependency publishes names without importing them locally. */
   readonly exportsOnly?: boolean;
+  /** The exported value is initialized from this import but has its own binding. */
+  readonly createsExportBinding?: true;
   /** Provider-defined module boundary for names published by this import. */
   readonly restrictedVisibility?: string;
   /** Ordered namespace filters retained from the source declaration. */
@@ -794,6 +796,9 @@ export interface NameClaim {
   readonly isParameter?: true;
   readonly range: Range;
   readonly kind: 'binding' | 'import' | 'blocked';
+  /** A write can invalidate the previous value while retaining the same declaration.
+   * Only a blocked claim over an existing binding may set this flag. */
+  readonly invalidatesValue?: true;
   /** Proven compatible declarations may accumulate their import paths. */
   readonly merge?: boolean;
   /** Hoisted declarations rank before active ordered rebinding at this scope. */
@@ -831,6 +836,8 @@ export interface ScopeLookupPolicy {
   readonly allowImplicitReceiver?: boolean;
   /** All lexical declarations have claims; inferred assignments alone do not declare names. */
   readonly nameClaimsComplete?: boolean;
+  /** Type parameters declared here leave the value namespace untouched. */
+  readonly typeParametersAreTypeOnly?: boolean;
   /** Reference scopes already identify the evaluating environment; do not infer
    * a nested caller from physical source containment. */
   readonly callerScopeIsAuthoritative?: boolean;
@@ -841,6 +848,38 @@ export interface ScopeLookupPolicy {
   readonly skipFromChildren?: boolean;
   /** Child execution is deferred, so source order in parents cannot imply a TDZ. */
   readonly deferParentActivation?: boolean;
+  /** Shared construction ranges for receivers proven to denote the same
+   * instance within one execution scope. */
+  readonly callableReceiverAliases?: Readonly<Record<string, Range>>;
+  /** A closure can expose a different assignment on each invocation.
+   * Only the matching local access follows the parent's write order. */
+  readonly callableMemberInvocation?: Readonly<
+    Record<
+      string,
+      readonly {
+        /** Capturing a local copy can change the spelling in the caller. */
+        readonly qualifiedName: string;
+        readonly at: Range;
+        readonly source: Range;
+      }[]
+    >
+  >;
+  /** Callable writes in source order, grouped by local binding name. Reads
+   *  within an assignment see the prior value. A conditional write invalidates
+   *  that value without proving a replacement. Reads inside a deferred scope
+   *  follow that scope's own writes. Only an enclosing scope's final write
+   *  marked reachesDeferredReads can supply a value across the boundary. */
+  readonly callableWrites?: Readonly<
+    Record<
+      string,
+      readonly (Range & {
+        readonly reachesDeferredReads?: true;
+        /** Repeated invocations that store the same proven value use one source
+         * for callable propagation while retaining distinct activation ranges. */
+        readonly sameValueAs?: Range;
+      })[]
+    >
+  >;
   /** True when this scope owns its receiver as a class-level (static) reference
    *  to its enclosing class rather than an unbound call-site receiver. */
   readonly ownsClassStaticReceiver?: boolean;
@@ -854,6 +893,8 @@ export interface NameLookupOptions {
   readonly purpose?: LookupPurpose;
   /** The name is the callee of a call expression written without a receiver. */
   readonly callee?: boolean;
+  /** Locate the lexical declaration for a bare read without inferring its current value. */
+  readonly declarationOnly?: boolean;
 }
 
 /**

@@ -9,7 +9,7 @@ afterAll(() => {
   for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
-async function entriesFor(config: string, legacy = false): Promise<readonly string[]> {
+async function entriesFor(config: string, legacy = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-vite-structure-'));
   roots.push(root);
   fs.mkdirSync(path.join(root, 'src'));
@@ -62,7 +62,7 @@ describe('Vite discovery follows only the exported static build.lib.entry', () =
     `export default { build: { lib: { entry: dynamic } } };`,
     `export default process.env.X ? {} : { build: { lib: { entry: 'src/wrong.ts' } } };`,
   ])('refuses an unestablished entry without conventional fallback: %s', async (config) => {
-    expect(await entriesFor(config)).toEqual(['dist/bundle']);
+    expect(await entriesFor(config)).toEqual(['dist/bundle.js']);
   });
 
   it('accepts quoted property names through defineConfig', async () => {
@@ -75,7 +75,7 @@ describe('Vite discovery follows only the exported static build.lib.entry', () =
 });
 
 describe('Vite discovery uses the first existing config filename', () => {
-  async function entriesForConfigs(files: Record<string, string>): Promise<readonly string[]> {
+  async function entriesForConfigs(files: Record<string, string>) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-vite-leftover-'));
     roots.push(root);
     fs.mkdirSync(path.join(root, 'src'));

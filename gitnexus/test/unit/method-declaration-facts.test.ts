@@ -177,6 +177,37 @@ describe('shared callable declaration facts', () => {
     );
   }
 
+  it('keeps implementation parameters for identity without publishing an indirect signature', () => {
+    const parser = new Parser();
+    parser.setLanguage(TypeScript.typescript);
+    const tree = parser.parse(`type Handler = (x: number, y: string) => void;
+class Box {
+  static send: Handler = (x: number): number => x;
+  send: (x: string) => void = () => {};
+  read = (): number => 1;
+}`);
+    expect(tree.rootNode.hasError).toBe(false);
+    const fields = tree.rootNode.descendantsOfType('public_field_definition');
+    const config = typescriptMethodConfig;
+    expect(fields.map((node) => config.extractReturnType(node))).toEqual([
+      undefined,
+      'void',
+      'number',
+    ]);
+    const extractor = createMethodExtractor(config);
+    const methods = fields.map((node) =>
+      extractor.extractFromNode?.(node, { filePath: 'box.ts', language: config.language }),
+    );
+    expect(methods[0]).toMatchObject({
+      signatureUnknown: true,
+      parameters: [{ name: 'x', type: 'number' }],
+      returnType: null,
+      isStatic: true,
+    });
+    expect(methods[1]).toMatchObject({ parameters: [{ type: 'string' }], returnType: 'void' });
+    expect(methods[2]).toMatchObject({ parameters: [], returnType: 'number' });
+  });
+
   it('shares the parameter callback through the JavaScript config copy', () => {
     const parser = new Parser();
     parser.setLanguage(getLanguageGrammar(javascriptMethodConfig.language)!);

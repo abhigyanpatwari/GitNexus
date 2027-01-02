@@ -2,27 +2,35 @@ import type { ReferenceSite, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import { findClassBindingInScope, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { excludedInstance } from '../typescript/union-receiver.js';
 import { jsArityCompatibility } from './arity.js';
+import { classMemberSide } from '../typescript/awaited.js';
+import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 
 export const MAX_UNION_SPELLING_LENGTH = 200;
 const NULLISH_ARMS: ReadonlySet<string> = new Set(['null', 'undefined']);
 const JS_UNION_ARM_RE =
   /^(?:[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*)(?:\.[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*)*$/u;
 
-/** Unwrap one balanced outer `(...)` pair when it encloses the whole text. */
+/** Strip every balanced pair enclosing the entire type. The shallowest
+ * interior token distinguishes ((A | B)) from (A) | (B) in one scan. */
 export function stripOuterBalancedParens(text: string): string {
-  const trimmed = text.trim();
-  if (!trimmed.startsWith('(') || !trimmed.endsWith(')')) return trimmed;
+  let value = text.trim();
+  if (!value.startsWith('(') || !value.endsWith(')')) return value;
   let depth = 0;
-  for (let i = 0; i < trimmed.length; i++) {
-    const ch = trimmed[i];
-    if (ch === '(') depth++;
-    else if (ch === ')') {
-      depth--;
-      if (depth === 0 && i < trimmed.length - 1) return trimmed;
+  let wrappers: number | undefined;
+  for (const ch of value) {
+    if (ch === ')') {
+      if (--depth < 0) return value;
+      continue;
     }
+    if (/\s/u.test(ch)) continue;
+    if (ch !== '(' || wrappers !== undefined) wrappers = Math.min(depth, wrappers ?? depth);
+    if (ch === '(') depth++;
   }
-  return depth === 0 ? trimmed.slice(1, -1).trim() : trimmed;
+  if (depth !== 0) return value;
+  for (let i = wrappers ?? 0; i > 0; i--) value = value.slice(1, -1).trim();
+  return value;
 }
 
 /**
@@ -100,13 +108,13 @@ function resolveUnionArmMethod(
  * compatible method declaration. Any ambiguity, missing arm, or divergent
  * method declaration returns `null` so fallback edges are suppressed.
  */
-export function selectJsUnionReceiverOwner(
+function selectedJsUnionMember(
   receiver: TypeRef,
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
   model: SemanticModel,
   staticOnly: (member: SymbolDefinition) => boolean,
-): SymbolDefinition | null | undefined {
+) {
   // The scope may omit a long or unchanged spelling. The interpreter keeps
   // unsupported unions intact in rawName so the same validation still applies.
   const arms = parseJsUnionArms(receiver.declaredSpelling ?? receiver.rawName);
@@ -115,9 +123,11 @@ export function selectJsUnionReceiverOwner(
 
   let firstOwner: SymbolDefinition | undefined;
   let sharedMethod: SymbolDefinition | undefined;
+  const excluded = excludedInstance(site, receiver, indexes);
   for (const arm of arms) {
     const owner = resolveArmOwner(arm, receiver, indexes);
     if (!owner) return null;
+    if (excluded?.(owner)) continue;
     const method = resolveUnionArmMethod(owner, site, indexes, model, staticOnly);
     if (!method) return null;
     if (sharedMethod === undefined) {
@@ -127,6 +137,35 @@ export function selectJsUnionReceiverOwner(
       return null;
     }
   }
-  const ownerId = sharedMethod?.ownerId;
-  return (ownerId ? indexes.defs.get(ownerId) : undefined) ?? firstOwner ?? null;
+  if (!sharedMethod || !firstOwner) return null;
+  const ownerId = sharedMethod.ownerId;
+  return {
+    method: sharedMethod,
+    owner: (ownerId ? indexes.defs.get(ownerId) : undefined) ?? firstOwner,
+  };
 }
+
+export function selectJsUnionReceiverOwner(...args: Parameters<typeof selectedJsUnionMember>) {
+  const selected = selectedJsUnionMember(...args);
+  // null blocks fallback for an ambiguous union. undefined allows the ordinary lookup.
+  return selected === null ? null : selected?.owner;
+}
+
+export const resolveJsUnionResult: NonNullable<ScopeResolver['resolveDeclaredReceiverMember']> = (
+  receiver,
+  _name,
+  site,
+  indexes,
+  model,
+) => {
+  if (receiver.source !== 'return-annotation') return;
+  const selected = selectedJsUnionMember(
+    receiver,
+    site,
+    indexes,
+    model,
+    (member) => !!member.ownerId && classMemberSide(member, member.ownerId, indexes) === 'static',
+  );
+  if (selected === null) return { kind: 'inapplicable', candidateIds: [] };
+  if (selected) return { kind: 'resolved', definition: selected.method };
+};

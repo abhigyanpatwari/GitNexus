@@ -11,6 +11,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  projectFileSelections,
+  selectProjectRoots,
+} from '../../src/core/ingestion/languages/typescript/declaration-companions.js';
+import {
+  type TsconfigScope,
   loadTsconfigIndex,
   projectTsconfigFor,
   sameModuleKind,
@@ -573,4 +578,62 @@ describe('solution-style configs (#4613)', () => {
       projectTsconfigFor(index, 'src/main.ts', sameResolutionOptions)?.paths.map((m) => m.pattern),
     ).toEqual(['@/*']);
   });
+});
+
+it('matches TypeScript wildcard root priority across coexisting sibling files', () => {
+  const paths = [
+    'a.ts',
+    'a.tsx',
+    'a.d.ts',
+    'a.js',
+    'a.jsx',
+    'b.mts',
+    'b.d.mts',
+    'b.mjs',
+    'c.cts',
+    'c.d.cts',
+    'c.cjs',
+    'd.d.ts',
+    'd.js',
+    'd.jsx',
+  ];
+  const files = new Set(paths);
+  function selected(include: string[], explicit?: string[]) {
+    const project: TsconfigScope = {
+      dir: '',
+      baseUrl: null,
+      paths: [],
+      allowJs: true,
+      files: explicit,
+      include,
+    };
+    const projects = projectFileSelections([project]);
+    return paths.filter(
+      (file) => explicit?.includes(file) || !selectProjectRoots(file, projects, files).next().done,
+    );
+  }
+  expect(selected(['**/*'])).toEqual(['a.ts', 'b.mts', 'c.cts', 'c.d.cts', 'd.d.ts', 'd.js']);
+  expect(selected(['*.tsx', '*.d.cts', 'b.mts', '*.js', '**/*'])).toEqual([
+    'a.ts',
+    'b.mts',
+    'b.d.mts',
+    'c.cts',
+    'd.d.ts',
+    'd.jsx',
+  ]);
+  expect(selected(['**/*'], ['a.tsx', 'c.d.cts'])).toEqual([
+    'a.ts',
+    'a.tsx',
+    'b.mts',
+    'c.cts',
+    'c.d.cts',
+    'd.d.ts',
+    'd.js',
+  ]);
+  expect(selected(['*.tsx', '*.mjs', '*.cjs', '*.jsx'])).toEqual([
+    'a.tsx',
+    'b.mjs',
+    'c.cjs',
+    'd.jsx',
+  ]);
 });

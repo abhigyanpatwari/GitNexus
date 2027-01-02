@@ -16,6 +16,7 @@ import {
   getProviderForFileContent,
   needsContentLanguageClassification,
 } from '../../../core/ingestion/languages/index.js';
+import { indexedMemberColumn } from '../../../core/ingestion/rename-provider.js';
 import type {
   RenameIssue,
   RenameOccurrence,
@@ -138,10 +139,8 @@ export async function planGraphRename(
     contents.set(filePath, content);
     return content;
   };
-  const targetProvider = getProviderForFileContent(
-    symbol.filePath,
-    await readSource(symbol.filePath),
-  );
+  const targetContent = await readSource(symbol.filePath);
+  const targetProvider = getProviderForFileContent(symbol.filePath, targetContent);
   const resolver = targetProvider && SCOPE_RESOLVERS.get(targetProvider.id);
   const provider = resolver?.languageProvider.rename;
   if (!targetProvider || !resolver || !provider) {
@@ -330,6 +329,20 @@ export async function planGraphRename(
   const resolutionConfig = await refresh();
   const resolution = renameResolutionVersion(resolutionConfig, refresh);
   const before = resolveSources(files, graphNodes, resolver, resolutionConfig);
+  // An unchanged owner and arity can move between receiver sides. A column
+  // recovered from current source cannot prove which side was indexed.
+  const restored = provider.graphMember && before.graph.getNode(targetNode.id)?.properties;
+  const restoredSide =
+    targetNode.properties.isStatic === undefined && restored?.isStatic !== undefined;
+  const restoredColumn =
+    indexedMemberColumn(targetNode.properties) === undefined &&
+    indexedMemberColumn(restored) !== undefined;
+  if (
+    (restoredSide || restoredColumn) &&
+    !(await options.matchesIndexedSource?.(symbol.filePath, targetContent))
+  ) {
+    throw new RenameFailure('stale_graph', 'The indexed member needs a fresh source snapshot.');
+  }
   const { parsedFiles, indexes, referenceBindings } = before.observation;
   const definitions = parsedFiles.flatMap((file) => [...file.localDefs]);
   const nodeLookup = buildGraphNodeLookup(
@@ -347,14 +360,14 @@ export async function planGraphRename(
       resolveDefGraphId(def.filePath, def, nodeLookup) !== targetNode.id
     )
       return false;
-    if (provider.matchesGraphIdentity)
-      return provider.matchesGraphIdentity({
-        definition: def,
-        node: targetNode,
-        definitions,
-        graph: before.graph,
-        files,
-      });
+    const match = provider.matchesGraphIdentity?.({
+      definition: def,
+      node: targetNode,
+      definitions,
+      graph: before.graph,
+      files,
+    });
+    if (match !== undefined) return match;
     if (def.qualifiedName === undefined) return def.nodeId === targetNode.id;
     const qualifiedName =
       def.namespacePrefix && !def.qualifiedName.startsWith(`${def.namespacePrefix}.`)
@@ -626,6 +639,9 @@ export async function planGraphRename(
           continue;
         }
       }
+      // Resolution can withhold a captured site when its binding is dynamic.
+      // Let the provider explain that refusal before the generic coverage error.
+      if (occurrence.referenceSite) add(source, occurrence, false, [], occurrence.referenceSite);
       throw new RenameFailure(
         'incomplete_semantics',
         `Uncovered occurrence in ${source.path}:${occurrence.range.startLine}.`,
@@ -701,6 +717,20 @@ export async function planGraphRename(
     const replacementId = original && definitionMap.get(original.nodeId);
     const replacement = replacementId && updatedDefinitionsById.get(replacementId);
     const updatedSource = replacement && updatedFiles.get(replacement.filePath);
+    // The in-memory rewrite keeps the original IDs. Carry over proven member
+    // metadata and relocate its column when an earlier edit shifted the line.
+    const indexed =
+      replacement && sourceResolvers.get(replacement.filePath)?.languageProvider.rename?.graphMember
+        ? before.graph.getNode(node.id)?.properties
+        : undefined;
+    const member =
+      replacement && indexed && indexedMemberColumn(indexed) !== undefined
+        ? {
+            startColumn:
+              replacement.graphPosition?.startCol ?? declarationPosition(replacement)?.column,
+            isStatic: indexed.isStatic,
+          }
+        : undefined;
     const replacementName =
       replacement && updatedSource && familyIds.has(original!.nodeId)
         ? (
@@ -713,6 +743,7 @@ export async function planGraphRename(
           ...node,
           properties: {
             ...node.properties,
+            ...member,
             name: replacementName,
             qualifiedName: replacement.qualifiedName,
             startLine:
@@ -830,21 +861,29 @@ function resolveSources(
   resolutionConfig: unknown,
 ) {
   const graph = createKnowledgeGraph();
-  const languages = new Map(
-    [...files].map(([path, source]) => [path, getProviderForFileContent(path, source.content)?.id]),
+  const providers = new Map(
+    [...files].map(([path, source]) => [path, getProviderForFileContent(path, source.content)]),
   );
-  for (const node of nodes)
+  for (const node of nodes) {
+    const provider = providers.get(node.properties.filePath);
+    const source = files.get(node.properties.filePath);
+    const member = source && provider?.rename?.graphMember?.(node, source);
     graph.addNode({
       ...node,
       properties: {
         ...node.properties,
-        language: languages.get(node.properties.filePath) ?? node.properties.language,
+        ...(member && {
+          startColumn: indexedMemberColumn(node.properties) ?? member.startColumn,
+          isStatic: node.properties.isStatic ?? member.isStatic,
+        }),
+        language: provider?.id ?? node.properties.language,
       },
     });
+  }
   const model = createSemanticModel();
   for (const source of files.values()) {
     resolver.populateOwners(source.parsed);
-    const sourceProvider = getProviderForFileContent(source.path, source.content)?.rename;
+    const sourceProvider = providers.get(source.path)?.rename;
     for (const def of source.parsed.localDefs) {
       const rawName = simpleQualifiedName(def);
       const name =
@@ -1055,26 +1094,34 @@ function matchDefinitions(
   edits: ReadonlyMap<string, EditIndex>,
   offsetOf: ReturnType<typeof createOffsetLookup>,
 ): ReadonlyMap<string, string> {
+  // Several names can share a declaration. Conversely, a declaration and
+  // its export wrapper can share a name. Relocate both source positions.
+  const matchKey = (
+    def: SymbolDefinition,
+    source: RenameSource | undefined,
+    changes = NO_EDITS,
+  ) => {
+    const declaration = declarationPosition(def);
+    const name = def.nameRange;
+    if (!source || (!declaration && !name)) return;
+    const start =
+      declaration && relocate(changes, offsetOf(source, declaration.line, declaration.column));
+    const identifier = name && relocate(changes, offsetOf(source, name.startLine, name.startCol));
+    return `${def.filePath}:${def.type}:${start}:${identifier}`;
+  };
   const candidates = new Map<string, SymbolDefinition[]>();
   for (const def of after) {
-    const position = declarationPosition(def);
-    const source = updated.get(def.filePath);
-    if (!position || !source) continue;
-    const key = `${def.filePath}:${def.type}:${offsetOf(source, position.line, position.column)}`;
+    const key = matchKey(def, updated.get(def.filePath));
+    if (!key) continue;
     const group = candidates.get(key) ?? [];
     group.push(def);
     candidates.set(key, group);
   }
   const matches = new Map<string, string>();
   for (const def of before) {
-    const position = declarationPosition(def);
-    const source = files.get(def.filePath);
-    if (!position || !source) continue;
-    const offset = relocate(
-      edits.get(def.filePath) ?? NO_EDITS,
-      offsetOf(source, position.line, position.column),
-    );
-    const atPosition = candidates.get(`${def.filePath}:${def.type}:${offset}`);
+    const key = matchKey(def, files.get(def.filePath), edits.get(def.filePath));
+    if (!key) continue;
+    const atPosition = candidates.get(key);
     // Synthetic accessors share their property's range but remain distinct
     // declarations. Their signatures survive renaming and distinguish them.
     const group =

@@ -41,6 +41,30 @@ case family, and negative controls require an empty target set.
 | Wide  |                32 |                2 |
 | Dense |                32 |                8 |
 
+The defaulted Map key in `[key = new Key(), value]` has its own slot-zero
+binding. Comparing captures with `ea43438b3` preserved all 97,332 existing
+matches in order and added 16, 64 and 256 key bindings respectively, each
+at the identifier's source range. Only `tupleBindings` and `captureFingerprint`
+changed. The graphs and exact call targets are unchanged because the benchmark
+calls only `value.save()`. The [tuple regression](../../tools/compiler-conformance/typescript/test/resolution/tuple-bindings.test.ts)
+also calls `key.save()` and checks both owners after cache replay.
+
+The `afterWrite` guard records the source range of `repo = new Value()` in
+the scope's `callableWrites`. Comparing `c14d809a4` with `cb34f41ba` found
+16, 64 and 256 changed captures, one per assignment. All 97,668 captures
+kept their order. Only the three capture fingerprints changed in this
+comparison. The workload, graph and target fingerprints and the resolved
+edge counts remain identical.
+
+The `elseGuard` cases exclude `Key` at the call site so the resolver can
+compare constructor identities after linking. Each negative guard replaces
+one synthetic block and one lexical binding. Compared with `6fab8ab39`,
+the three shapes now record 16, 64 and 256 such guards alongside 64, 256
+and 1,024 lexical narrowings. The capture fingerprints also include the
+scope's `allowImplicitReceiver` flag. The workload, graph, target and
+timing requirements are unchanged. The [capture order test](../../test/unit/scope-resolution/typescript/typescript-capture-order.test.ts)
+checks both branches and the original constructor's source range.
+
 Five measured capture samples use pre-parsed ASTs. Three measured cold
 pipeline samples include worker parsing and resolution through in-memory
 graph construction. The harness rotates shape order and takes the median.

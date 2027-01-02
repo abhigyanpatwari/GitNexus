@@ -1,9 +1,52 @@
-import type { ScopeResolver } from './scope-resolution/contract/scope-resolver.js';
-import type { SymbolDefinition } from 'gitnexus-shared';
+import type { KnowledgeGraph } from '../graph/types.js';
+import type {
+  HeritageOperandResolver,
+  ScopeResolver,
+} from './scope-resolution/contract/scope-resolver.js';
+import type { GraphNode, SymbolDefinition } from 'gitnexus-shared';
 import { heritageTypeArgumentsKey } from './scope-resolution/utils/generic-instantiation.js';
 import { syntaxOffsets } from './utils/type-parameters.js';
 
 type Bindings = ReadonlyMap<string, string | null>;
+
+export type MethodContract = Pick<
+  SymbolDefinition,
+  'parameterTypes' | 'parameterCount' | 'requiredParameterCount' | 'returnType'
+> & { readonly variadic?: boolean; readonly receiverType?: string };
+
+/** Parameter, return and receiver types after applying the owner's type arguments. */
+export interface SpecializedMethodContract {
+  readonly types: readonly string[];
+  readonly minimum: number;
+  /** An implementation may omit the result when the contract discards it. */
+  readonly result: string | undefined;
+  readonly variadic: boolean;
+  readonly receiver?: string;
+}
+
+/** An exact member key can differ from the spelling displayed at its
+ * declaration. Providers restore these keys after scope resolution on replay. */
+export const methodLookupKeys = new WeakMap<GraphNode, string>();
+
+/** Provider-identified method IDs excluded from inheritance in this graph.
+ * Scope resolution reconstructs this evidence on parse-cache replay. */
+export const nonInheritableMethods = new WeakMap<KnowledgeGraph, Set<string>>();
+
+/** A provider can prove that one public method accepts each required overload.
+ * A method with explicit overloads exposes only those signatures. An empty list
+ * marks a secondary declaration represented by its sibling. Rebuilt on replay. */
+export const methodContractSignatures = new WeakMap<
+  GraphNode,
+  {
+    readonly signatures?: readonly MethodContract[];
+    readonly single?: MethodContract;
+    readonly coversOverload?: (
+      candidate: SpecializedMethodContract,
+      required: SpecializedMethodContract,
+    ) => boolean;
+  }
+>();
+
 // Budget each expanded spelling independently so unrelated signatures still resolve.
 const maxExpandedTypeLength = 32 * 1024;
 
@@ -39,8 +82,18 @@ interface NullableOwner {
   needsNormalization?: ScopeResolver['needsHeritageTypeNormalization'];
 }
 
+// A literal can contain an identifier-shaped suffix, as in 1e3, 1.e3 or 0xFF.
 const namedType =
-  /[$_\p{ID_Start}][$\p{ID_Continue}]*(?:\s*\.\s*[$_\p{ID_Start}][$\p{ID_Continue}]*)*/gu;
+  /(?<![$\p{ID_Continue}]|\d\.)[$_\p{ID_Start}][$\p{ID_Continue}]*(?:\s*\.\s*[$_\p{ID_Start}][$\p{ID_Continue}]*)*/gu;
+
+export function supportsNamedTypeOperands(type: string) {
+  return compositeType.test(type);
+}
+
+/** Rewrite only operands whose names cannot be shadowed inside the type. */
+export function mapNamedTypeOperands(type: string, replace: (name: string) => string) {
+  if (supportsNamedTypeOperands(type)) return type.replace(namedType, replace);
+}
 
 /** A prefix type operator needs parentheses around a compound operand at the outermost level. */
 function needsPrefixGrouping(type: string): boolean {
@@ -91,26 +144,37 @@ function needsOperandGrouping(type: string, offset: number, name: string, actual
   );
 }
 
-function substituteOperands(
+function operandResolver(
   type: string,
-  sites: Iterable<RegExpExecArray>,
   bindings: Bindings,
   local?: ReadonlySet<string>,
   nullableOwner?: NullableOwner,
-): string | null {
+): HeritageOperandResolver {
   let length = type.length;
+  return (name, offset) => {
+    const actual = resolveOperand(name, bindings, local, nullableOwner);
+    if (actual === undefined || actual === null) return actual;
+    const group = needsOperandGrouping(type, offset, name, actual);
+    length += actual.length - name.length + (group ? 2 : 0);
+    if (length > maxExpandedTypeLength) return null;
+    return group ? `(${actual})` : actual;
+  };
+}
+
+function substituteOperands(
+  type: string,
+  sites: Iterable<RegExpExecArray>,
+  resolve: HeritageOperandResolver,
+): string | null {
   let end = 0;
   const parts: string[] = [];
   for (const match of sites) {
     const name = match[0];
     const offset = match.index;
-    const actual = resolveOperand(name, bindings, local, nullableOwner);
+    const actual = resolve(name, offset);
     if (actual === undefined) continue;
     if (actual === null) return null;
-    const group = needsOperandGrouping(type, offset, name, actual);
-    length += actual.length - name.length + (group ? 2 : 0);
-    if (length > maxExpandedTypeLength) return null;
-    parts.push(type.slice(end, offset), group ? `(${actual})` : actual);
+    parts.push(type.slice(end, offset), actual);
     end = offset + name.length;
   }
   if (!parts.length) return type;
@@ -139,7 +203,7 @@ function specializeType(
     if (!pattern) return type;
     sites = type.matchAll(pattern);
   }
-  return substituteOperands(type, sites, bindings, local, nullableOwner);
+  return substituteOperands(type, sites, operandResolver(type, bindings, local, nullableOwner));
 }
 
 interface ClassBindings {
@@ -265,14 +329,36 @@ export class HeritageSubstitutions {
   }
 
   /** Resolve source spellings after the language has installed its namespace bindings. */
-  normalizeBase(child: string, base: string, normalize: (type: string) => string | null) {
+  normalizeBase(
+    child: string,
+    base: string,
+    normalize: (type: string) => string | null,
+    defaults?: {
+      parameters: NonNullable<SymbolDefinition['typeParameters']>;
+      supplied: number;
+      normalize: (type: string, specializeDefault: HeritageOperandResolver) => string | null;
+    },
+  ) {
     const key = heritageTypeArgumentsKey(child, base);
     const bindings = this.edges.get(key);
     if (!bindings) return;
     let normalized: Map<string, string | null> | undefined;
+    let index = 0;
     for (const [formal, actual] of bindings) {
+      const parameter = defaults?.parameters[index];
+      index++;
       if (actual === null) continue;
-      const scoped = normalize(actual);
+      let scoped: string | null;
+      if (defaults && index > defaults.supplied && parameter?.defaultType) {
+        // Structural defaults need the provider's original operand offsets,
+        // before namespace normalization changes the spelling.
+        const prior = normalized ?? bindings;
+        const value = defaults.normalize(
+          parameter.defaultType,
+          operandResolver(parameter.defaultType, prior),
+        );
+        scoped = value === null ? null : specializeType(value, prior);
+      } else scoped = normalize(actual);
       if (scoped !== actual) {
         normalized ??= new Map(bindings);
         normalized.set(formal, scoped);
@@ -391,11 +477,12 @@ export class HeritageSubstitutions {
       types: string[],
       contract = owner,
       useDeclaredParameters = true,
+      scopedContract = false,
     ): string[] | null => {
       // A nullable base on another branch supplies no evidence about this method.
       const path = composed.nullablePaths?.get(contract) ?? composed.nullablePaths?.get(owner);
       let byOwner = composed.bindingsByOwner;
-      if (path && this.normalizedEdges.size) {
+      if ((path || scopedContract) && this.normalizedEdges.size) {
         normalized ??= this.composeBindings(child, parents, true);
         byOwner = normalized.bindingsByOwner;
       }

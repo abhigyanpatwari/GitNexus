@@ -433,6 +433,15 @@ function isBracketedSubscriptCall(node: SyntaxNode): boolean {
  * separate call sites.
  */
 function isChainableReceiverNode(node: SyntaxNode): boolean {
+  // A group may end an optional chain. Preserve the subscript preceding
+  // the group in both ((rows[0]))?.[1] and (rows[0]?.items())[1].
+  if (TRANSPARENT_RECEIVER_WRAPPERS.has(node.type)) {
+    const inner = unwrapTransparentReceiver(node);
+    if (SUBSCRIPT_NODE_TYPES.has(inner.type)) return true;
+    if (!CALL_EXPRESSION_TYPES.has(inner.type)) return false;
+    const receiver = inner.childForFieldName?.('function')?.childForFieldName?.('object');
+    return !!receiver && SUBSCRIPT_NODE_TYPES.has(unwrapTransparentReceiver(receiver).type);
+  }
   return (
     CALL_EXPRESSION_TYPES.has(node.type) ||
     FIELD_ACCESS_NODE_TYPES.has(node.type) ||
@@ -753,9 +762,9 @@ export function extractMixedChain(
         current.childForFieldName?.('function') ??
         current.childForFieldName?.('name') ??
         current.childForFieldName?.('method');
-      // Rust's turbofish wraps the whole field access, so peel it before
-      // reading either the name or the receiver.
-      const funcNode = callee ? stripTypeArguments(callee) : null;
+      // A transparent wrapper around the callee preserves both its
+      // member name and its receiver. Casts can replace the signature.
+      const funcNode = callee ? stripTypeArguments(unwrapTransparentReceiver(callee)) : null;
       let methodName: string | undefined;
       let innerReceiver: SyntaxNode | null = null;
 

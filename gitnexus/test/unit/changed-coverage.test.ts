@@ -13,7 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { decode } from '@jridgewell/sourcemap-codec';
+import { decode, encode } from '@jridgewell/sourcemap-codec';
 import { load } from 'js-yaml';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { rewriteSharedImports } from '../../scripts/rewrite-shared-imports.js';
@@ -158,6 +158,35 @@ it('preserves declaration map coordinates after rewriting a shared import', () =
   expect(emitted).toBe(declaration.replace('gitnexus-shared', target));
   const map = JSON.parse(readFileSync(file + '.map', 'utf8'));
   expect(decode(map.mappings)[0].at(-1)).toEqual([emitted.length, 0, 0, declaration.length]);
+});
+
+it('keeps direct shared modules and root imports distinct on a single mapped line', () => {
+  const line =
+    "import { SupportedLanguages } from 'gitnexus-shared'; const load = () => import('gitnexus-shared/scope-resolution/scope-tree.js');";
+  const expected =
+    "import { SupportedLanguages } from '../_shared/index.js'; const load = () => import('../_shared/scope-resolution/scope-tree.js');";
+  const untouched = "import { mock } from 'gitnexus-shared/test-helpers';";
+  const columns = (text: string) => [
+    text.indexOf('const load'),
+    text.indexOf('/scope-resolution'),
+    text.length,
+  ];
+  const map = {
+    version: 3,
+    names: [],
+    sources: ['a.ts'],
+    mappings: encode([columns(line).map((column) => [column, 0, 0, column])]),
+  };
+  write('a.js', [line, untouched, '//# sourceMappingURL=a.js.map'].join('\n'));
+  write('a.js.map', JSON.stringify(map));
+  const file = path.join(cwd, 'a.js');
+  expect(rewriteSharedImports(file, '../_shared/index.js', true)).toBe(true);
+  expect(readFileSync(file, 'utf8').split('\n').slice(0, 2)).toEqual([expected, untouched]);
+  const updated = JSON.parse(readFileSync(file + '.map', 'utf8'));
+  expect(decode(updated.mappings)[0]).toEqual(
+    columns(expected).map((column, i) => [column, 0, 0, columns(line)[i]]),
+  );
+  expect(rewriteSharedImports(file, '../_shared/index.js', true)).toBe(false);
 });
 
 it('maps the standalone and bundled worker branches following a rewritten import', async () => {

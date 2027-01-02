@@ -2956,7 +2956,6 @@ export class LocalBackend {
     // already refreshed above unless a same-snapshot caller opted out.
     if (!result && mayRefresh && !refreshed) {
       await this.refreshRepos();
-      refreshed = true;
       result = this.resolveRepoFromCache(repoParam, allowCwdDefault);
     }
 
@@ -8554,7 +8553,17 @@ export class LocalBackend {
     return renameSymbol(
       repo.repoPath,
       lookupResult.symbol,
-      params,
+      {
+        ...params,
+        async matchesIndexedSource(file, source) {
+          const hashes = await loadIndexedFileHashes(repo.lbugPath);
+          return (
+            !!hashes &&
+            Object.hasOwn(hashes, file) &&
+            hashes[file] === createHash('sha256').update(source).digest('hex')
+          );
+        },
+      },
       graphNodes,
       referenceRows
         .map((row: any) => row.filePath)

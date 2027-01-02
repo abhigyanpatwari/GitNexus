@@ -103,3 +103,8 @@ export function canonicalModuleExportName(spelling: string): string | null {
   const decoded = decodeStringLiteral(spelling);
   return decoded === null || /[\uD800-\uDFFF]/u.test(decoded) ? null : decoded;
 }
+
+/** Numeric keys outside this range are ordinary properties on ECMAScript arrays. */
+export function isArrayElementIndex(value: number | bigint | undefined): boolean {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 0xffffffff;
+}

@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "module": "Preserve",
+    "moduleResolution": "Bundler",
+    "target": "ESNext",
+    "strict": true,
+    "allowJs": true,
+    "checkJs": false,
+    "types": [],
+    "noEmit": true
+  }
+}

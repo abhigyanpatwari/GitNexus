@@ -14,6 +14,7 @@ import {
   persistDurableParsedFileShardSync,
   durableChunkHasShards,
   loadParsedFilesForPaths,
+  visitParsedFilesForPaths,
   getParsedFileStoreDir,
   getDurableParsedFileDir,
   parsedFileLoadGc,
@@ -98,6 +99,34 @@ describe('parsedfile-store', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+  it('streams only selected records in one store scan across interleaved paths', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'pfstore-'));
+    try {
+      const paths = Array.from({ length: 130 }, (_, i) => 'file-' + i + '.c');
+      for (let i = 0; i < 3; i++) {
+        const files = paths.filter((_, j) => j % 3 === i).map(makeParsedFile);
+        await persistParsedFileChunk(dir, 'batch-' + i, files);
+      }
+      const wanted = new Set(paths.slice(1));
+      const names = new Map<string, string>();
+      const listing = vi.spyOn(nodeFsPromises, 'readdir');
+      try {
+        await visitParsedFilesForPaths(dir, wanted, (file) => {
+          const name = file.scopes[0].typeBindings.get('x')?.rawName;
+          if (name) names.set(file.filePath, name);
+        });
+        expect(listing.mock.calls.filter(([p]) => p === getParsedFileStoreDir(dir))).toHaveLength(
+          1,
+        );
+      } finally {
+        listing.mockRestore();
+      }
+      expect(names).toEqual(new Map([...wanted].map((name) => [name, 'int'])));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('round-trips ParsedFiles (incl. Scope Maps) and filters by requested paths', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'pfstore-'));
     try {

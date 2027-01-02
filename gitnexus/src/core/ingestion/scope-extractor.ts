@@ -78,6 +78,7 @@
  *   - `ParsedFile.referenceSites` — pre-resolution usage facts.
  */
 
+import { rangesEqual } from 'gitnexus-shared/scope-resolution/scope-tree.js';
 import type {
   BindingRef,
   CallableFlowExpectedSignature,
@@ -643,6 +644,21 @@ function parseScopeLexicalNames(match: CaptureMatch): ReadonlySet<string> | unde
   }
 }
 
+/** Empty captures retain the inclusive point lookup used by synthetic sites. */
+function scopeAtCapture(
+  index: Pick<ReturnType<typeof buildPositionIndex>, 'atPosition'>,
+  filePath: string,
+  range: Range,
+): ScopeId | undefined {
+  const empty = range.startLine === range.endLine && range.startCol === range.endCol;
+  return index.atPosition(
+    filePath,
+    range.startLine,
+    range.startCol,
+    empty ? 'inclusive' : 'exclusive',
+  );
+}
+
 // ─── Pass 2: attach declarations + local bindings ──────────────────────────
 
 function pass2AttachDeclarations(
@@ -704,11 +720,7 @@ function pass2AttachDeclarations(
     }
 
     // Find the innermost scope that contains the declaration's anchor range.
-    const innermostId = positionIndex.atPosition(
-      filePath,
-      anchor.range.startLine,
-      anchor.range.startCol,
-    );
+    const innermostId = scopeAtCapture(positionIndex, filePath, anchor.range);
     if (innermostId === undefined) continue;
     const innermost = draftById.get(innermostId);
     if (innermost === undefined) continue;
@@ -851,6 +863,7 @@ function buildDefFromDeclarationMatch(
   const isExported = parseBooleanCapture(match['@declaration.is-exported']);
   const isDefaultExport = parseBooleanCapture(match['@declaration.is-default-export']);
   const namedExports = parseJsonStringArrayCapture(match['@declaration.named-exports']);
+  const independentExport = match['@declaration.independent-export']?.text;
   const typeOnlyExports = parseJsonStringArrayCapture(match['@declaration.type-only-exports']);
   const graphPosition = match['@declaration.graph-position']?.range;
   const literalMemberName = match['@declaration.literal-member-name']?.text;
@@ -899,6 +912,7 @@ function buildDefFromDeclarationMatch(
     ...(isExported !== undefined ? { isExported } : {}),
     ...(isDefaultExport === true ? { isDefaultExport: true } : {}),
     ...(namedExports !== undefined ? { namedExports } : {}),
+    ...(independentExport !== undefined ? { independentExport } : {}),
     ...(typeOnlyExports !== undefined ? { typeOnlyExports } : {}),
   };
 }
@@ -1325,11 +1339,7 @@ function pass3CollectImports(
     // unlocatable anchor leaves the import unmarked, which reads as
     // "runs at initialization" — the fail-safe direction, since it can only
     // make `check --cycles` over-report.
-    const inScopeId = positionIndex.atPosition(
-      filePath,
-      anchor.range.startLine,
-      anchor.range.startCol,
-    );
+    const inScopeId = scopeAtCapture(positionIndex, filePath, anchor.range);
     const deferred =
       positionCanDefer && inScopeId !== undefined && runsOnlyWhenCalled(scopeTree, inScopeId);
     const innermost = inScopeId === undefined ? undefined : scopeTree.getScope(inScopeId);
@@ -1380,11 +1390,7 @@ function pass4CollectTypeBindings(
     const parsed = provider.interpretTypeBinding?.(match);
     if (parsed === null || parsed === undefined) continue;
 
-    const innermostId = positionIndex.atPosition(
-      filePath,
-      anchor.range.startLine,
-      anchor.range.startCol,
-    );
+    const innermostId = scopeAtCapture(positionIndex, filePath, anchor.range);
     if (innermostId === undefined) continue;
     const innermost = draftById.get(innermostId);
     if (innermost === undefined) continue;
@@ -1890,11 +1896,10 @@ function pass5CollectReferences(
     // nothing at all — widening the kind would mint confident nonsense (#2912).
     const typeArguments =
       kind === 'inherits' ? heritageTypeArguments(match, anchor, nameCap) : undefined;
-    const inScopeId = positionIndex.atPosition(
-      filePath,
-      anchor.range.startLine,
-      anchor.range.startCol,
-    );
+    // A property replacement executes in the receiver's scope. The value
+    // expression may introduce its own scope, but still supplies the write span.
+    const clobber = match['@reference.property-owner-clobber'];
+    const inScopeId = scopeAtCapture(positionIndex, filePath, (clobber ?? anchor).range);
     if (inScopeId === undefined) continue;
 
     const callForm =
@@ -1917,7 +1922,6 @@ function pass5CollectReferences(
     const propertyKeyCap = match['@reference.property-key'];
     // Object written on the left of a property assignment (`api.k = fn`).
     const propertyOwnerCap = match['@reference.property-owner'];
-    const clobber = match['@reference.property-owner-clobber'] !== undefined;
 
     // Compact receiver chain, when the emitter produced one. Validated HERE as
     // well as at the store boundary: bounds applied only on load are a
@@ -2308,13 +2312,7 @@ function pass6CollectCallableFlows(
         break;
       }
       case 'copy':
-      case 'alias': {
-        const source = callableFlowOperand(match, 'source', positionIndex, filePath);
-        const destination = callableFlowOperand(match, 'destination', positionIndex, filePath);
-        if (source === undefined || destination === undefined) continue;
-        out.push({ kind, source, destination });
-        break;
-      }
+      case 'alias':
       case 'address': {
         const source = callableFlowOperand(match, 'source', positionIndex, filePath);
         const destination = callableFlowOperand(match, 'destination', positionIndex, filePath);
@@ -2379,11 +2377,7 @@ function pass6CollectCallableFlows(
       }
       case 'invoke': {
         const callee = callableFlowOperand(match, 'callee', positionIndex, filePath);
-        const inScope = positionIndex.atPosition(
-          filePath,
-          anchor.range.startLine,
-          anchor.range.startCol,
-        );
+        const inScope = scopeAtCapture(positionIndex, filePath, anchor.range);
         const invocationKind = parseCallableInvocationKind(
           match['@callable-flow.invocation-kind']?.text,
         );
@@ -2421,11 +2415,7 @@ function pass7CollectCallResultAssignments(
     // is the call's scope unless the provider anchors a copy elsewhere (an
     // alias in a nested block that still carries an outer call's result).
     const anchor = match['@call-result-assignment.scope'] ?? call;
-    const inScope = positionIndex.atPosition(
-      filePath,
-      anchor.range.startLine,
-      anchor.range.startCol,
-    );
+    const inScope = scopeAtCapture(positionIndex, filePath, anchor.range);
     if (inScope === undefined) continue;
     const element = match['@call-result-assignment.element']?.text;
     out.push({
@@ -2449,7 +2439,11 @@ function callableFlowOperand(
 ): CallableFlowOperand | undefined {
   const cap = match[`@callable-flow.${role}`];
   if (cap === undefined || !nonEmpty(cap.text)) return undefined;
-  const inScope = positionIndex.atPosition(filePath, cap.range.startLine, cap.range.startCol);
+  // A captured write can take effect at a call in a different lexical
+  // scope. Retain the activation range for ordering and resolve the
+  // destination where the provider observed its binding.
+  const anchor = role === 'destination' ? match['@callable-flow.destination-scope'] : undefined;
+  const inScope = scopeAtCapture(positionIndex, filePath, anchor?.range ?? cap.range);
   if (inScope === undefined) return undefined;
   const expressionKind = parseCallableOperandKind(match[`@callable-flow.${role}-kind`]?.text);
   const indirection = parseNonNegativeInt(match[`@callable-flow.${role}-indirection`]?.text);
@@ -2559,15 +2553,6 @@ function nonEmpty(value: string | undefined): value is string {
 }
 
 // ─── Internal: range + capture utilities ───────────────────────────────────
-
-function rangesEqual(a: Range, b: Range): boolean {
-  return (
-    a.startLine === b.startLine &&
-    a.startCol === b.startCol &&
-    a.endLine === b.endLine &&
-    a.endCol === b.endCol
-  );
-}
 
 const constructionEvidenceTags = {
   argumentDetails: '@reference.argument-details',
@@ -2687,6 +2672,7 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   // depending on capture key order.
   '@declaration.is-default-export',
   '@declaration.named-exports',
+  '@declaration.independent-export',
   '@declaration.type-only-exports',
 ]);
 

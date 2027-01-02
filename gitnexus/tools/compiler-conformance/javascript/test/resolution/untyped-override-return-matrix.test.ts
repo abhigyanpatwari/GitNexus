@@ -1,3 +1,5 @@
+import assert from 'node:assert/strict';
+import { compareCodeUnits } from '../../../compare.mjs';
 import { describe, it, afterEach, runPipelineFromRepo } from '../../../support/fixtures.js';
 import {
   createOverrideRunner,
@@ -65,6 +67,8 @@ function useGenerator() { const s = new Generator(); return s.step().run(); }
 function useDuplicate() { const s = new Duplicate(); return s.step().run(); }
 function useUnknown() { const s = new Unknown(); return s.step(new Other()).run(); }
 
+function freshOther() { return new SubOther().step().run(); }
+function savedOther() { const x = new SubOther(); const r = x.step(); return r.run(); }
 function useSubOther() {
   const s = new SubOther();
   return s.step().run();
@@ -87,7 +91,18 @@ function useSubAsync() {
 `,
     });
 
-    expectDeclined(result, calls, 'useSubOther');
+    for (const caller of ['useSubOther', 'freshOther']) {
+      expectCallsClassMethod(result, calls, caller, 'SubOther', 'step');
+      expectDeclined(result, calls, caller);
+    }
+    expectCallsClassMethod(result, calls, 'savedOther', 'SubOther', 'step');
+    assert.deepEqual(
+      calls
+        .filter((edge) => edge.source === 'savedOther')
+        .map((edge) => edge.target)
+        .sort(compareCodeUnits),
+      ['SubOther', 'step'],
+    );
     expectCallsClassMethod(result, calls, 'useSubSelf', 'SubSelf', 'run');
     expectCallsClassMethod(result, calls, 'useSubSuper', 'SubSuper', 'run');
     expectCallsClassMethod(result, calls, 'useFresh', 'Fresh', 'run');
@@ -111,7 +126,15 @@ function useDocumented() {
   return x.step().run();
 }`,
     });
+    expectCallsClassMethod(result, calls, 'useDocumented', 'Documented', 'step');
     expectDeclined(result, calls, 'useDocumented');
+    assert.deepEqual(
+      calls
+        .filter((edge) => edge.source === 'useDocumented')
+        .map((edge) => edge.target)
+        .sort(compareCodeUnits),
+      ['Documented', 'step'],
+    );
   });
 
   it('declines a member absent from a named JavaScript return contract', async () => {
@@ -127,7 +150,15 @@ function useExternal() {
   return subject.step().run();
 }`,
     });
+    expectCallsClassMethod(result, calls, 'useExternal', 'Documented', 'step');
     expectDeclined(result, calls, 'useExternal', 'run', 'overload-inapplicable');
+    assert.deepEqual(
+      calls
+        .filter((edge) => edge.source === 'useExternal')
+        .map((edge) => edge.target)
+        .sort(compareCodeUnits),
+      ['Documented', 'step'],
+    );
   });
 
   it('retains the method declared by a named JavaScript return contract', async () => {
@@ -144,6 +175,14 @@ function useExternal() {
   return subject.step().run();
 }`,
     });
+    expectCallsClassMethod(result, calls, 'useExternal', 'Documented', 'step');
     expectCallsClassMethod(result, calls, 'useExternal', 'ExternalType', 'run');
+    assert.deepEqual(
+      calls
+        .filter((edge) => edge.source === 'useExternal')
+        .map((edge) => edge.target)
+        .sort(compareCodeUnits),
+      ['Documented', 'run', 'step'],
+    );
   });
 });

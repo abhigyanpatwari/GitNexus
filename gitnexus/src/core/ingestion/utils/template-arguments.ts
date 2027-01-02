@@ -116,10 +116,8 @@ function balancedTailList(text: string, start: number): string | undefined {
   return undefined;
 }
 
-/** Split `string, Map<int, bool>` on the commas that are not inside a nested
- *  list or parenthesized tuple. Both bracket families and parentheses protect
- *  commas inside nested type expressions. */
-function splitTopLevelArguments(inner: string): string[] {
+/** Split type arguments or union arms outside nested types and quoted literals. */
+export function splitTopLevelArguments(inner: string, separator = ','): string[] {
   const args: string[] = [];
   let depth = 0;
   let tokenStart = 0;
@@ -131,7 +129,7 @@ function splitTopLevelArguments(inner: string): string[] {
     const ch = inner[i];
     if (ch === '<' || ch === '[' || ch === '(' || ch === '{') depth++;
     else if (ch === '>' || ch === ']' || ch === ')' || ch === '}') depth--;
-    else if (ch === ',' && depth === 0) {
+    else if (ch === separator && depth === 0) {
       push(i);
       tokenStart = i + 1;
     }

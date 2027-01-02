@@ -15,6 +15,48 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it.each(['js', 'ts'])(
+  'preserves writes across aliases after scope eviction in .%s',
+  async (ext) => {
+    const repo = dirs.dir();
+    const files = ['first', 'second', 'third'].map((name) => `${name}.${ext}`);
+    const source = `function initial() {}
+function active() {}
+function later() {}
+export function run() {
+  const source = { click: initial };
+  source.click = later;
+  const button = { click: initial };
+  const alias = button;
+  button.click = active;
+  const copy = { click: initial };
+  copy.click = button.click;
+  alias.click = source.click;
+  return [copy.click(), button.click(), alias.click()];
+}`;
+    for (const file of files) writeFileSync(path.join(repo, file), source);
+    const seal = TransitionalScopeTree.prototype.seal;
+    const spy = vi.spyOn(TransitionalScopeTree.prototype, 'seal').mockImplementation(function (
+      this: TransitionalScopeTree,
+      store,
+    ) {
+      seal.call(this, store, 1);
+    });
+    vi.stubEnv('GITNEXUS_DISK_SCOPE_INDEX', '1');
+    const { graph } = await runPipelineFromRepo(repo, () => {}, {
+      parsedFileStorePath: dirs.dir(),
+    });
+    expect(spy).toHaveBeenCalledOnce();
+    const expected = files.flatMap((file) => {
+      const call = `rel:CALLS:Function:${file}:run->Function:${file}:`;
+      return [call + 'active:13:10:13:22', call + 'later:13:24:13:38', call + 'later:13:40:13:53'];
+    });
+    expect(Array.from(graph.iterRelationshipsByType('CALLS'), (edge) => edge.id).sort()).toEqual(
+      expected.sort(),
+    );
+  },
+);
+
 it('preserves cross-file calls, property accesses and PDG edges with a one-shard cache', async () => {
   const repo = dirs.dir();
   writeFileSync(

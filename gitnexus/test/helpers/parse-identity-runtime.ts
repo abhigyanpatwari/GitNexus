@@ -1,6 +1,7 @@
+import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { cp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -37,6 +38,27 @@ export async function copyAnalysisRuntime(directory: string): Promise<string> {
     'junction',
   );
   return runtime;
+}
+
+/** Modify the active TypeScript declaration query in the isolated runtime.
+ * A matching pattern in another grammar would change the cache key without
+ * changing the probe's graph, making the rebuild check inconclusive. */
+export async function changeTypeScriptFunctionCapture(runtime: string, tree: 'src' | 'dist') {
+  const extension = tree === 'src' ? 'ts' : 'js';
+  const query = path.join(
+    runtime,
+    tree,
+    'core/ingestion/languages/typescript',
+    'unbound-callables.' + extension,
+  );
+  const original = await readFile(query, 'utf8');
+  const modified = original.replace(
+    '(function_declaration\n  name: (identifier) @name) @definition.function @callable',
+    '(function_declaration\n  name: (identifier) @name) @definition.class @callable',
+  );
+  assert.notEqual(modified, original, 'Missing TypeScript function declaration query');
+  await writeFile(query, modified);
+  return { query, original };
 }
 
 export interface IdentityAnalysis {

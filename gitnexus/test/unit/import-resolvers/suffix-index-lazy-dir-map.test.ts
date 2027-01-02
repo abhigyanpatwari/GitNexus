@@ -22,7 +22,7 @@
  * array push per file per directory component, O(files × depth) in entries and
  * in churn — and only `languages/{php,csharp}/import-helpers.ts` read it, yet
  * `workspace-file-index.ts` serving Ruby,
- * `languages/typescript/scope-resolver.ts`, `languages/vue/import-target.ts`
+ * `languages/typescript/scope-resolver.ts`, `languages/typescript/import-target.ts`
  * and `group/extractors/include-extractor.ts` all built it and never touched
  * it: ~15% of the retained C# index and ~19% of the retained Ruby one on
  * `bench/import-target/`'s 32k-path arms. The suffix maps are the same story

@@ -7,7 +7,11 @@ import { describe, expect, it } from 'vitest';
 import { scanSourceImports } from '../../tools/import-graph/source-import-graph.js';
 import { setupMiniRepo } from '../helpers/mini-repo.js';
 import { createTempDir } from '../helpers/test-db.js';
-import { analyzeRuntime, PACKAGE_ROOT } from '../helpers/parse-identity-runtime.js';
+import {
+  analyzeRuntime,
+  changeTypeScriptFunctionCapture,
+  PACKAGE_ROOT,
+} from '../helpers/parse-identity-runtime.js';
 
 describe('automatic parser identity in the installed distribution', () => {
   it('uses packed artifacts without source, Git metadata, a sibling shared package, or TypeScript', async () => {
@@ -108,14 +112,7 @@ describe('automatic parser identity in the installed distribution', () => {
       expect(warm.hits).toBe(cold.reparsed);
       expect(warm.facts).toEqual(cold.facts);
 
-      const queries = path.join(runtime, 'dist/core/ingestion/tree-sitter-queries.js');
-      const source = await readFile(queries, 'utf8');
-      const changed = source.replace(
-        '(function_declaration\n  name: (identifier) @name) @definition.function',
-        '(function_declaration\n  name: (identifier) @name) @definition.class',
-      );
-      expect(changed).not.toBe(source);
-      await writeFile(queries, changed);
+      await changeTypeScriptFunctionCapture(runtime, 'dist');
       const captures = await run();
       expect(captures.error).toBeUndefined();
       expect(captures.hits).toBe(0);

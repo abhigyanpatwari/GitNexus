@@ -135,6 +135,20 @@ describe('boundCallableStartRow - #2735 semantic position join', () => {
     expect(boundCallableStartRow(wrapper, 'handler', 'Function', defs)).toBe(5);
   });
 
+  it('keeps a dotted member literal distinct from a same-suffix method', () => {
+    const wrapper = stubNode({ type: 'binding_wrapper', id: 1, row: 1, endRow: 8 });
+    const defs = [
+      {
+        ...semanticDef('src/file.ext', 'Method', 'a.b', 3, 4),
+        qualifiedName: 'Owner.a.b',
+        literalMemberName: 'a.b',
+      },
+      semanticDef('src/file.ext', 'Method', 'Owner.b', 5, 7),
+    ];
+    expect(boundCallableStartRow(wrapper, 'a.b', 'Method', defs)).toBe(2);
+    expect(boundCallableStartRow(wrapper, 'b', 'Method', defs)).toBe(4);
+  });
+
   it('ignores a same-named semantic definition outside the wrapper', () => {
     const wrapper = stubNode({
       type: 'binding_wrapper',

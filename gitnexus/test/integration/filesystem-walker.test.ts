@@ -218,6 +218,53 @@ describe('filesystem-walker', () => {
     });
   });
 
+  it('keeps explicit and unshadowed project declarations across inherited selections', async () => {
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-walker-companions-'));
+    try {
+      for (const file of [
+        'both.ts',
+        'both.d.ts',
+        'selected.cts',
+        'selected.d.cts',
+        'excluded.mts',
+        'excluded.d.mts',
+        'dual.ts',
+        'dual.tsx',
+        'dual.d.ts',
+        'view.tsx',
+        'view.d.ts',
+        'unselected.d.ts',
+        'unselected.ts',
+      ])
+        await fs.writeFile(path.join(repo, file), 'export {};');
+      await fs.writeFile(
+        path.join(repo, 'tsconfig.json'),
+        JSON.stringify({
+          files: [],
+          references: [{ path: './tsconfig.app.json' }],
+        }),
+      );
+      await fs.writeFile(path.join(repo, 'tsconfig.app.json'), '{"extends":"./base.json"}');
+      await fs.writeFile(
+        path.join(repo, 'base.json'),
+        JSON.stringify({
+          files: ['both.d.ts', 'selected.d.cts'],
+          include: ['*'],
+          exclude: ['excluded.mts', 'view.tsx', 'dual.ts', 'unselected.d.ts'],
+        }),
+      );
+      const files = await walkRepositoryPaths(repo);
+      expect(files.map(({ path }) => path).filter((file) => file.includes('.d.'))).toEqual([
+        'both.d.ts',
+        'excluded.d.mts',
+        'selected.d.cts',
+        'view.d.ts',
+      ]);
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  });
+
   describe('ambiguous source-directory names (#3039)', () => {
     let sourceDir: string;
 

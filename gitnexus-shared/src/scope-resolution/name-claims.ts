@@ -33,6 +33,18 @@ export interface NameClaimSources {
   readonly bindingsAt?: (scope: Scope, name: string) => readonly BindingRef[];
   readonly importsAt?: (scope: Scope) => readonly ImportEdge[];
 }
+/** Multiple import paths can name one declaration. Preserve ambiguity across IDs. */
+export function soleBindingDefinition(
+  bindings: readonly BindingRef[],
+): BindingRef['def'] | undefined {
+  const first = bindings[0]?.def;
+  if (!first) return;
+  for (let i = 1; i < bindings.length; i++) {
+    if (bindings[i].def.nodeId !== first.nodeId) return;
+  }
+  return first;
+}
+
 const NO_BINDINGS: readonly BindingRef[] = Object.freeze([]);
 const NO_CLAIMS: readonly NameClaim[] = Object.freeze([]);
 const NO_IMPORTS: readonly ImportEdge[] = Object.freeze([]);
@@ -181,6 +193,10 @@ export function rangesOverlap(a: Range, b: Range): boolean {
   );
 }
 
+function isDeclarationRead(options: NameLookupOptions) {
+  return options.declarationOnly && !options.callee;
+}
+
 /** The claims a lookup can see: a callee lookup skips declarations that are never callees. */
 function visibleClaims(
   scope: Scope,
@@ -188,6 +204,8 @@ function visibleClaims(
   options: NameLookupOptions,
 ): readonly NameClaim[] {
   const claims = nameClaimsFor(scope, name);
+  if (isDeclarationRead(options) && claims.some((c) => c.invalidatesValue))
+    return claims.filter((c) => !c.invalidatesValue);
   if (options.callee !== true || !claims.some((c) => c.neverCallee === true)) return claims;
   return claims.filter((c) => c.neverCallee !== true);
 }
@@ -467,12 +485,12 @@ export function lookupLexicalName(
     const ownType = takeover !== undefined ? takeover.type : scope.typeBindings.get(name);
     // A takeover whose value has no known type still owns the name over its
     // span: the local holds that value, never an enclosing binding. Under
-    // complete claims a fact without a claim is a write, and an untyped write
-    // declares nothing.
-    const typeFactOwnsName =
-      ownType !== undefined
-        ? !(scope.lookupPolicy?.nameClaimsComplete && isInferredWrite(ownType.source))
-        : takeover !== undefined && scope.lookupPolicy?.nameClaimsComplete !== true;
+    // complete claims a fact without a claim is a write. Following an alias
+    // may copy the source's annotation, but cannot give the write ownership
+    // of a declaration. Receiver lookups still need the copied type.
+    const typeFactOwnsName = scope.lookupPolicy?.nameClaimsComplete
+      ? !isDeclarationRead(options) && ownType !== undefined && !isInferredWrite(ownType.source)
+      : ownType !== undefined || takeover !== undefined;
     const visibleImports = imports.length === 0 ? imports : usableImports(imports, options.purpose);
     const ownsDeclaration =
       bindings.length === 0 && imports.length === 0
@@ -522,6 +540,16 @@ export function lookupLexicalName(
         (typeBinding === undefined || isInferredFact(typeBinding.source))
       )
         typeBinding = carriedConstructor;
+      // A value assignment cannot supply a type to a separate type-only
+      // declaration, even when both declarations share a scope and name.
+      if (
+        options.purpose === 'type' &&
+        typeBinding &&
+        isInferredWrite(typeBinding.source) &&
+        selected.status === 'selected' &&
+        selected.claims.every((claim) => claim.purpose === 'type')
+      )
+        typeBinding = undefined;
       const usable = usableBindings(bindings, options.purpose);
       const result: NameClaimResult = {
         status:

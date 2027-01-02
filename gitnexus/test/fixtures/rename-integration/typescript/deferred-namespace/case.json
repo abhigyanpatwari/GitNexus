@@ -1,0 +1,36 @@
+{
+  "language": "typescript",
+  "description": "Keep a deferred namespace import intact and rename its selected member across files.",
+  "categories": [
+    "namespace-import",
+    "cross-file",
+    "call-graph"
+  ],
+  "target": {
+    "name": "draw",
+    "kind": "Function",
+    "file": "api.ts"
+  },
+  "newName": "render",
+  "expect": {
+    "status": "success",
+    "edits": 2
+  },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": {
+        "name": "run",
+        "kind": "Function",
+        "file": "entry.ts"
+      },
+      "to": {
+        "name": "draw",
+        "kind": "Function",
+        "file": "api.ts"
+      }
+    }
+  ],
+  "exactOutgoing": true,
+  "warmParseCache": true
+}

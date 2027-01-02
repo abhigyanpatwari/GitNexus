@@ -1,8 +1,8 @@
 /**
  * Vue SFC scope-resolution hooks (RFC #909 Ring 3, issue #940).
  *
- * Public API barrel. Consumers should import from this file rather
- * than the individual modules.
+ * The scope resolver shares the TypeScript import resolver, including
+ * tsconfig path mappings and package resolution.
  *
  * Module layout (each file is a single concern):
  *
@@ -10,9 +10,6 @@
  *                           `<script>` / `<script setup>` block and
  *                           delegates to `emitTsScopeCaptures` (TypeScript
  *                           grammar, same grammar the parse-worker uses).
- *   - `import-target.ts`  — `makeVueResolveImportTarget` — memoized
- *                           adapter using the TypeScript resolver with
- *                           tsconfig path-alias support.
  *   - `scope-resolver.ts` — `vueScopeResolver` wiring object.
  *
  * ## Known limitations
@@ -46,5 +43,4 @@
  */
 
 export { emitVueScopeCaptures } from './captures.js';
-export { makeVueResolveImportTarget } from './import-target.js';
 export { vueScopeResolver } from './scope-resolver.js';

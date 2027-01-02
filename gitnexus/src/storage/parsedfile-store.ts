@@ -299,15 +299,64 @@ export const loadParsedFilesForPaths = async (
   wantPaths: ReadonlySet<string>,
 ): Promise<Map<string, ParsedFile>> => {
   const out = new Map<string, ParsedFile>();
-  if (wantPaths.size === 0) return out;
+  await visitParsedFilesForPaths(storagePath, wantPaths, (file) => out.set(file.filePath, file));
+  return out;
+};
+
+interface LoadCounts {
+  droppedSites: number;
+  filesWithDroppedSites: number;
+  droppedChains: number;
+  rejectedFiles: number;
+}
+
+function visitRequestedFile(
+  pf: ParsedFile,
+  wantPaths: ReadonlySet<string>,
+  visit: (file: ParsedFile) => void,
+  counts: LoadCounts,
+) {
+  if (!pf || typeof pf.filePath !== 'string' || !wantPaths.has(pf.filePath)) return;
+  const flow = sanitizeCallableFlowSites(pf.callableFlowSites);
+  const assignments = flow && sanitizeCallResultAssignmentSites(pf.callResultAssignmentSites);
+  const chains = assignments && sanitizeReceiverChains(pf.referenceSites);
+  if (!flow || !assignments || !chains) {
+    counts.rejectedFiles++;
+    return;
+  }
+  if (flow.dropped === 0 && assignments.dropped === 0 && chains.dropped === 0) {
+    visit(pf);
+    return;
+  }
+  counts.droppedSites += flow.dropped + assignments.dropped;
+  counts.droppedChains += chains.dropped;
+  counts.filesWithDroppedSites++;
+  visit({
+    ...pf,
+    ...(flow.dropped === 0 ? {} : { callableFlowSites: flow.sites }),
+    ...(assignments.dropped === 0 ? {} : { callResultAssignmentSites: assignments.sites }),
+    ...(chains.dropped === 0 ? {} : { referenceSites: chains.sites }),
+  });
+}
+
+/** Stream validated records in store order, without retaining a second
+ * language's full scopes. As for the map loader, the last record wins. */
+export async function visitParsedFilesForPaths(
+  storagePath: string,
+  wantPaths: ReadonlySet<string>,
+  visit: (file: ParsedFile) => void,
+): Promise<void> {
+  if (wantPaths.size === 0) return;
   const storeDir = getParsedFileStoreDir(storagePath);
   const shardPaths = await listV8Shards(storeDir);
   const listings = memoFor(storeDir);
   const pool = new Map<string, string>();
-  let droppedSites = 0;
-  let filesWithDroppedSites = 0;
-  let droppedChains = 0;
-  let rejectedFiles = 0;
+  const counts: LoadCounts = {
+    droppedSites: 0,
+    filesWithDroppedSites: 0,
+    droppedChains: 0,
+    rejectedFiles: 0,
+  };
   let bytesSinceGc = 0;
   let shardsSinceYield = 0;
   const maybeYieldAndGc = async (forceByteGc: boolean): Promise<void> => {
@@ -345,49 +394,14 @@ export const loadParsedFilesForPaths = async (
       await maybeYieldAndGc(false);
       continue;
     }
-    if (loaded.kind === 'skip') {
-      bytesSinceGc += loaded.bytes;
-      await maybeYieldAndGc(bytesSinceGc >= parsedFileLoadGc.byteBudget);
-      continue;
-    }
     bytesSinceGc += loaded.bytes;
-    const parsed = Array.isArray(loaded.value) ? (loaded.value as ParsedFile[]) : undefined;
-    const crossedBudget = bytesSinceGc >= parsedFileLoadGc.byteBudget;
-    if (Array.isArray(parsed)) {
-      for (const pf of parsed) {
-        if (!pf || typeof pf.filePath !== 'string' || !wantPaths.has(pf.filePath)) continue;
-        const flow = sanitizeCallableFlowSites(pf.callableFlowSites);
-        if (flow === undefined) {
-          rejectedFiles++;
-          continue;
-        }
-        const assignments = sanitizeCallResultAssignmentSites(pf.callResultAssignmentSites);
-        if (assignments === undefined) {
-          rejectedFiles++;
-          continue;
-        }
-        const chains = sanitizeReceiverChains(pf.referenceSites);
-        if (chains === undefined) {
-          rejectedFiles++;
-          continue;
-        }
-        if (flow.dropped === 0 && assignments.dropped === 0 && chains.dropped === 0) {
-          out.set(pf.filePath, pf);
-        } else {
-          droppedSites += flow.dropped + assignments.dropped;
-          droppedChains += chains.dropped;
-          filesWithDroppedSites++;
-          out.set(pf.filePath, {
-            ...pf,
-            ...(flow.dropped === 0 ? {} : { callableFlowSites: flow.sites }),
-            ...(assignments.dropped === 0 ? {} : { callResultAssignmentSites: assignments.sites }),
-            ...(chains.dropped === 0 ? {} : { referenceSites: chains.sites }),
-          });
-        }
-      }
+    if (loaded.kind !== 'skip' && Array.isArray(loaded.value)) {
+      for (const file of loaded.value as ParsedFile[])
+        visitRequestedFile(file, wantPaths, visit, counts);
     }
-    await maybeYieldAndGc(crossedBudget);
+    await maybeYieldAndGc(bytesSinceGc >= parsedFileLoadGc.byteBudget);
   }
+  const { droppedSites, filesWithDroppedSites, droppedChains, rejectedFiles } = counts;
   if (droppedSites > 0 || droppedChains > 0) {
     logger.warn(
       { droppedSites, droppedChains, files: filesWithDroppedSites },
@@ -400,8 +414,7 @@ export const loadParsedFilesForPaths = async (
       'parsedfile-store: rejected shard entries at load (untrusted shape); those files re-extract every run',
     );
   }
-  return out;
-};
+}
 
 function sanitizeCallableFlowSites(
   value: unknown,

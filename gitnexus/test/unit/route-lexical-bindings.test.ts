@@ -56,6 +56,21 @@ describe.each([false, true])('HTTP lexical bindings (JavaScript: %s)', (javascri
       true,
     ],
     ['empty pattern default', '{} = globalThis.fetch(url)', 'var globalThis;', 'globalThis', true],
+    ['nested var reference', 'send = () => fetch(url)', '{ var fetch; }', 'fetch', true],
+    [
+      'closure-local declaration',
+      'send = () => { let fetch; return fetch; }',
+      'var fetch;',
+      'fetch',
+      false,
+    ],
+    [
+      'nested closure reference',
+      'send = () => () => fetch(url)',
+      'function fetch() {}',
+      'fetch',
+      true,
+    ],
     ['rest alone', 'app, ...rest', 'var app;', 'app', false],
     ['nested function body', 'app, other = 1', 'function nested() { var app; }', 'app', false],
     [

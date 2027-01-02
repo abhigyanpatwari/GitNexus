@@ -15,6 +15,7 @@ import { describe, it, expect, afterAll } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveTsModule } from '../../src/core/ingestion/languages/typescript/module-resolution.js';
 import {
   importsExpressFour,
   loadNodeWorkspacePackages,
@@ -42,6 +43,77 @@ afterAll(() => {
 });
 
 describe('workspace boundary', () => {
+  it('keeps Vue configuration snapshots stable while rename reads fresh package data', async () => {
+    const { vueScopeResolver } =
+      await import('../../src/core/ingestion/languages/vue/scope-resolver.js');
+    const { loadResolutionConfig, captureResolutionConfig, refreshResolutionConfig } =
+      vueScopeResolver;
+    if (!loadResolutionConfig || !captureResolutionConfig || !refreshResolutionConfig)
+      throw new Error('Missing configuration hook');
+    const root = repo({ 'app/package.json': '{"type":"module"}' });
+    const files = ['app/Widget.vue'];
+    const configured = (esm: boolean) => ({
+      nodeWorkspacePackages: { packageModules: new Map([['app', esm]]) },
+    });
+    const initial = await loadResolutionConfig(root);
+    const scan = await captureResolutionConfig(root, files);
+    expect(initial).toMatchObject(configured(true));
+    expect(scan).toMatchObject(configured(true));
+
+    fs.writeFileSync(path.join(root, 'app/package.json'), '{"type":"commonjs"}');
+    expect(await refreshResolutionConfig(root, files)).toMatchObject(configured(false));
+    expect(await captureResolutionConfig(root, files)).toMatchObject(configured(true));
+    expect(await captureResolutionConfig(root, [...files])).toMatchObject(configured(false));
+
+    // Previous Vue callers passed a fresh flag before the separate refresh hook.
+    const load: (root: string, fresh?: boolean) => unknown = loadResolutionConfig;
+    expect(await load(root, true)).toMatchObject(configured(false));
+    expect(await load(root)).toMatchObject(configured(true));
+  });
+  it('bounds deeply nested private targets outside the workspace without guessing a fallback', async () => {
+    // Build the JSON directly so the serializer never has to recurse through the fixture.
+    const depth = 10_000;
+    const arrays = '['.repeat(depth) + '"./first.js"' + ']'.repeat(depth);
+    const conditions = '{"default":'.repeat(depth) + '"./first.js"' + '}'.repeat(depth);
+    const root = repo({
+      'package.json': '{"workspaces":["packages/*"]}',
+      'packages/member/package.json': `{"name":"member","exports":{
+        "./unknown":[${arrays},"./decoy.js"],"./ok":"./ok.js"
+      }}`,
+      'other/package.json': `{"name":"excluded","imports":{
+        "#array":[${arrays},"./decoy.js"],
+        "#conditions":{"import":${conditions},"default":"./decoy.js"},
+        "#ok":{"unused":${conditions},"default":[{"import":"./ok.js"}]},
+        "#indirect":["#array","./decoy.js"],
+        "#export":["member/unknown","./decoy.js"],
+        "#prior":["./ok.js",${arrays}],
+        "#redirect":"#prior"
+      }}`,
+    });
+    const workspacePackages = await loadNodeWorkspacePackages(root);
+    expect(workspacePackages?.byName.has('member')).toBe(true);
+    expect(workspacePackages?.byName.has('excluded')).toBe(false);
+    const allFilePaths = new Set([
+      'other/first.js',
+      'other/decoy.js',
+      'other/ok.js',
+      'packages/member/first.js',
+      'packages/member/decoy.js',
+      'packages/member/ok.js',
+    ]);
+    for (const fromFile of ['other/index.mjs', 'other/index.ts']) {
+      const ctx = { fromFile, allFilePaths, workspacePackages, tsconfigs: null };
+      expect(resolveTsModule('#ok', ctx)).toBe('other/ok.js');
+      expect(resolveTsModule('#array', ctx)).toBeNull();
+      expect(resolveTsModule('#conditions', ctx)).toBeNull();
+      expect(resolveTsModule('#indirect', ctx)).toBeNull();
+    }
+    const ctx = { fromFile: 'other/index.ts', allFilePaths, workspacePackages, tsconfigs: null };
+    expect(resolveTsModule('#redirect', ctx)).toBe('other/ok.js');
+    expect(resolveTsModule('member/ok', ctx)).toBe('packages/member/ok.js');
+    expect(resolveTsModule('#export', ctx)).toBeNull();
+  });
+
   it('uses the nearest package format beyond the workspace discovery depth', async () => {
     const deep = Array.from({ length: 25 }, (_, i) => `d${i}`).join('/');
     const root = repo({
@@ -126,7 +198,19 @@ describe('workspace boundary', () => {
     },
   );
 
-  it('does not capture a manifest for a file that is neither JavaScript nor TypeScript', async () => {
+  it('freezes the package format of a Vue script beyond the discovery depth', async () => {
+    const dir = 'a/'.repeat(25) + 'app';
+    const manifest = dir + '/package.json';
+    const root = repo({ [manifest]: '{"type":"module"}' });
+    const file = dir + '/src/App.vue';
+    const packages = await loadNodeWorkspacePackages(root, { scanFiles: [file] });
+    fs.writeFileSync(path.join(root, manifest), '{"type":"commonjs"}');
+    expect(nodePackageIsEsm(file, packages)).toBe(true);
+    const fresh = await loadNodeWorkspacePackages(root, { fresh: true, filePaths: [file] });
+    expect(nodePackageIsEsm(file, fresh)).toBe(false);
+  });
+
+  it('does not capture the manifest of an unrelated asset', async () => {
     const deep = Array.from({ length: 25 }, () => 'level').join('/');
     const root = repo({ [`${deep}/app/package.json`]: '{"dependencies":{"express":"^4.21.2"}}' });
     const file = `${deep}/app/src/routes.svg`;
@@ -357,7 +441,7 @@ describe('workspace boundary', () => {
     const inner = packages?.byName.get('@repo/inner');
 
     expect(inner?.entries).toEqual([]);
-    expect(inner?.subpathExports.get('nest')).toEqual(['packages/inner/src/nest']);
+    expect(inner?.subpathExports.get('nest')).toEqual(['packages/inner/src/nest.ts']);
   });
 
   it('keeps legacy and conventional root entries when there is no `exports`', async () => {

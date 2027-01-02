@@ -8,7 +8,7 @@ import type {
   FrameworkRouteFacts,
 } from '../../route-extractors/framework-route-types.js';
 import { plainString } from '../../route-extractors/data-route-table.js';
-import { dottedNameOf, parseJsConstOperands } from './js-const-resolver.js';
+import { dottedNameOf, parseJsConstOperands } from './js-const-operands.js';
 import { normalizeExtractedRoutePath } from '../../route-extractors/route-path.js';
 import {
   createLexicalBindings,
