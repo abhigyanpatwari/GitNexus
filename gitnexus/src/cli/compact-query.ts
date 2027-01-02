@@ -2,6 +2,7 @@ import path from 'node:path';
 import { isIndexedDocumentationPath } from '../core/ingestion/utils/documentation-path.js';
 import { isTestFilePath } from '../core/ingestion/utils/test-file-path.js';
 import {
+  applyCompactPromotions,
   compactQueryIdentifiers,
   type CompactQueryCandidates,
   type CompactQueryHit,
@@ -133,7 +134,7 @@ function bestPointer(
 
 function rankCandidates(
   result: CompactQueryPreview,
-  { filePaths, mergedFilePaths = [], symbols, exactSymbols }: CompactQueryCandidates,
+  { filePaths, mergedFilePaths = [], symbols, exactSymbols, promotions }: CompactQueryCandidates,
   query: string,
 ): FileHit[] {
   const files = new Map<string, RankedFile>();
@@ -167,7 +168,7 @@ function rankCandidates(
 
   const priority = declarationPriority(text, !wantsDocs && !wantsTests);
 
-  return [...files]
+  const ranked = [...files]
     .map(([filePath, file]) => {
       const stem = path.posix.basename(filePath, path.posix.extname(filePath));
       const stemTerms = terms(stem);
@@ -189,8 +190,10 @@ function rankCandidates(
     .sort(
       (a, b) =>
         b.exact - a.exact || b.score - a.score || compareCodeUnits(a.hit.filePath, b.hit.filePath),
-    )
-    .map(({ hit }) => hit);
+    );
+  const direct = ranked.map(({ hit }) => hit);
+  if (!promotions || result.partial) return direct;
+  return applyCompactPromotions(direct, promotions, ranked.filter(({ exact }) => exact > 0).length);
 }
 
 function singleLine(value: string): string {

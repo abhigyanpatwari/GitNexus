@@ -40,6 +40,7 @@ const LBUG_DB_TESTS = [
   'test/integration/mcp-symbol-kinds.test.ts',
   'test/integration/skip-fts.test.ts',
   'test/integration/compact-query.test.ts',
+  'test/integration/compact-query-ranking.test.ts',
   'test/integration/impact-callable-value-references.test.ts',
   'test/integration/impact-private-type-file-seed.test.ts',
   'test/integration/impact-private-type-source.test.ts',

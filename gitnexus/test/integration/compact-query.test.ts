@@ -7,6 +7,7 @@ import { resolveAnalyzeInstallPolicy } from '../../src/core/lbug/extension-loade
 import { closeLbug, initLbug, loadFTSExtension } from '../../src/core/lbug/lbug-adapter.js';
 import { runFullAnalysis } from '../../src/core/run-analyze.js';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
+import { cliAnalysisEnv, CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
 import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
 import { createTempDir } from '../helpers/test-db.js';
 
@@ -82,6 +83,25 @@ describe('compact query against indexed repositories', () => {
       "export function label() { return 'resolveInvoice'; }\n",
     );
     await write(repo, '.gitnexusignore', '!**/*.test.ts\n');
+    await write(
+      repo,
+      'src/shared.ts',
+      '/** Shared dispatch router. */\nexport class SharedDispatchRouter {}\n',
+    );
+    for (const kind of ['Fast', 'Slow']) {
+      await write(
+        repo,
+        `src/${kind.toLowerCase()}.ts`,
+        `import { SharedDispatchRouter } from './shared.js';\n/** A concrete dispatch router. */\nexport class ${kind}DispatchRouter extends SharedDispatchRouter {}\n`,
+      );
+    }
+    for (const kind of ['Audit', 'Cache', 'Control', 'Filter', 'Queue']) {
+      await write(
+        repo,
+        `src/dispatch-router-${kind.toLowerCase()}.ts`,
+        `export function dispatchRouter${kind}() {}\n`,
+      );
+    }
     for (const carrier of [
       'alpine',
       'boreal',
@@ -118,6 +138,12 @@ describe('compact query against indexed repositories', () => {
     execFileSync('git', ['checkout', '-qb', 'pinned-release'], { cwd: repo });
     await fs.rename(path.join(repo, mainPolicy), path.join(repo, releasePolicy));
     await write(repo, 'src/release.ts', '\nexport function flushBuffer() { return 1; }\n');
+    // Keep the same searchable declarations, but only one class inherits from Shared.
+    await write(
+      repo,
+      'src/slow.ts',
+      "import { SharedDispatchRouter } from './shared.js';\n/** A concrete dispatch router. */\nexport class SlowDispatchRouter { base?: SharedDispatchRouter; }\n",
+    );
     commitAll(repo, 'release fixture');
     await runFullAnalysis(repo, { ...options, branch: 'pinned-release' }, callbacks);
     execFileSync('git', ['checkout', '-q', branch], { cwd: repo });
@@ -217,6 +243,31 @@ describe('compact query against indexed repositories', () => {
     expect(pointers(1)).toEqual([path.normalize(mainPolicy)]);
     expect(pointers(5)[0]).toBe(pointers(1)[0]);
   });
+
+  it('promotes an indexed shared base only when both derived files support it', (ctx) => {
+    if (!ftsLoaded) ctx.skip('FTS unavailable');
+    const query = (args: string[]) =>
+      execFileSync(
+        process.execPath,
+        [...CLI_SPAWN_PREFIX, 'query', 'dispatch router', '--compact', '-l', '5', ...args],
+        {
+          cwd: repo,
+          env: cliAnalysisEnv(),
+          encoding: 'utf8',
+          timeout: 30_000,
+        },
+      )
+        .split('\n')
+        .filter((line) => line.startsWith('src' + path.sep));
+    const control = query(['--branch', 'pinned-release']);
+    const ranked = query([]);
+    const base = path.normalize('src/shared.ts') + ':2 SharedDispatchRouter';
+    expect(control).toHaveLength(5);
+    expect(control).not.toContain(base);
+    expect(ranked).toHaveLength(5);
+    expect(ranked.slice(0, 3)).toEqual(control.slice(0, 3));
+    expect(ranked[3]).toBe(base);
+  }, 65_000);
 
   it('preserves lexical order when all native hits are File nodes', async (ctx) => {
     if (!ftsLoaded) ctx.skip('FTS unavailable');
