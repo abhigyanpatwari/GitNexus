@@ -309,7 +309,7 @@ describe('storage resolver', () => {
       StorageRequirementError,
     );
     await expect(requireStoragePath(repo, ANALYZE_STORAGE_REQUIREMENTS)).rejects.toThrow(
-      'If you moved or copied this repository, run `gitnexus analyze --force`',
+      'If you moved or copied this repository, run `gitnexus analyze --force` in its folder.',
     );
     await expect(requireStoragePath(repo, ANALYZE_FORCE_STORAGE_REQUIREMENTS)).resolves.toBe(
       storagePath,

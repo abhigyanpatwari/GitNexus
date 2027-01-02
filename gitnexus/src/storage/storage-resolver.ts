@@ -703,7 +703,7 @@ export const inspectStoragePath = async (
     // --force adopts only a slot inside the repository.
     if (repositoryLocal) {
       reason +=
-        ' If you moved or copied this repository, run `gitnexus analyze --force` to index it here.';
+        ' If you moved or copied this repository, run `gitnexus analyze --force` in its folder.';
     }
   } else if (!repositoryLocal && metadata.storagePath === undefined) {
     state = 'unowned';
