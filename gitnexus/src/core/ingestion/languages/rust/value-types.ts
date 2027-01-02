@@ -114,7 +114,10 @@ export class RustValueTypes {
         return typeof inner === 'number' ? argument(inner) : inner;
       }
       if (named || bindsTypeParameter(type.scope, root, indexes)) return undefined;
-      // The prelude's own type, or an import that leaves the workspace.
+      // Written with every argument and bound by nothing in scope: the prelude's own type.
+      if (claim.status === 'absent' && head.args.length === (root === 'Option' ? 1 : 2))
+        return argument(at);
+      // An import that leaves the workspace.
       return claim.status === 'absent' || claim.imports.length > 0
         ? this.unseenArgument(head.path, at, variant, depth, argument)
         : undefined;

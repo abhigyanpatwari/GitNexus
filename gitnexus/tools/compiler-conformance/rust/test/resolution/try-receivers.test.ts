@@ -209,3 +209,42 @@ fn annotated() -> Option<()> { let u: Decoy = maybe()?; u.save(); None }
     },
   );
 });
+
+describe('a Rust Result alias that puts its argument in the error place', () => {
+  const result = useFixture(
+    'rust-try-error-alias',
+    {
+      'Cargo.toml': '[package]\nname = "errors"\nversion = "0.1.0"\nedition = "2021"\n',
+      'src/lib.rs': 'pub mod errors; pub mod full; pub mod short;\n',
+      'src/errors.rs': `pub struct Bad;
+impl Bad { pub fn save(&self) {} }
+pub type Result<T> = std::result::Result<Bad, T>;
+`,
+      'src/full.rs': `pub struct User;
+impl User { pub fn save(&self) {} }
+fn find() -> Result<User, ()> { Ok(User) }
+fn maybe() -> Option<User> { None }
+fn full() -> Result<(), ()> { find()?.save(); Ok(()) }
+fn option() -> Option<()> { maybe()?.save(); None }
+`,
+      'src/short.rs': `use crate::errors::*;
+pub struct User;
+impl User { pub fn save(&self) {} }
+fn find() -> Result<User> { Ok(Bad) }
+fn short() { if let Ok(bad) = find() { bad.save(); } }
+`,
+    },
+    { skipGraphPhases: true },
+  );
+
+  it.each([
+    ['full', 'full.rs:User.save'],
+    ['option', 'full.rs:User.save'],
+    ['short', 'errors.rs:Bad.save'],
+  ])('links the call in %s to %s', (caller, target) => {
+    const targets = getRelationships(result(), 'CALLS')
+      .filter((edge) => edge.source === caller)
+      .map((edge) => edge.rel.targetId.replace(/^\w+:src\//, '').replace(/#\d+$/, ''));
+    expect(targets.filter((id) => id.endsWith('.save'))).toEqual([target]);
+  });
+});
