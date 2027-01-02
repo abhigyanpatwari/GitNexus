@@ -118,8 +118,9 @@ export const isJdkContainer = (name: string): boolean => FAMILIES.has(name);
 /** Whether any known accessor has this name; a cheap test before typing a receiver. */
 export const isJdkAccessorName = (name: string): boolean => ACCESSOR_NAMES.has(name);
 
-/** The type a JDK accessor call returns. A raw receiver, an unbounded or `super`
- * wildcard and any other method give no type. */
+/** The type a JDK accessor call returns. A raw receiver and any other method give
+ * no type, and neither does an element of an unbounded or `super` wildcard. A
+ * wrapped result keeps the wildcard: `List<?>.iterator()` is an `Iterator<?>`. */
 export function jdkAccessorResult(
   receiver: JavaReferenceType,
   method: string,
