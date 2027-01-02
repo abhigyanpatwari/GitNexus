@@ -185,36 +185,65 @@ def _in_shell_comment(command: str, end: int) -> bool:
 
 def _in_shell_quote(command: str, end: int) -> bool:
     """Return whether *end* falls inside an unclosed shell quote."""
-    single = double = escaped = False
+    single = double = escaped = comment = False
+    word_start = True
     for char in command[:end]:
+        if comment:
+            if char in "\r\n":
+                comment = False
+                word_start = True
+            continue
         if escaped:
             escaped = False
+            word_start = False
             continue
         if char == "\\" and not single:
             escaped = True
+            word_start = False
             continue
         if char == "'" and not double:
             single = not single
+            word_start = False
             continue
         if char == '"' and not single:
             double = not double
+            word_start = False
+            continue
+        if not single and not double and char in " \t\r\n;&|()<>":
+            word_start = True
+            continue
+        if not single and not double and char == "#" and word_start:
+            comment = True
+            continue
+        word_start = False
     return single or double
 
 
 def _unwrap_shell(command: str) -> str:
-    """A shell's first argument after -c is the script. Later ones supply $0, $1, etc."""
-    shell = re.match(r"\s*(?:/\S*/)?(?:ba)?sh\s+-[a-z]*c\s+", command)
+    """Unwrap a shell -c script even when it follows another command."""
+    shell = next(
+        (
+            match
+            for match in re.finditer(r"(?<![\w.-])(?:/\S*/)?(?:ba)?sh\s+-[a-z]*c\s+", command)
+            if not _in_shell_comment(command, match.start())
+            and not _in_shell_quote(command, match.start())
+        ),
+        None,
+    )
     if not shell:
         return command
+    prefix = command[:shell.start()]
     arguments = command[shell.end():]
     try:
         script = next(_search_words(arguments), "")
     except ValueError:
-        return _after_shell_command(arguments)
-    # Keep searching the outer command when the script is not itself a search.
+        suffix = _after_shell_command(arguments).lstrip(";&| \t")
+        return f"{prefix}{suffix}" if suffix else prefix
+    # Keep searching outer commands after the unwrapped script.
     suffix = _after_shell_command(arguments).lstrip(";&| \t")
     if re.search(r"(?:grep|rg|ag)[ \t]", script):
-        return f"{script} ; {suffix}" if suffix else script
+        combined = f"{script}\n{suffix}" if suffix else script
+        return f"{prefix}{combined}"
     return command
 
 
@@ -404,4 +433,5 @@ class GitNexusMetrics:
             "augmentation_time_seconds": round(self.augmentation_time, 2),
             "index_time_seconds": round(self.index_time, 2),
         }
+  
   
