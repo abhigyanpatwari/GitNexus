@@ -13,6 +13,7 @@ import {
   headerHasError,
   headerSupertypes,
   javaIdentifier,
+  localSpringSuperclass,
   memberKeyName,
   namedTypes,
   type AnnotationBinder,
@@ -230,12 +231,45 @@ const isNamed = (annotation: Parser.SyntaxNode, name: string, bind: AnnotationBi
 const isTypeMapping = (annotation: Parser.SyntaxNode, bind: AnnotationBinder): boolean =>
   isClassLevelMappingAnnotation(annotationName(annotation)) && bind(annotation) !== 'foreign';
 
+/** Select the same declaration for both prefix and HTTP method. A pathless
+ * mapping still overrides the parent. Interfaces have their own project pass. */
+function typeMappings(
+  owner: Parser.SyntaxNode,
+  annotations: Parser.SyntaxNode[],
+  bind: AnnotationBinder,
+) {
+  const read = (items: Parser.SyntaxNode[]) => {
+    const mappings = items.filter((ann) => isTypeMapping(ann, bind));
+    const candidates = mappings.length ? [] : items.map((ann) => bind.mappingPaths?.(ann));
+    return { mappings, candidates, composed: composedPrefix(candidates) };
+  };
+  const own = read(annotations);
+  if (
+    own.mappings.length ||
+    own.composed ||
+    annotations.some((ann) => isNamed(ann, 'FeignClient', bind))
+  )
+    return own;
+  const seen = new Set([owner.id]);
+  let parent = localSpringSuperclass(owner);
+  while (parent && !seen.has(parent.id)) {
+    seen.add(parent.id);
+    const inherited = read(declarationAnnotations(parent));
+    if (inherited.mappings.length || inherited.composed) {
+      // Only the owner's candidates correspond to its annotation positions.
+      return { ...inherited, candidates: own.candidates };
+    }
+    parent = localSpringSuperclass(parent);
+  }
+  return own;
+}
+
 /** Static class/interface-level RequestMapping method constraint, or wildcard by default. */
 export function typeRequestMethods(
   typeNode: Parser.SyntaxNode,
   bind: AnnotationBinder,
 ): readonly string[] {
-  const mappings = declarationAnnotations(typeNode).filter((ann) => isTypeMapping(ann, bind));
+  const { mappings } = typeMappings(typeNode, declarationAnnotations(typeNode), bind);
   if (mappings.length === 0) return ['*'];
   if (mappings.length !== 1) return [];
   const mappingName = annotationName(mappings[0]);
@@ -282,10 +316,13 @@ function composedPrefix(
 
 function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
   const annotations = declarationAnnotations(owner);
-  const mvc = annotations.find((ann) => isTypeMapping(ann, bind));
+  const {
+    mappings: [mvc],
+    candidates,
+    composed,
+  } = typeMappings(owner, annotations, bind);
   const client = annotations.find((ann) => isNamed(ann, 'FeignClient', bind));
-  const candidates = mvc ? [] : annotations.map((ann) => bind.mappingPaths?.(ann));
-  const prefix = mvc ? readMemberPrefixes(mvc, false) : composedPrefix(candidates);
+  const prefix = mvc ? readMemberPrefixes(mvc, false) : composed;
   const clientPrefix = client && readMemberPrefixes(client, true);
   const inheritsPrefix =
     owner.childForFieldName('superclass') ||
@@ -303,11 +340,13 @@ function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
       !(NON_MAPPING_TYPES.has(annotationName(ann)) && bind(ann) !== 'foreign') &&
       !(isController && bind.isNonMapping?.(ann)),
   );
-  const direct = mvc ? bind(mvc) === 'spring' : prefix?.complete === true;
+  const springMapping = !!mvc && bind(mvc) === 'spring';
+  const direct = mvc ? annotations.includes(mvc) && springMapping : prefix?.complete === true;
   // The project pass knows the interface that supplied the route. A plain
   // implementing controller can therefore use that interface's prefix.
   let emptyFoldPrefix: 'resolved' | 'unresolved' | undefined;
-  if (direct) emptyFoldPrefix = 'resolved';
+  // A known superclass prefix, including an explicitly pathless one, wins over the interface.
+  if (direct || (springMapping && prefix?.complete !== false)) emptyFoldPrefix = 'resolved';
   else if (mayBeComposed || (!mvc && inheritsPrefix)) emptyFoldPrefix = 'unresolved';
   return {
     prefix,

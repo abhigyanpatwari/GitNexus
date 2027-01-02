@@ -79,6 +79,173 @@ function groupPairs(tree: Parser.Tree): Set<string> {
 }
 
 describe('Spring route extractor parity (ingestion vs group)', () => {
+  it('uses the nearest local superclass mapping unless the controller has its own (#4541)', () => {
+    const tree = parse(`
+package sample;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/outer") abstract class Outer {}
+@RequestMapping("/base") abstract class Base<T> extends Outer {}
+abstract class Mid extends Base<String> {}
+@RestController class Child extends Mid {
+    @GetMapping("/lit") public String lit() { return "ok"; }
+}
+@RestController @RequestMapping("/own") class Own extends Base<Integer> {
+    @PostMapping("/x") public void create() {}
+}
+@RestController @RequestMapping class Root extends Base<Integer> {
+    @GetMapping("/root") public void root() {}
+}
+@RestController class Other extends elsewhere.Base {
+    @GetMapping("/other") public void other() {}
+}`);
+    const expected = new Set(['GET /base/lit', 'POST /own/x', 'GET /root', 'GET /other']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
+  it('keeps the superclass mapping across unrelated implements clauses', () => {
+    const tree = parse(`
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/base") class Base {}
+@RestController class Child extends Base implements java.io.Serializable {
+    @GetMapping("/direct") public void direct() {}
+}
+class Mid extends Base implements java.io.Serializable {}
+@RestController class Leaf extends Mid {
+    @GetMapping("/indirect") public void indirect() {}
+}`);
+    const expected = new Set(['GET /base/direct', 'GET /base/indirect']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
+  it('uses the enclosing type declaration that hides an inherited member type', () => {
+    const tree = parse(`
+import org.springframework.web.bind.annotation.*;
+class Grand { @RequestMapping("/grand") static class Base {} }
+class Outer extends Grand {
+    @RequestMapping("/outer") static class Base {}
+    @RestController static class Child extends Base {
+        @GetMapping("/item") public void item() {}
+    }
+}`);
+    const expected = new Set(['GET /outer/item']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
+  it('distinguishes one inherited member type reached twice from two distinct declarations', () => {
+    const tree = parse(`
+import org.springframework.web.bind.annotation.*;
+interface Root { @RequestMapping("/base") class Base {} }
+interface Left extends Root {}
+interface Right extends Root {}
+class Diamond implements Left, Right {
+    @RestController static class Child extends Base {
+        @GetMapping("/item") public void item() {}
+    }
+}
+interface Other { @RequestMapping("/other") class Base {} }
+class Ambiguous implements Left, Other {
+    @RestController static class Unknown extends Base {
+        @GetMapping("/ambiguous") public void item() {}
+    }
+}`);
+    const expected = new Set(['GET /base/item', 'GET /ambiguous']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
+  it('does not let a static field obscure a package-qualified superclass', () => {
+    const tree = parse(`
+package p;
+import static p.Holder.p;
+import org.springframework.web.bind.annotation.*;
+class Holder { static int p; }
+@RequestMapping(path = "/pkg", method = RequestMethod.POST) class Base {}
+@RestController class Child extends p.Base {
+    @RequestMapping("/item") public void item() {}
+}`);
+    const expected = new Set(['POST /pkg/item']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
+  it('allows qualified private superclasses only within the declaring nest', () => {
+    const tree = parse(`
+package p;
+import org.springframework.web.bind.annotation.*;
+class Outer {
+    @RequestMapping("/base") private static class Base {}
+    @RestController static class Child extends Outer.Base {
+        @GetMapping("/item") public void item() {}
+    }
+    @RestController static class Qualified extends p.Outer.Base {
+        @GetMapping("/qualified") public void item() {}
+    }
+}
+@RestController class Outside extends Outer.Base {
+    @GetMapping("/outside") public void item() {}
+}`);
+    const expected = new Set(['GET /base/item', 'GET /base/qualified', 'GET /outside']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
+  it('does not use the package when a static import may supply the qualifier', () => {
+    const tree = parse(`
+package p;
+import static q.Holder.p;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/unrelated") class Base {}
+@RestController class Child extends p.Base {
+    @GetMapping("/item") public void item() {}
+}`);
+    const expected = new Set(['GET /item']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
+  it('recovers a Unicode-escaped superclass without selecting an implemented type', () => {
+    const tree = parse(String.raw`
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/base") class Base {}
+@RestController class Child extends B\u0061se implements java.io.Serializable {
+    @GetMapping("/item") public void item() {}
+}`);
+    const expected = new Set(['GET /base/item']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
+  it('resolves a type qualifier before the package for both prefix and verb', () => {
+    const tree = parse(`
+package a;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping(path = "/pkg", method = RequestMethod.DELETE) class Base {}
+class a {
+    @RequestMapping(path = "/nested", method = RequestMethod.POST) static class Base {}
+}
+@RestController class Child extends a.Base {
+    @RequestMapping("/item") public void item() {}
+}`);
+    const expected = new Set(['POST /nested/item']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
+  it('inherits the request method constraint along with the superclass prefix', () => {
+    const tree = parse(`
+import org.springframework.web.bind.annotation.*;
+@RequestMapping(path = "/v1", method = RequestMethod.POST) abstract class Api {}
+@RestController class Child extends Api {
+    @RequestMapping("/items") public void create() {}
+}`);
+    const expected = new Set(['POST /v1/items']);
+    assert.deepEqual(ingestionPairs(tree), expected);
+    assert.deepEqual(groupPairs(tree), expected);
+  });
+
   it('both extractors surface the same provider method/path combinations', () => {
     const tree = parse(SPRING_FIXTURE);
 

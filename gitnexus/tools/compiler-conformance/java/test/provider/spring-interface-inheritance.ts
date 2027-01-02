@@ -63,6 +63,22 @@ function groupInheritedKeys(files: Array<{ path: string; src: string }>): Set<st
 }
 
 describe('Spring interface-inheritance resolution (ingestion, #2288)', () => {
+  it('a pathless local superclass mapping overrides the interface prefix', () => {
+    const files = [
+      {
+        path: 'Controller.java',
+        src: `
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/api") interface Api { @GetMapping("/item") void item(); }
+@RequestMapping class Base {}
+@RestController class Child extends Base implements Api { public void item() {} }`,
+      },
+    ];
+    const expected = new Set(['GET /item']);
+    assert.deepEqual(ingestionInheritedKeys(files), expected);
+    assert.deepEqual(groupInheritedKeys(files), expected);
+  });
+
   it('recognizes top-level annotation declarations across wrappers for the same root', () => {
     const root = parse(`package example;
 import org.springframework.web.bind.annotation.*;
@@ -78,7 +94,8 @@ import org.springframework.web.bind.annotation.*;
 
   // Spring MVC 6.1.14 ignores CLASS-retained markers. A runtime marker
   // on the controller takes precedence over an interface mapping.
-  for (const [onApi, onController, expected] of [
+  for (const [onApi, onController, expected, onBase] of [
+    ['@Deprecated', '', ['/base'], '@RequestMapping("/base")'],
     ['@Custom', '', ['/']],
     ['', '@Custom', ['/']],
     ['@RequestMapping("/api")', '@Custom', ['/api']],
@@ -114,7 +131,8 @@ ${onApi} interface Api { @GetMapping(EMPTY) void get(); }`,
           'package example; public class Paths { public static final String EMPTY = ""; }',
         'src/main/java/example/C.java': `package example;
 import org.springframework.web.bind.annotation.*;
-@RestController ${onController} class C implements Api { public void get() {} }`,
+${onBase ? `${onBase} class Base {}` : ''}
+@RestController ${onController} class C ${onBase ? 'extends Base' : ''} implements Api { public void get() {} }`,
       };
       const inputs = Object.entries(files).map(([filePath, src]) => ({
         filePath,

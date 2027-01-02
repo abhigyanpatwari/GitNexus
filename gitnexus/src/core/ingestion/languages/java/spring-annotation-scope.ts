@@ -675,6 +675,18 @@ function markerPaths(
   return paths.length ? [...new Set(paths)] : [''];
 }
 
+// Superclass lookup needs only lexical declarations, never project annotation facts.
+const superclassScopes = new WeakMap<Parser.Tree, AnnotationScope>();
+
+export function localSpringSuperclass(type: Parser.SyntaxNode): Parser.SyntaxNode | undefined {
+  let scope = superclassScopes.get(type.tree);
+  if (!scope) {
+    scope = new AnnotationScope(type.tree.rootNode);
+    superclassScopes.set(type.tree, scope);
+  }
+  return scope.localSuperclass(type);
+}
+
 class AnnotationScope {
   private imports: Imports | undefined;
   private packageRead = false;
@@ -690,6 +702,25 @@ class AnnotationScope {
     private readonly root: Parser.SyntaxNode,
     private readonly project?: AnnotationLookup,
   ) {}
+
+  localSuperclass(type: Parser.SyntaxNode): Parser.SyntaxNode | undefined {
+    if (type.type !== 'class_declaration') return undefined;
+    const paths: string[][] = [];
+    if (headerHasError(type)) {
+      paths.push(...headerSupertypes(type).extended);
+    } else {
+      const clause = type.childForFieldName('superclass');
+      if (!clause) return undefined;
+      collectTypePaths(clause, paths);
+    }
+    if (paths.length !== 1) return undefined;
+    const matches = this.typesNamed(type, paths[0], new Set());
+    // Multiple inheritance paths may lead to the same nested declaration.
+    const first = matches[0];
+    return first?.type === 'class_declaration' && matches.every((match) => match.id === first.id)
+      ? first
+      : undefined;
+  }
 
   /** Spring's reflective reader sees only runtime-retained annotations. */
   declaredMappingPaths(decl: Parser.SyntaxNode): AnnotationDefinition['mappingPaths'] {
@@ -916,13 +947,17 @@ class AnnotationScope {
    * of the file are read; for a type the file cannot see into, the import is read as one of a type,
    * so that no route comes from a file in which the annotation may be another type's.
    */
-  private staticImportNamesType(imports: Imports, name: string): 'local' | 'unknown' | undefined {
+  private staticImportNamesType(
+    imports: Imports,
+    name: string,
+    seen = new Set<number>(),
+  ): 'local' | 'unknown' | undefined {
     let unknownOwner = false;
     for (const target of imports.staticNames.get(name) ?? []) {
-      const owners = this.typesOfOwnPackage(target.split('.').slice(0, -1), new Set());
+      const owners = this.typesOfOwnPackage(target.split('.').slice(0, -1), seen);
       if (!owners?.length) {
         if (!this.project?.valueOnly(target)) unknownOwner = true;
-      } else if (owners.some((owner) => this.memberTypesNamed(owner, name, new Set()).length > 0))
+      } else if (owners.some((owner) => this.memberTypesNamed(owner, name, seen).length > 0))
         return 'local';
     }
     return unknownOwner ? 'unknown' : undefined;
@@ -1034,11 +1069,19 @@ class AnnotationScope {
     path: string[],
     seen: Set<number>,
   ): Parser.SyntaxNode[] {
-    // The file's own package leads to the types the file declares at its top level.
-    const ofPackage = this.typesOfOwnPackage(path, seen);
-    if (ofPackage) return ofPackage;
     const [first, ...rest] = path;
-    return this.memberChain(this.typesInScope(from, first, seen), rest, seen);
+    // A type in scope obscures a package of the same name, even when the
+    // rest of the qualified name cannot be resolved in this file (JLS 6.5.2).
+    const types = this.typesInScope(from, first, seen);
+    if (
+      types.length ||
+      this.imports?.single.has(first) ||
+      (this.imports?.staticNames.has(first) &&
+        this.staticImportNamesType(this.imports, first, seen))
+    ) {
+      return this.memberChain(types, rest, seen, from);
+    }
+    return this.typesOfOwnPackage(path, seen, from) ?? [];
   }
 
   /**
@@ -1082,13 +1125,17 @@ class AnnotationScope {
   }
 
   /** The types of the file that a path through the file's own package names, if it leads there. */
-  private typesOfOwnPackage(path: string[], seen: Set<number>): Parser.SyntaxNode[] | undefined {
+  private typesOfOwnPackage(
+    path: string[],
+    seen: Set<number>,
+    from?: Parser.SyntaxNode,
+  ): Parser.SyntaxNode[] | undefined {
     const [first, ...rest] = this.afterOwnPackage(path) ?? [];
     if (first === undefined) return undefined;
     const tops = (this.declaredTypes().get(first) ?? []).filter(
       (type) => type.parent?.id === this.root.id,
     );
-    return this.memberChain(tops, rest, seen);
+    return this.memberChain(tops, rest, seen, from);
   }
 
   /** The segments of `path` after the package the file declares, if it leads through that package. */
@@ -1130,17 +1177,27 @@ class AnnotationScope {
     types: Parser.SyntaxNode[],
     names: string[],
     seen: Set<number>,
+    from?: Parser.SyntaxNode,
   ): Parser.SyntaxNode[] {
+    if (!names.length) return types;
+    // Private access is shared by the enclosing top-level type and its nest.
+    // Import lookups have no enclosing type.
+    let nest = from;
+    while (nest?.parent && nest.parent.type !== 'program') nest = nest.parent;
     let found = types;
     for (const name of names)
-      found = found.flatMap((type) => this.memberTypesNamed(type, name, seen));
+      found = found.flatMap((type) => {
+        const sameNest =
+          !!nest && nest.startIndex <= type.startIndex && type.endIndex <= nest.endIndex;
+        return this.memberTypesNamed(type, name, seen, sameNest);
+      });
     return found;
   }
 
   /**
    * The member types called `name` that a type declares or inherits from a supertype of the file.
-   * A private one is left out, unless `lexical` says the type encloses the place the name is
-   * written at, where its own private member types are in scope.
+   * A private one is left out unless `lexical` says the reference is within the same nest.
+   * Private types are never inherited.
    */
   private memberTypesNamed(
     type: Parser.SyntaxNode,
@@ -1151,18 +1208,17 @@ class AnnotationScope {
     if (seen.has(type.id)) return [];
     seen.add(type.id);
     const body = type.childForFieldName('body');
-    const declared = body
-      ? bodyMembers(body).filter(
-          (member) => declaresType(member, name) && (lexical || !isPrivate(member)),
-        )
-      : [];
-    const inherited = supertypePaths(type).flatMap((path) =>
-      this.typesNamed(type, path, seen).flatMap((supertype) =>
-        this.memberTypesNamed(supertype, name, seen),
-      ),
-    );
+    // A declaration hides inherited types before accessibility is checked (JLS 8.5).
+    const declared = body ? bodyMembers(body).filter((member) => declaresType(member, name)) : [];
+    const matches = declared.length
+      ? declared.filter((member) => lexical || !isPrivate(member))
+      : supertypePaths(type).flatMap((path) =>
+          this.typesNamed(type, path, seen).flatMap((supertype) =>
+            this.memberTypesNamed(supertype, name, seen),
+          ),
+        );
     // Only a type on the way down is `seen`, so a type reached by two paths is read by both.
     seen.delete(type.id);
-    return [...declared, ...inherited];
+    return matches;
   }
 }
