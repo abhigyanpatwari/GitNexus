@@ -15,7 +15,12 @@ import { bindGoRangeAssignment } from './range-assignment.js';
 import { isGoPredeclaredScalar } from './basic-types.js';
 import { GO_RANGE_INTEGERS, GoNamedRangeTypes } from './named-range-types.js';
 import { splitTopLevelGoList } from './generic-type-parameters.js';
-import { goMapTypeParts, isGoUnnamedContainerType, normalizeGoTypeName } from './interpret.js';
+import {
+  goMapTypeParts,
+  isGoQualifiedStructPointer,
+  isGoUnnamedContainerType,
+  normalizeGoTypeName,
+} from './interpret.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe, ParseTimeoutError } from '../../../tree-sitter/safe-parse.js';
 import { logger } from '../../../logger.js';
@@ -210,7 +215,7 @@ function bindRange(
   const projected = new Map<string, TypeRef>();
   if (!types && loopScope) projection.bind(file, loopScope, clause, projected);
   const names = left.namedChildren.filter((child) => child.type === 'identifier');
-  bindDeclaredRangeNames(names, host, bodyScope, types, collection, projected);
+  bindDeclaredRangeNames(names, host, bodyScope, types, collection, projected, context.indexes);
 }
 
 function bindAssignedRangeTargets(
@@ -248,6 +253,7 @@ function bindDeclaredRangeNames(
   types: readonly RangeVariableType[] | undefined,
   collection: TypeRef | undefined,
   projected: ReadonlyMap<string, TypeRef>,
+  indexes: ScopeResolutionIndexes,
 ): void {
   const typed = new Set<string>();
   for (const [index, { text }] of names.entries()) {
@@ -255,7 +261,7 @@ function bindDeclaredRangeNames(
     if (bodyScope) yieldToBodyDeclaration(bodyScope, text);
     const type = types?.[index];
     const binding: TypeRef | undefined =
-      type && collection ? rangeBindingType(type, collection) : projected.get(text);
+      type && collection ? rangeBindingType(type, collection, indexes) : projected.get(text);
     if (!binding) continue;
     (host.typeBindings as Map<string, TypeRef>).set(text, binding);
     typed.add(text);
@@ -267,14 +273,25 @@ function bindDeclaredRangeNames(
 type RangeVariableType = { readonly rawName: string; readonly declaredSpelling?: string } | null;
 
 /** The binding is the iteration value itself. Receiver lookup can strip a
- * pointer, and a later subscript or range can project a collection element. */
-function rangeBindingType(type: NonNullable<RangeVariableType>, collection: TypeRef): TypeRef {
-  const written = type.declaredSpelling;
-  const rawName =
-    written && (written.startsWith('*') || isGoUnnamedContainerType(written))
-      ? written
-      : type.rawName;
-  return { declaredAtScope: collection.declaredAtScope, ...type, rawName, source: 'annotation' };
+ * pointer, and a later subscript or range can project a collection element.
+ * `*pkg.T` keeps the short name, as a declared parameter does: receiver lookup
+ * would read `*pkg` as the package. */
+function rangeBindingType(
+  type: NonNullable<RangeVariableType>,
+  collection: TypeRef,
+  indexes: ScopeResolutionIndexes,
+): TypeRef {
+  const ref: TypeRef = {
+    declaredAtScope: collection.declaredAtScope,
+    ...type,
+    source: 'annotation',
+  };
+  const written = ref.declaredSpelling ?? ref.rawName;
+  if (isGoQualifiedStructPointer(ref, written, indexes))
+    return { ...ref, rawName: normalizeGoTypeName(written), declaredSpelling: written };
+  return written.startsWith('*') || isGoUnnamedContainerType(written)
+    ? { ...ref, rawName: written }
+    : ref;
 }
 
 function implicitRangeType(rawName: 'int' | 'rune', host: Scope, indexes: ScopeResolutionIndexes) {
