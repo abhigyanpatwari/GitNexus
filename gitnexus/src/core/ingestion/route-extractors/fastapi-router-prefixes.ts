@@ -60,13 +60,16 @@ export function mergeMountPrefixes(
 }
 
 /**
- * Carry mounted prefixes through exact, import-resolved router includes.
+ * Carry mounted prefixes through exact router includes: import-resolved ones,
+ * and those of a `router` defined in the including file itself.
  *
  * Only a host literally named `router` passes its mounted prefix on to the
  * routers it includes, and resolution is per file rather than per variable:
  * `api_router = APIRouter(); api_router.include_router(x.router)` does not
  * pass through, and a prefixed `api_router.include_router(...)` is treated
- * as a root mount. Unprefixed includes from any other host are ignored.
+ * as a root mount. A router that the apps of one file serve both with and without
+ * a prefix, directly or through other routers, also gets an empty prefix. Any other
+ * unprefixed include only lets an `APIRouter(prefix=...)` reach the children.
  */
 export function resolveFastAPIRouterPrefixes(
   files: Iterable<string>,
@@ -109,6 +112,9 @@ export function resolveFastAPIRouterPrefixes(
     { target: string; prefix: string; include: ExtractedRouterInclude }[]
   >();
   const bareMounts = new Set<string>();
+  // Direct mounts by host. All `FastAPI()` apps of a file are one group on purpose:
+  // each may be live, so a path that only one of them serves is kept.
+  const mountsByHost = new Map<string, { file: string; prefixed: boolean }[]>();
 
   for (const inc of includes) {
     const source = inc.filePath.replace(/\\/g, '/');
@@ -116,21 +122,60 @@ export function resolveFastAPIRouterPrefixes(
       ? inc.routerExpr.slice(0, -'.router'.length)
       : inc.routerExpr;
     const modulePath = importsByFile.get(source)?.get(localName)?.modulePath;
-    if (!modulePath) continue;
-    const target = resolveModuleFile(source, modulePath, fileSet, absoluteModules);
+    // A router the including file creates itself needs no import (#4875).
+    const target = inc.definedInFile
+      ? source
+      : modulePath && resolveModuleFile(source, modulePath, fileSet, absoluteModules);
     if (!target) continue;
 
     if (inc.host === 'router') {
       const children = childIncludes.get(source) ?? [];
       children.push({ target, prefix: inc.prefix, include: inc });
       childIncludes.set(source, children);
-    } else if (inc.prefix) {
+      continue;
+    }
+
+    const hostKey = `${source}\0${inc.hostIsApp ? '' : inc.host}`;
+    const mounts = mountsByHost.get(hostKey) ?? [];
+    mounts.push({ file: target, prefixed: inc.prefix !== '' });
+    mountsByHost.set(hostKey, mounts);
+    if (inc.prefix) {
       const prefixes = prefixesByFile.get(target) ?? new Set<string>();
       prefixes.add(inc.prefix);
       prefixesByFile.set(target, prefixes);
       resolvedIncludes.add(inc);
     } else {
       bareMounts.add(target);
+    }
+  }
+
+  // A router that one group serves both with and without a prefix keeps both
+  // paths: record the bare one as an empty prefix. A bare mount in another group,
+  // such as a test app in another file, still gives way to the prefixed one.
+  // Hosts with the same mounts, such as many test apps, need only one walk.
+  const distinctMounts = new Map(
+    [...mountsByHost.values()].map((mounts) => [
+      [...new Set(mounts.map((mount) => `${mount.prefixed}\0${mount.file}`))].sort().join('\0'),
+      mounts,
+    ]),
+  );
+  for (const mounts of distinctMounts.values()) {
+    const bare = new Set<string>();
+    const prefixed = new Set<string>();
+    const stack = [...mounts];
+    for (let mount = stack.pop(); mount; mount = stack.pop()) {
+      const seen = mount.prefixed ? prefixed : bare;
+      if (seen.has(mount.file)) continue;
+      seen.add(mount.file);
+      const below = mount.prefixed || Boolean(constructorPrefixByFile.get(mount.file));
+      for (const edge of childIncludes.get(mount.file) ?? [])
+        stack.push({ file: edge.target, prefixed: below || edge.prefix !== '' });
+    }
+    for (const file of bare) {
+      if (!prefixed.has(file)) continue;
+      const prefixes = prefixesByFile.get(file) ?? new Set<string>();
+      prefixes.add('');
+      prefixesByFile.set(file, prefixes);
     }
   }
 

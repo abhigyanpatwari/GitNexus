@@ -4979,6 +4979,108 @@ async def assistant(req):
       expect(providers.find((c) => c.contractId === 'http::POST::/assistant')).toBeUndefined();
     });
 
+    it('reads f-string prefixes without placeholders', async () => {
+      const dir = path.join(tmpDir, 'fastapi-router-fstring-prefix');
+      fs.mkdirSync(path.join(dir, 'api'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'api', 'users.py'),
+        'from fastapi import APIRouter\nrouter = APIRouter(prefix=f"/users")\n\n@router.get("/me")\ndef me():\n    return 1\n',
+      );
+      fs.writeFileSync(
+        path.join(dir, 'main.py'),
+        'from fastapi import FastAPI\nfrom api import users\napp = FastAPI()\napp.include_router(users.router, prefix=f"/v1")\n',
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const providers = contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
+
+      expect(providers).toEqual(['http::GET::/v1/users/me']);
+    });
+
+    it.each([
+      ['a router passed by keyword', 'import users', 'router=users.router, prefix="/v1"'],
+      ['a prefix in two parts', 'import users', 'users.router, prefix="/v" "1"'],
+      ['a prefix before the router', 'from users import router', 'prefix="/v1", router=router'],
+    ])('keeps an unresolved mount with %s', async (label, imports, args) => {
+      const dir = path.join(tmpDir, `fastapi-unresolved-${label.replaceAll(' ', '-')}`);
+      // Two files named `users.py`, so the import does not identify one of them.
+      for (const folder of ['a', 'b']) {
+        fs.mkdirSync(path.join(dir, folder), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, folder, 'users.py'),
+          `from fastapi import APIRouter\nrouter = APIRouter()\n\n@router.get("/${folder}")\ndef me():\n    return 1\n`,
+        );
+      }
+      fs.writeFileSync(
+        path.join(dir, 'main.py'),
+        `from fastapi import FastAPI\n${imports}\napp = FastAPI()\napp.include_router(${args})\n`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const providers = contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
+
+      expect(providers.sort()).toEqual(['http::GET::/v1/a', 'http::GET::/v1/b']);
+    });
+
+    it('reads an escaped prefix once', async () => {
+      const dir = path.join(tmpDir, 'fastapi-router-escaped-prefix');
+      fs.mkdirSync(path.join(dir, 'api'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'api', 'users.py'),
+        'from fastapi import APIRouter\nrouter = APIRouter()\n\n@router.get("/me")\ndef me():\n    return 1\n',
+      );
+      fs.writeFileSync(
+        path.join(dir, 'main.py'),
+        "from fastapi import FastAPI\nfrom api import users\napp = FastAPI()\napp.include_router(users.router, prefix='/v\\x31')\n",
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const providers = contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
+
+      expect(providers).toEqual(['http::GET::/v1/me']);
+    });
+
+    it('keeps the prefix of a router imported over several lines', async () => {
+      const dir = path.join(tmpDir, 'fastapi-router-multiline-import');
+      fs.mkdirSync(path.join(dir, 'api'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'api', 'users.py'),
+        'from fastapi import APIRouter\nrouter = APIRouter()\n\n@router.get("/me")\ndef me():\n    return 1\n',
+      );
+      fs.writeFileSync(
+        path.join(dir, 'main.py'),
+        'from fastapi import FastAPI\nfrom api.users import (\n    router,\n)\napp = FastAPI()\napp.include_router(router, prefix="/v1")\n',
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const providers = contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
+
+      expect(providers).toEqual(['http::GET::/v1/me']);
+    });
+
+    it('joins include_router(prefix=...) for a router defined in the same file (#4875)', async () => {
+      const dir = path.join(tmpDir, 'fastapi-router-same-file');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'main.py'),
+        `from fastapi import APIRouter, FastAPI
+app = FastAPI()
+router = APIRouter(prefix="/items")
+
+@router.get("/one")
+def one():
+    return 1
+
+app.include_router(router, prefix="/v1")
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const providers = contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
+
+      expect(providers).toEqual(['http::GET::/v1/items/one']);
+    });
+
     it('joins FastAPI @router.<verb> path with include_router(prefix=...) (named-import shape)', async () => {
       const dir = path.join(tmpDir, 'fastapi-router-named');
       fs.mkdirSync(path.join(dir, 'api'), { recursive: true });

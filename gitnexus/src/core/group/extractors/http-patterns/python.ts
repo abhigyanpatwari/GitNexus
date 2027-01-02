@@ -12,6 +12,7 @@ import { getProviderForFile } from '../../../ingestion/languages/index.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
 import {
   extractFastAPIRouterBindings,
+  routerConstructorPrefix,
   type ExtractedRouterConstructorPrefix,
   type ExtractedRouterImport,
   type ExtractedRouterInclude,
@@ -160,140 +161,6 @@ const FLASK_ADD_URL_RULE_PATTERNS = compilePatterns({
             (keyword_argument
               name: (identifier) @kw (#eq? @kw "view_func")
               value: (identifier) @handler))) @call
-      `,
-    },
-  ],
-} satisfies LanguagePatterns<Record<string, never>>);
-
-// ─── include_router(<router_obj>, prefix='/x') across the repo ────────
-// Two shapes are common:
-//   app.include_router(assistant.router, prefix='/ai')
-//   app.include_router(my_router, prefix='/ai')
-// The first names the originating module via `<module>.router`; the second
-// references a name imported into the host file. We capture both.
-const INCLUDE_ROUTER_ATTR_PATTERNS = compilePatterns({
-  name: 'python-fastapi-include-router-attr',
-  language: Python,
-  patterns: [
-    {
-      meta: {},
-      // Match any `<host>.include_router(<module>.router, ..., prefix='/x')`
-      // call. We deliberately do NOT pin `<host>` to the literal name `app`
-      // — production code routinely uses `api`, `application`, `asgi_app`,
-      // etc. The shape (`include_router` invoked with a router argument and
-      // a `prefix=` keyword) is specific enough on its own; restricting the
-      // host produces false negatives without removing meaningful false
-      // positives.
-      query: `
-        (call
-          function: (attribute
-            attribute: (identifier) @incl (#eq? @incl "include_router"))
-          arguments: (argument_list
-            (attribute
-              object: (identifier) @router_module
-              attribute: (identifier) @router_attr (#eq? @router_attr "router"))
-            (keyword_argument
-              name: (identifier) @kw (#eq? @kw "prefix")
-              value: (string) @prefix)))
-      `,
-    },
-  ],
-} satisfies LanguagePatterns<Record<string, never>>);
-
-const INCLUDE_ROUTER_NAME_PATTERNS = compilePatterns({
-  name: 'python-fastapi-include-router-name',
-  language: Python,
-  patterns: [
-    {
-      meta: {},
-      // Same `<host>` rationale as INCLUDE_ROUTER_ATTR_PATTERNS — see above.
-      query: `
-        (call
-          function: (attribute
-            attribute: (identifier) @incl (#eq? @incl "include_router"))
-          arguments: (argument_list
-            (identifier) @router_name
-            (keyword_argument
-              name: (identifier) @kw (#eq? @kw "prefix")
-              value: (string) @prefix)))
-      `,
-    },
-  ],
-} satisfies LanguagePatterns<Record<string, never>>);
-
-const API_ROUTER_PREFIX_PATTERNS = compilePatterns({
-  name: 'python-fastapi-apirouter-prefix',
-  language: Python,
-  patterns: [
-    {
-      meta: {},
-      query: `
-        (assignment
-          left: (identifier) @router_name (#eq? @router_name "router")
-          right: (call
-            function: (identifier) @factory (#eq? @factory "APIRouter")
-            arguments: (argument_list
-              (keyword_argument
-                name: (identifier) @kw (#eq? @kw "prefix")
-                value: (string) @prefix))))
-      `,
-    },
-  ],
-} satisfies LanguagePatterns<Record<string, never>>);
-
-// `from .api.assistant import router` style — used together with
-// INCLUDE_ROUTER_NAME so we can map a local name back to its module
-// path, then back to the file the router was declared in.
-const FROM_IMPORT_ROUTER_PATTERNS = compilePatterns({
-  name: 'python-fastapi-from-import-router',
-  language: Python,
-  patterns: [
-    {
-      meta: {},
-      query: `
-        (import_from_statement
-          module_name: (_) @module
-          name: (dotted_name (identifier) @imported (#eq? @imported "router")))
-      `,
-    },
-    {
-      meta: {},
-      query: `
-        (import_from_statement
-          module_name: (_) @module
-          name: (aliased_import
-            name: (dotted_name (identifier) @imported (#eq? @imported "router"))
-            alias: (identifier) @alias))
-      `,
-    },
-  ],
-} satisfies LanguagePatterns<Record<string, never>>);
-
-// `from api import users` / `from api import users as u` — module-level
-// imports where the imported name is itself the module that owns
-// `<name>.router`. Lets Shape A (`<host>.include_router(<name>.router, …)`)
-// look up the full package path of `<name>` and pin the prefix onto the
-// exact file (`api/users.py`) rather than every file basenamed `users.py`.
-const FROM_IMPORT_MODULE_PATTERNS = compilePatterns({
-  name: 'python-fastapi-from-import-module',
-  language: Python,
-  patterns: [
-    {
-      meta: {},
-      query: `
-        (import_from_statement
-          module_name: (_) @module
-          name: (dotted_name (identifier) @imported))
-      `,
-    },
-    {
-      meta: {},
-      query: `
-        (import_from_statement
-          module_name: (_) @module
-          name: (aliased_import
-            name: (dotted_name (identifier) @imported)
-            alias: (identifier) @alias))
       `,
     },
   ],
@@ -970,32 +837,6 @@ function fileLongKey(rel: string): string {
   return `${parent}/${stem}`;
 }
 
-/** Last `.`-separated segment of a (possibly relative) module path. */
-function lastSegmentOfDotted(text: string): string {
-  const stripped = text.replace(/^\.+/, '');
-  if (!stripped) return '';
-  const dot = stripped.lastIndexOf('.');
-  return dot >= 0 ? stripped.slice(dot + 1) : stripped;
-}
-
-/**
- * Last two `.`-separated segments of a (possibly relative) module path
- * joined with `/`, e.g. `api.users` → `api/users`. Single-segment paths
- * and pure-dot inputs return the empty string; callers should fall back
- * to the short key in that case.
- */
-function lastTwoSegmentsAsLongKey(text: string): string {
-  const stripped = text.replace(/^\.+/, '');
-  if (!stripped) return '';
-  const last = stripped.lastIndexOf('.');
-  if (last <= 0) return '';
-  const beforeLast = stripped.slice(0, last);
-  const stem = stripped.slice(last + 1);
-  const prev = beforeLast.lastIndexOf('.');
-  const parent = prev >= 0 ? beforeLast.slice(prev + 1) : beforeLast;
-  return `${parent}/${stem}`;
-}
-
 function recordPrefix(target: Map<string, Set<string>>, key: string, prefix: string): void {
   const set = target.get(key) ?? new Set<string>();
   set.add(prefix);
@@ -1015,131 +856,45 @@ function recordPrefix(target: Map<string, Set<string>>, key: string, prefix: str
 const NONLITERAL_ROUTE_DECORATOR_RE =
   /@\s*(?:app|router)\s*\.\s*(?:get|post|put|delete|patch)\s*\(\s*(?:[A-Za-z_]|["'][^)]*\+)/;
 
-interface LocalImport {
-  moduleShort: string;
-  moduleLong: string;
+/** `include_router` records of every file, read from each tree as it is parsed. */
+interface RouterRecords {
+  includes: ExtractedRouterInclude[];
+  imports: ExtractedRouterImport[];
+  moduleAliases: ExtractedRouterModuleAlias[];
+  constructorPrefixes: ExtractedRouterConstructorPrefix[];
 }
 
-function resolveRouterIncludes(files: string[], pyContents: Map<string, string>) {
-  const routerIncludes: ExtractedRouterInclude[] = [];
-  const routerImports: ExtractedRouterImport[] = [];
-  const routerModuleAliases: ExtractedRouterModuleAlias[] = [];
-  const routerConstructorPrefixes: ExtractedRouterConstructorPrefix[] = [];
-
-  for (const [rel, src] of pyContents) {
-    if (src.includes('include_router')) {
-      extractFastAPIRouterBindings(
-        rel,
-        src,
-        routerIncludes,
-        routerImports,
-        routerModuleAliases,
-        routerConstructorPrefixes,
-      );
-    }
-  }
-  // Resolve against every repo path, empty files included, so module
-  // ambiguity matches ingestion (which passes all scanned paths).
-  const { prefixesByFile, resolvedIncludes } = resolveFastAPIRouterPrefixes(
-    files,
-    routerIncludes,
-    routerImports,
-    routerModuleAliases,
-    routerConstructorPrefixes,
-  );
-  const resolvedIncludeKeys = new Set(
-    [...resolvedIncludes].map((inc) => JSON.stringify([inc.filePath, inc.routerExpr, inc.prefix])),
-  );
-
-  return { prefixesByFile, resolvedIncludeKeys };
-}
-
-function routerImportsIn(tree: Parser.Tree): Map<string, LocalImport> {
-  // Local name → (short, long) map for the current file, populated
-  // from `from <module> import router [as <alias>]` statements. The
-  // alias (or 'router' when there is no alias) is the local name
-  // we'll later see passed to `<host>.include_router`.
-  const localNameToModule = new Map<string, LocalImport>();
-  for (const m of runCompiledPatterns(FROM_IMPORT_ROUTER_PATTERNS, tree)) {
-    const moduleNode = m.captures.module;
-    const aliasNode = m.captures.alias;
-    const importedNode = m.captures.imported;
-    if (!moduleNode || !importedNode) continue;
-    const localName = aliasNode?.text ?? importedNode.text;
-    const moduleShort = lastSegmentOfDotted(moduleNode.text);
-    if (!moduleShort) continue;
-    const moduleLong = lastTwoSegmentsAsLongKey(moduleNode.text);
-    localNameToModule.set(localName, { moduleShort, moduleLong });
-  }
-  return localNameToModule;
-}
-
-function moduleAliasesIn(tree: Parser.Tree): Map<string, string> {
-  // Module-alias map: name imported from a multi-segment package →
-  // long key. Lets Shape A look up the precise file for `<name>.router`
-  // even when `<name>` collides with another package's basename.
-  const localNameToModuleAlias = new Map<string, string>();
-  for (const m of runCompiledPatterns(FROM_IMPORT_MODULE_PATTERNS, tree)) {
-    const moduleNode = m.captures.module;
-    const importedNode = m.captures.imported;
-    const aliasNode = m.captures.alias;
-    if (!moduleNode || !importedNode) continue;
-    // Skip the `router` shape — already handled by FROM_IMPORT_ROUTER_PATTERNS
-    // above and stored under its router-aware semantics.
-    if (importedNode.text === 'router') continue;
-    const moduleLong = lastTwoSegmentsAsLongKey(`${moduleNode.text}.${importedNode.text}`);
-    if (!moduleLong) continue;
-    const localName = aliasNode?.text ?? importedNode.text;
-    localNameToModuleAlias.set(localName, moduleLong);
-  }
-  return localNameToModuleAlias;
-}
-
-interface UnresolvedPrefixes {
-  prefixesByLongKey: Map<string, Set<string>>;
-  prefixesByShortKey: Map<string, Set<string>>;
-  resolvedIncludeKeys: Set<string>;
-}
-
-function recordUnresolvedMount(
-  target: UnresolvedPrefixes,
-  rel: string,
-  expression: string,
-  prefixNode: Parser.SyntaxNode,
-  moduleShort: string,
-  moduleLong?: string,
+/**
+ * Record the prefixed mounts whose import does not identify one file, by module
+ * name. Works from the same records as ingestion.
+ */
+function recordUnresolvedMounts(
+  records: RouterRecords,
+  resolved: ReadonlySet<ExtractedRouterInclude>,
+  prefixesByLongKey: Map<string, Set<string>>,
+  prefixesByShortKey: Map<string, Set<string>>,
 ): void {
-  const prefix = unquoteLiteral(prefixNode.text);
-  if (prefix === null || target.resolvedIncludeKeys.has(JSON.stringify([rel, expression, prefix])))
-    return;
-  if (moduleLong) recordPrefix(target.prefixesByLongKey, moduleLong, prefix);
-  else recordPrefix(target.prefixesByShortKey, moduleShort, prefix);
-}
-
-function collectRouterMounts(tree: Parser.Tree, rel: string, target: UnresolvedPrefixes): void {
-  const imports = routerImportsIn(tree);
-  const aliases = moduleAliasesIn(tree);
-  // A qualified router uses the module alias, then the router-aware import, then its basename.
-  for (const { captures } of runCompiledPatterns(INCLUDE_ROUTER_ATTR_PATTERNS, tree)) {
-    const name = captures.router_module?.text;
-    if (name === undefined || !captures.prefix) continue;
-    const longKey = aliases.get(name) ?? imports.get(name)?.moduleLong;
-    recordUnresolvedMount(target, rel, `${name}.router`, captures.prefix, name, longKey);
-  }
-  // A bare router needs a binding from a router import.
-  for (const { captures } of runCompiledPatterns(INCLUDE_ROUTER_NAME_PATTERNS, tree)) {
-    const name = captures.router_name?.text;
-    if (name === undefined || !captures.prefix) continue;
-    const binding = imports.get(name);
-    if (binding)
-      recordUnresolvedMount(
-        target,
-        rel,
-        name,
-        captures.prefix,
-        binding.moduleShort,
-        binding.moduleLong,
-      );
+  const nameKey = (rel: string, name: string): string => `${rel}\0${name}`;
+  const imports = new Map(
+    records.imports.map((imp) => [nameKey(imp.filePath, imp.localName), imp]),
+  );
+  const aliases = new Map(
+    records.moduleAliases.map((alias) => [
+      nameKey(alias.filePath, alias.localName),
+      alias.moduleKeyLong,
+    ]),
+  );
+  for (const inc of records.includes) {
+    if (resolved.has(inc) || !inc.prefix) continue;
+    const isQualified = inc.routerExpr.endsWith('.router');
+    const name = isQualified ? inc.routerExpr.slice(0, -'.router'.length) : inc.routerExpr;
+    const key = nameKey(inc.filePath, name);
+    // `<module>.router` names its module; a bare router needs a router import.
+    const imported = imports.get(key);
+    const longKey = (isQualified && aliases.get(key)) || imported?.moduleKeyLong;
+    const shortKey = isQualified ? name : imported?.moduleKey;
+    if (longKey) recordPrefix(prefixesByLongKey, longKey, inc.prefix);
+    else if (shortKey) recordPrefix(prefixesByShortKey, shortKey, inc.prefix);
   }
 }
 
@@ -1166,8 +921,12 @@ async function buildPythonRepoContext(
     pyContents.set(rel, src);
     if (!hasComposedRoute && NONLITERAL_ROUTE_DECORATOR_RE.test(src)) hasComposedRoute = true;
   }
-  const { prefixesByFile, resolvedIncludeKeys } = resolveRouterIncludes(files, pyContents);
-  const target = { prefixesByLongKey, prefixesByShortKey, resolvedIncludeKeys };
+  const records: RouterRecords = {
+    includes: [],
+    imports: [],
+    moduleAliases: [],
+    constructorPrefixes: [],
+  };
 
   // Single PARSE pass (#2391): parse each `.py` at most once and feed BOTH the
   // include_router prefix pre-pass and the composed-constant map below. This used
@@ -1187,7 +946,17 @@ async function buildPythonRepoContext(
     const tree = parseSource(parser, src);
     if (!tree) return;
 
-    if (needsRouter) collectRouterMounts(tree, rel, target);
+    if (needsRouter) {
+      extractFastAPIRouterBindings(
+        rel,
+        src,
+        tree.rootNode,
+        records.includes,
+        records.imports,
+        records.moduleAliases,
+        records.constructorPrefixes,
+      );
+    }
 
     // #2391: build the repo-wide constant map for resolving non-literal decorator
     // paths (KTD6 cost gate: only when `hasComposedRoute`). Parse EVERY `.py` so
@@ -1201,6 +970,17 @@ async function buildPythonRepoContext(
       }
     }
   });
+
+  // Resolve against every repo path, empty files included, so module
+  // ambiguity matches ingestion (which passes all scanned paths).
+  const { prefixesByFile, resolvedIncludes } = resolveFastAPIRouterPrefixes(
+    files,
+    records.includes,
+    records.imports,
+    records.moduleAliases,
+    records.constructorPrefixes,
+  );
+  recordUnresolvedMounts(records, resolvedIncludes, prefixesByLongKey, prefixesByShortKey);
 
   // The context outlives every file; the clone copies the prefixes, keys and
   // constants sliced from their sources, so they do not keep the sources alive.
@@ -1324,14 +1104,7 @@ export const PYTHON_HTTP_PLUGIN: HttpLanguagePlugin = {
     // Same-file `router = APIRouter(prefix="/x")` (router-only). Read from this
     // file's own tree, so there is no cross-file map and no prefix bleed across
     // same-stem files; it stacks under any include_router(prefix=...) below.
-    let constructorPrefix: string | undefined;
-    for (const m of runCompiledPatterns(API_ROUTER_PREFIX_PATTERNS, tree)) {
-      const prefixNode = m.captures.prefix;
-      if (!prefixNode) continue;
-      const p = unquoteLiteral(prefixNode.text);
-      if (p === null) continue;
-      constructorPrefix = p;
-    }
+    const constructorPrefix = routerConstructorPrefix(tree.rootNode);
 
     // Providers: FastAPI @router.<verb>("/path") — must be joined
     // with the prefix(es) declared at the include_router site. When
