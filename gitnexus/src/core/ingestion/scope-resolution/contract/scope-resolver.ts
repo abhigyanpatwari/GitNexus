@@ -2780,6 +2780,9 @@ export interface ScopeResolver {
     ctx: {
       /** Read-only member lookup for a range expression whose type depends on overload selection. */
       readonly model?: SemanticModel;
+      /** With `model` and `allFilePaths`, what `resolveQualifiedCallee` needs to type a path call. */
+      readonly workspaceIndex?: WorkspaceResolutionIndex;
+      readonly allFilePaths?: ReadonlySet<string>;
       readonly fileContents: ReadonlyMap<string, string>;
       readonly treeCache?: { get(filePath: string): unknown };
     },

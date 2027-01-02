@@ -35,7 +35,9 @@ import {
   rustTraitCallRejection,
 } from './qualified-call.js';
 import { populateRustRangeBindings } from './range-binding.js';
+import { rustBoundReceiverOwner } from './bound-receivers.js';
 import {
+  bindsTypeParameter,
   isClassLike,
   findClassBindingInScope,
   lookupNameClaim,
@@ -101,6 +103,8 @@ function emitRustTraitImplEdges(
       const structName = site.explicitReceiver?.name;
       const traitName = site.name;
       if (structName === undefined || structName === '' || traitName === '') continue;
+      // `impl<T: A> B for T` implements B for the types behind `T`, not for the trait A.
+      if (bindsTypeParameter(site.inScope, structName, scopes)) continue;
 
       // Scope-aware (+ import-aware) resolution from the impl block's scope.
       // Refuse when either end is unresolved or ambiguous.
@@ -190,6 +194,7 @@ function restoreConstructorTypes(scope: Scope, scopes: ScopeResolutionIndexes): 
     if (separator < 1) continue;
     const owner = ref.rawName.slice(0, separator);
     if (
+      !bindsTypeParameter(ref.declaredAtScope, owner, scopes) &&
       findClassBindingInScope(ref.declaredAtScope, owner, scopes, undefined, {
         uniqueQualifiedNameFallback: false,
         purpose: 'type',
@@ -263,6 +268,7 @@ export const rustScopeResolver: ScopeResolver = {
   invocationRejection,
 
   resolveQualifiedCallee: resolveRustQualifiedCallee,
+  selectReceiverTypeOwner: rustBoundReceiverOwner,
 
   // A qualified initializer may name either a module factory or an associated
   // function. Restore the constructor's type only after lexical type ownership
