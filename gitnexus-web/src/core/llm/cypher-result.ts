@@ -144,15 +144,16 @@ export function fitRows(rows: Iterable<Cell[]>, budget = MAX_RESULT_LENGTH): str
   return lines;
 }
 
+function notice(n: number): string {
+  if (!n) return '';
+  return `\n\n_(${n} more row${n === 1 ? '' : 's'})_`;
+}
+
 export function formatCypherTable(results: Record<string, unknown>[], columns: string[]): string {
   const header = formatRow(columns.map(tableText));
   const separator = `|${columns.map(() => '---').join('|')}|`;
   const summary = `**${results.length} results:**\n\n`;
   const heading = `${summary}${header}\n${separator}\n`;
-  function notice(n: number): string {
-    if (!n) return '';
-    return `\n\n_(${n} more row${n === 1 ? '' : 's'})_`;
-  }
   const budget = MAX_RESULT_LENGTH - heading.length - notice(results.length - 1).length;
   if (budget < 4 * columns.length + 1)
     return summary + 'Result columns too wide. Return fewer columns or use shorter aliases.';
