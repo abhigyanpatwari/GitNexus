@@ -57,7 +57,11 @@ import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 import { computePhpArityMetadata } from './arity-metadata.js';
 import { phpMethodConfig } from '../../method-extractors/configs/php.js';
 import { storePhpFluentArguments, type PhpFluentArguments } from './fluent-arguments.js';
-import { phpSelfReturnType, synthesizePhpReceiverBinding } from './receiver-binding.js';
+import {
+  PHP_OWN_CLASS_NAMES,
+  phpSelfReturnType,
+  synthesizePhpReceiverBinding,
+} from './receiver-binding.js';
 import { getPhpParser, getPhpScopeQuery } from './query.js';
 import {
   phpExpressionJoin,
@@ -294,6 +298,7 @@ function receiverCreatesCallable(
 function phpQueryAnchors(matches: ReturnType<ReturnType<typeof getPhpScopeQuery>['matches']>) {
   const assignments = new Set<number>();
   const typedPropertyAnchorIds = new Set<number>();
+  const anonymousMethodIds = new Set<number>();
   for (const match of matches) {
     const binding = match.captures.find(
       (entry) => entry.name === 'type-binding.constructor' || entry.name === 'type-binding.alias',
@@ -301,8 +306,13 @@ function phpQueryAnchors(matches: ReturnType<ReturnType<typeof getPhpScopeQuery>
     const property = match.captures.find((entry) => entry.name === 'declaration.property');
     if (binding) assignments.add(binding.node.id);
     if (property) typedPropertyAnchorIds.add(property.node.id);
+    for (const { name, node } of match.captures) {
+      if (name !== 'scope.class' || node.type !== 'anonymous_class') continue;
+      for (const member of node.childForFieldName('body')?.namedChildren ?? [])
+        anonymousMethodIds.add(member.id);
+    }
   }
-  return { assignments, typedPropertyAnchorIds };
+  return { assignments, typedPropertyAnchorIds, anonymousMethodIds };
 }
 
 function appendPhpVariableWrites(
@@ -348,7 +358,7 @@ export function emitPhpScopeCaptures(
   // One PHPDoc `@param` decision per callable, shared by the scope mask, the
   // parameter and foreach bindings, and the local-inference drop below.
   const docParamDecisions = createPhpDocParamDecisions();
-  const { assignments, typedPropertyAnchorIds } = phpQueryAnchors(rawMatches);
+  const { assignments, typedPropertyAnchorIds, anonymousMethodIds } = phpQueryAnchors(rawMatches);
   const writes = new PhpVariableWrites(tree.rootNode, assignments, PHP_SUPERGLOBALS);
   const branchMemo = createPhpBranchMemo(writes, docParamDecisions);
 
@@ -438,7 +448,11 @@ export function emitPhpScopeCaptures(
     // This is a PHP-local normalization — no shared pipeline code is changed.
     if (grouped['@reference.receiver'] !== undefined) {
       const recvCap = grouped['@reference.receiver']!;
-      const normalized = normalizePhpReceiver(recvCap.text);
+      // `SELF::`, `Static::` and `PARENT::` are the same keywords in any case.
+      const normalized =
+        nodeMap['@reference.receiver']?.type === 'relative_scope'
+          ? recvCap.text.toLowerCase()
+          : normalizePhpReceiver(recvCap.text);
       if (normalized !== recvCap.text) {
         grouped['@reference.receiver'] = { ...recvCap, text: normalized };
       }
@@ -498,8 +512,16 @@ export function emitPhpScopeCaptures(
       const declinedMask =
         fnNode === null ? undefined : phpDeclinedDocParamsCapture(fnNode, docParams);
       if (declinedMask !== undefined) grouped[PHP_DECLINED_DOC_PARAMS_TAG] = declinedMask;
-      const hidden = fnNode === null ? undefined : hiddenOuterVariables.get(fnNode.id);
-      if (hidden !== undefined)
+      // An anonymous class has no name to type `self` and `static` with. Stop the
+      // lookup at its methods, or they would name the class around it.
+      const hidden =
+        fnNode === null
+          ? []
+          : [
+              ...(hiddenOuterVariables.get(fnNode.id) ?? []),
+              ...(anonymousMethodIds.has(fnNode.id) ? PHP_OWN_CLASS_NAMES : []),
+            ];
+      if (hidden.length > 0)
         grouped['@scope.lexical-names'] = syntheticCapture(
           '@scope.lexical-names',
           fnNode,

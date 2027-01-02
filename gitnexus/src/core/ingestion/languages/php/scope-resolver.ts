@@ -57,6 +57,7 @@ import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { phpProvider } from '../php.js';
 import { phpArityCompatibility, phpMergeBindings } from './index.js';
+import { resolvePhpStaticReceivers } from './static-receivers.js';
 import {
   resolvePhpImportTargetInternal,
   resolvePhpImportBinding,
@@ -442,6 +443,43 @@ function resolvePhpMemberAt(
   return { kind: 'resolved', definition: match };
 }
 
+const foldedMethods = new WeakMap<
+  ScopeResolutionIndexes,
+  ReadonlyMap<string, readonly SymbolDefinition[]>
+>();
+
+/** The methods of each class by folded name: PHP calls `make()` by `MAKE()` too. */
+function phpFoldedMethods(
+  indexes: ScopeResolutionIndexes,
+): ReadonlyMap<string, readonly SymbolDefinition[]> {
+  const found = foldedMethods.get(indexes);
+  if (found) return found;
+  const methods = new Map<string, SymbolDefinition[]>();
+  for (const def of indexes.defs.byId.values()) {
+    if (!def.ownerId || def.type !== 'Method') continue;
+    const key = def.ownerId + '\0' + phpMethodName(def);
+    const sameName = methods.get(key);
+    if (sameName) sameName.push(def);
+    else methods.set(key, [def]);
+  }
+  foldedMethods.set(indexes, methods);
+  return methods;
+}
+
+/** The members `ownerId` declares under `name`; only a method name ignores case. */
+function phpMembersNamed(
+  ownerId: string,
+  name: string,
+  kind: ReferenceSite['kind'],
+  indexes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): readonly SymbolDefinition[] {
+  if (kind !== 'call') return model.fields.lookupAllByOwner(ownerId, name);
+  const exact = model.methods.lookupAllByOwner(ownerId, name);
+  if (exact.length > 0) return exact;
+  return phpFoldedMethods(indexes).get(ownerId + '\0' + asciiLowerCase(name)) ?? [];
+}
+
 type ResolveAt = (ownerId: string, privateOnly: boolean) => ReceiverMemberResolution | undefined;
 
 /** A private method of the class the call is written in outranks the receiver's own. */
@@ -535,12 +573,11 @@ function resolvePhpReceiverMember(
     const inEachClass = resolveInEachClass(owner, name, site, indexes, model, excludeMember);
     if (inEachClass) return inEachClass;
   }
-  const members = site.kind === 'call' ? model.methods : model.fields;
   const resolveAt: ResolveAt = (ownerId, privateOnly) =>
     resolvePhpMemberAt(
-      members
-        .lookupAllByOwner(ownerId, name)
-        .filter((candidate) => !privateOnly || candidate.restrictedVisibility === 'private'),
+      phpMembersNamed(ownerId, name, site.kind, indexes, model).filter(
+        (candidate) => !privateOnly || candidate.restrictedVisibility === 'private',
+      ),
       ownerId,
       site,
       indexes,
@@ -658,6 +695,8 @@ const phpScopeResolver: ScopeResolver = {
     indexPhpFluentArguments(files, indexes);
     populatePhpNamespaceSiblings(files, indexes, inputs);
   },
+
+  resolveDependentReferences: resolvePhpStaticReceivers,
 
   // PHP uses `parent` for super-class dispatch (not `super()`).
   isSuperReceiver: (text) => text.trim() === 'parent',

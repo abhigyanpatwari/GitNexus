@@ -45,7 +45,7 @@
   },
   "php-anonymous-class/anon.php": {
     "captureGroups": 5,
-    "digest": "0628d6520b02da49ace196f582704c3ffe88aadb3ea20cff642699aa122d5f7f"
+    "digest": "8bf3b30c902d71c6953d68354b836d6ac688e1c25b2be0a243a16374d4c1461d"
   },
   "php-app/app/Contracts/Loggable.php": {
     "captureGroups": 8,
@@ -56,8 +56,8 @@
     "digest": "d495916b169cbba1486dd02e9a7d6b2b958a56cc4c31c7da3437d4f3e2808260"
   },
   "php-app/app/Enums/UserRole.php": {
-    "captureGroups": 10,
-    "digest": "203eb6943ff7527cc52ad93df040a4d15dbcf16beb9e78914401069c54f20bb8"
+    "captureGroups": 11,
+    "digest": "9752f9d00aa0529cee4233252e8e2254c9ce93f1d19397d83baac2141998af60"
   },
   "php-app/app/Models/BaseModel.php": {
     "captureGroups": 20,
@@ -68,16 +68,16 @@
     "digest": "ce6edc7b23136e6b428901a380461cfb24f20eeebdb88800017bef8780e709a5"
   },
   "php-app/app/Services/UserService.php": {
-    "captureGroups": 44,
-    "digest": "98a1f7f498c0b8298f6ca23ace99f9a767b6b0ca402c9ed881b114ce64098eab"
+    "captureGroups": 45,
+    "digest": "f02a6e25de413c93fbc026470600ebc9fb7b41ef17bfed70ca4fc171465ea06f"
   },
   "php-app/app/Traits/HasTimestamps.php": {
-    "captureGroups": 12,
-    "digest": "e1a1ec18660d797afd3ba3ba78642ead791d8fd7a099f3988bc47fd97f8bb054"
+    "captureGroups": 11,
+    "digest": "d114ed0515e28b83b72ead59ab33114ade0b4fc9ac417ce3bd56acab4046371d"
   },
   "php-app/app/Traits/SoftDeletes.php": {
-    "captureGroups": 17,
-    "digest": "b31f571d1b8c2ebc13a3a3bce1d2dac6f9fefb0f8c01f4fa0727d68830698971"
+    "captureGroups": 15,
+    "digest": "0a697e33e1c98fd092918fb96d72f3fbd0d3c56158c74fe166976fd4f6a5b676"
   },
   "php-assignment-chain/app/Models/Repo.php": {
     "captureGroups": 7,
@@ -149,7 +149,7 @@
   },
   "php-coverage/enum-and-anon.php": {
     "captureGroups": 9,
-    "digest": "83318a2833a16be704f15c2a32c0bbc9cfe0aacf693d1b82413a2eabf5ffed24"
+    "digest": "3e7a10e83670d753890bf5d6ca7afa8531119671c6e7b764f9644cc3104c3eb3"
   },
   "php-coverage/multi-import.php": {
     "captureGroups": 7,
@@ -168,8 +168,8 @@
     "digest": "3181bc162c5f271be83d1e38a3d1ba6a6ab0421d4763e9c80dbef439305bd72e"
   },
   "php-dynamic-calls/app/Services/Dynamic.php": {
-    "captureGroups": 64,
-    "digest": "43e09d594d62b1586fc9f9450c9713132e1e2cd3682cbe14b5fd4105f421ef42"
+    "captureGroups": 68,
+    "digest": "59302c1ca6214a7ace9b7a2fa098bcbb2d41df28979667e7c66a1bd228a652fb"
   },
   "php-dynamic-calls/app/Services/OtherTargets.php": {
     "captureGroups": 6,
@@ -404,8 +404,8 @@
     "digest": "9e8891046e8311bcc07fd1f726e8f28dac37c2c2a6e28ed08b780ff475dbe60a"
   },
   "php-parent-vs-trait/app/Auditable.php": {
-    "captureGroups": 8,
-    "digest": "b7e33646529a0c6c6f446e51e460dae30d4bd66f94bffc5d682ae9b684b077b2"
+    "captureGroups": 7,
+    "digest": "e11a6f4e2e3eaac87cf26fe038d370672525ab4d2925125e9494eb0e275cc19c"
   },
   "php-parent-vs-trait/app/Base.php": {
     "captureGroups": 7,
@@ -568,16 +568,16 @@
     "digest": "19b4d42452d84a4da0d1f05a03880561cee4d77ae0efd382351933875787ad96"
   },
   "php-transitive-traits/app/Traits/TraitA.php": {
-    "captureGroups": 9,
-    "digest": "bbda88b70bae4447a0aefa208a30894ea456c662e8acbec620ba5fcff111ca85"
+    "captureGroups": 8,
+    "digest": "485735b607fbe569527952fe697b33723626de3e974807e0bd9d84f63b789f65"
   },
   "php-transitive-traits/app/Traits/TraitB.php": {
-    "captureGroups": 9,
-    "digest": "445e37601cff0e7331d876e5400f796358f216674ad683a6345b23091ff67640"
+    "captureGroups": 8,
+    "digest": "ad387364baf5195af56688cf53956d40b4da193bad28a37b148963fbea68cbea"
   },
   "php-transitive-traits/app/Traits/TraitC.php": {
-    "captureGroups": 8,
-    "digest": "46604ff04a8ae0322795d97e3d3fc670a9d2e1ba75e6a1b1933f75b4fe8f3f08"
+    "captureGroups": 7,
+    "digest": "9d55a120a79ead7605f2e05c80b36615c228acd5cf83db5417a5efe4c9ed9e7f"
   },
   "php-typed-properties/app/Models/UserRepo.php": {
     "captureGroups": 12,
