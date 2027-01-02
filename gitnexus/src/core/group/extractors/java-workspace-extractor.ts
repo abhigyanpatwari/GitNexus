@@ -357,8 +357,8 @@ function deriveBasePackage(groupId: string, artifactId: string): string {
   return `${groupId}.${sanitized}`;
 }
 
-/** Java imports can name a field and a member type with the same capitalization.
- * Parse only provider files whose top-level name occurs in the import. */
+/** Whether a repository declares a type, top-level or member, with this qualified name.
+ * Parse only files that can declare a name of the import. */
 function workspaceMemberTypeLookup() {
   const sources = new Map<string, Map<string, string[]>>();
   const typesByFile = new Map<string, Set<string>>();
@@ -367,14 +367,16 @@ function workspaceMemberTypeLookup() {
     if (!files) {
       files = new Map();
       for (const file of await findJavaFiles(repoPath)) {
-        const type = path.parse(file).name;
-        const paths = files.get(type) ?? [];
-        paths.push(path.join(repoPath, file));
-        files.set(type, paths);
+        const absPath = path.join(repoPath, file);
+        for (const type of await typeNamesOf(absPath)) {
+          const paths = files.get(type) ?? [];
+          paths.push(absPath);
+          files.set(type, paths);
+        }
       }
       sources.set(repoPath, files);
     }
-    for (const owner of imported.split('.').slice(0, -1)) {
+    for (const owner of imported.split('.')) {
       for (const file of files.get(owner) ?? []) {
         let types = typesByFile.get(file);
         if (!types) {
@@ -386,6 +388,14 @@ function workspaceMemberTypeLookup() {
     }
     return false;
   };
+}
+
+/** A public Java type has the name of its file. A Kotlin file can declare any types. */
+async function typeNamesOf(file: string): Promise<Set<string>> {
+  if (!file.endsWith('.kt')) return new Set([path.parse(file).name]);
+  const content = await fs.readFile(file, 'utf8').catch(() => '');
+  const declarations = content.matchAll(/\b(?:class|interface|object)\s+(\w+)/g);
+  return new Set([...declarations].map((match) => match[1]));
 }
 
 async function readJavaMemberTypes(file: string): Promise<Set<string>> {
@@ -411,10 +421,11 @@ async function readJavaMemberTypes(file: string): Promise<Set<string>> {
   while (pending.length) {
     const node = pending.pop()!;
     const name = node.childForFieldName('name');
-    if (name) {
-      const qualifiedName = extractor.extractQualifiedName(node, name.text);
-      if (qualifiedName) names.add(qualifiedName);
-    }
+    const qualifiedName =
+      node.type === 'annotation_type_declaration' && name
+        ? extractor.qualifyScopeName?.(node, name.text)
+        : extractor.extract(node)?.qualifiedName;
+    if (qualifiedName) names.add(qualifiedName);
     for (const child of node.namedChildren) pending.push(child);
   }
   return names;
@@ -434,10 +445,24 @@ async function workspaceImports(file: string, content: string) {
 async function scanJavaImports(
   repoPath: string,
   knownPackages: Map<string, JavaProjectMeta>,
-  isMemberType: ReturnType<typeof workspaceMemberTypeLookup>,
+  declaresType: ReturnType<typeof workspaceMemberTypeLookup>,
 ): Promise<ImportedSymbol[]> {
   const results: ImportedSymbol[] = [];
   const sourceFiles = await findJavaFiles(repoPath);
+
+  // A package often differs from the coordinates: `com.acme:auth-client` can contain `com.acme.auth`.
+  // So look for the declared type first. Generated types have no source, for them the name decides.
+  async function findProvider(importedName: string): Promise<JavaProjectMeta | undefined> {
+    const topLevelType = /^(?:[^.]+\.)+?[A-Z]\w*(?=\.|$)/.exec(importedName)?.[0];
+    if (topLevelType) {
+      for (const provider of knownPackages.values()) {
+        if (!(await declaresType(provider.repoPath, topLevelType))) continue;
+        // A copy in the importing project itself wins
+        return (await declaresType(repoPath, topLevelType)) ? undefined : provider;
+      }
+    }
+    return [...knownPackages].find(([basePkg]) => importedName.startsWith(basePkg + '.'))?.[1];
+  }
 
   for (const relFile of sourceFiles) {
     const absPath = path.join(repoPath, relFile);
@@ -449,23 +474,21 @@ async function scanJavaImports(
     }
 
     for (const { name: importedName, isStatic } of await workspaceImports(absPath, content)) {
-      for (const [basePkg, provider] of knownPackages) {
-        if (!importedName.startsWith(basePkg + '.')) continue;
-        const dot = importedName.lastIndexOf('.');
-        const member = importedName.slice(dot + 1);
-        const staticType =
-          isStatic && member !== '*' && (await isMemberType(provider.repoPath, importedName));
-        const owner = isStatic && !staticType ? importedName.slice(0, dot) : importedName;
-        const typeMatch = /^[a-zA-Z][\w.]*\.([A-Z]\w*)/.exec(owner);
-        const symbolName = staticType ? member : typeMatch?.[1];
-        if (symbolName && (staticType || isPascalCase(symbolName))) {
-          results.push({
-            artifactKey: provider.groupId + ':' + provider.artifactId,
-            symbolName,
-            filePath: relFile,
-          });
-        }
-        break;
+      const provider = await findProvider(importedName);
+      if (!provider) continue;
+      const dot = importedName.lastIndexOf('.');
+      const member = importedName.slice(dot + 1);
+      const staticType =
+        isStatic && member !== '*' && (await declaresType(provider.repoPath, importedName));
+      const owner = isStatic && !staticType ? importedName.slice(0, dot) : importedName;
+      const typeMatch = /^[a-zA-Z][\w.]*\.([A-Z]\w*)/.exec(owner);
+      const symbolName = staticType ? member : typeMatch?.[1];
+      if (symbolName && (staticType || isPascalCase(symbolName))) {
+        results.push({
+          artifactKey: provider.groupId + ':' + provider.artifactId,
+          symbolName,
+          filePath: relFile,
+        });
       }
     }
   }
@@ -580,7 +603,7 @@ function* projectImportScans(
   projects: Iterable<JavaProjectMeta>,
   projectsByKey: ReadonlyMap<string, JavaProjectMeta>,
 ) {
-  const isMemberType = workspaceMemberTypeLookup();
+  const declaresType = workspaceMemberTypeLookup();
   for (const proj of projects) {
     const groupDeps = proj.deps.filter((d) => projectsByKey.has(d));
     if (groupDeps.length === 0) continue;
@@ -591,6 +614,6 @@ function* projectImportScans(
       if (depMeta) knownPackages.set(depMeta.basePackage, depMeta);
     }
 
-    yield { proj, scan: scanJavaImports(proj.repoPath, knownPackages, isMemberType) };
+    yield { proj, scan: scanJavaImports(proj.repoPath, knownPackages, declaresType) };
   }
 }

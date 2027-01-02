@@ -190,6 +190,27 @@ kotlin {
     expect(result.discoveredProjects.size).toBe(0);
   });
 
+  it('links Kotlin projects whose package differs from the artifact', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'auth-client'));
+    await writeFile(
+      'lib/src/main/kotlin/Models.kt',
+      'package com.acme.auth\n\ndata class Token(val id: String) {\n  class Claims\n}\n\nobject Tokens\n',
+    );
+    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:auth-client']));
+    await writeFile(
+      'app/src/main/kotlin/Main.kt',
+      'package com.acme.app\n\nimport com.acme.auth.Token\nimport com.acme.auth.Token.Claims\nimport com.acme.auth.Tokens\nimport com.acme.auth.Missing\n\nclass Main\n',
+    );
+
+    const result = await extractNamed(['lib', 'app']);
+
+    expect(result.links.map((link) => link.contract)).toEqual([
+      'auth-client::Token',
+      'auth-client::Claims',
+      'auth-client::Tokens',
+    ]);
+  });
+
   it('discovers Kotlin file imports from Java projects', async () => {
     await writeFile('lib/pom.xml', pomTemplate('com.acme', 'lib'));
     await writeFile(

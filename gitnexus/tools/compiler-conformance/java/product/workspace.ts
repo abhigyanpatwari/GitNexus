@@ -637,6 +637,102 @@ dependencies {
     );
   });
 
+  for (const [artifactId, packageName] of [
+    ['auth-client', 'com.acme.auth'],
+    ['user-service', 'com.acme.users'],
+    ['acme-common', 'com.acme.common'],
+    ['commons', 'com.acme'],
+  ]) {
+    it(`links ${artifactId} with the package ${packageName}`, async () => {
+      await writeFile('lib/pom.xml', pomTemplate('com.acme', artifactId));
+      await writeFile(
+        'lib/src/main/java/Token.java',
+        `package ${packageName};\npublic class Token { public static class Claims {} public static int MAX; }\n`,
+      );
+      await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', [`com.acme:${artifactId}`]));
+      await writeFile(
+        'app/src/main/java/A.java',
+        `package com.acme.app;\nimport ${packageName}.Token;\nimport ${packageName}.Token.Claims;\nimport static ${packageName}.Token.MAX;\nimport ${packageName}.Missing;\nclass A {}\n`,
+      );
+
+      const result = await extractNamed(['lib', 'app']);
+
+      assert.deepEqual(result.links.map((link) => link.contract).sort(compareCodeUnits), [
+        `${artifactId}::Claims`,
+        `${artifactId}::Token`,
+      ]);
+    });
+  }
+
+  it('links annotations, records, enums and interfaces of another package', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'commons'));
+    const types = ['@interface Audited', 'record Money', 'enum Color', 'interface Shape'];
+    for (const type of types) {
+      const [kind, name] = type.split(' ');
+      await writeFile(
+        `lib/src/main/java/${name}.java`,
+        `package com.acme.kit;\npublic ${type}${kind === 'record' ? '(int cents)' : ''} {}\n`,
+      );
+    }
+    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:commons']));
+    await writeFile(
+      'app/src/main/java/A.java',
+      `package com.acme.app;\n${types.map((type) => `import com.acme.kit.${type.split(' ')[1]};\n`).join('')}class A {}\n`,
+    );
+
+    const result = await extractNamed(['lib', 'app']);
+
+    assert.deepEqual(
+      result.links.map((link) => link.contract),
+      ['commons::Audited', 'commons::Money', 'commons::Color', 'commons::Shape'],
+    );
+  });
+
+  it('links a package that two projects share to the project that declares the type', async () => {
+    for (const [name, type] of [
+      ['auth', 'Login'],
+      ['auth-client', 'Token'],
+    ]) {
+      await writeFile(`${name}/pom.xml`, pomTemplate('com.acme', name));
+      await writeFile(
+        `${name}/src/main/java/${type}.java`,
+        `package com.acme.auth;\npublic class ${type} {}\n`,
+      );
+    }
+    await writeFile(
+      'app/pom.xml',
+      pomTemplate('com.acme', 'app', ['com.acme:auth', 'com.acme:auth-client']),
+    );
+    await writeFile(
+      'app/src/main/java/A.java',
+      'package com.acme.app;\nimport com.acme.auth.Login;\nimport com.acme.auth.Token;\nclass A {}\n',
+    );
+
+    const result = await extractNamed(['auth', 'auth-client', 'app']);
+
+    assert.deepEqual(result.links.map((link) => link.contract).sort(compareCodeUnits), [
+      'auth-client::Token',
+      'auth::Login',
+    ]);
+  });
+
+  it('does not link a type that the importing project declares itself', async () => {
+    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'commons'));
+    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:commons']));
+    for (const name of ['lib', 'app']) {
+      await writeFile(
+        `${name}/src/main/java/User.java`,
+        'package com.acme.model;\npublic class User {}\n',
+      );
+    }
+    await writeFile(
+      'app/src/main/java/A.java',
+      'package com.acme.app;\nimport com.acme.model.User;\nclass A {}\n',
+    );
+
+    assert.deepEqual((await extractNamed(['lib', 'app'])).links, []);
+  });
+
   it('deduplicates identical imports from multiple files', async () => {
     await writeFile('lib/pom.xml', pomTemplate('com.acme', 'lib'));
     await writeFile(
