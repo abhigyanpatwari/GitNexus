@@ -126,7 +126,10 @@ def _search_words(arguments: str):
             raise ValueError("Command substitution")
         if not parts or arguments[pos:pos + 1] in ("'", '"', "\\", "`"):
             raise ValueError("Incomplete or dynamic argument")
-        yield "".join(partdef _skip_shell_redirection(arguments: str, pos: int) -> int | None:
+        yield "".join(parts)
+
+
+def _skip_shell_redirection(arguments: str, pos: int) -> int | None:
     if not (arguments.startswith("&>", pos) or arguments[pos] in "<>"):
         return None
     pos += 2 if arguments.startswith("&>", pos) else 1
@@ -313,7 +316,7 @@ def _in_shell_quote(command: str, end: int) -> bool:
     return bool((state["single"] or state["double"]) and not state["substitution_backtick"])
 
 
-ck
+
 
 
 def _shell_at_command_position(command: str, start: int) -> bool:
