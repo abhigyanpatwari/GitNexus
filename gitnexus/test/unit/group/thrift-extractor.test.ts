@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { _captureLogger } from '../../../src/core/logger.js';
 
 import {
   ThriftExtractor,
@@ -335,6 +336,7 @@ service LoopB extends LoopA { void b() }`,
       const fakeDirectory: AsyncIterable<fs.Dirent> = {
         [Symbol.asyncIterator]: includeWalkEntries,
       };
+      const log = _captureLogger();
       const original = fsp.opendir;
       const open = vi.spyOn(fsp, 'opendir').mockImplementation(async (dir, options) => {
         if (dir !== folder) return original(dir, options);
@@ -347,7 +349,12 @@ service LoopB extends LoopA { void b() }`,
         expect(visited).toBeGreaterThan(0);
         expect(visited).toBeLessThanOrEqual(10_000);
         expect(closed).toBe(true);
+        const warnings = log
+          .records()
+          .filter((record) => record.msg.includes('Thrift') && record.limit === 10_000);
+        expect(warnings).toHaveLength(reason === 'entry limit' ? 1 : 0);
       } finally {
+        log.restore();
         open.mockRestore();
       }
     },

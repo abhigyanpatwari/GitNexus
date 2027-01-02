@@ -767,6 +767,34 @@ func consume(){ worker.Consume(ctx, []string{"billing"}, handler) }`,
       ]);
     });
 
+    it('checks a consumer group field against the receiver’s own struct', async () => {
+      writeFile(
+        'src/worker.go',
+        `package app
+import queue "github.com/IBM/sarama"
+type Worker struct{ group, retry queue.ConsumerGroup }
+type Other struct{ group Local }
+func (w *Worker) Run(other Other) {
+  w.group.Consume(ctx, []string{"orders", "returns"}, handler)
+  w.retry.Consume(ctx, []string{"retry"}, handler)
+  copy := &Worker{}
+  copy.group.Consume(ctx, []string{"copy"}, handler)
+  other.group.Consume(ctx, []string{"unrelated"}, handler)
+  {
+    w := Other{}
+    w.group.Consume(ctx, []string{"shadowed"}, handler)
+  }
+}`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::copy',
+        'topic::orders',
+        'topic::retry',
+        'topic::returns',
+      ]);
+    });
+
     it('requires a Sarama handler argument', async () => {
       writeFile(
         'src/main.go',

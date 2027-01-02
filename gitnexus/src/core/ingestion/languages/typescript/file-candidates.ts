@@ -39,14 +39,14 @@ export const JS_TO_TS: ReadonlyMap<string, readonly string[]> = new Map([
   ['.cjs', ['.cts']],
 ]);
 
-/** Extensionless require() probes .js and the directory index, never .mjs, .cjs or .jsx. */
+/** Prefer CommonJS runtime entries to unbuilt TypeScript or JSX sources. */
 export function resolveCommonJsFile(stem: string, files: ReadonlySet<string>): string | null {
   if (!stem) return null;
   for (const candidate of [stem, stem + '.js', stem + '/index.js']) {
     if (files.has(candidate)) return candidate;
   }
   const source = resolveFile(stem, files);
-  return source && /\.[cm]?tsx?$/.test(source) ? source : null;
+  return source && (source.endsWith('.jsx') || /\.[cm]?tsx?$/.test(source)) ? source : null;
 }
 
 /** Prefer the runtime entry before looking for an unbuilt workspace source. */

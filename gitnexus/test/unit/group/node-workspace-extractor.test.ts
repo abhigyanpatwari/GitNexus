@@ -442,6 +442,22 @@ describe('NodeWorkspaceExtractor', () => {
     },
   );
 
+  it.each(['package entry', 'forwarder'])(
+    'keeps a JSX source fallback for a CommonJS %s without a runtime file',
+    async (entry) => {
+      await writeFile('app/src/server.js', "const Button = require('@myorg/shared');");
+      const links = await contractsFor(
+        '',
+        {
+          'index.js': "module.exports = require('./Button');",
+          'Button.jsx': 'module.exports = class Direct {};',
+        },
+        { main: entry === 'forwarder' ? './index.js' : './Button' },
+      );
+      expect(links).toEqual(['@myorg/shared::Direct']);
+    },
+  );
+
   it.each(['jsx', 'mjs', 'cjs'])(
     'prefers a .%s file over a JS directory index',
     async (extension) => {

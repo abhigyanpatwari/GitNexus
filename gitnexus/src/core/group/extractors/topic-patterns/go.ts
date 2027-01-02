@@ -87,7 +87,7 @@ const GO_TOPIC_SPEC: LanguagePatterns<Omit<TopicMeta, 'decode'>> = {
       query: `
         (call_expression
           function: (selector_expression
-            operand: (identifier) @group
+            operand: [(identifier) (selector_expression)] @group
             field: (field_identifier) @method (#eq? @method "Consume"))
           arguments: (argument_list
             . (comment)* . (_) @first (#not-match? @first "^/[/*]") . (comment)* .

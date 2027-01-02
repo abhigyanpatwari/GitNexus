@@ -4,6 +4,7 @@ import path from 'node:path';
 import { inSeries } from '../../../lib/utils.js';
 import { glob } from 'glob';
 import { resolveGlobRoot } from '../../ingestion/utils/glob-root.js';
+import { logger } from '../../logger.js';
 import Parser from 'tree-sitter';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
@@ -187,7 +188,13 @@ async function indexThriftPaths(repoPath: string) {
   try {
     const root = await resolveGlobRoot(repoPath);
     for await (const { entry, file } of listIncludePaths(root)) {
-      if (++visited > MAX_INCLUDE_ENTRIES) return;
+      if (++visited > MAX_INCLUDE_ENTRIES) {
+        logger.warn(
+          { limit: MAX_INCLUDE_ENTRIES },
+          'Thrift include search exceeded the entry limit. Only relative includes will be resolved.',
+        );
+        return;
+      }
       // A linked directory could hide a matching IDL. For a regular file
       // only the link's own name can shadow a candidate. Never read its contents here.
       if (entry.isSymbolicLink()) {
