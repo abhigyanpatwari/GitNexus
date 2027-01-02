@@ -1,0 +1,30 @@
+{
+  "language": "go",
+  "description": "Rename a function in a package with a struct of two fields and a short declaration of two variables; names declared together share one declaration range.",
+  "categories": ["function", "shared-declaration-range"],
+  "target": {
+    "name": "twice",
+    "kind": "Function",
+    "file": "model.go"
+  },
+  "newName": "double",
+  "expect": {
+    "status": "success",
+    "edits": 2
+  },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": {
+        "name": "total",
+        "kind": "Function",
+        "file": "model.go"
+      },
+      "to": {
+        "name": "twice",
+        "kind": "Function",
+        "file": "model.go"
+      }
+    }
+  ]
+}

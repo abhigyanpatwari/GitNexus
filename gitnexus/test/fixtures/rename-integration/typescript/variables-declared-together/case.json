@@ -1,0 +1,15 @@
+{
+  "language": "typescript",
+  "description": "Rename one of two variables of a single statement; the other one and a destructuring pair share a declaration range and keep their identity.",
+  "categories": ["variable", "shared-declaration-range"],
+  "target": {
+    "name": "width",
+    "file": "model.ts"
+  },
+  "newName": "breadth",
+  "expect": {
+    "status": "success",
+    "edits": 2
+  },
+  "edges": []
+}
