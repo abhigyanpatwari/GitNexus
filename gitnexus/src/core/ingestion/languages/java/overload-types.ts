@@ -21,7 +21,9 @@ export type JavaType =
     }
   | { readonly kind: 'array'; readonly component: JavaType }
   | { readonly kind: 'null' }
-  | { readonly kind: 'unknown' };
+  /** A `? extends T` type argument keeps `T`: it is no known type itself, but
+   * a value read through it is a `T`. */
+  | { readonly kind: 'unknown'; readonly upperBound?: JavaType };
 
 export type JavaReferenceType = Extract<JavaType, { kind: 'reference' }>;
 export type JavaInvocationPhase = 'strict' | 'loose' | 'variable';

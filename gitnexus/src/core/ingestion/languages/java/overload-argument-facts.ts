@@ -4,6 +4,7 @@ import type { CaptureMatch, Range } from 'gitnexus-shared';
 import { synthesizeJavaTypeIdentity, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { synthesizeJavaRecordComponentAccessorCaptures } from './record-components.js';
 import { implicitParameterNames } from './sam-lambda-captures.js';
+import { visibleSpans } from './variable-scopes.js';
 
 /** Written types retain their declaration context; a caller's imports cannot
  * reinterpret a parameter declared in another file. These are capture facts,
@@ -103,6 +104,7 @@ const callableNodes = new Set([
 ]);
 const lexicalScopes = new Set([
   'block',
+  'constructor_body',
   'for_statement',
   'enhanced_for_statement',
   'catch_clause',
@@ -162,18 +164,18 @@ export function getJavaOverloadFacts(filePath: string): JavaOverloadFileFacts | 
 export function getJavaOverloadCall(
   filePath: string,
   range: Range,
-  name: string,
+  name?: string,
 ): JavaOverloadCallFact | undefined {
   let index = callIndexes.get(filePath);
   if (index === undefined) {
     const facts = files.get(filePath);
     if (facts === undefined) return undefined;
-    index = new Map(
-      facts.calls.map((call) => [`${javaOverloadRangeKey(call.range)}:${call.name}`, call]),
-    );
+    // Two calls never share a whole source range.
+    index = new Map(facts.calls.map((call) => [javaOverloadRangeKey(call.range), call]));
     callIndexes.set(filePath, index);
   }
-  return index.get(`${javaOverloadRangeKey(range)}:${name}`);
+  const call = index.get(javaOverloadRangeKey(range));
+  return name === undefined || call?.name === name ? call : undefined;
 }
 
 export function startsAtOrBefore(range: Range, at: Range): boolean {
@@ -274,6 +276,8 @@ interface Binding {
   readonly scope: Range;
   readonly depth: number;
   readonly available: number;
+  /** Where a pattern variable leaves scope before its enclosing block ends. */
+  readonly end?: number;
   readonly owner?: SyntaxNode;
   readonly inheritable: boolean;
 }
@@ -317,6 +321,7 @@ export function captureJavaOverloadFacts(
     available: number,
     field = false,
     visibleRange?: Range,
+    end?: number,
   ) => {
     if (name === undefined) return;
     const binding: Binding = {
@@ -325,6 +330,7 @@ export function captureJavaOverloadFacts(
       scope: visibleRange ?? rangeOf(scope),
       depth,
       available,
+      ...(end === undefined ? {} : { end }),
       owner: enclosing(node, isType),
       inheritable: !field || node.parent === null || !modifiers(node.parent).includes('private'),
     };
@@ -549,6 +555,30 @@ export function captureJavaOverloadFacts(
           depth + 1,
           body.startIndex,
         );
+    } else if (
+      node.type === 'instanceof_expression' ||
+      node.type === 'type_pattern' ||
+      node.type === 'record_pattern_component'
+    ) {
+      // A pattern variable hides a field of its name only where it matched.
+      const named = node.type === 'instanceof_expression';
+      const name = named ? node.childForFieldName('name') : node.namedChildren.at(-1);
+      const type = named ? node.childForFieldName('right') : node.namedChildren.at(-2);
+      if (name?.type === 'identifier' && type) {
+        const scope = enclosing(node, (parent) => lexicalScopes.has(parent.type)) ?? root;
+        for (const { start, end } of visibleSpans(node, name.endIndex))
+          addBinding(
+            name.text,
+            type.text === 'var' ? undefined : type.text,
+            node,
+            scope,
+            depth,
+            start,
+            false,
+            undefined,
+            end,
+          );
+      }
     } else if (node.type === 'lambda_expression') {
       const parameters = node.childForFieldName('parameters');
       if (parameters?.type === 'identifier')
@@ -645,6 +675,7 @@ export function captureJavaOverloadFacts(
           if (
             binding.owner?.id !== owner.id ||
             binding.available > node.startIndex ||
+            (binding.end !== undefined && binding.end <= node.startIndex) ||
             !javaRangeContains(binding.scope, at)
           )
             continue;

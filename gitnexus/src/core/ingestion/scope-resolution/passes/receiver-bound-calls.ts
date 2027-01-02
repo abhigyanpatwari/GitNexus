@@ -363,7 +363,7 @@ function resolveSiteReceiver(
   if (!permitsIndexLookup(input)) return undefined;
   const { site, scopes, index, options, producer, returned } = input;
   if (!producer) {
-    const owner = input.chain && input.resolveReceiverChainOwner?.(site, scopes);
+    const owner = input.resolveReceiverChainOwner?.(site, scopes);
     if (owner) return owner;
     return resolveCompoundReceiverTyped(
       site.explicitReceiver.name,

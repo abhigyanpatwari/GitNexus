@@ -122,7 +122,8 @@ function nearestAncestor(node: Node, types: ReadonlySet<string>): Node | null {
   return current;
 }
 
-function visibleSpans(declaration: Node, nameEnd: number): SourceSpan[] {
+/** The source ranges in which the variable of a `VARIABLES` declaration is in scope. */
+export function visibleSpans(declaration: Node, nameEnd: number): SourceSpan[] {
   switch (declaration.type) {
     case 'field_declaration': {
       const body = nearestAncestor(declaration, new Set(TYPE_BODIES));

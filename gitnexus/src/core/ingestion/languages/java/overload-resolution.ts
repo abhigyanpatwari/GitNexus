@@ -1,4 +1,12 @@
-import type { ParsedFile, Range, ReferenceSite, SymbolDefinition, TypeRef } from 'gitnexus-shared';
+import type {
+  CallResultAssignmentSite,
+  ParsedFile,
+  Range,
+  ReferenceSite,
+  Scope,
+  SymbolDefinition,
+  TypeRef,
+} from 'gitnexus-shared';
 import { makeScopeId } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
@@ -48,6 +56,8 @@ import {
 } from './overload-types.js';
 import { JAVA_IDENTIFIER_PART_CHARS, JAVA_QUALIFIED_NAME } from './type-spelling.js';
 import { selectJavaLambdaOverload } from './sam-lambda-types.js';
+import { platformPackageHasType } from './platform-packages.js';
+import { isJdkAccessorName, isJdkContainer, jdkAccessorResult } from './jdk-accessors.js';
 
 /** A written type-use annotation, `@Name` or `@a.Name(...)`, with its trailing space. */
 const TYPE_ANNOTATION = new RegExp(
@@ -79,6 +89,8 @@ interface State {
   readonly typeFacts: Map<string, JavaOverloadTypeFact | undefined>;
   readonly hierarchyCompleteness: Map<string, boolean>;
   readonly relations: JavaTypeRelations;
+  /** `var` assignments whose type came from a JDK accessor call. */
+  readonly jdkElementAssignments: Set<CallResultAssignmentSite>;
 }
 const states = new WeakMap<ScopeResolutionIndexes, State>();
 const UNKNOWN_RANGE: Range = { startLine: 0, startCol: 0, endLine: 0, endCol: 0 };
@@ -108,6 +120,7 @@ function stateFor(scopes: ScopeResolutionIndexes, model: SemanticModel): State {
     files: new WeakMap(),
     typeFacts: new Map(),
     hierarchyCompleteness: new Map(),
+    jdkElementAssignments: new Set(),
     relations: {
       sourceSubtype: (from, to) => {
         const key = JSON.stringify([from, to]);
@@ -514,6 +527,21 @@ function memberTypeNames(state: State): ReadonlySet<string> {
   }
   memberTypeNamesByState.set(state, names);
   return names;
+}
+
+/** Packages with an indexed type: what an on-demand import of one supplies is known. */
+const sourcePackagesByState = new WeakMap<State, ReadonlySet<string>>();
+function sourcePackages(state: State): ReadonlySet<string> {
+  let packages = sourcePackagesByState.get(state);
+  if (packages === undefined) {
+    const names = new Set<string>();
+    for (const definition of state.scopes.defs.byId.values()) {
+      const name = isClassLike(definition.type) ? packageName(definition.filePath) : undefined;
+      if (name !== undefined) names.add(name);
+    }
+    sourcePackagesByState.set(state, (packages = names));
+  }
+  return packages;
 }
 
 /** Type declarations nested by one of their ranges, so the ones around a
@@ -945,13 +973,22 @@ function resolveTypeName(name: string, context: TypeContext, state: State): Java
     const qualified = `${item.name}.${name}`;
     const candidates = sourceDefinitionsQualified(name, qualified, state);
     if (candidates.length > 0) imported.push(...candidates.map(sourceReference));
-    else if (KNOWN_JAVA_PLATFORM_TYPES.has(qualified))
+    else if (KNOWN_JAVA_PLATFORM_TYPES.has(qualified) || isJdkContainer(qualified))
       imported.push(qualifiedReference(qualified, state));
-    else if (!['java.lang', 'java.util', 'java.io'].includes(item.name)) unknownWildcard = true;
+    else if (
+      platformPackageHasType(item.name, name) !== false &&
+      !sourcePackages(state).has(item.name)
+    )
+      unknownWildcard = true;
   }
-  if (unknownWildcard) return UNKNOWN_JAVA_TYPE;
   const unique = [...new Map(imported.map((type) => [JSON.stringify(type), type])).values()];
-  if (unique.length === 1) return unique[0]!;
+  const only = unique.length === 1 ? unique[0]! : UNKNOWN_JAVA_TYPE;
+  // Two on-demand imports that both supply a name do not compile (JLS 6.5.5.1),
+  // so an unseen package cannot take `List` away from `import java.util.*`.
+  const container =
+    only.kind === 'reference' && only.sourceId === undefined && isJdkContainer(only.name);
+  if (unknownWildcard && !container) return UNKNOWN_JAVA_TYPE;
+  if (unique.length === 1) return only;
   // An unqualified external declaration without a source/import witness is not
   // promoted to a platform class merely because its spelling looks familiar.
   return UNKNOWN_JAVA_TYPE;
@@ -972,6 +1009,11 @@ function parseType(spelling: string, context: TypeContext, state: State, depth =
   let type: JavaType;
   if (JAVA_PRIMITIVES.has(text as JavaPrimitive))
     type = { kind: 'primitive', name: text as JavaPrimitive };
+  else if (text.startsWith('?extends'))
+    type = {
+      kind: 'unknown',
+      upperBound: parseType(text.slice('?extends'.length), context, state, depth + 1),
+    };
   else {
     const open = text.indexOf('<');
     const name = open < 0 ? text : text.slice(0, open);
@@ -1092,8 +1134,10 @@ function invocationReceiverType(
   shadowed: boolean,
   filePath: string,
   state: State,
+  site: ReferenceSite,
 ): JavaType {
-  if (call.receiver?.kind === 'typed') return argumentType(call.receiver, filePath, state);
+  if (call.receiver?.kind === 'typed' || call.receiver?.kind === 'invocation')
+    return argumentType(call.receiver, filePath, state, site);
   if (shadowed || call.receiverSpelling === undefined) return UNKNOWN_JAVA_TYPE;
   return parseType(call.receiverSpelling, { filePath, at: call.range }, state);
 }
@@ -1129,9 +1173,11 @@ function invocationReturnType(
   if (call.receiverSpelling === undefined) {
     return resolvedReturnType(resolveJavaUnqualifiedCall(site, state.scopes, state.model), state);
   }
-  const owner = invocationReceiverType(call, qualifierShadowed, filePath, state);
+  const owner = invocationReceiverType(call, qualifierShadowed, filePath, state, site);
   if (owner.kind !== 'reference') return UNKNOWN_JAVA_TYPE;
   if (!owner.sourceId) {
+    if (call.receiverIsValue && isJdkAccessorName(call.name))
+      return jdkAccessorResult(owner, call.name, call.arguments.length);
     if (call.name !== 'valueOf' || qualifierShadowed) return UNKNOWN_JAVA_TYPE;
     const args = call.arguments.map((arg) => argumentType(arg, filePath, state, site));
     if (owner.name === 'java.lang.String') return stringValueOfType(owner, args, state);
@@ -1997,17 +2043,103 @@ function iterableElements(type: JavaType, state: State, seen: Set<string>): Java
   );
 }
 
-export function populateJavaIterableBindings(
+/** The type a call on a JDK container returns (`users.get(0)`) when it is a
+ * workspace type. Any other call, or an uncertain element type, gives none. */
+function jdkElementType(
+  call: JavaOverloadCallFact | undefined,
+  filePath: string,
+  site: ReferenceSite,
+  state: State,
+): { readonly def: SymbolDefinition; readonly type: JavaReferenceType } | undefined {
+  if (call?.receiverIsValue !== true || !isJdkAccessorName(call.name)) return undefined;
+  const receiver = invocationReceiverType(call, true, filePath, state, site);
+  if (receiver.kind !== 'reference') return undefined;
+  const type = jdkAccessorResult(receiver, call.name, call.arguments.length);
+  const def =
+    type.kind === 'reference' && type.sourceId !== undefined
+      ? state.scopes.defs.get(type.sourceId)
+      : undefined;
+  return def === undefined || type.kind !== 'reference' ? undefined : { def, type };
+}
+
+/** A type as source would write it, for matching generic implementations. */
+function typeSpelling(type: JavaType, state: State): string {
+  if (type.kind === 'array') return typeSpelling(type.component, state) + '[]';
+  if (type.kind === 'primitive') return type.name;
+  if (type.kind !== 'reference') return '?';
+  const def = type.sourceId === undefined ? undefined : state.scopes.defs.get(type.sourceId);
+  const name = (def?.qualifiedName ?? type.name).split('.').at(-1)!;
+  return type.arguments.length === 0
+    ? name
+    : `${name}<${type.arguments.map((argument) => typeSpelling(argument, state)).join(', ')}>`;
+}
+
+/** The class of a receiver that is itself a call on a JDK container
+ * (`users.get(0).save()`). That call has no workspace declaration to select, so
+ * its type comes from the type arguments the container was written with. */
+export function resolveJavaJdkElementReceiver(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): { readonly def: SymbolDefinition; readonly declaredSpelling: string } | undefined {
+  const state = states.get(scopes);
+  const filePath = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  if (state === undefined || filePath === undefined) return undefined;
+  const receiver = getJavaOverloadCall(filePath, site.atRange, site.name)?.receiver;
+  if (receiver?.kind !== 'invocation' || !isJdkAccessorName(receiver.name)) return undefined;
+  const call = getJavaOverloadCall(filePath, receiver.at, receiver.name);
+  const element = jdkElementType(call, filePath, site, state);
+  // Without such a member the call stays unresolved, as for any other producer.
+  if (
+    element === undefined ||
+    ![element.def.nodeId, ...scopes.methodDispatch.mroFor(element.def.nodeId)].some(
+      (id) => state.model.methods.lookupAllByOwner(id, site.name).length > 0,
+    )
+  )
+    return undefined;
+  return { def: element.def, declaredSpelling: typeSpelling(element.type, state) };
+}
+
+/** Whether `var x = users.get(0)` already took its type from the container. */
+export function isJavaJdkElementAssignment(
+  assignment: CallResultAssignmentSite,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  return states.get(scopes)?.jdkElementAssignments.has(assignment) === true;
+}
+
+function bindJdkElementAssignment(
+  assignment: CallResultAssignmentSite,
+  filePath: string,
+  state: State,
+): void {
+  const scope = state.scopes.scopeTree.getScope(assignment.inScope);
+  const call = getJavaOverloadCall(filePath, assignment.callSite);
+  if (assignment.element !== undefined || scope === undefined || call === undefined) return;
+  const site: ReferenceSite = {
+    kind: 'call',
+    name: call.name,
+    inScope: scope.id,
+    atRange: call.range,
+  };
+  const element = jdkElementType(call, filePath, site, state);
+  if (element && bindElement(scope, assignment.lhs, element.type, state))
+    state.jdkElementAssignments.add(assignment);
+}
+
+/** Type the variables that take an element of a container or an array: `var`
+ * loop variables and `var` locals initialized by a JDK accessor. */
+export function populateJavaElementBindings(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
   model: SemanticModel,
 ): void {
+  const state = stateFor(indexes, model);
   for (const parsed of files) {
-    const loops = getJavaOverloadFacts(parsed.filePath)?.enhancedFor;
-    if (!loops?.length) continue;
-    const state = stateFor(indexes, model);
-    for (const loop of loops) {
+    for (const loop of getJavaOverloadFacts(parsed.filePath)?.enhancedFor ?? []) {
       bindIterableElement(loop, parsed.filePath, indexes, state);
+    }
+    for (const assignment of parsed.callResultAssignmentSites ?? []) {
+      bindJdkElementAssignment(assignment, parsed.filePath, state);
     }
   }
 }
@@ -2037,21 +2169,32 @@ function bindIterableElement(
     !elements.every((other) => sameJavaType(element, other) === 'yes')
   )
     return;
-  const declaration = indexes.defs.get(element.sourceId);
-  if (!declaration) return;
-  const fact = typeFact(declaration, state);
-  if (!fact) return;
+  bindElement(scope, loop.name, element, state);
+}
+
+/** Bind a name to a workspace type, looked up where that type is declared. */
+function bindElement(
+  scope: Scope,
+  name: string,
+  element: JavaReferenceType,
+  state: State,
+): boolean {
+  const declaration =
+    element.sourceId === undefined ? undefined : state.scopes.defs.get(element.sourceId);
+  const fact = declaration && typeFact(declaration, state);
+  if (!declaration || !fact) return false;
   const anchor = makeScopeId({
     filePath: declaration.filePath,
     range: fact.range,
     kind: 'Class',
   });
-  if (indexes.scopeTree.has(anchor))
-    (scope.typeBindings as Map<string, TypeRef>).set(loop.name, {
-      rawName: fact.simpleName,
-      declaredAtScope: anchor,
-      source: 'assignment-inferred',
-    });
+  if (!state.scopes.scopeTree.has(anchor)) return false;
+  (scope.typeBindings as Map<string, TypeRef>).set(name, {
+    rawName: fact.simpleName,
+    declaredAtScope: anchor,
+    source: 'assignment-inferred',
+  });
+  return true;
 }
 
 function staticImportOwnerAccess(
@@ -2206,6 +2349,8 @@ export function resolveJavaReceiverCallSite(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ): { readonly name: string; readonly range: Range } | undefined {
+  // A JDK accessor selects no workspace declaration, so there is none to wait for.
+  if (resolveJavaJdkElementReceiver(site, scopes) !== undefined) return undefined;
   const filePath = scopes.scopeTree.getScope(site.inScope)?.filePath;
   const producer =
     filePath === undefined

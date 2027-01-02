@@ -68,6 +68,10 @@ require `invoke` to reach `target` through a copied method reference. An ordinar
 - [Language provider directory](../../gitnexus/src/core/ingestion/languages/java/).
 - [Scope resolver](../../gitnexus/src/core/ingestion/languages/java/scope-resolver.ts).
 - [Receiver alias fixture](../../gitnexus/test/fixtures/compiler-conformance/java-receiver-alias/).
+- [JDK element receiver fixture](../../gitnexus/test/fixtures/java-resolution/jdk-element-receivers/):
+  `users.get(0).save()` and `var user = users.get(0)` take their type from the
+  written type arguments of a JDK collection, map, iterator or `Optional`. Raw
+  types, `?` and `? super T` stay unresolved.
 - [Local class naming fixture](../../gitnexus/test/fixtures/lang-resolution/java-local-class-naming/).
 - The [enum constant fixture](../../gitnexus/test/fixtures/lang-resolution/java-constant-enum-access/)
   checks that both `Enum.CONST` and `Enum.CONST.method()` read a `Property` of
