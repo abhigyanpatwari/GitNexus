@@ -205,6 +205,27 @@ describe('trace: dispatch', () => {
     expect(result.candidates).toHaveLength(2);
   });
 
+  it.each([
+    ['from', { from: 'Order', to: 'A' }],
+    ['to', { from: 'A', to: 'Order' }],
+  ])('names the kind of ambiguous %s candidates without a stored label', async (role, args) => {
+    // LadybugDB gives no label for a struct, and only its ID says what it is.
+    const order = { name: 'Order', type: '', startLine: 2, endLine: 5 };
+    const orders = [
+      { ...order, id: 'Struct:a/order.go:Order', filePath: 'a/order.go' },
+      { ...order, id: 'Struct:b/order.go:Order', filePath: 'b/order.go' },
+    ];
+    vi.mocked(executeParameterized).mockImplementation(async (_db, query, params) => {
+      if (query.includes('UNION ALL')) return [];
+      return params.symName === 'Order' ? orders : [SYMBOL_A];
+    });
+
+    const result = await backend.callTool('trace', args);
+
+    expect(result).toMatchObject({ status: 'ambiguous', role });
+    expect(result.candidates.map((c: { type: string }) => c.type)).toEqual(['Struct', 'Struct']);
+  });
+
   it('accepts file as an MCP alias for from_file', async () => {
     (executeParameterized as any).mockImplementation(
       makeResolveMock([SYMBOL_A], [SYMBOL_B], { [SYMBOL_A.id]: [] }),
