@@ -235,13 +235,16 @@ export async function augment(patterns: string | readonly string[], cwd?: string
       ).catch(() => []);
       return rows.length > 0;
     };
-    const names = new Set<string>();
+    const alternatives: string[][] = [];
     for (const pattern of searches) {
       const inPattern = namesInPattern(pattern);
       const isName = inPattern[0] === pattern || (await isSymbolName(pattern));
-      for (const name of isName ? [pattern] : inPattern) {
-        if (name.length >= 3) names.add(name);
-      }
+      alternatives.push((isName ? [pattern] : inPattern).filter((name) => name.length >= 3));
+    }
+    // One name of each pattern in turn, so a long `A|B|C` leaves room for the next `-e`.
+    const names = new Set<string>();
+    for (let i = 0; alternatives.some((list) => i < list.length); i++) {
+      for (const list of alternatives) if (i < list.length) names.add(list[i]);
     }
     const lookups = [...names].slice(0, MAX_AUGMENT_PATTERNS);
 

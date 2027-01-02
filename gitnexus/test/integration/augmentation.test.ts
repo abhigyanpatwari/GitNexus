@@ -138,9 +138,16 @@ withTestLbugDB(
       });
 
       it('counts a repeated alternative once', async () => {
-        const result = await augment(['validate|validate|validate', 'hash'], handle.dbPath);
+        const lines = (await augment('validate|validate|validate|hash', handle.dbPath)).split('\n');
+        expect(lines.filter((line) => line === 'validate (src/auth.ts)')).toHaveLength(1);
+        expect(lines).toContain('hash (src/utils.ts)');
+      });
+
+      it('looks up every pattern before more alternatives of the first one', async () => {
+        const result = await augment(['validate|hash|login', 'AuthService'], handle.dbPath);
         expect(result).toContain('validate (src/auth.ts)');
         expect(result).toContain('hash (src/utils.ts)');
+        expect(result).toContain('AuthService (src/auth.ts)');
       });
 
       it('returns empty string for a non-matching pattern', async () => {
