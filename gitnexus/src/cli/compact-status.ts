@@ -68,8 +68,28 @@ async function compactStatus(repo?: string) {
   };
 }
 
+/** Report an index that belongs to another path, such as the one of a moved repository. */
+async function fullStatus(options: StatusOptions) {
+  try {
+    await statusCommand(options);
+  } catch (error) {
+    if (!(error instanceof StorageRequirementError)) throw error;
+    const { inspection, message } = error;
+    const payload = {
+      schemaVersion: 1,
+      repository: inspection.repoPath,
+      storagePath: inspection.storagePath,
+      error: 'unusable-storage',
+      storageState: inspection.state,
+      message,
+    };
+    console.log(options.json ? JSON.stringify(payload) : message);
+    process.exitCode = 1;
+  }
+}
+
 export async function statusCliCommand(options: StatusOptions & { compact?: boolean } = {}) {
-  if (!options.compact || options.json) return statusCommand(options);
+  if (!options.compact || options.json) return fullStatus(options);
   try {
     const result = await compactStatus(options.repo);
     if ('error' in result) process.exitCode = 1;

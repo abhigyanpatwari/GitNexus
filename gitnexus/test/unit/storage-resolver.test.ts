@@ -255,6 +255,10 @@ describe('storage resolver', () => {
     await expect(
       requireStoragePath(repo, ANALYZE_FORCE_STORAGE_REQUIREMENTS),
     ).rejects.toBeInstanceOf(StorageRequirementError);
+    // --force does not help here, so the message must not suggest it.
+    await expect(requireStoragePath(repo, ANALYZE_STORAGE_REQUIREMENTS)).rejects.not.toThrow(
+      'analyze --force',
+    );
     await expect(requireStoragePath(repo, INDEX_FORCE_STORAGE_REQUIREMENTS)).rejects.toBeInstanceOf(
       StorageRequirementError,
     );
@@ -303,6 +307,9 @@ describe('storage resolver', () => {
 
     await expect(requireStoragePath(repo, ANALYZE_STORAGE_REQUIREMENTS)).rejects.toBeInstanceOf(
       StorageRequirementError,
+    );
+    await expect(requireStoragePath(repo, ANALYZE_STORAGE_REQUIREMENTS)).rejects.toThrow(
+      'If you moved or copied this repository, run `gitnexus analyze --force`',
     );
     await expect(requireStoragePath(repo, ANALYZE_FORCE_STORAGE_REQUIREMENTS)).resolves.toBe(
       storagePath,

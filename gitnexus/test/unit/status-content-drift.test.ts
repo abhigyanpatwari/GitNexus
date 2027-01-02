@@ -96,6 +96,11 @@ import { setCliLanguage } from '../../src/cli/i18n/index.js';
 import { getStoragePaths, loadMeta } from '../../src/storage/repo-manager.js';
 import { getCurrentCommit, isWorkingTreeDirty } from '../../src/storage/git.js';
 import { detectIndexContentDrift } from '../../src/core/index-content-drift.js';
+import {
+  requireRegisteredStoragePath,
+  requireStoragePath,
+  StorageRequirementError,
+} from '../../src/storage/storage-resolver.js';
 
 let logSpy: ReturnType<typeof vi.spyOn>;
 const output = () => logSpy.mock.calls.map((c) => c.join(' ')).join('\n');
@@ -127,6 +132,53 @@ beforeEach(() => {
 afterEach(() => {
   setCliLanguage(null);
   logSpy.mockRestore();
+});
+
+describe('status of an index that belongs to another path', () => {
+  const error = new StorageRequirementError(
+    {
+      repoPath: '/repo',
+      storagePath: '/repo/.gitnexus',
+      state: 'foreign',
+      hasCodeIndexDB: true,
+      reason: 'Run `gitnexus analyze --force`.',
+    },
+    { allowedStates: ['owned'] },
+  );
+  let previousExitCode: typeof process.exitCode;
+  beforeEach(() => {
+    previousExitCode = process.exitCode;
+    vi.mocked(requireStoragePath).mockRejectedValueOnce(error);
+    vi.mocked(requireRegisteredStoragePath).mockRejectedValueOnce(error);
+  });
+  afterEach(() => {
+    process.exitCode = previousExitCode;
+    vi.mocked(requireStoragePath).mockReset().mockResolvedValue('/repo/.gitnexus');
+    vi.mocked(requireRegisteredStoragePath).mockReset().mockResolvedValue('/registered/.gitnexus');
+  });
+
+  it.each([
+    ['the checkout', {}],
+    ['a registered repository', { repo: 'example' }],
+  ])('reports the reason for %s and fails', async (_, options) => {
+    const { statusCliCommand } = await import('../../src/cli/compact-status.js');
+    await statusCliCommand(options);
+    expect(output()).toBe(error.message);
+    expect(process.exitCode).toBe(1);
+
+    vi.mocked(requireStoragePath).mockReset().mockRejectedValueOnce(error);
+    vi.mocked(requireRegisteredStoragePath).mockReset().mockRejectedValueOnce(error);
+    logSpy.mockClear();
+    await statusCliCommand({ ...options, json: true });
+    expect(JSON.parse(output())).toEqual({
+      schemaVersion: 1,
+      repository: '/repo',
+      storagePath: '/repo/.gitnexus',
+      error: 'unusable-storage',
+      storageState: 'foreign',
+      message: error.message,
+    });
+  });
 });
 
 describe('compact status', () => {
