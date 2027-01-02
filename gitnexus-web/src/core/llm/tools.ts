@@ -910,8 +910,8 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           const row = connRes[0];
           const rawOutgoing = Array.isArray(row) ? row[0] : row.outgoing || [];
           const rawIncoming = Array.isArray(row) ? row[1] : row.incoming || [];
-          const outgoing = (rawOutgoing || []).filter((c: any) => c && c.name);
-          const incoming = (rawIncoming || []).filter((c: any) => c && c.name);
+          const outgoing = (rawOutgoing || []).filter((c: any) => c?.name);
+          const incoming = (rawIncoming || []).filter((c: any) => c?.name);
 
           const fmt = (c: any, dir: 'out' | 'in', name: string) => {
             const conf = c.confidence ? Math.round(c.confidence * 100) : 100;
