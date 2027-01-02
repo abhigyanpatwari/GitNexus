@@ -246,6 +246,9 @@ describe('SonarQube Cloud analysis in GitHub Actions', () => {
 
     expect(scan.needs).toBe('identify');
     expect(scan.if).toBe("needs.identify.outputs.pr-number != ''");
+    expect(scan.name).toBe(
+      "${{ needs.identify.outputs.pr-number && format('Fork PR #{0}', needs.identify.outputs.pr-number) || 'Fork' }}",
+    );
     expect(scan.uses).toBe('./.github/workflows/sonarqube.yml');
     expect(scan.permissions).toEqual({ contents: 'read', 'id-token': 'write' });
     expect(scan.with).toEqual({
