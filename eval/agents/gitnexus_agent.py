@@ -71,7 +71,7 @@ def _long_option(tool: str, token: str) -> tuple[str, str | None]:
 
 def _search_option(tool: str, token: str) -> tuple[str, str | None]:
     """Classify one option and keep attached values out of the flag cluster."""
-    if token in {"-h", "-V", "--help", "--version"}:
+    if tool == "rg" and token in {"-h", "-V", "--help", "--version"}:
         return "stop", None
     if token.startswith("--"):
         return _long_option(tool, token)
@@ -268,11 +268,10 @@ def _advance_outer_comment(char: str, index: int, state: dict[str, bool | int]) 
 def _advance_outer_unquoted(char: str, index: int, state: dict[str, bool | int]) -> int:
     if char in " \t\r\n;&|()<>":
         state["word_start"] = True
-        return index + 1
-    if char == "#" and state["word_start"]:
+    elif char == "#" and state["word_start"]:
         state["comment"] = True
-        return index + 1
-    state["word_start"] = False
+    else:
+        state["word_start"] = False
     return index + 1
 
 
@@ -337,7 +336,7 @@ def _in_shell_quote(command: str, end: int) -> bool:
 
 def _is_shell_assignment(token: str) -> bool:
     name, separator, value = token.partition("=")
-    return bool(separator and value and name.isidentifier())
+    return bool(separator and name.isidentifier())
 
 
 def _shell_at_command_position(command: str, start: int) -> bool:
@@ -381,7 +380,7 @@ def _unwrap_shell(command: str) -> str:
     script = _unwrap_shell(script)
     if re.search(r"(?:grep|rg|ag)[ \t]", script):
         combined = f"{script}\n{suffix}" if suffix else script
-        return f"{prefix}{combined}"
+        return _unwrap_shell(f"{prefix}{combined}")
     # The first wrapper may be unrelated; continue with any later shell command.
     return _unwrap_shell(f"{prefix}{suffix}") if suffix else prefix
 
