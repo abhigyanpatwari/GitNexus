@@ -1,6 +1,6 @@
 # Definition of Done — GitNexus
 
-Last reviewed: 2026-04-23 · Version: 2.0.0
+Last reviewed: 2027-01-02 · Version 2.1.0
 
 This document defines the repo-wide completion bar for production-ready changes in GitNexus. It is the stable baseline. Implementation prompts, agent behavior, and review workflows may add task-specific checks, but they must never weaken this bar.
 
@@ -10,7 +10,7 @@ Use it together with:
 - `GUARDRAILS.md` — hard safety constraints
 - `CONTRIBUTING.md` — contributor workflow
 - `TESTING.md` — test strategy and coverage expectations
-- `ARCHITECTURE.md` — pipeline boundaries, Call-Resolution DAG, LanguageProvider contract
+- [ARCHITECTURE.md](ARCHITECTURE.md) — pipeline boundaries, scope resolution and provider contracts
 
 ## 1. Scope and Intent
 
@@ -42,8 +42,8 @@ Every change must satisfy **every relevant item** below. If an item does not app
   - `gitnexus/` for CLI, MCP, HTTP bridge, ingestion, graph, and runtime logic
   - `gitnexus-web/` for browser UI (thin client — no WASM workers, all queries via HTTP API)
   - `gitnexus-shared/` for shared contracts, types, and constants
-- [ ] Pipeline and architecture boundaries remain explicit. Shared ingestion code in `gitnexus/src/core/ingestion/` must not name languages — use `LanguageProvider` hooks (see `AGENTS.md` and `ARCHITECTURE.md` § Call-Resolution DAG).
-- [ ] No hidden cross-phase coupling; no leaking of language-specific logic into shared infrastructure without a documented architectural reason.
+- [ ] Pipeline and architecture boundaries remain explicit. Shared ingestion code in `gitnexus/src/core/ingestion/` must not name languages — use `LanguageProvider` and `ScopeResolver` hooks as described in the [scope-resolution pipeline](ARCHITECTURE.md#scope-resolution-pipeline-rfc-909-ring-3).
+- [ ] Phase boundaries are explicit. Language-specific behavior stays in the owning provider or format processor.
 - [ ] Runtime and graph behavior are consistent — the real source of truth is fixed at the source, not symptom-patched in a downstream layer.
 - [ ] Direct imports from `gitnexus-shared` are used. No barrel re-exports introduced to paper over drift between packages.
 
@@ -102,14 +102,14 @@ When the change is produced with or reviewed by an AI agent, the following addit
 
 - [ ] **Scope match.** The final diff matches the intended symbols, files, and processes — no speculative refactors, unrelated formatting churn, or collateral edits outside the task scope.
 - [ ] **Evidence-based edits.** Claims about repo state are verified against the current code, not trusted from memory or stale documentation.
-- [ ] **Impact analysis.** Where GitNexus graph tooling is available and relevant, impact of non-trivial symbol, contract, or runtime-path changes is checked **before** editing.
+- [ ] **Impact analysis.** Run upstream `impact` before editing a symbol. Resolve `UNKNOWN` with supporting evidence. Follow [GUARDRAILS.md](GUARDRAILS.md) for HIGH/CRITICAL risk and run `detect_changes` before committing.
 - [ ] **Embeddings preserved.** If an indexed repo already has embeddings and re-analysis is required, embeddings are preserved — not accidentally dropped by a destructive reindex.
-- [ ] **No false-done.** "Done" is claimed only after the Validation Baseline below has been run or any gap is explicitly named. Green tests on an unrelated path do not constitute validation.
-- [ ] **Five-axis self-review** before handing off: correctness, readability, architecture, security, performance.
+- [ ] **Evidence for each requirement.** Match the final diff to each requested outcome. Record the command, result and any coverage gaps. A stale build, different worktree, interrupted test or partial graph result leaves the relevant claim unverified.
+- [ ] **Self-review.** Apply all seven [review gates](#5-review-gates) before handing off.
 
 ## 4. Validation Baseline
 
-Run the commands relevant to the touched area. If something cannot be run in the current environment, state it explicitly in the handoff.
+Use every section that applies. Start each command at the repository root unless indicated. If a required check cannot run, name the gap and its effect on confidence. Before opening a PR, also follow the [contributor checklist](CONTRIBUTING.md#before-you-open-a-pr).
 
 ### 4.1 Build ordering
 
@@ -118,8 +118,9 @@ Run the commands relevant to the touched area. If something cannot be run in the
 ### 4.2 If `gitnexus/` changed
 
 - [ ] `cd gitnexus && npx tsc --noEmit`
-- [ ] `cd gitnexus && npm test`
-- [ ] `cd gitnexus && npx prettier --check .` for files in the diff (pre-commit runs the affected-tests subset; do not expand scope)
+- [ ] `cd gitnexus && npm run typecheck:tests` checks tests and helpers that Vitest only transpiles.
+- [ ] `cd gitnexus && npm test` runs the CLI suite. The pre-commit hook runs no tests.
+- [ ] For provider changes, build the CLI and run the appropriate [compiler conformance checks](TESTING.md#before-opening-a-pr). For shared language boundaries, run `GITNEXUS_LANGUAGE_BOUNDARY_BASE=origin/main npm test -- test/unit/shared-tool-language-boundary.test.ts` from `gitnexus/` against an up-to-date base.
 
 ### 4.3 If `gitnexus-web/` changed
 
@@ -129,13 +130,26 @@ Run the commands relevant to the touched area. If something cannot be run in the
 
 ### 4.4 If `gitnexus-shared/` changed
 
-- [ ] Shared package builds cleanly from a parent TypeScript 7 shim after that parent is installed (`cd gitnexus-shared && node ../gitnexus/node_modules/typescript/lib/tsc.js`, or `node ../gitnexus-web/node_modules/typescript/lib/tsc.js` after a web install). Do not `npm install` / `npm ci` in `gitnexus-shared/` for this check.
-- [ ] Dependent packages still typecheck and test after the shared change — verify both CLI and web consumers together
+- [ ] Build the shared package with either installed consumer's TypeScript 7 shim. Do not run `npm install` or `npm ci` in `gitnexus-shared/` for this check.
+  - CLI install — `cd gitnexus-shared && node ../gitnexus/node_modules/typescript/lib/tsc.js`
+  - Web install — `cd gitnexus-shared && node ../gitnexus-web/node_modules/typescript/lib/tsc.js`
+- [ ] Run both sections 4.2 and 4.3 against the rebuilt shared package. Exercise each affected side of the contract.
 
 ### 4.5 If CI workflows or release pipelines changed
 
 - [ ] The workflow passes a dry-run or triggered run; concurrency (`cancel-in-progress`) and the `setup-gitnexus` action remain wired correctly. Workflows that only execute once registered on the default branch (an `issue_comment` trigger, or a newly added `workflow_dispatch`) cannot be dry-run pre-merge — merge them **registered but disabled**, then validate same-repo and fork execution post-merge before enabling.
 - [ ] `CHANGELOG.md` is **not** edited here — it is owned by the release process.
+
+### 4.6 Formatting, lint and repository tools
+
+- [ ] Check formatting with `npx prettier --check <changed-files>` from the root, passing the actual paths covered by the [formatting rules](.prettierignore). Markdown is excluded.
+- [ ] For code changes, run `npm run lint` at the root with the root and CLI dependencies installed. For ESLint changes also run `npm run typecheck:eslint` and the [rule tests](CONTRIBUTING.md#before-you-open-a-pr).
+- [ ] For the cleanup helper, run `python3 -B -m unittest discover -s tools/gitnexus-test-cleanup/tests` from the root using the isolated fixtures described in [CI](.github/workflows/ci-quality.yml).
+
+### 4.7 Documentation and agent instructions
+
+- [ ] Check links and headings, verify commands against the owning scripts, and run `git diff --check`. Compare instructions with actual hook and CI behavior.
+- [ ] For agent instructions, update the header, scope and file-specific changelog. Verify Codex loads `AGENTS.md` and Claude imports it. Keep the checkout cleanup links and generated GitNexus blocks intact. Exercise a representative task in a fresh session.
 
 ## 5. Review Gates
 
@@ -178,7 +192,7 @@ Use this in implementation and review prompts. Keep it short and tailor it to th
 - [ ] The diff contains only the intended change — no unrelated churn.
 ```
 
-## 8. How to Use This File in Claude Review
+## 8. How to Use This File in Claude and Codex Reviews
 
 Reference this file as the repo-wide completion bar. Add a task-specific review instruction such as:
 
@@ -187,8 +201,8 @@ Review this change against `DoD.md` and the repo docs (`AGENTS.md`, `GUARDRAILS.
 `CONTRIBUTING.md`, `TESTING.md`, `ARCHITECTURE.md`). Treat `DoD.md` as the minimum
 bar for production readiness. Flag anything that is partially wired, contract-unsafe,
 under-tested, architecturally misplaced, scope-creeping, or harder to maintain than
-necessary. Apply the five-axis review gate: correctness, readability, architecture,
-security, performance.
+necessary. Apply all seven review gates in section 5 and distinguish unverified
+claims from confirmed findings.
 ```
 
 ## 9. Evolution
@@ -205,5 +219,6 @@ Track material updates in the changelog below. Keep the file tight — if it gro
 
 | Date       | Version | Change                                                                                                                                                        |
 | ---------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2027-01-02 | 2.1.0   | Align agent handoffs, scope resolution, package checks, docs validation and hook behavior. |
 | 2026-04-23 | 2.0.0   | Restructured into numbered sections; added Security, Observability, Reversibility, Agent-Assisted Guardrails, Review Gates, Not-Done Signals; expanded validation baseline (shared-first build, prettier, CI workflow checks). |
 | 2026-04-13 | 1.0.0   | Initial repo-wide Definition of Done.                                                                                                                         |

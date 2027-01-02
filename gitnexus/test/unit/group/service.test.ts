@@ -12,12 +12,19 @@ import {
   SymbolIdentityError,
   SYMBOL_IDENTITY_RECOVERY_SUGGESTION,
 } from '../../../src/core/lbug/query-result-integrity.js';
+import { ManifestExtractor } from '../../../src/core/group/extractors/manifest-extractor.js';
+import { runExactMatch, withoutDeclaredProvider } from '../../../src/core/group/matching.js';
 import { writeContractRegistry } from '../../../src/core/group/storage.js';
 import {
   formatIndexStatusCell,
   type GroupRepoIndexRow,
 } from '../../../src/cli/group-status-format.js';
-import type { ContractRegistry, StoredContract, CrossLink } from '../../../src/core/group/types.js';
+import type {
+  ContractRegistry,
+  ContractType,
+  StoredContract,
+  CrossLink,
+} from '../../../src/core/group/types.js';
 
 function makeTmpGroup(): { tmpDir: string; groupDir: string; cleanup: () => void } {
   const tmpDir = path.join(os.tmpdir(), `gitnexus-svc-${Date.now()}`);
@@ -64,7 +71,7 @@ function makePort(overrides: Partial<GroupToolPort> = {}): GroupToolPort {
 function makeContract(id: string, role: 'provider' | 'consumer', repo: string): StoredContract {
   return {
     contractId: id,
-    type: 'http',
+    type: id.slice(0, id.indexOf('::')) as ContractType,
     role,
     symbolUid: `uid-${repo}-${id}`,
     symbolRef: { filePath: `src/${repo}.ts`, name: `fn-${id}` },
@@ -217,13 +224,13 @@ describe('GroupService', () => {
         const crossLink: CrossLink = {
           from: {
             repo: 'app/frontend',
-            symbolUid: 'uid-c',
-            symbolRef: { filePath: 'f.ts', name: 'fn' },
+            symbolUid: consumer.symbolUid,
+            symbolRef: consumer.symbolRef,
           },
           to: {
             repo: 'app/backend',
-            symbolUid: 'uid-p',
-            symbolRef: { filePath: 'f.ts', name: 'fn' },
+            symbolUid: provider.symbolUid,
+            symbolRef: provider.symbolRef,
           },
           type: 'http',
           contractId: 'http::GET::/api/users',
@@ -241,6 +248,135 @@ describe('GroupService', () => {
         };
         expect(result.contracts).toHaveLength(1);
         expect(result.contracts[0].contractId).toBe('http::GET::/api/health');
+      } finally {
+        vi.unstubAllEnvs();
+        cleanup();
+      }
+    });
+
+    it('test_groupContracts_unmatchedOnly_compares_each_side_with_its_own_id', async () => {
+      const { groupDir, cleanup, tmpDir } = makeTmpGroup();
+      try {
+        vi.stubEnv('GITNEXUS_HOME', tmpDir);
+        // A link carries the id of its consumer. These providers have another one.
+        const contracts = [
+          makeContract('http::GET::/users', 'consumer', 'app/frontend'),
+          makeContract('http::*::/users', 'provider', 'app/backend'),
+          makeContract('thrift::OrderService/Place', 'consumer', 'app/frontend'),
+          makeContract('thrift::shop.OrderService/Place', 'provider', 'app/backend'),
+          makeContract('topic::Orders', 'consumer', 'app/frontend'),
+          makeContract('topic::orders', 'provider', 'app/backend'),
+        ];
+        const unlinked = [
+          makeContract('http::*::/health', 'provider', 'app/backend'),
+          makeContract('http::POST::/users', 'provider', 'app/backend'),
+          // The consumer's repo offers the same route itself, and nobody calls that one.
+          makeContract('http::GET::/users', 'provider', 'app/frontend'),
+        ];
+        const { matched } = runExactMatch([...contracts, ...unlinked]);
+        expect(matched).toHaveLength(3);
+        await writeContractRegistry(groupDir, makeRegistry([...contracts, ...unlinked], matched));
+
+        const svc = new GroupService(makePort());
+        const result = (await svc.groupContracts({ name: 'test-group', unmatchedOnly: true })) as {
+          contracts: StoredContract[];
+        };
+        expect(result.contracts).toEqual(unlinked);
+      } finally {
+        vi.unstubAllEnvs();
+        cleanup();
+      }
+    });
+
+    it('test_groupContracts_unmatchedOnly_compares_contracts_per_service', async () => {
+      const { groupDir, cleanup, tmpDir } = makeTmpGroup();
+      try {
+        vi.stubEnv('GITNEXUS_HOME', tmpDir);
+        // One repo with three services. A service does not link to itself, so
+        // service a's own provider and service b's own consumer stay unlinked.
+        const at = (service: string, id: string, role: 'provider' | 'consumer') => ({
+          ...makeContract(id, role, 'app/mono'),
+          symbolUid: `uid-${service}-${id}`,
+          service,
+        });
+        const users = [
+          at('services/a', 'http::GET::/users', 'consumer'),
+          at('services/b', 'http::*::/users', 'provider'),
+        ];
+        const ownProvider = at('services/a', 'http::*::/users', 'provider');
+        const orders = [
+          at('services/c', 'http::GET::/orders', 'consumer'),
+          at('services/b', 'http::*::/orders', 'provider'),
+        ];
+        const ownConsumer = at('services/b', 'http::GET::/orders', 'consumer');
+        const contracts = [...users, ownProvider, ...orders, ownConsumer];
+        const { matched } = runExactMatch(contracts);
+        expect(matched).toHaveLength(2);
+        await writeContractRegistry(groupDir, makeRegistry(contracts, matched));
+
+        const svc = new GroupService(makePort());
+        const result = (await svc.groupContracts({ name: 'test-group', unmatchedOnly: true })) as {
+          contracts: StoredContract[];
+        };
+        expect(result.contracts).toEqual([ownProvider, ownConsumer]);
+      } finally {
+        vi.unstubAllEnvs();
+        cleanup();
+      }
+    });
+
+    it('test_groupContracts_unmatchedOnly_follows_manifest_links_by_repo_and_id', async () => {
+      const { groupDir, cleanup, tmpDir } = makeTmpGroup();
+      try {
+        vi.stubEnv('GITNEXUS_HOME', tmpDir);
+        const { contracts: declared, crossLinks } =
+          await new ManifestExtractor().extractFromManifest([
+            {
+              from: 'app/frontend',
+              to: 'app/backend',
+              type: 'http',
+              contract: '/health',
+              role: 'consumer',
+            },
+          ]);
+        // The provider of this second link could not be read, so sync kept only
+        // the consumer. A consumer found in source has the same id and is linked.
+        const withoutProvider = {
+          ...makeContract('http::GET::/users', 'consumer', 'app/frontend'),
+          symbolUid: 'manifest::app/frontend::http::GET::/users',
+          meta: { source: 'manifest', providerRepo: 'app/down' },
+        };
+        const inService = {
+          ...makeContract('http::*::/health', 'provider', 'app/backend'),
+          service: 'services/a',
+        };
+        // `/health` is not matched automatically, so nothing links to this one.
+        const otherMethod = makeContract('http::GET::/health', 'provider', 'app/backend');
+        const contracts = [
+          ...declared,
+          inService,
+          otherMethod,
+          makeContract('http::GET::/users', 'consumer', 'app/frontend'),
+          makeContract('http::*::/users', 'provider', 'app/backend'),
+          withoutProvider,
+        ];
+        const { matched } = runExactMatch(contracts, undefined, {
+          exclude_links_paths: ['/health'],
+          exclude_links_param_only_paths: false,
+        });
+        expect(matched).toHaveLength(1);
+        const unreadable = new Set(['app/down']);
+        const stored = contracts.map((contract) => withoutDeclaredProvider(contract, unreadable));
+        await writeContractRegistry(groupDir, makeRegistry(stored, [...crossLinks, ...matched]));
+
+        const svc = new GroupService(makePort());
+        const result = (await svc.groupContracts({ name: 'test-group', unmatchedOnly: true })) as {
+          contracts: StoredContract[];
+        };
+        expect(result.contracts).toEqual([
+          otherMethod,
+          { ...withoutProvider, meta: { source: 'manifest', providerUnreadable: true } },
+        ]);
       } finally {
         vi.unstubAllEnvs();
         cleanup();

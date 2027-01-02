@@ -91,15 +91,13 @@ cd ../gitnexus-web && npx tsc -b --noEmit && npm test
 
 ## Pre-commit hook
 
-A husky pre-commit hook (`.husky/pre-commit`) runs automatically on every `git commit`:
+With Husky installed, [the pre-commit hook](.husky/pre-commit) runs `lint-staged` using the [root configuration](package.json), then checks the affected packages.
 
-1. **Formatting** — `lint-staged` runs prettier on staged files
-2. **`gitnexus-web/` files staged** → `tsc -b --noEmit`
-3. **`gitnexus/` files staged** → `tsc --noEmit`
+1. ESLint and Prettier run on matching staged TypeScript files. Prettier also runs on other configured file types.
+2. Staged `gitnexus-web/` paths trigger `tsc -b --noEmit` in the web package.
+3. Staged `gitnexus/` paths trigger `tsc --noEmit` in the CLI package.
 
-Tests do **not** run in the pre-commit hook — they run in CI (`ci-tests.yml`) only.
-
-Skip with `git commit --no-verify` (use sparingly).
+Run [the relevant tests](#test-lanes) separately. The hook runs neither tests nor `typecheck:tests`. A shared-only change triggers neither package typecheck, so rebuild shared and verify both consumers. Inspect any automatic fixes before treating previous results as current.
 
 ## Vitest projects
 

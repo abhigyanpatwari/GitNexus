@@ -408,6 +408,22 @@ describe('LocalBackend.callTool', () => {
     await backend.init();
   });
 
+  it.each(['queryClusters', 'queryProcesses'] as const)(
+    '%s distinguishes a failed read from a successful empty list',
+    async (method) => {
+      lbugMocks.executeQuery.mockRejectedValueOnce(new Error('test pool timeout'));
+      await expect(backend[method]()).rejects.toThrow('test pool timeout');
+      lbugMocks.executeQuery.mockResolvedValueOnce([]);
+      await expect(backend[method]()).resolves.toMatchObject({ total: 0 });
+    },
+  );
+
+  it('preserves process totals on positional pages', async () => {
+    lbugMocks.executeQuery.mockResolvedValueOnce([['proc_a', 'A', 'A', 'intra_community', 2, 70]]);
+    const page = await backend.queryProcesses(undefined, 1);
+    expect(page).toMatchObject({ processes: [{ id: 'proc_a', stepCount: 2 }], total: 70 });
+  });
+
   it('routes list_repos without needing repo param', async () => {
     // No-arg compatibility: callTool('list_repos', {}) returns the first page as
     // a { repositories, pagination } object (Strategy A — always paginated, #2119).
@@ -1571,8 +1587,97 @@ describe('LocalBackend.callTool', () => {
       expect(windows).toHaveLength(4);
       for (const query of windows) {
         expect(query).toContain(anchor);
-        expect(query.indexOf('RETURN DISTINCT')).toBeLessThan(query.indexOf('LIMIT 30'));
+        expect(query.indexOf('RETURN DISTINCT')).toBeLessThan(query.indexOf('LIMIT 31'));
       }
+    });
+
+    it('uses the confirmed Interface kind to expand typed properties when enrichment fails', async () => {
+      const id = 'Interface:src/port.ts:Port';
+      const property = {
+        uid: 'Property:src/client.ts:Client.port',
+        name: 'port',
+        filePath: 'src/client.ts',
+        kind: 'Property',
+        declaredType: 'Port',
+      };
+      const enrich = vi.fn(() => {
+        throw new Error('transient label lookup failure');
+      });
+      lbugMocks.executeParameterized.mockImplementation(async (_db: string, query: string) => {
+        if (query.includes('n.name = $symName') && query.includes('ORDER BY n.id')) {
+          return [
+            { id, name: 'Port', type: '', filePath: 'src/port.ts', startLine: 0, endLine: 1 },
+          ];
+        }
+        if (query.includes('n.id IN $ids') && query.includes('AS label')) return enrich();
+        if (query.includes('MATCH (n:Interface) WHERE n.id = $symId RETURN')) {
+          return [{ label: 'Interface' }];
+        }
+        if (query.includes('RETURN p.id AS uid')) return [property];
+        return [];
+      });
+      const context = await backend.callTool('context', { name: 'Port' });
+      expect(enrich).toHaveBeenCalled();
+      expect(context.symbol).toMatchObject({ uid: id, kind: 'Interface' });
+      // The UID alone can supply a display kind, but cannot trigger the expansion.
+      expect(context.typed_properties).toEqual([property]);
+    });
+
+    describe('says when it cuts a context list at 30 rows', () => {
+      const refs = (count: number, relType = 'CALLS') =>
+        Array.from({ length: count }, (_, i) => ({
+          relType,
+          uid: `Function:src/f${i}.ts:f${i}`,
+          name: `f${i}`,
+          filePath: `src/f${i}.ts`,
+          kind: 'Function',
+        }));
+      const incoming = (query: string) => /\(caller\)-\[r:CodeRelation\]->\(n/.test(query);
+      const outgoing = (query: string) => /-\[r:CodeRelation\]->\(target\)/.test(query);
+      const contextOf = async (type: string, rowsFor: (query: string) => unknown[]) => {
+        vi.mocked(executeParameterized).mockImplementation(async (_repo, query) => {
+          if (query.includes('$uid')) {
+            const id = `${type}:src/a.ts:target`;
+            return [{ id, name: 'target', type, filePath: 'src/a.ts', startLine: 1, endLine: 9 }];
+          }
+          const limit = Number(/LIMIT (\d+)/.exec(query)?.[1] ?? Infinity);
+          return rowsFor(query).slice(0, limit);
+        });
+        return backend.callTool('context', { uid: `${type}:src/a.ts:target` });
+      };
+
+      it.each([
+        ['incoming', incoming],
+        ['outgoing', outgoing],
+      ])('names only the %s list when only that one is cut', async (section, matches) => {
+        const result = await contextOf('Function', (query) => (matches(query) ? refs(45) : []));
+
+        expect(result[section].calls).toHaveLength(30);
+        expect(result).toMatchObject({ truncated: true, truncated_sections: [section] });
+      });
+
+      it.each([
+        ['callers of a constructor', /\(ctor:Constructor\)/, ['incoming']],
+        ['importers of the file', /\(f:File\)/, ['incoming']],
+        ['uses of a typed property', /\(caller\)-\[r:CodeRelation\]->\(p\)/, ['incoming']],
+        ['advice', /'ADVISED_BY'\}\]->\(n/, ['incoming']],
+        ['typed properties', /RETURN p\.id AS uid/, ['typed_properties']],
+      ])('covers the separate window for %s', async (_label, pattern, sections) => {
+        const result = await contextOf('Class', (query) => (pattern.test(query) ? refs(31) : []));
+
+        expect(result).toMatchObject({ truncated: true, truncated_sections: sections });
+      });
+
+      it('adds nothing when exactly 30 rows exist', async () => {
+        const result = await contextOf('Function', (query) =>
+          incoming(query) || outgoing(query) ? refs(30) : [],
+        );
+
+        expect(result.incoming.calls).toHaveLength(30);
+        expect(result.outgoing.calls).toHaveLength(30);
+        expect(result).not.toHaveProperty('truncated');
+        expect(result).not.toHaveProperty('truncated_sections');
+      });
     });
 
     it('marks the match total as a LOWER BOUND when only the COUNT leg fails (#2787 review F3)', async () => {
@@ -2329,6 +2434,48 @@ describe('LocalBackend.callTool', () => {
       processType: 'cron',
       step: 2,
     });
+  });
+
+  it('impact lists the processes of a symbol in one order, whatever order the rows come in', async () => {
+    const memberships = ['proc:webhook', 'proc:cron_daily', 'proc:route'].map((pid, i) => ({
+      sid: 'func:caller',
+      pid,
+      pName: pid,
+      pType: 'intra_community',
+      step: i + 1,
+    }));
+    const processIds = async (rows: typeof memberships) => {
+      vi.mocked(executeParameterized).mockImplementation((_repoId, cypher) => {
+        if (cypher.includes('r.type IN') && !cypher.includes('STEP_IN_PROCESS')) {
+          return Promise.resolve([
+            {
+              id: 'func:caller',
+              name: 'caller',
+              type: 'Function',
+              filePath: 'src/uses-main.ts',
+              relType: 'CALLS',
+              confidence: 0.9,
+            },
+          ]);
+        }
+        if (cypher.includes('WHERE n.name =')) {
+          return Promise.resolve([
+            { id: 'func:main', name: 'main', type: 'Function', filePath: 'src/index.ts' },
+          ]);
+        }
+        if (cypher.includes('COUNT(DISTINCT s.id)')) {
+          return Promise.resolve(
+            rows.map((row) => ({ pId: row.pid, name: row.pName, hits: 1, minStep: row.step })),
+          );
+        }
+        return Promise.resolve(cypher.includes('RETURN s.id AS sid') ? rows : []);
+      });
+      const result = await backend.callTool('impact', { target: 'main', direction: 'upstream' });
+      return result.byDepth[1][0].processes.map((entry: { id: string }) => entry.id);
+    };
+    const sorted = ['proc:cron_daily', 'proc:route', 'proc:webhook'];
+    expect(await processIds(memberships)).toEqual(sorted);
+    expect(await processIds([...memberships].reverse())).toEqual(sorted);
   });
 
   it('impact summaryOnly:true skips the per-symbol STEP_IN_PROCESS enrichment pass', async () => {

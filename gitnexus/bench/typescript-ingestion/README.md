@@ -69,8 +69,13 @@ fresh graph and verifies the three changed targets. See the separate
 [property-dispatch benchmark](../typescript-property-dispatch/README.md) for
 speculative call fan-out.
 
-To time database publication on a real source tree, select one commit for both
-runtimes. This archives GitNexus's tracked CLI and shared source, analyzes it
+To compare database publication times on a real source tree, pass the same
+commit SHA to both runtimes. The `--ref` option also accepts simple Git names
+such as `HEAD`, `origin/main`, `v1.2.3+build` and `feature/café`. For revision
+expressions or other unsupported names, resolve the SHA first. For example,
+use `--ref "$(git rev-parse HEAD~1)"`.
+
+The benchmark archives GitNexus's tracked CLI and shared source, analyzes it
 with two parse workers in a temporary index, and reopens the persisted graph.
 FTS and embeddings are disabled. Treat this as an observation because native
 database throughput varies by machine.

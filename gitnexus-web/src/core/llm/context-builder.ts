@@ -6,16 +6,18 @@
  * without needing to explore from scratch.
  */
 
+import { BackendError } from '../../services/backend-client';
+
 /**
- * Codebase statistics
+ * A null count was unavailable because the query budget was exhausted.
  */
 export interface CodebaseStats {
   projectName: string;
-  fileCount: number;
-  functionCount: number;
-  classCount: number;
-  interfaceCount: number;
-  methodCount: number;
+  fileCount: number | null;
+  functionCount: number | null;
+  classCount: number | null;
+  interfaceCount: number | null;
+  methodCount: number | null;
 }
 
 /**
@@ -66,7 +68,7 @@ export async function getCodebaseStats(
       { type: 'methods', query: 'MATCH (n:Method) RETURN COUNT(n) AS count' },
     ];
 
-    const counts: Record<string, number> = {};
+    const counts: Record<string, number | null> = {};
 
     for (const { type, query } of countQueries) {
       try {
@@ -74,18 +76,19 @@ export async function getCodebaseStats(
         // Handle both array and object result formats
         const row = result[0];
         counts[type] = Array.isArray(row) ? (row[0] ?? 0) : (row?.count ?? 0);
-      } catch {
+      } catch (error) {
+        if (error instanceof BackendError && error.code === 'rate_limited') break;
         counts[type] = 0;
       }
     }
 
     return {
       projectName,
-      fileCount: counts.files,
-      functionCount: counts.functions,
-      classCount: counts.classes,
-      interfaceCount: counts.interfaces,
-      methodCount: counts.methods,
+      fileCount: counts.files ?? null,
+      functionCount: counts.functions ?? null,
+      classCount: counts.classes ?? null,
+      interfaceCount: counts.interfaces ?? null,
+      methodCount: counts.methods ?? null,
     };
   } catch (error) {
     console.error('Failed to get codebase stats:', error);
@@ -174,10 +177,13 @@ export async function getFolderTree(
   }
 }
 
+/** About 7,500 tokens. The model gets the tree with every request. */
+const MAX_FOLDER_TREE_LENGTH = 30_000;
+
 /**
  * Format paths as indented tree (TOON-style, no ASCII box chars)
  * Uses indentation only for hierarchy - more token efficient than ASCII tree
- * Shows complete structure with no truncation
+ * Shows the complete structure, or as many folder levels as fit into MAX_FOLDER_TREE_LENGTH
  *
  * Example output:
  * src/
@@ -197,13 +203,15 @@ function formatAsHybridAscii(paths: string[], maxDepth: number): string {
   }
 
   const root: TreeNode = { isFile: false, children: new Map(), fileCount: 0 };
+  // Walk actual levels so even an unlimited depth ends at the last folder.
+  const limit = Number.isNaN(maxDepth) ? 0 : Math.max(0, Math.floor(maxDepth));
 
   for (const path of paths) {
     const normalized = path.replace(/\\/g, '/');
     const parts = normalized.split('/').filter(Boolean);
 
     let current = root;
-    for (let i = 0; i < parts.length; i++) {
+    for (let i = 0; i < parts.length && i <= limit; i++) {
       const part = parts[i];
       const isFile = i === parts.length - 1;
 
@@ -212,19 +220,48 @@ function formatAsHybridAscii(paths: string[], maxDepth: number): string {
       }
 
       current = current.children.get(part)!;
-      if (isFile) {
-        // Count files in parent directories
-        let parent = root;
-        for (let j = 0; j < i; j++) {
-          parent = parent.children.get(parts[j])!;
-          parent.fileCount++;
-        }
-      }
+      if (!isFile) current.fileCount++;
     }
   }
 
-  // Render tree with indentation only (no ASCII box chars)
+  const indentation = '  ';
+  const fileCountSuffix = (node: TreeNode) => ` (${node.fileCount} files)`;
+
+  function measureLevel(folders: TreeNode[], depth: number, length: number) {
+    const next: TreeNode[] = [];
+    let suffixLength = 0;
+    for (const folder of folders) {
+      for (const [name, child] of folder.children) {
+        length += depth * indentation.length + name.length + (child.isFile ? 1 : 2);
+        if (length > MAX_FOLDER_TREE_LENGTH) return null;
+        if (!child.isFile) {
+          suffixLength += fileCountSuffix(child).length;
+          next.push(child);
+        }
+      }
+    }
+    return { length, suffixLength, next };
+  }
+
+  // Measure unsorted levels once. Expanding a folder can be shorter than its
+  // file count, so only the length without those suffixes can rule out deeper levels.
+  function deepestFittingDepth(): number {
+    let best = -1;
+    let length = -1; // Each entry includes a newline except the last.
+    let folders = [root];
+    for (let depth = 0; depth <= limit && folders.length; depth++) {
+      const level = measureLevel(folders, depth, length);
+      if (!level) break;
+      length = level.length;
+      if (length + level.suffixLength <= MAX_FOLDER_TREE_LENGTH) best = depth;
+      folders = level.next;
+    }
+    return best;
+  }
+
+  const depthLimit = deepestFittingDepth();
   const lines: string[] = [];
+  let remaining = MAX_FOLDER_TREE_LENGTH - 40; // Reserve room for the root omission note.
 
   function renderNode(node: TreeNode, indent: string, depth: number): void {
     const entries = [...node.children.entries()];
@@ -236,27 +273,27 @@ function formatAsHybridAscii(paths: string[], maxDepth: number): string {
     });
 
     for (const [name, childNode] of entries) {
-      if (childNode.isFile) {
-        // File
-        lines.push(`${indent}${name}`);
-      } else {
-        // Directory
-        const childCount = childNode.children.size;
-        const fileCount = childNode.fileCount;
+      if (!childNode.isFile && depth < depthLimit) {
+        lines.push(`${indent}${name}/`);
+        renderNode(childNode, indent + indentation, depth + 1);
+        continue;
+      }
 
-        // Only collapse if beyond maxDepth
-        if (depth >= maxDepth) {
-          lines.push(`${indent}${name}/ (${fileCount} files)`);
-        } else {
-          lines.push(`${indent}${name}/`);
-          renderNode(childNode, indent + '  ', depth + 1);
+      const line = childNode.isFile
+        ? `${indent}${name}`
+        : `${indent}${name}/${fileCountSuffix(childNode)}`;
+      if (depthLimit < 0) {
+        remaining -= line.length + 1;
+        if (remaining < 0) {
+          lines.push(`... (${entries.length - lines.length} more)`);
+          return;
         }
       }
+      lines.push(line);
     }
   }
 
   renderNode(root, '', 0);
-
   return lines.join('\n');
 }
 
@@ -380,12 +417,15 @@ export function formatContextForPrompt(context: CodebaseContext): string {
   lines.push(`### 📊 CODEBASE: ${stats.projectName}`);
 
   const statParts = [
-    `Files: ${stats.fileCount}`,
-    `Functions: ${stats.functionCount}`,
-    stats.classCount > 0 ? `Classes: ${stats.classCount}` : null,
-    stats.interfaceCount > 0 ? `Interfaces: ${stats.interfaceCount}` : null,
+    stats.fileCount !== null ? `Files: ${stats.fileCount}` : null,
+    stats.functionCount !== null ? `Functions: ${stats.functionCount}` : null,
+    (stats.classCount ?? 0) > 0 ? `Classes: ${stats.classCount}` : null,
+    (stats.interfaceCount ?? 0) > 0 ? `Interfaces: ${stats.interfaceCount}` : null,
   ].filter(Boolean);
-  lines.push(statParts.join(' | '));
+  if (statParts.length) lines.push(statParts.join(' | '));
+  if (Object.values(stats).includes(null)) {
+    lines.push('Query rate limit reached during setup. Missing counts are unknown.');
+  }
   lines.push('');
 
   // Hotspots

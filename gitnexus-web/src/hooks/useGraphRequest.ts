@@ -53,7 +53,16 @@ export const useGraphRequest = () => {
   return {
     beginRequest,
     runQuery: useCallback(
-      (query: string) => afterVerification(runQuery(query)),
+      (cypher: string, onRateLimit?: () => void) => {
+        if (!onRateLimit) return afterVerification(runQuery(cypher));
+        // The backend cooldown starts at the headers. Hold the panel notification
+        // like the result so the caller can check ownership on the verified graph.
+        const notify = () => {
+          if (verification.current) void verification.current.then(notify);
+          else onRateLimit();
+        };
+        return afterVerification(runQuery(cypher, notify));
+      },
       [afterVerification, runQuery],
     ),
     isDatabaseReady: useCallback(

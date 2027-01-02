@@ -22,8 +22,14 @@ import {
   scoreImpactRisk,
   unusedAxesForImpactWalk,
 } from 'gitnexus-shared';
-import type { GrepOptions, GrepResponse, SearchResponse } from '../../services/backend-client';
+import {
+  BackendError,
+  type GrepOptions,
+  type GrepResponse,
+  type SearchResponse,
+} from '../../services/backend-client';
 import { debugLog } from '../../lib/debug';
+import { formatCypherTable } from './cypher-result';
 
 /**
  * Tool names registered by createGraphRAGTools — kept in sync with each tool's `name`
@@ -39,9 +45,26 @@ export const GRAPH_RAG_TOOL_NAMES = [
   'impact',
 ] as const;
 
+/** GREP_MAX_LIMIT of the server: it never returns more matches than this. */
+const GREP_MAX_RESULTS = 200;
+
 const validLabel = (label: string): boolean => (NODE_TABLES as readonly string[]).includes(label);
 
 const validRelType = (t: string): boolean => (REL_TYPES as readonly string[]).includes(t);
+
+function rateLimitMessage(error: unknown, route: 'Query' | 'Search'): string | undefined {
+  if (!(error instanceof BackendError) || error.code !== 'rate_limited') return undefined;
+  if (error.retryAfterMs === 0) return `${route} rate limit reached. Try again now.`;
+  const wait =
+    error.retryAfterMs === undefined ? 'later' : `in ${Math.ceil(error.retryAfterMs / 1000)}s`;
+  return `${route} rate limit reached. Try again ${wait}.`;
+}
+
+function toolRequestError(error: unknown, route: 'Query' | 'Search'): string | undefined {
+  // A heartbeat interruption can retire the request while the agent is still running.
+  if (error instanceof DOMException && error.name === 'AbortError') return error.message;
+  return rateLimitMessage(error, route);
+}
 
 const withSearchWarning = (output: string, warning?: string): string =>
   warning ? `Search warning: ${warning}\nResults may be incomplete.\n\n${output}` : output;
@@ -93,6 +116,7 @@ function formatSemanticResults(query: string, response: SearchResponse): string 
  * All queries go through the backend HTTP API.
  */
 export interface GraphRAGBackend {
+  isDisconnected?: () => boolean;
   executeQuery: (cypher: string) => Promise<Record<string, unknown>[]>;
   search: (
     query: string,
@@ -113,6 +137,8 @@ const toDisplayLine = (graphLine: number): number => graphLine + 1;
  * Tool factory - creates tools bound to backend HTTP query functions
  */
 export const createGraphRAGTools = (backend: GraphRAGBackend) => {
+  // A streaming agent can invoke any of its tools after the heartbeat drops.
+  const disconnected = 'Server disconnected. Retry after reconnecting.';
   const { executeQuery, search: backendSearch, grep: backendGrep, readFile } = backend;
 
   // ============================================================================
@@ -132,6 +158,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
       limit?: number;
       groupByProcess?: boolean;
     }) => {
+      if (backend.isDisconnected?.()) return disconnected;
       const k = limit ?? 10;
       const shouldGroup = groupByProcess ?? true;
 
@@ -139,8 +166,11 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
       let response: SearchResponse;
       try {
         response = await backendSearch(query, { limit: k, enrich: true });
-      } catch {
-        return 'Search is not available. Please load a repository first.';
+      } catch (error) {
+        return (
+          toolRequestError(error, 'Search') ??
+          'Search is not available. Please load a repository first.'
+        );
       }
 
       const { results: searchResults } = response;
@@ -315,24 +345,32 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
   // TOOL 2: CYPHER (Raw Cypher, auto-embeds {{QUERY_VECTOR}} if present)
   // ============================================================================
 
+  const runVectorQuery = async (query?: string) => {
+    if (!query) {
+      return "Error: Your Cypher contains {{QUERY_VECTOR}} but you didn't provide a 'query' to embed. Add a natural language query.";
+    }
+    // Route to backend semantic search instead of embedding locally
+    try {
+      const response = await backendSearch(query, { limit: 10, mode: 'semantic' });
+      return formatSemanticResults(query, response);
+    } catch (error) {
+      return (
+        toolRequestError(error, 'Search') ??
+        'Semantic search not available. Embeddings may not be generated. Use a non-vector Cypher query instead.'
+      );
+    }
+  };
+
   /**
    * Execute Cypher queries with optional vector embedding
    */
   const cypherTool = tool(
     async ({ query, cypher }: { query?: string; cypher: string }) => {
+      if (backend.isDisconnected?.()) return disconnected;
       try {
         // If query contains {{QUERY_VECTOR}}, use semantic search via backend instead
         if (cypher.includes('{{QUERY_VECTOR}}')) {
-          if (!query) {
-            return "Error: Your Cypher contains {{QUERY_VECTOR}} but you didn't provide a 'query' to embed. Add a natural language query.";
-          }
-          // Route to backend semantic search instead of embedding locally
-          try {
-            const response = await backendSearch(query, { limit: 10, mode: 'semantic' });
-            return formatSemanticResults(query, response);
-          } catch {
-            return 'Semantic search not available. Embeddings may not be generated. Use a non-vector Cypher query instead.';
-          }
+          return runVectorQuery(query);
         }
 
         const results = await executeQuery(cypher);
@@ -346,32 +384,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         const columnNames =
           typeof firstRow === 'object' && !Array.isArray(firstRow) ? Object.keys(firstRow) : [];
 
-        // Format as markdown table (more token efficient than JSON per row)
-        if (columnNames.length > 0) {
-          const header = `| ${columnNames.join(' | ')} |`;
-          const separator = `|${columnNames.map(() => '---').join('|')}|`;
-
-          const rows = results
-            .slice(0, 50)
-            .map((row) => {
-              const values = columnNames.map((col) => {
-                const val = row[col];
-                if (val === null || val === undefined) return '';
-                if (typeof val === 'object') return JSON.stringify(val);
-                // Truncate long values and escape pipe characters. Escape
-                // backslashes FIRST so the subsequent pipe escape isn't
-                // unescaped by a trailing backslash (CodeQL
-                // js/incomplete-sanitization).
-                const str = String(val).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
-                return str.length > 60 ? str.slice(0, 57) + '...' : str;
-              });
-              return `| ${values.join(' | ')} |`;
-            })
-            .join('\n');
-
-          const truncated = results.length > 50 ? `\n\n_(${results.length - 50} more rows)_` : '';
-          return `**${results.length} results:**\n\n${header}\n${separator}\n${rows}${truncated}`;
-        }
+        if (columnNames.length > 0) return formatCypherTable(results, columnNames);
 
         // Fallback for non-object results
         const formatted = results.slice(0, 50).map((row, i) => {
@@ -380,13 +393,15 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         const truncated = results.length > 50 ? `\n... (${results.length - 50} more)` : '';
         return `${results.length} results:\n${formatted.join('\n')}${truncated}`;
       } catch (error) {
+        const diagnostic = toolRequestError(error, 'Query');
+        if (diagnostic) return diagnostic;
         const message = error instanceof Error ? error.message : String(error);
         return `Cypher error: ${message}\n\nCheck your query syntax. Node tables: File, Folder, Function, Class, Interface, Method, CodeElement. Relation: CodeRelation with type property (CONTAINS, DEFINES, IMPORTS, CALLS). Example: MATCH (f:File)-[:CodeRelation {type: 'IMPORTS'}]->(g:File) RETURN f, g`;
       }
     },
     {
       name: 'cypher',
-      description: `Execute a Cypher query against the code graph. Use for structural queries like finding callers, tracing imports, class inheritance, or custom traversals.
+      description: `Execute a Cypher query against the code graph. Use for structural queries like finding callers, tracing imports, class inheritance, or custom traversals. Project source fields such as n.content without an alias for shorter previews.
 
 Node tables: File, Folder, Function, Class, Interface, Method, CodeElement
 Relation: CodeRelation (single table with 'type' property: CONTAINS, DEFINES, IMPORTS, CALLS, EXTENDS, IMPLEMENTS)
@@ -432,6 +447,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       caseSensitive?: boolean;
       maxResults?: number;
     }) => {
+      if (backend.isDisconnected?.()) return disconnected;
       try {
         // Validate regex locally before sending to backend
         try {
@@ -440,7 +456,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           return `Invalid regex: ${pattern}. Error: ${e instanceof Error ? e.message : String(e)}`;
         }
 
-        const limit = maxResults ?? 100;
+        // The server applies the same bounds. Without them here, a larger
+        // maxResults hides that the server cut the list.
+        const limit = Math.max(1, Math.min(GREP_MAX_RESULTS, Math.trunc(maxResults ?? 100)));
         const { results, timedOut } = await backendGrep(pattern, limit, {
           fileFilter,
           caseSensitive,
@@ -464,7 +482,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
     {
       name: 'grep',
       description:
-        'Search file contents with a regular expression (server executes it as a real regex — alternation like "sign|Sign" works). Matches are case-insensitive unless caseSensitive is set. fileFilter keeps only files whose path contains the substring. Each call caps at maxResults matches (default 100) and the server stops after a few seconds (the tool will say so if the scan was incomplete), so prefer precise patterns over catch-alls.',
+        'Search file contents with a regular expression (server executes it as a real regex — alternation like "sign|Sign" works). Matches are case-insensitive unless caseSensitive is set. fileFilter keeps only files whose path contains the substring. Each call caps at maxResults matches (default 100, at most 200) and the server stops after a few seconds (the tool will say so if the scan was incomplete), so prefer precise patterns over catch-alls.',
       schema: z.object({
         pattern: z
           .string()
@@ -483,7 +501,11 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           .optional()
           .nullable()
           .describe('Case-sensitive search (default: false)'),
-        maxResults: z.number().optional().nullable().describe('Max results (default: 100)'),
+        maxResults: z
+          .number()
+          .optional()
+          .nullable()
+          .describe('Max results (default: 100, at most 200)'),
       }),
     },
   );
@@ -494,6 +516,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
 
   const readTool = tool(
     async ({ filePath }: { filePath: string }) => {
+      if (backend.isDisconnected?.()) return disconnected;
       try {
         const content = await readFile(filePath);
 
@@ -528,20 +551,36 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
   // TOOL 5: OVERVIEW (Codebase map)
   // ============================================================================
 
+  const OVERVIEW_ROW_LIMIT = 200;
+
+  // Each row carries the total, so that the list and the count come from one query.
+  const overviewCount = (rows: any[], order: string) => {
+    const [row] = rows;
+    const total = Number(Array.isArray(row) ? row[5] : row?.total);
+    return total > rows.length
+      ? `${total} total, showing the ${rows.length} ${order}`
+      : `${rows.length} total`;
+  };
+
   const overviewTool = tool(
     async () => {
+      if (backend.isDisconnected?.()) return disconnected;
       try {
         const clustersQuery = `
+          MATCH (n:Community)
+          WITH COUNT(n) AS total
           MATCH (c:Community)
-          RETURN c.id AS id, c.label AS label, c.cohesion AS cohesion, c.symbolCount AS symbolCount, c.description AS description
+          RETURN c.id AS id, c.label AS label, c.cohesion AS cohesion, c.symbolCount AS symbolCount, c.description AS description, total
           ORDER BY c.symbolCount DESC
-          LIMIT 200
+          LIMIT ${OVERVIEW_ROW_LIMIT}
         `;
         const processesQuery = `
+          MATCH (n:Process)
+          WITH COUNT(n) AS total
           MATCH (p:Process)
-          RETURN p.id AS id, p.label AS label, p.processType AS type, p.stepCount AS stepCount, p.communities AS communities
+          RETURN p.id AS id, p.label AS label, p.processType AS type, p.stepCount AS stepCount, p.communities AS communities, total
           ORDER BY p.stepCount DESC
-          LIMIT 200
+          LIMIT ${OVERVIEW_ROW_LIMIT}
         `;
         const depsQuery = `
           MATCH (a)-[:CodeRelation {type: 'CALLS'}]->(b)
@@ -599,12 +638,12 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         });
 
         return [
-          `CLUSTERS (${clusters.length} total):`,
+          `CLUSTERS (${overviewCount(clusters, 'largest')}):`,
           `| Cluster | Symbols | Cohesion | Description |`,
           `| --- | --- | --- | --- |`,
           ...clusterLines,
           ``,
-          `PROCESSES (${processes.length} total):`,
+          `PROCESSES (${overviewCount(processes, 'longest')}):`,
           `| Process | Steps | Type | Clusters |`,
           `| --- | --- | --- | --- |`,
           ...processLines,
@@ -616,13 +655,15 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           ...(criticalLines.length > 0 ? criticalLines : ['- None found']),
         ].join('\n');
       } catch (error) {
-        return `Overview error: ${error instanceof Error ? error.message : String(error)}`;
+        return (
+          rateLimitMessage(error, 'Query') ??
+          `Overview error: ${error instanceof Error ? error.message : String(error)}`
+        );
       }
     },
     {
       name: 'overview',
-      description:
-        'Codebase map showing all clusters and processes, plus cross-cluster dependencies.',
+      description: `Codebase map showing clusters and processes (at most ${OVERVIEW_ROW_LIMIT} of each, largest first), plus cross-cluster dependencies.`,
       schema: z.object({}),
     },
   );
@@ -630,6 +671,8 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
   // ============================================================================
   // TOOL 6: EXPLORE (Deep dive on symbol, cluster, or process)
   // ============================================================================
+
+  const MAX_OTHER_SYMBOLS = 10;
 
   const exploreTool = tool(
     async ({
@@ -639,11 +682,13 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       target: string;
       type?: 'symbol' | 'cluster' | 'process' | null;
     }) => {
+      if (backend.isDisconnected?.()) return disconnected;
       const safeTarget = escapeCypherString(target);
       let resolvedType = type ?? null;
       let processRow: any | null = null;
       let communityRow: any | null = null;
       let symbolRow: any | null = null;
+      let otherSymbolRows: any[] = [];
 
       const getRowValue = (row: any, idx: number, key: string) =>
         Array.isArray(row) ? row[idx] : row[key];
@@ -680,12 +725,16 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const symbolQuery = `
           MATCH (n)
           WHERE n.name = '${safeTarget}' OR n.id = '${safeTarget}' OR n.filePath = '${safeTarget}'
-          RETURN n.id AS id, n.name AS name, n.filePath AS filePath, label(n) AS nodeType
-          LIMIT 5
+          RETURN n.id AS id, n.name AS name, n.filePath AS filePath, label(n) AS nodeType,
+            CASE WHEN n.id = '${safeTarget}' THEN 0 WHEN n.id = 'File:${safeTarget}' THEN 1 ELSE 2 END AS rank
+          ORDER BY rank, id
+          LIMIT ${MAX_OTHER_SYMBOLS + 2}
         `;
         const symbolRes = await executeQuery(symbolQuery);
         if (symbolRes.length > 0) {
           symbolRow = symbolRes[0];
+          // An id or a file path names one node. Anything else can match several.
+          if (getRowValue(symbolRow, 4, 'rank') === 2) otherSymbolRows = symbolRes.slice(1);
           resolvedType = 'symbol';
         }
       }
@@ -814,25 +863,26 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           return `Unknown node type "${nodeType}" for symbol "${target}".`;
         }
 
+        // The label is quoted because Macro and Union are Cypher keywords.
         const clusterQuery = `
-          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
+          MATCH (n:\`${nodeType}\` {id: '${escapeCypherString(String(nodeId))}'})
           MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
           RETURN c.label AS label, c.description AS description
           LIMIT 1
         `;
         const processQuery = `
-          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
+          MATCH (n:\`${nodeType}\` {id: '${escapeCypherString(String(nodeId))}'})
           MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
           RETURN p.label AS label, r.step AS step, p.stepCount AS stepCount
           ORDER BY r.step
         `;
         const connectionsQuery = `
-          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
+          MATCH (n:\`${nodeType}\` {id: '${escapeCypherString(String(nodeId))}'})
           OPTIONAL MATCH (n)-[r1:CodeRelation]->(dst)
           OPTIONAL MATCH (src)-[r2:CodeRelation]->(n)
           RETURN 
-            collect(DISTINCT {name: dst.name, type: r1.type, confidence: r1.confidence}) AS outgoing,
-            collect(DISTINCT {name: src.name, type: r2.type, confidence: r2.confidence}) AS incoming
+            collect(DISTINCT {id: dst.id, name: dst.name, type: r1.type, confidence: r1.confidence}) AS outgoing,
+            collect(DISTINCT {id: src.id, name: src.name, type: r2.type, confidence: r2.confidence}) AS incoming
           LIMIT 1
         `;
 
@@ -854,25 +904,52 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           return `- ${plabel} (step ${step}/${stepCount ?? '?'})`;
         });
 
+        const MAX_CONNECTIONS = 5; // per direction
         let connections = 'None';
         if (connRes.length > 0) {
           const row = connRes[0];
           const rawOutgoing = Array.isArray(row) ? row[0] : row.outgoing || [];
           const rawIncoming = Array.isArray(row) ? row[1] : row.incoming || [];
-          const outgoing = (rawOutgoing || []).filter((c: any) => c && c.name).slice(0, 5);
-          const incoming = (rawIncoming || []).filter((c: any) => c && c.name).slice(0, 5);
+          const outgoing = (rawOutgoing || []).filter((c: any) => c?.name);
+          const incoming = (rawIncoming || []).filter((c: any) => c?.name);
 
-          const fmt = (c: any, dir: 'out' | 'in') => {
+          const fmt = (c: any, dir: 'out' | 'in', name: string) => {
             const conf = c.confidence ? Math.round(c.confidence * 100) : 100;
             return dir === 'out'
-              ? `-[${c.type} ${conf}%]-> ${c.name}`
-              : `<-[${c.type} ${conf}%]- ${c.name}`;
+              ? `-[${c.type} ${conf}%]-> ${name}`
+              : `<-[${c.type} ${conf}%]- ${name}`;
           };
-          const outList = outgoing.map((c: any) => fmt(c, 'out'));
-          const inList = incoming.map((c: any) => fmt(c, 'in'));
+          const named = [{ id: nodeId, name }, ...outgoing, ...incoming];
+          const list = (all: any[], dir: 'out' | 'in') => {
+            const lines = all.slice(0, MAX_CONNECTIONS).map((c) => {
+              const shared = named.some((other) => other.name === c.name && other.id !== c.id);
+              return fmt(c, dir, shared ? `${c.name} (${c.id})` : c.name);
+            });
+            const hidden = all.length - lines.length;
+            if (hidden > 0)
+              lines.push(`and ${hidden} more ${dir === 'out' ? 'outgoing' : 'incoming'}`);
+            return lines;
+          };
+          const outList = list(outgoing, 'out');
+          const inList = list(incoming, 'in');
           if (outList.length || inList.length) {
             connections = [...outList, ...inList].join(', ');
           }
+        }
+
+        const otherCount = otherSymbolRows.length;
+        const otherLines = otherSymbolRows
+          .slice(0, MAX_OTHER_SYMBOLS)
+          .map(
+            (row) =>
+              `- ${getRowValue(row, 3, 'nodeType')} ${getRowValue(row, 1, 'name')}: ${getRowValue(row, 0, 'id')}`,
+          );
+        if (otherCount > 0) {
+          const count = otherCount > MAX_OTHER_SYMBOLS ? `At least ${otherCount}` : otherCount;
+          otherLines.unshift(
+            `⚠️ ${count} other ${otherCount === 1 ? 'match' : 'matches'} for "${target}". Explore an ID to see that one:`,
+          );
+          otherLines.push(``);
         }
 
         return [
@@ -881,6 +958,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           `File: ${filePath || 'n/a'}`,
           `Cluster: ${clusterLabel}${clusterDesc ? ` — ${clusterDesc}` : ''}`,
           ``,
+          ...otherLines,
           `PROCESSES:`,
           ...(processLines.length > 0 ? processLines : ['- None found']),
           ``,
@@ -912,6 +990,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
 
   // One query per level; deeper levels are not walked.
   const MAX_IMPACT_DEPTH = 3;
+  const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
   const impactTool = tool(
     async ({
@@ -929,6 +1008,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       includeTests?: boolean;
       minConfidence?: number;
     }) => {
+      if (backend.isDisconnected?.()) return disconnected;
       const depth = Math.min(maxDepth ?? MAX_IMPACT_DEPTH, MAX_IMPACT_DEPTH);
       const showTests = includeTests ?? false; // Default: exclude test files
       const minConf = minConfidence ?? 0.7; // Default: exclude fuzzy matches (<70% confidence)
@@ -961,35 +1041,61 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           ? 'Files that DEPEND ON this (breakage risk)'
           : 'Dependencies this RELIES ON';
 
-      // Try to find the target node first
-      // If target contains '/', search by filePath; otherwise by name
+      // A label prefix can also begin a name or path. Rank exact IDs first
+      // before LIMIT, and never bind a missing ID to a path substring.
+      const mayBeId = target.includes(':') && validLabel(target.split(':')[0]);
       const isPathQuery = target.includes('/');
       const escapedTarget = escapeCypherString(target);
+      const byId = `n.id = '${escapedTarget}'`;
+      const byNameOrFile = isPathQuery
+        ? `n.id = 'File:${escapedTarget}'`
+        : `n.name = '${escapedTarget}'`;
+      const targetFilter = mayBeId ? `${byId} OR ${byNameOrFile}` : byNameOrFile;
+      const targetOrder = mayBeId ? `${byId} DESC, id` : 'id';
 
-      const findTargetQuery = isPathQuery
-        ? `
+      const findTargetQuery =
+        isPathQuery && !mayBeId
+          ? `
           MATCH (n) 
           WHERE n.filePath IS NOT NULL AND n.filePath CONTAINS '${escapedTarget}'
           RETURN n.id AS id, label(n) AS nodeType, n.filePath AS filePath
           LIMIT 10
         `
-        : `
+          : `
           MATCH (n) 
-          WHERE n.name = '${escapedTarget}'
-          RETURN n.id AS id, label(n) AS nodeType, n.filePath AS filePath
+          WHERE ${targetFilter}
+          RETURN n.id AS id, label(n) AS nodeType, n.filePath AS filePath, n.name AS name
+          ORDER BY ${targetOrder}
           LIMIT 10
         `;
 
       let targetResults;
       try {
         targetResults = await executeQuery(findTargetQuery);
+        // A directory name can start with a graph label. After an exact miss,
+        // allow only complete path segments, never a missing Label:path:symbol.
+        const hasSymbolPart =
+          !target.startsWith('File:') && target.lastIndexOf(':') > target.indexOf(':');
+        if (!targetResults.length && mayBeId && isPathQuery && !hasSymbolPart) {
+          targetResults = await executeQuery(`
+            MATCH (n:File)
+            WHERE n.filePath ENDS WITH '/${escapedTarget}'
+            RETURN n.id AS id, label(n) AS nodeType, n.filePath AS filePath, n.name AS name
+            ORDER BY id
+            LIMIT 10
+          `);
+        }
       } catch (error) {
-        return `Error finding target "${target}": ${error}`;
+        return rateLimitMessage(error, 'Query') ?? `Error finding target "${target}": ${error}`;
       }
 
       if (!targetResults || targetResults.length === 0) {
         return `Could not find "${target}" in the codebase. Try using the search tool first to find the exact name.`;
       }
+
+      const exactId =
+        mayBeId && targetResults.find((row) => (Array.isArray(row) ? row[0] : row.id) === target);
+      if (exactId) targetResults = [exactId];
 
       // Handle multiple matches - require disambiguation
       const allPaths = targetResults
@@ -997,8 +1103,11 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         .filter(Boolean);
 
       // If multiple matches and target doesn't look like a specific path, ask for clarification
-      if (targetResults.length > 1 && !target.includes('/')) {
-        return `⚠️ AMBIGUOUS TARGET: Multiple files named "${target}" found:\n\n${allPaths.map((p: string, i: number) => `${i + 1}. ${p}`).join('\n')}\n\nPlease specify which file you mean by using a more specific path, e.g.:\n- impact("${allPaths[0].split('/').slice(-3).join('/')}")\n- impact("${allPaths[1]?.split('/').slice(-3).join('/') || allPaths[0]}")`;
+      if (targetResults.length > 1 && !isPathQuery) {
+        const ids = targetResults.map((r) => String(Array.isArray(r) ? r[0] : r.id));
+        const matches = ids.map((id, i) => `${i + 1}. ${id}`).join('\n');
+        const limitNote = ids.length >= 10 ? ' There can be more than these 10.' : '';
+        return `⚠️ AMBIGUOUS TARGET: Multiple matches for "${target}" found:\n\n${matches}\n\nPlease use the ID of the one you mean, e.g. impact(${JSON.stringify(ids[0])}).${limitNote}`;
       }
 
       // If target contains a path, pick the File node for that path. The
@@ -1007,7 +1116,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       // set and shares the same filePath — a plain "first row" pick could
       // silently analyze one arbitrary symbol while reporting a file impact.
       let targetNode = targetResults[0];
-      if (target.includes('/') && targetResults.length > 1) {
+      if (isPathQuery && targetResults.length > 1) {
         const rowType = (r: any) => (Array.isArray(r) ? r[1] : r.nodeType);
         const rowPath = (r: any): string | undefined => (Array.isArray(r) ? r[2] : r.filePath);
         const targetLower = target.toLowerCase();
@@ -1049,6 +1158,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       const targetId = Array.isArray(targetNode) ? targetNode[0] : targetNode.id;
       const targetType = Array.isArray(targetNode) ? targetNode[1] : targetNode.nodeType;
       const targetFilePath = Array.isArray(targetNode) ? targetNode[2] : targetNode.filePath;
+      const targetName = Array.isArray(targetNode) ? targetNode[3] : targetNode.name;
 
       debugLog(
         'impact',
@@ -1357,7 +1467,6 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       if (totalAffected === 0) {
         if (incompleteWalk) return `RISK: UNKNOWN\n${traversalNote}`;
         if (isFileTarget) {
-          const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           const targetFileName = (targetFilePath || target).split('/').pop() || target;
           const baseName = targetFileName.replace(/\.[^/.]+$/, '');
           try {
@@ -1662,7 +1771,10 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       ) {
         lines.push(`✅ GRAPH ANALYSIS COMPLETE (trusted)`);
       }
-      lines.push(`⚠️ Optional: grep("${target}") for dynamic patterns`);
+      const grepTarget = String((exactId && targetName) || target);
+      lines.push(
+        `⚠️ Optional: grep(${JSON.stringify(escapeRegex(grepTarget))}) for dynamic patterns`,
+      );
       if (multipleMatchWarning) {
         lines.push(multipleMatchWarning);
       }
@@ -1700,7 +1812,7 @@ Additional output sections:
 - Shared-axes risk compares File and symbol targets using direct/total counts only; it never waives the RISK gate
 - riskScale notes unavailable process/module axes. This Graph-RAG tool expands File targets to in-file symbols; MCP File impact does not`,
       schema: z.object({
-        target: z.string().describe('Name of the function, class, or file to analyze'),
+        target: z.string().describe('Name or ID of the function, class, or file to analyze'),
         direction: z
           .enum(['upstream', 'downstream'])
           .describe('upstream = what depends on this; downstream = what this depends on'),

@@ -74,7 +74,9 @@ jobs:
         run: node .github/scripts/resolve-workflow-run-pull-request.cjs
 
   scan:
-    name: Fork
+    # GitHub lists workflow_run checks on main. Show which PR supplied the code.
+    name: >-
+      ${{ needs.identify.outputs.pr-number && format('Fork PR #{0}', needs.identify.outputs.pr-number) || 'Fork' }}
     needs: identify
     if: needs.identify.outputs.pr-number != ''
     uses: ./.github/workflows/sonarqube.yml
