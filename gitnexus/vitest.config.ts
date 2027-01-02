@@ -34,6 +34,7 @@ const LBUG_DB_TESTS = [
   'test/integration/class-expression-owners.test.ts',
   'test/integration/rename-provider-*.test.ts',
   'test/integration/pdg-explicit-owner.test.ts',
+  'test/integration/mcp-symbol-kinds.test.ts',
   'test/integration/skip-fts.test.ts',
   'test/integration/compact-query.test.ts',
   'test/integration/impact-callable-value-references.test.ts',

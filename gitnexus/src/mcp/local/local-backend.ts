@@ -65,6 +65,7 @@ import { queryConvexDispatchMetadata } from './convex-metadata.js';
 import { isValidQueryParams } from '../../core/lbug/query-params.js';
 import { toDisplayLine } from './line-display.js';
 import { shapeQueryProcessAttaches } from './query-process-attaches.js';
+import { getNodeLabel } from '../../core/lbug/rel-pair-routing.js';
 import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug/query-batch.js';
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import {
@@ -152,6 +153,7 @@ import {
 import {
   EMBEDDING_TABLE_NAME,
   EMBEDDING_INDEX_NAME,
+  NODE_TABLES,
   embeddingDimsMismatch,
 } from '../../core/lbug/schema.js';
 import { getExactScanLimit } from '../../core/platform/capabilities.js';
@@ -414,6 +416,17 @@ function resolveAliasString(canonical: unknown, legacy: unknown): string | undef
  */
 function nonBlankUid(value: unknown): string | undefined {
   return typeof value === 'string' ? value.trim() || undefined : undefined;
+}
+
+/**
+ * The kind of a symbol as the tools show it. `resolveSymbolCandidates` leaves it empty for
+ * labels that `enrichCandidateLabels` does not query, such as Struct or Macro. The node ID
+ * starts with the label, so it fills the gap without a change to the resolution itself.
+ */
+function shownKind({ id, type }: { id: string; type: string }): string {
+  if (type) return type;
+  const label = getNodeLabel(id);
+  return (NODE_TABLES as readonly string[]).includes(label) ? label : '';
 }
 
 function assertSymbolRowIdentity(row: unknown): void {
@@ -6517,7 +6530,7 @@ export class LocalBackend {
         candidates: outcome.candidates.map((c) => ({
           uid: c.id,
           name: c.name,
-          kind: c.type,
+          kind: shownKind(c),
           filePath: c.filePath,
           line: toDisplayLine(c.startLine),
           score: Number(c.score.toFixed(2)),
@@ -6941,7 +6954,7 @@ export class LocalBackend {
       symbol: {
         uid: sym.id || sym[0],
         name: sym.name || sym[1],
-        kind: symKind,
+        kind: symKind || shownKind(sym),
         filePath: sym.filePath || sym[3],
         startLine: toDisplayLine(sym.startLine ?? sym[4]),
         endLine: toDisplayLine(sym.endLine ?? sym[5]),
@@ -7193,7 +7206,7 @@ export class LocalBackend {
           candidates: outcome.candidates.map((c) => ({
             uid: c.id,
             name: c.name,
-            kind: c.type,
+            kind: shownKind(c),
             filePath: c.filePath,
             line: toDisplayLine(c.startLine),
             score: Number(c.score.toFixed(2)),
@@ -9101,7 +9114,7 @@ export class LocalBackend {
           candidates: shown.map((c) => ({
             uid: c.id,
             name: c.name,
-            kind: c.type,
+            kind: shownKind(c),
             filePath: c.filePath,
             line: toDisplayLine(c.startLine),
             score: Number(c.score.toFixed(2)),
@@ -9177,7 +9190,7 @@ export class LocalBackend {
           return {
             uid: c.id,
             name: c.name,
-            kind: c.type,
+            kind: shownKind(c),
             filePath: c.filePath,
             line: toDisplayLine(c.startLine),
             score: Number(c.score.toFixed(2)),
@@ -11018,7 +11031,7 @@ export class LocalBackend {
       target: {
         id: symId,
         name: sym.name || sym[1],
-        type: isFileTarget ? symType || 'File' : symType,
+        type: symType || shownKind({ id: symId, type: '' }),
         filePath: sym.filePath || sym[2],
         ...(beanMetadata ? { bean: beanMetadata } : {}),
         ...(aopMetadata ? { aop: aopMetadata } : {}),
