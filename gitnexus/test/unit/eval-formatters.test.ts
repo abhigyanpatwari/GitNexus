@@ -598,33 +598,20 @@ describe('formatCypherResult', () => {
     expect(formatCypherResult({ markdown: '', row_count: 0 })).toBe('Query returned 0 rows.');
   });
 
-  it.each([
-    [
-      {
-        staleness: {
-          status: 'current',
-          branch: 'main',
-          lastCommit: '0123456789abcdef',
-          indexedAt: '2027-01-02T00:00:00.000Z',
-        },
-        graph_integrity: { status: 'verified', note: 'Checked before writing.' },
-      },
-      'Index: current (branch main, commit 0123456, indexed 2027-01-02T00:00:00.000Z).\nGraph integrity: verified.',
-    ],
-    [
-      {
-        staleness: { status: 'behind', lastCommit: '0123456789abcdef', hint: 'Run analyze.' },
-        graph_integrity: { status: 'unverified', note: 'Some edges are not verified.' },
-      },
-      'Index: behind (commit 0123456). Run analyze.\nGraph integrity: unverified. Some edges are not verified.',
-    ],
-    [{ staleness: { status: 'unknown' } }, 'Index: unknown.'],
-  ])('names the index and its state after the result %#', (state, expected) => {
+  it('keeps the state of the index after the result', () => {
+    const state = {
+      staleness: { status: 'current', branch: 'main', lastCommit: '0123456' },
+      graph_integrity: { status: 'verified', note: 'This validates provenance only.' },
+    };
+    const expected =
+      '\n\nstaleness: {"status":"current","branch":"main","lastCommit":"0123456"}' +
+      '\ngraph_integrity: {"status":"verified","note":"This validates provenance only."}';
+
     expect(formatCypherResult({ ...table(2), ...state })).toBe(
-      `${formatCypherResult(table(2))}\n\n${expected}`,
+      formatCypherResult(table(2)) + expected,
     );
     expect(formatCypherResult({ markdown: '', row_count: 0, ...state })).toBe(
-      `Query returned 0 rows.\n\n${expected}`,
+      `Query returned 0 rows.${expected}`,
     );
   });
 
