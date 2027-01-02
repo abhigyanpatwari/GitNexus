@@ -1,4 +1,5 @@
 import PHP from 'tree-sitter-php';
+import { decodePhpEscapeSequence } from '../../../ingestion/route-extractors/laravel.js';
 import {
   compilePatterns,
   runCompiledPatterns,
@@ -141,9 +142,11 @@ const PHP_PATTERNS: PhpPatternBundle = {
 function phpStringText(node: import('tree-sitter').SyntaxNode): string | null {
   if (node.type === 'encapsed_string') {
     return node.namedChildren
-      .map((part) =>
-        part.type === 'string_content' || part.type === 'escape_sequence' ? part.text : '{param}',
-      )
+      .map((part) => {
+        if (part.type === 'string_content') return part.text;
+        if (part.type === 'escape_sequence') return decodePhpEscapeSequence(part.text, true);
+        return '{param}';
+      })
       .join('');
   }
   const direct = unquoteLiteral(node.text);

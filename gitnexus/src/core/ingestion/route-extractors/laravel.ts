@@ -334,7 +334,7 @@ const PHP_DOUBLE_QUOTED_SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
  * sequences the quote style recognizes (single-quoted: `\\` and `\'`); any
  * other backslash stays in `string_content`, matching PHP.
  */
-function decodePhpEscapeSequence(esc: string, doubleQuoted: boolean): string {
+export function decodePhpEscapeSequence(esc: string, doubleQuoted: boolean): string {
   const body = esc.slice(1);
   if (!doubleQuoted) return body === '\\' || body === "'" ? body : esc;
   const simple = PHP_DOUBLE_QUOTED_SIMPLE_ESCAPES[body];

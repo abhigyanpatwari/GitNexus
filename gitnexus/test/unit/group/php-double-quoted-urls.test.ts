@@ -26,6 +26,10 @@ describe('PHP consumers with a double-quoted URL', () => {
     ['Http::get("/api/users/{$user[\'id\']}");', 'GET', '/api/users/{param}'],
     ['Http::get("/api/users/${id}");', 'GET', '/api/users/{param}'],
     ['Http::get("http://$host/api/users/$id");', 'GET', '/api/users/{param}'],
+    [String.raw`Http::get("/api/us\x65rs/$id");`, 'GET', '/api/users/{param}'],
+    [String.raw`Http::get("/api/us\145rs");`, 'GET', '/api/users'],
+    [String.raw`Http::get("/api/us\u{65}rs");`, 'GET', '/api/users'],
+    [String.raw`Http::get("/api/\$users");`, 'GET', '/api/$users'],
     ['Http::get("/api/users?page=$page");', 'GET', '/api/users'],
   ])('reads %s', (code, method, path) => {
     expect(consumers(code)).toEqual([[method, path]]);
