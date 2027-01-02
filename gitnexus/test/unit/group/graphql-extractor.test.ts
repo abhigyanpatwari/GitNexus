@@ -643,6 +643,34 @@ class HealthResolver {
     ]);
   });
 
+  // The output of @graphql-codegen/typed-document-node with its default naming
+  it.each([
+    ['GetUserByID', 'GetUserByIdDocument'],
+    ['get_user', 'Get_UserDocument'],
+    ['HTMLUsers', 'HtmlUsersDocument'],
+    ['GET_USERS', 'Get_UsersDocument'],
+    ['user_by_ID', 'User_By_IdDocument'],
+    ['OAuth2Users', 'OAuth2UsersDocument'],
+    ['Users2FA', 'Users2FaDocument'],
+    ['_private', '_PrivateDocument'],
+    ['V1_0Users', 'V1_0UsersDocument'],
+  ])('finds the generated document of the operation %s', async (operation, name) => {
+    const { root, repo } = await makeRepo({
+      'src/query.graphql': `query ${operation} { getWidget }`,
+      'src/generated.ts': `export const ${name} = ${generatedDocument('query', operation, [
+        'getWidget',
+      ])};`,
+    });
+    const run: CypherExecutor = async (_query, params = {}) =>
+      params.name === name ? [{ uid: 'const:widget', name, filePath: 'src/generated.ts' }] : [];
+
+    const contracts = await new GraphqlExtractor().extract(run, root, repo);
+
+    expect(contracts.map((contract) => [contract.contractId, contract.symbolName])).toEqual([
+      ['graphql::query::getWidget', name],
+    ]);
+  });
+
   it('inlines sibling ${FragmentDoc} interpolations to prove generated documents (#3201)', async () => {
     const { root, repo } = await makeRepo({
       'src/get-widget.graphql': `

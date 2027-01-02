@@ -14,8 +14,8 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  *     only affects confidence labelling in the original regex version
  *     — here we emit a single detection per class and pick the source
  *     label based on whether the annotation is present).
- *   - Consumer: `XxxServiceGrpc.newBlockingStub(ch)` /
- *     `XxxServiceGrpc.newStub(ch)` calls.
+ *   - Consumer: calls of the stub factories of `XxxServiceGrpc`: `newStub(ch)`,
+ *     `newBlockingStub(ch)`, `newBlockingV2Stub(ch)` and `newFutureStub(ch)`.
  */
 
 const IMPL_BASE_RE = /^(\w+)ImplBase$/;
@@ -62,7 +62,8 @@ const PLAIN_IMPL_BASE_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
-// gRPC stub factories: `XxxGrpc.newStub(ch)` / `XxxGrpc.newBlockingStub(ch)`.
+// gRPC stub factories: `XxxGrpc.newStub(ch)`, `XxxGrpc.newBlockingStub(ch)`,
+// `XxxGrpc.newBlockingV2Stub(ch)` and `XxxGrpc.newFutureStub(ch)`.
 const STUB_PATTERNS = compilePatterns({
   name: 'java-grpc-stub',
   language: Java,
@@ -72,7 +73,7 @@ const STUB_PATTERNS = compilePatterns({
       query: `
         (method_invocation
           object: (identifier) @grpc_cls
-          name: (identifier) @method (#match? @method "^new(Blocking)?Stub$"))
+          name: (identifier) @method (#match? @method "^new(Blocking|BlockingV2|Future)?Stub$"))
       `,
     },
   ],
@@ -221,7 +222,7 @@ export const JAVA_GRPC_PLUGIN: GrpcLanguagePlugin = {
       });
     }
 
-    // ─── Consumers: `XxxGrpc.newBlockingStub(...)` / `newStub(...)` ─
+    // ─── Consumers: `XxxGrpc.newStub(...)`, `newBlockingStub(...)`, … ─
     for (const match of runCompiledPatterns(STUB_PATTERNS, tree)) {
       const grpcClsNode = match.captures.grpc_cls;
       if (!grpcClsNode) continue;

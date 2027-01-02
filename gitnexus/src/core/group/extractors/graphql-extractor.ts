@@ -159,6 +159,20 @@ function pascalCaseGraphqlName(name: string): string {
     .join('');
 }
 
+/**
+ * The default naming of GraphQL Code Generator: underscores stay, and every word starts with its only
+ * capital letter. `GetUserByID` becomes `GetUserById`, and `get_users` becomes `Get_Users`.
+ */
+function codegenGraphqlName(name: string): string {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
+    .split(/( |_)/)
+    .map((word) => word.slice(0, 1).toUpperCase() + word.slice(1).toLowerCase())
+    .join('')
+    .replaceAll(' ', '');
+}
+
 type InterpolationCache = Map<string, string | null>;
 
 function uniqueStaticSource(
@@ -579,9 +593,8 @@ function rootFields(
 function generatedCandidates(operation: OperationDefinitionNode): string[] {
   const name = operation.name?.value;
   if (!name) return [];
-  const exact = `${name}Document`;
-  const pascal = `${pascalCaseGraphqlName(name)}Document`;
-  return exact === pascal ? [exact] : [exact, pascal];
+  const names = new Set([name, pascalCaseGraphqlName(name), codegenGraphqlName(name)]);
+  return [...names].map((candidate) => `${candidate}Document`);
 }
 
 async function generatedDocumentMatches(
