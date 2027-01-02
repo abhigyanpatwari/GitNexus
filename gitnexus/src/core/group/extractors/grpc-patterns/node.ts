@@ -18,7 +18,7 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  *   - Consumer: `client.getService<X>('AuthService')`
  *   - Consumer: `new XxxServiceClient(...)` (generated client constructor)
  *   - Consumer: `new services.XxxServiceClient(...)` when `services` is an
- *     imported module and the file imports a gRPC module
+ *     imported gRPC module, such as `./auth_grpc_pb`
  *   - Consumer: `new foo.bar.Xxx(...)` when the file uses
  *     `loadPackageDefinition` (gRPC dynamic proto loader)
  *
@@ -85,26 +85,32 @@ const NEW_QUALIFIED_CTOR_SPEC: PatternSpec<Record<string, never>> = {
   `,
 };
 
-// Modules the file loads, and the local name of each whole module.
+// Whole modules the file loads: the local name and where it comes from.
 const MODULE_SPECS: PatternSpec<Record<string, never>>[] = [
-  { meta: {}, query: `(import_statement source: (string) @source)` },
   {
     meta: {},
     query: `
-      (call_expression
-        function: (identifier) @fn (#eq? @fn "require")
-        arguments: (arguments . (string) @source))
+      (import_statement
+        (import_clause (namespace_import (identifier) @name))
+        source: (string) @source)
     `,
   },
-  { meta: {}, query: `(import_clause (namespace_import (identifier) @name))` },
-  { meta: {}, query: `(import_clause (identifier) @name)` },
+  {
+    meta: {},
+    query: `
+      (import_statement
+        (import_clause (identifier) @name)
+        source: (string) @source)
+    `,
+  },
   {
     meta: {},
     query: `
       (variable_declarator
         name: (identifier) @name
         value: (call_expression
-          function: (identifier) @fn (#eq? @fn "require")))
+          function: (identifier) @fn (#eq? @fn "require")
+          arguments: (arguments . (string) @source)))
     `,
   },
 ];
@@ -242,16 +248,13 @@ function findFirstTypeAnnotationText(node: Parser.SyntaxNode): string | null {
   return null;
 }
 
-/** Local names of whole modules, or an empty set when the file loads no gRPC module. */
-function moduleNamesInGrpcFile(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): Set<string> {
+/** Local names of the whole gRPC modules in a file, such as a generated `auth_grpc_pb`. */
+function grpcModuleNames(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): Set<string> {
   const names = new Set<string>();
-  let usesGrpc = false;
   for (const { captures } of runCompiledPatterns(bundle.modules, tree)) {
-    // `@grpc/grpc-js`, `grpc-web`, or a generated `auth_grpc_pb`
-    if (captures.source && /grpc/i.test(captures.source.text)) usesGrpc = true;
-    if (captures.name) names.add(captures.name.text);
+    if (captures.name && /grpc/i.test(captures.source?.text)) names.add(captures.name.text);
   }
-  return usesGrpc ? names : new Set();
+  return names;
 }
 
 function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetection[] {
@@ -316,7 +319,7 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
   // ─── Consumer: new XxxServiceClient(...), new services.XxxServiceClient(...) ──
   const qualifiedCtors = runCompiledPatterns(bundle.newQualifiedCtor, tree);
   const modules = qualifiedCtors.some(({ captures }) => SERVICE_CLIENT_RE.test(captures.ctor?.text))
-    ? moduleNamesInGrpcFile(bundle, tree)
+    ? grpcModuleNames(bundle, tree)
     : new Set<string>();
   const isGeneratedClient = ({ captures }: (typeof qualifiedCtors)[number]) =>
     SERVICE_CLIENT_RE.test(captures.ctor?.text) && modules.has(captures.object?.text);

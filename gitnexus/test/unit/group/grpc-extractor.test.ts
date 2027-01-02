@@ -904,7 +904,7 @@ export const authClient = new AuthServiceClient('localhost:50051', credentials.c
       ['js', "const services = require('./generated/auth_grpc_pb');", ''],
       [
         'ts',
-        "import services from './generated/auth';",
+        "import services from './generated/auth_grpc_pb';",
         "import { credentials } from '@grpc/grpc-js';",
       ],
       // A file can also load other services at runtime
@@ -930,6 +930,9 @@ export const authClient = new services.AuthServiceClient('localhost:50051', cred
     it.each([
       // No gRPC module in the file
       ["import * as services from './rest';", 'services', []],
+      // Another module in the file is a gRPC module, this one is not
+      ["import * as grpc from '@grpc/grpc-js';\nimport * as rest from './rest';", 'rest', []],
+      ["const grpc = require('@grpc/grpc-js');\nconst rest = require('./rest');", 'rest', []],
       // Not a module
       ["import * as grpc from '@grpc/grpc-js';", 'services', []],
       // A service that is really named like this, loaded at runtime
