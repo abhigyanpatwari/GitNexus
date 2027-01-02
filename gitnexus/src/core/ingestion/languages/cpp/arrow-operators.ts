@@ -49,6 +49,16 @@ export function setCppArrowOperators(filePath: string, facts?: CppArrowOperators
     operatorsByFile.set(filePath, facts);
 }
 
+const isConst = (node: SyntaxNode) => node.type === 'type_qualifier' && node.text === 'const';
+
+/** The type after "->", as in "auto operator->() const -> const T*". */
+function trailingType(fn: SyntaxNode) {
+  const trailing = fn.namedChildren.find(({ type }) => type === 'trailing_return_type');
+  const written = trailing?.namedChildren.find(({ type }) => type === 'type_descriptor');
+  const stars = written?.descendantsOfType('abstract_pointer_declarator') ?? [];
+  return written && { written, pointers: '*'.repeat(stars.length) };
+}
+
 function readArrowOperator(name: SyntaxNode): CppArrowOperator {
   const fn = name.parent;
   const unread = { type: '', onConst: false, startLine: 0, startCol: 0 };
@@ -56,12 +66,15 @@ function readArrowOperator(name: SyntaxNode): CppArrowOperator {
   let member = fn.parent;
   let pointers = '';
   for (; member?.type === 'pointer_declarator'; member = member.parent) pointers += '*';
-  const type = member?.childForFieldName('type');
-  if (!type || member?.parent?.type !== 'field_declaration_list') return unread;
-  const isConst = (node: SyntaxNode) => node.type === 'type_qualifier' && node.text === 'const';
+  const owner = member?.parent?.type === 'template_declaration' ? member.parent : member;
+  if (!member || owner?.parent?.type !== 'field_declaration_list') return unread;
+  const result = trailingType(fn) ?? { written: member, pointers };
+  const type = result.written.childForFieldName('type');
   const { row, column } = member.startPosition;
+  const isRead = type && type.type !== 'placeholder_type_specifier';
+  const cv = result.written.children.some(isConst) ? 'const ' : '';
   return {
-    type: (member.children.some(isConst) ? 'const ' : '') + type.text + pointers,
+    type: isRead ? cv + type.text + result.pointers : '',
     onConst: fn.children.some(isConst),
     startLine: row + 1,
     startCol: column,

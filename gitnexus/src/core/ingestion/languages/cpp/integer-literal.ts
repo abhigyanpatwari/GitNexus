@@ -215,29 +215,39 @@ const CHARACTER_PREFIXES: Partial<Record<CppParameterKind & string, string>> = {
 
 // Widths common to the provider's LP64 and LLP64 targets. Exclude long,
 // pointers and record layouts. The normalized base alone loses integer width.
+// Types are spelled "unsigned int" and template arguments "unsigned".
 export const BYTE_WIDTHS = new Map([
+  ['bool', 1],
   ['char', 1],
   ['signed char', 1],
   ['unsigned char', 1],
+  ['char8_t', 1],
   ['short', 2],
   ['unsigned short', 2],
+  ['char16_t', 2],
   ['int', 4],
+  ['unsigned', 4],
   ['unsigned int', 4],
+  ['char32_t', 4],
   ['float', 4],
   ['long long', 8],
   ['unsigned long long', 8],
   ['double', 8],
 ]);
 
+/** The value of sizeof(int), or the expression itself if the target decides it. */
+export function measuredSize(id: string): string {
+  const type = /^sizeof\((.*)\)$/.exec(id)?.[1];
+  return BYTE_WIDTHS.get(type ?? '')?.toString() ?? id;
+}
+
 export function boundIntegerId(text: string, kind: (CppParameterKind & string) | undefined) {
   let id = integerId(text, kind === 'auto');
   if (!kind || kind === 'auto' || kind === 'type') return id;
   // sizeof has type size_t. A fixed parameter converts it before forwarding
   // it to auto, even when we cannot compute the target-dependent value.
-  const measured = /^sizeof\((.*)\)$/.exec(id)?.[1];
-  const bytes = measured && BYTE_WIDTHS.get(measured);
-  if (measured && !bytes) return id + '\0' + kind;
-  if (bytes) id = String(bytes);
+  id = measuredSize(id);
+  if (id.startsWith('sizeof(')) return id + '\0' + kind;
   if (kind === 'value' || !/^-?\d+$/.test(id)) return id;
   if (kind === 'bool') return id === '0' ? 'false' : 'true';
   const prefix = CHARACTER_PREFIXES[kind];

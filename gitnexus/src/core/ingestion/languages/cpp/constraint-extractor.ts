@@ -572,27 +572,36 @@ function traitValue(node: SyntaxNode): ConstraintExpr | undefined {
   return { ...atom, name: atom.name + '_v', ...isUnqualified };
 }
 
+/** The condition of a return type such as enable_if_t<P, R>. */
+export type CppReturnGuard = ConstraintExpr & {
+  /** The name enable_if_t, if it is written without std::. It can be one of the project. */
+  readonly guardName?: string;
+};
+
 /** P in a return type such as enable_if_t<P, R>. A false P removes the
  * overload from the call. The constraint payload names the graph node and
  * the return type is not part of that name, so keep the two apart. */
 export function cppReturnGuard(
   declaration: SyntaxNode,
   fn: SyntaxNode,
-): ConstraintExpr | undefined {
+): CppReturnGuard | undefined {
   const trailing = childOfType(fn, 'trailing_return_type');
   const written = trailing
     ? childOfType(trailing, 'type_descriptor')?.childForFieldName('type')
     : declaration.childForFieldName('type');
-  const type = withoutStd(written?.type === 'dependent_type' ? written.firstNamedChild : written);
+  const named = written?.type === 'dependent_type' ? written.firstNamedChild : written;
+  const type = withoutStd(named);
   // The longer form is typename enable_if<P, R>::type.
   const isMember = type?.childForFieldName('name')?.text === 'type';
   const guard = isMember ? type.childForFieldName('scope') : type;
   if (guard?.type !== 'template_type') return;
-  if (guard.childForFieldName('name')?.text !== (isMember ? 'enable_if' : 'enable_if_t')) return;
+  const name = guard.childForFieldName('name')?.text;
+  if (name !== (isMember ? 'enable_if' : 'enable_if_t')) return;
   const first = guard.childForFieldName('arguments')?.namedChildren.find((arg) => !arg.isExtra);
   const condition = first?.type === 'type_descriptor' ? first.childForFieldName('type') : first;
   const expr = condition && parseAtomicOrBoolean(condition, true);
-  return expr && expr.kind !== 'unknown' ? expr : undefined;
+  if (!expr || expr.kind === 'unknown') return;
+  return type === named ? { ...expr, guardName: name } : expr;
 }
 
 /** Cached facts can come from a damaged file. */

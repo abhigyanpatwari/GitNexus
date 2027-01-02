@@ -637,6 +637,8 @@ function compareFullyRankedOverloads(
   rankFn: ConversionRankFn,
   argTypeClasses?: readonly ParameterTypeClass[],
 ): readonly RankedOverload[] {
+  const best = bestOverload(viable, rankFn, argTypeClasses);
+  if (best) return [best];
   const dominated = new Set<number>();
   for (let i = 0; i < viable.length; i++) {
     if (dominated.has(i)) continue;
@@ -649,6 +651,19 @@ function compareFullyRankedOverloads(
     }
   }
   return viable.filter((_, index) => !dominated.has(index));
+}
+
+/** The overload that is better than every other one. It replaces each overload it is
+ * compared with, so two passes find it without comparing all pairs. */
+function bestOverload(
+  viable: readonly RankedOverload[],
+  rankFn: ConversionRankFn,
+  argTypeClasses?: readonly ParameterTypeClass[],
+): RankedOverload | undefined {
+  const isBetter = (a: RankedOverload, b: RankedOverload) =>
+    pairwiseCompare(a, b, rankFn, argTypeClasses) < 0;
+  const best = viable.reduce((winner, next) => (isBetter(next, winner) ? next : winner));
+  return viable.every((other) => other === best || isBetter(best, other)) ? best : undefined;
 }
 
 interface RankedOverload {

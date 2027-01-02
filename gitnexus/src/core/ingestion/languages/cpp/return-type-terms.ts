@@ -18,7 +18,7 @@ import { canonicalCppTypeTerm } from './template-specialization.js';
 const TYPE_KEYWORD =
   /^(?:const|volatile|typename|template|class|struct|union|enum|sizeof|alignof|noexcept|decltype|true|false|nullptr)$/;
 
-const BUILTIN_WORDS = /(?<!\S)(?:(?:signed|unsigned|short|long|int|char|double)(?:\s|$))+/g;
+const BUILTIN_WORD = /^(?:signed|unsigned|short|long|int|char|double)$/;
 
 interface ReturnTypeLookup {
   readonly definitions: TemplateDefinitions;
@@ -138,6 +138,23 @@ function returnTypeNames(
   };
 }
 
+/** Write unsigned int in one way, but keep the words of a string literal. */
+function spellBuiltins(text: string[], tokens: readonly (readonly [string, boolean])[]) {
+  let words: number[] = [];
+  const join = () => {
+    const [first] = words;
+    if (first === undefined) return;
+    const type = typeSpelling(words.map((i) => text[i]).join(' '));
+    for (const i of words) text[i] = i === first ? type : '';
+    words = [];
+  };
+  for (const [i, [token, isCode]] of tokens.entries()) {
+    if (isCode && BUILTIN_WORD.test(token)) words.push(i);
+    else join();
+  }
+  join();
+}
+
 // An expression such as !is_integral_v<T> has no structure to compare. Its
 // tokens still distinguish two conditions, except where a name can be an alias.
 function expressionType(
@@ -148,8 +165,10 @@ function expressionType(
   aliased: (name: string) => string | undefined,
   nameOf: (id: string) => string,
 ) {
-  const tokens = Array.from(cppTemplateTokens(value));
+  // C++20 lets a declaration omit typename, so its definition can differ here.
+  const tokens = Array.from(cppTemplateTokens(value)).filter(([token]) => token !== 'typename');
   const text = tokens.map(([token]) => token);
+  spellBuiltins(text, tokens);
   for (const { start, end, name, applied } of writtenNames(tokens)) {
     if (CPP_FUNDAMENTAL_POINTEE.test(name)) continue;
     const found = resolve(name, owner, applied ? 'template' : undefined);
@@ -157,10 +176,10 @@ function expressionType(
     if (!known) open.add(name);
     text.fill('', start, end);
     text[start] = known || '?' + name;
+    // An alias of unsigned int can stand for unsigned.
+    if (known && CPP_FUNDAMENTAL_POINTEE.test(known)) text[start] = typeSpelling(known);
   }
-  // An alias of unsigned int can stand for unsigned.
-  const type = text.filter(Boolean).join(' ');
-  return type.replaceAll(BUILTIN_WORDS, (words) => typeSpelling(words) + ' ').trimEnd();
+  return text.filter(Boolean).join(' ');
 }
 
 function nameList(names: ReadonlySet<string>) {
@@ -190,7 +209,10 @@ export function cppReturnTypeIdentity(
   const args = argumentsOf(undefined, '<' + value + '>', owner, actual);
   const term = args && argumentTerms(args, shapes, nameOf)?.[0];
   // A concrete type we cannot read could be equal to any other type.
-  if (!term && !dependent) return { text: { type: value, open: value } };
+  if (!term && !dependent) {
+    const open = value.replaceAll(/\P{XID_Continue}+/gu, '_');
+    return { text: { type: '?' + open, open } };
+  }
   const unread = new Set<string>();
   const written = returnTypeNames(owner, conditions, resolve, unread);
   const aliasedArguments = templateArgumentKeys(definitions, written, facts, shapes);

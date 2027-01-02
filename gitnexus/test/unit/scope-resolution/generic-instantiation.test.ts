@@ -315,6 +315,12 @@ describe('extractTemplateArguments', () => {
     expect(typeApplicationArguments("Foo<'a, '1' /* x */, T>")).toEqual(["'a", "'1'", 'T']);
   });
 
+  it.each(['=', '==', '!=', '+='])('closes the list after the name operator%s', (operator) => {
+    expect(extractTemplateArguments(`Box<&S::operator${operator}>`)).toEqual([
+      '&S::operator' + operator,
+    ]);
+  });
+
   it('keeps word boundaries when compacting nested arguments for graph identity', () => {
     expect(
       extractTemplateArguments('Map< Pair < A, B >, Outer<Key\n Code>, Outer<KeyCode> >'),

@@ -697,6 +697,10 @@ function isAmbiguousClassName(simpleName: string): boolean {
   return (classIdentitiesBySimpleName.get(simpleName)?.size ?? 0) > 1;
 }
 
+export function isAmbiguousCppConversionClass(type: string): boolean {
+  return isAmbiguousClassName(type.split('::').at(-1) ?? '');
+}
+
 export function hasUniqueCppConversionClass(type: string): boolean {
   const name = type.split('::').at(-1) ?? '';
   return classIdentitiesBySimpleName.get(name)?.size === 1;

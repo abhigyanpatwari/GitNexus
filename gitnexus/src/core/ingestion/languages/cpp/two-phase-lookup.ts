@@ -31,6 +31,7 @@
 import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findEnclosingClassDef } from '../../scope-resolution/scope/walkers.js';
+import { cppPathWithoutArguments } from './template-parameters.js';
 import type { populateCppIncludedUsingClaims } from './using-bindings.js';
 
 type BaseImports = ReturnType<typeof populateCppIncludedUsingClaims> | undefined;
@@ -263,8 +264,10 @@ function dependentClassEntry(def: SymbolDefinition, parent: ScopeId | null) {
     file: def.filePath,
     nsPrefix,
     simple,
+    path: relativePath(nsPrefix, simple),
     lookupScope,
     specialized: !!def.templateArguments,
+    forward: !!def.isForwardDeclaration,
   };
 }
 
@@ -292,10 +295,13 @@ function addClassAtPath(prior: ClassEntry | ByFile | undefined, entry: ClassEntr
 function indexDependentClasses(parsedFiles: readonly ParsedFile[], imports: BaseImports) {
   const classesBySimpleName = new Map<string, ClassGroup>();
   const entryByNodeId = classEntriesById(parsedFiles);
+  const defined = new Set<string>();
+  for (const { path, specialized, forward } of entryByNodeId.values())
+    if (!specialized && !forward) defined.add(path);
   for (const entry of entryByNodeId.values()) {
     // A specialization can have its own dependent bases. Keep it as an
     // owner, but only the primary participates in lookup of the template name.
-    if (entry.specialized) continue;
+    if (entry.specialized || (entry.forward && defined.has(entry.path))) continue;
     const other = classesBySimpleName.get(entry.simple);
     if (!other) {
       classesBySimpleName.set(entry.simple, entry);
@@ -409,7 +415,8 @@ export function populateCppDependentBases(parsedFiles: ParsedFile[], imports?: B
     if (!paths) continue;
     const referenceSites = file.referenceSites.map((site) => {
       if (site.kind !== 'inherits') return site;
-      const match = paths.get(site.inScope)?.get(site.rawQualifiedName ?? site.name);
+      const written = cppPathWithoutArguments(site.rawQualifiedName ?? site.name);
+      const match = paths.get(site.inScope)?.get(written);
       if (!match) return site;
       // Bind an imported or nested base in its declaration scope. Preserve
       // the derived class as the structural owner of the EXTENDS edge.

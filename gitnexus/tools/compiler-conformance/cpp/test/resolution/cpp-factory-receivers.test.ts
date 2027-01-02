@@ -534,6 +534,46 @@ void twoArguments(Node& n) { auto q = ::convert<Node, Other>(n); q.run(); }`,
       ['renamed', 'Method:main.cpp:Other.run#0'],
       ['shared', 'Method:main.cpp:Node.run#0'],
       ['swapped', 'Method:main.cpp:Other.run#0'],
+      ['twoArguments', 'Method:main.cpp:Other.run#0'],
+    ]);
+  });
+});
+
+describe('C++ arrows with a trailing return type or template parameters', () => {
+  const result = useFixture('cpp-other-arrow-declarations', {
+    'main.cpp': `struct Node { void run(); void run() const; };
+struct Other { void run(); };
+struct Single { void run(); };
+template<class T> struct Trailing { T* p; auto operator->() const -> T*; void run(); };
+struct Constant { auto operator->() const -> const Node*; void run(); };
+struct Member { template<class U = void> Node* operator->() const; void run(); };
+struct Chained { auto operator->() const -> Constant; void run(); };
+struct Starred { template<class U> Other* operator->*(U) const; Node* operator->(); void run(); };
+struct Deduced { Node* p; auto operator->() const { return p; } void run(); };
+template<class T> Trailing<T> trailing();
+Constant constant();
+Member member();
+Chained chained();
+Starred starred();
+Deduced deduced();
+void ofTrailing() { auto x = trailing<Single>(); x->run(); }
+void ofTrailingCall() { trailing<Single>()->run(); }
+void ofConstant() { auto x = constant(); x->run(); }
+void ofMember() { auto x = member(); x->run(); }
+void ofChained() { auto x = chained(); x->run(); }
+void ofStarred() { auto x = starred(); x->run(); }
+void ofDeduced() { auto x = deduced(); x->run(); }`,
+  });
+
+  // ofDeduced has no call: the returned type is only known from the body.
+  it('reads the type behind the parameter list', () => {
+    expect(memberCalls(result())).toEqual([
+      ['ofChained', 'Method:main.cpp:Node.run#0$const'],
+      ['ofConstant', 'Method:main.cpp:Node.run#0$const'],
+      ['ofMember', 'Method:main.cpp:Node.run#0'],
+      ['ofStarred', 'Method:main.cpp:Node.run#0'],
+      ['ofTrailing', 'Method:main.cpp:Single.run#0'],
+      ['ofTrailingCall', 'Method:main.cpp:Single.run#0'],
     ]);
   });
 });
@@ -604,6 +644,8 @@ template<class T> const auto& constReference() { static T x; return x; }
 template<class T> auto& constObject() { static const T x{}; return x; }
 template<class T> auto copy() { static T x; T& r = x; return r; }
 template<class T> auto&& forwarding() { static T x; return x; }
+template<class T> auto&& expiring() { return T{}; }
+template<class T> const auto&& constExpiring() { return T{}; }
 template<class T> const auto constCopy() { return T{}; }
 template<class T> const auto* constPointer() { static T x; T* p = &x; return p; }
 template<class T> auto trailing() -> decltype(auto) { static T x; T& r = x; return r; }
@@ -616,6 +658,9 @@ void constReference() { api::constReference<Item>().pick(); }
 void constObject() { api::constObject<Item>().pick(); }
 void copy() { api::copy<Item>().pick(); }
 void forwarding() { api::forwarding<Item>().pick(); }
+void expiring() { api::expiring<Item>().pick(); }
+void expiringConst() { api::expiring<const Item>().pick(); }
+void constExpiring() { api::constExpiring<Item>().pick(); }
 void constCopy() { api::constCopy<Item>().pick(); }
 void constPointer() { api::constPointer<Item>()->pick(); }
 void trailing() { api::trailing<Item>().pick(); }`,
@@ -626,11 +671,14 @@ void trailing() { api::trailing<Item>().pick(); }`,
     expect(memberCalls(result())).toEqual([
       ['autoReference', pick + 'none-lvalue'],
       ['constCopy', pick + 'const-lvalue'],
+      ['constExpiring', pick + 'const-lvalue'],
       ['constObject', pick + 'const-lvalue'],
       ['constPointer', pick + 'const-lvalue'],
       ['constReference', pick + 'const-lvalue'],
       ['constant', pick + 'const-lvalue'],
       ['copy', pick + 'none-rvalue'],
+      ['expiring', pick + 'none-rvalue'],
+      ['expiringConst', pick + 'const-lvalue'],
       ['forwarding', pick + 'none-lvalue'],
       ['reference', pick + 'none-lvalue'],
       ['trailing', pick + 'none-lvalue'],

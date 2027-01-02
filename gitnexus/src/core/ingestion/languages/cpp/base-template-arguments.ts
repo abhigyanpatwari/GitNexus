@@ -624,16 +624,6 @@ export function unreadSpecializations(
   });
 }
 
-/** A size that is not known can equal every number except zero, and every other size. */
-function mayEqualSize(left: CppTypeTerm, right: CppTypeTerm): boolean {
-  if (left.kind !== 'named' || right.kind !== 'named' || left.name === right.name) return false;
-  const names = [left.name, right.name];
-  return (
-    names.some((name) => name.startsWith('sizeof(')) &&
-    names.every((name) => /^(?:sizeof\(|[1-9])/.test(name))
-  );
-}
-
 export function specializedBase(
   primary: SymbolDefinition,
   candidates: readonly SymbolDefinition[],
@@ -643,17 +633,13 @@ export function specializedBase(
   const terms = argumentTerms(wanted, shapes);
   if (!terms) return;
   let incomplete = false;
-  let openSize = false;
   const match = matchCppSpecializationTerms(candidates, terms, (def, paramNames) => {
     const patterns = specializationTerms(def, paramNames, primary, argumentsOf, shapes, facts);
     if (!patterns) incomplete = true;
-    openSize ||= !!patterns?.some((term, i) => mayEqualSize(term, terms[i]));
     return patterns;
   });
   // The matcher returns an exact specialization before visiting partials.
   // Only an unparsed pattern in a tier we actually searched can block it.
   if (incomplete || match === 'ambiguous') return;
-  // Another specialization with that value would be a better match than these.
-  if (openSize && (!match[0] || match[0].typeParameters?.length)) return;
   return match[0] ?? primary;
 }

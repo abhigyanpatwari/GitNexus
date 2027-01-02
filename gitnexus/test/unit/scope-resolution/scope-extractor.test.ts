@@ -372,6 +372,22 @@ describe('Pass 2: declarations + local bindings', () => {
     expect(result.localDefs[0]!.isSynthetic).toBe(true);
   });
 
+  it('marks a class that is declared without a body', () => {
+    const result = extract(
+      [
+        scopeMatch('module', 1, 0, 100, 0),
+        declMatch('class', 'Box', 5, 0, 5, 10, {
+          '@declaration.forward': cap('@declaration.forward', 5, 0, 5, 10),
+        }),
+        declMatch('class', 'Box', 7, 0, 10, 0),
+      ],
+      'box.h',
+      mockProvider(),
+    );
+
+    expect(result.localDefs.map((def) => def.isForwardDeclaration)).toEqual([true, undefined]);
+  });
+
   it('honors `provider.bindingScopeFor` to hoist a binding to an outer scope', () => {
     // Treat every declaration as hoisted to the module scope.
     const result = extract(

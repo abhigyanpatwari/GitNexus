@@ -16,7 +16,12 @@ import type { ScopeResolutionIndexes } from '../../../../src/core/ingestion/mode
  *      This is the failure mode the index introduces; nothing else covers it.
  */
 
-import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import {
+  buildScopeTree,
+  type ParsedFile,
+  type ScopeId,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   clearCppInlineNamespaces,
@@ -26,7 +31,7 @@ import {
 } from '../../../../src/core/ingestion/languages/cpp/inline-namespaces.js';
 import { resolveCppQualifiedNamespaceMember } from '../../../../src/core/ingestion/languages/cpp/qualified-namespace-call.js';
 
-const NO_SCOPES = {} as unknown as ScopeResolutionIndexes;
+const NO_SCOPES = { scopeTree: buildScopeTree([]) } as unknown as ScopeResolutionIndexes;
 
 interface ScopeSpec {
   readonly id: string;
@@ -365,6 +370,7 @@ describe('splitCppQualifiedCallee', () => {
     ['rp::make', { receiver: 'rp', member: 'make' }],
     ['Box<&S::operator=>::make', { receiver: 'Box<&S::operator=>', member: 'make' }],
     ['Box<&S::operator =>::make<int>', { receiver: 'Box<&S::operator =>', member: 'make<int>' }],
+    ['Box<&S::operator==>::make', { receiver: 'Box<&S::operator==>', member: 'make' }],
     ['a::b::make', { receiver: 'a::b', member: 'make' }],
     ['ns::Box<a::B>::make', { receiver: 'ns::Box<a::B>', member: 'make' }],
     [
@@ -381,7 +387,8 @@ describe('splitCppQualifiedCallee', () => {
       { receiver: 'ns', member: 'make<sizeof(R"tag(<"//::>)tag")>' },
     ],
     ['make', undefined],
-    ['::make', undefined],
+    ['::make', { receiver: '::', member: 'make' }],
+    ['::', undefined],
     ['Box<a::B>', undefined],
   ])('%s -> %j', (callee, expected) => {
     expect(splitCppQualifiedCallee(callee)).toEqual(expected);

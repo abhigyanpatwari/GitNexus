@@ -170,8 +170,14 @@ export function cppEnclosingTypeSegment(
 interface Bracket {
   /** The end of the lambda introducer or subscript that precedes this text. */
   introducer?: number;
+  /** Whether a parameter list follows the introducer, so that it is not a subscript. */
+  isLambda?: boolean;
   /** For a brace, where it starts and the introducer it can belong to. */
-  readonly body?: { readonly start: number; readonly introducer: number };
+  readonly body?: {
+    readonly start: number;
+    readonly introducer: number;
+    readonly isLambda?: boolean;
+  };
   /** Whether this is the template parameter list of a lambda. */
   readonly template?: boolean;
   /** Open template lists inside that one. */
@@ -179,8 +185,8 @@ interface Bracket {
 }
 
 // A lambda can shadow a global in its parameter lists and its body. A subscript
-// followed by a braced initializer has no statement, and cannot introduce a
-// local binding.
+// followed by a braced initializer has neither parameters nor a statement, and
+// cannot introduce a local binding.
 class LambdaScanner {
   /** From each introducer to the end of its body, without nested lambdas. */
   readonly ranges: (readonly [start: number, end: number])[] = [];
@@ -192,14 +198,17 @@ class LambdaScanner {
     const { introducer, template, angles } = this.bracket;
     if ('([{'.includes(ch) || (ch === '<' && introducer !== undefined)) this.open(ch, at);
     else if (')]}'.includes(ch)) this.close(ch, at);
-    else if (ch === '>' && template && !angles) this.leave();
-    else if (ch === ';') this.statement = at;
+    else if (ch === '>' && template && !angles) {
+      this.leave();
+      this.bracket.isLambda = true;
+    } else if (ch === ';') this.statement = at;
     else this.scanHeader(ch);
   }
 
   private open(ch: string, start: number) {
-    const { introducer } = this.bracket;
-    const body = ch === '{' && introducer !== undefined ? { start, introducer } : undefined;
+    const { introducer, isLambda } = this.bracket;
+    const body =
+      ch === '{' && introducer !== undefined ? { start, introducer, isLambda } : undefined;
     this.outer.push(this.bracket);
     this.bracket = { angles: 0, body, template: ch === '<' };
   }
@@ -215,7 +224,8 @@ class LambdaScanner {
     while (this.bracket.template) this.leave();
     const body = this.leave();
     if (ch !== ')') this.bracket.introducer = ch === ']' ? at : undefined;
-    if (!body || this.statement < body.start) return;
+    this.bracket.isLambda = ch === ')' && this.bracket.introducer !== undefined;
+    if (!body || (!body.isLambda && this.statement < body.start)) return;
     // An enclosing lambda ends after the ones inside it, and replaces them.
     while ((this.ranges.at(-1)?.[0] ?? -1) > body.introducer) this.ranges.pop();
     this.ranges.push([body.introducer, at]);
@@ -232,7 +242,8 @@ class LambdaScanner {
 /** Whether an offset is in a lambda. Ask for the offsets in ascending order. */
 function insideLambda(written: string) {
   const scanner = new LambdaScanner();
-  if (written.includes(';')) for (const i of syntaxOffsets(written)) scanner.scan(written[i], i);
+  if (written.includes(']') && written.includes('{'))
+    for (const i of syntaxOffsets(written)) scanner.scan(written[i], i);
   const { ranges } = scanner;
   let next = 0;
   return (i: number) => {

@@ -24,7 +24,11 @@
 import type { ParameterTypeClass } from 'gitnexus-shared';
 import type { ConversionRankFn } from '../../scope-resolution/passes/overload-narrowing.js';
 import { normalizeCppParamType } from './arity-metadata.js';
-import { cppNestedConversionType, hasIndexedCppNestedClass } from './member-lookup.js';
+import {
+  cppNestedConversionType,
+  hasIndexedCppNestedClass,
+  withoutCppClassAlias,
+} from './member-lookup.js';
 import {
   arrayReferenceBindingRank,
   compareCppConversions,
@@ -33,11 +37,13 @@ import {
   isOpenStandardConversion,
   isSameConversionType,
   standardStringViewRank,
+  withoutEnumKind,
 } from './standard-conversions.js';
 import {
   cppUserDefinedConversionOrder,
   cppUserDefinedConversionRank,
   hasUniqueCppConversionClass,
+  isAmbiguousCppConversionClass,
   isInvalidCppConversion,
   isOpenUserDefinedConversion,
   mayHaveOtherCppConversion,
@@ -77,11 +83,30 @@ interface BracedInitArgType {
 export const cppConversionRank: ConversionRankFn & {
   compare: typeof compareCppConversions;
   mayConvert: typeof mayConvertClass;
-} = Object.assign(rankConversion, {
-  compare: compareConversions,
-  rejects: knownMismatch,
-  mayConvert: mayConvertClass,
-});
+} = Object.assign(
+  (argType: string, paramType: string, arg?: ParameterTypeClass, param?: ParameterTypeClass) => {
+    const argument = arg && withoutCppClassAlias(arg);
+    const parameter = param && withoutCppClassAlias(param);
+    return rankConversion(
+      argument === arg ? argType : argument.base,
+      parameter === param ? paramType : parameter.base,
+      argument,
+      parameter,
+    );
+  },
+  {
+    compare: (left: number, right: number, ...shapes: (ParameterTypeClass | undefined)[]) =>
+      compareConversions(
+        left,
+        right,
+        ...shapes.map((shape) => shape && withoutCppClassAlias(shape)),
+      ),
+    rejects: (argument: ParameterTypeClass, parameter: ParameterTypeClass) =>
+      knownMismatch(withoutCppClassAlias(argument), withoutCppClassAlias(parameter)),
+    mayConvert: (argument: ParameterTypeClass, parameter: ParameterTypeClass) =>
+      mayConvertClass(withoutCppClassAlias(argument), withoutCppClassAlias(parameter)),
+  },
+);
 
 function knownConversionType(type: ParameterTypeClass): boolean {
   if (type.indirection === 'unknown') return false;
@@ -136,15 +161,19 @@ function isOpenConversion(
 /** Box<T> takes the type of the argument if T can be deduced. */
 function deducesArguments({ templateArguments }: ParameterTypeClass): boolean {
   const names = templateArguments?.flatMap(
-    (argument) => argument.match(/[\p{XID_Continue}]+/gu) ?? [],
+    (argument) => argument.match(/\p{XID_Continue}+/gu) ?? [],
   );
   return !!names?.some(isCppTemplateParameterName);
 }
 
-/** The order of an open conversion relative to a proven one. Positive if it is worse. */
+/** The order of an open conversion relative to a proven one. Positive if it is worse.
+ * The name A can stand for a class A and for n::A. An argument that is proven to be of
+ * one overload's type cannot also have the type of the other one. That reasoning needs
+ * two classes, because a single class can have an alias that names it twice. */
 function openOrder(order: number, provenRank: number, open: ParameterTypeClass): number {
   if (order > 0) return 1;
-  if (order === 0 && provenRank < 1) return deducesArguments(open) ? 0 : 1;
+  const isOther = order === 0 || isAmbiguousCppConversionClass(open.base);
+  if (provenRank < 1 && isOther) return deducesArguments(open) ? 0 : 1;
   return Number.NaN;
 }
 
@@ -259,7 +288,8 @@ function qualifiedConversionName(name: string, shape?: ParameterTypeClass): stri
   // Compare the enclosing specialization even when the string path lost it.
   // The terminal arguments can still contain slots to be deduced.
   if (shape?.base.includes('>::')) return shape.base;
-  return shape?.base.endsWith('::' + name) ? shape.base : name;
+  const written = withoutEnumKind(shape?.base ?? name);
+  return written.endsWith('::' + name) ? written : name;
 }
 
 function parseBracedInitArgType(argType: string): BracedInitArgType | undefined {

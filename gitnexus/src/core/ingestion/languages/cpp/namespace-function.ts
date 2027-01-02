@@ -10,6 +10,7 @@ import {
 } from './captures.js';
 import { extractCppTemplateConstraints } from './constraint-extractor.js';
 import { cppDeclarationOf, findCppFunctionDeclarator } from './detached-member-owner.js';
+import { cppNodePosition } from './member-lookup.js';
 import {
   CppNamespaceTypes,
   cppFileReturnIdentity,
@@ -18,7 +19,11 @@ import {
   type CppTemplateReturn,
 } from './return-type-identity.js';
 import { comparableReturnTypes } from './return-type-terms.js';
-import { cppDependentReturnType, cppTemplateParameterName } from './template-parameters.js';
+import {
+  cppDependentReturnType,
+  cppPathWithoutArguments,
+  cppTemplateParameterName,
+} from './template-parameters.js';
 import { cppTemplateSignature } from './template-signature.js';
 
 type Qualifier = (node: SyntaxNode, name: string) => string;
@@ -146,7 +151,7 @@ function templateOverloadSignature(
     dependent: !!cppDependentReturnType(result, params.map(cppTemplateParameterName)),
     params,
     scope,
-    at: declaration.startIndex,
+    at: cppNodePosition(declaration),
   };
 }
 
@@ -178,7 +183,7 @@ function returnSuffixes(templates: readonly TemplateOverload[], types: CppNamesp
     const identity = JSON.stringify([key, type]);
     const spelling = first.get(identity) ?? value;
     first.set(identity, spelling);
-    suffixes.set(id, '~return:' + encodeURIComponent(spelling));
+    suffixes.set(id, returnSuffix('', spelling));
   }
   return suffixes;
 }
@@ -210,8 +215,35 @@ function graphOverloads(
   }
 }
 
+/** Two member templates can differ only in the guard of their return type, such as
+ * enable_if_t<P> f(T) and enable_if_t<!P> f(T). A body outside of the class has the
+ * same owner and the same suffix. */
+function guardedMemberSuffixes(root: SyntaxNode, qualify: Qualifier) {
+  const members = root.descendantsOfType('template_declaration').flatMap((template) => {
+    const node = template.lastNamedChild;
+    const declarator = node && findCppFunctionDeclarator(node);
+    const name = declarator?.childForFieldName('declarator');
+    const isBody = name?.type === 'qualified_identifier';
+    if (!isBody && template.parent?.type !== 'field_declaration_list') return [];
+    const result = extractCppDeclarationReturnType(node, declarator);
+    if (!result?.includes('enable_if')) return [];
+    const scope = isBody ? cppPathWithoutArguments(name.text) : name?.text;
+    const path = qualify(node, scope ?? '').replaceAll('::', '.');
+    const { key, suffix } = signature(node);
+    const value = normalizeCppTemplateArgType(result);
+    return { id: node.id, key: JSON.stringify([path, key]), suffix, value };
+  });
+  const shared = sharedSignatures(members, (member) => member);
+  return members
+    .filter(({ key }) => shared.has(key))
+    .map(({ id, suffix, value }) => [id, returnSuffix(suffix, value)] as const);
+}
+
+const returnSuffix = (suffix: string, type: string) =>
+  `${suffix}~return:${encodeURIComponent(type)}`;
+
 function namespaceSuffixes(root: SyntaxNode, qualify: Qualifier) {
-  const suffixes = new Map<number, string>();
+  const suffixes = new Map(guardedMemberSuffixes(root, qualify));
   const { functions, types } = namespaceFunctions(root);
   for (const group of functions.values()) {
     if (group.length < 2) continue;

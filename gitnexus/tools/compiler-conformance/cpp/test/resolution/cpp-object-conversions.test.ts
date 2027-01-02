@@ -469,6 +469,9 @@ void deduced(FromBox b) {}
 template<class T> void deduced(const Box<T>& b) {}
 void view(int n) {}
 void view(std::string_view s) {}
+struct Volatile { Volatile(const volatile std::string& s) {} };
+void changing(std::string_view s) {}
+void changing(Volatile s) {}
 namespace app {
 struct Part {};
 void pointer(Box<Part>* b) {}
@@ -482,6 +485,7 @@ void sharedOther(std::shared_ptr<Other> p) { pointee(p); }
 void shortName(shared_ptr<Item> p) { spelled(p); }
 void openArgument(Box<Item> b) { deduced(b); }
 void text(const std::string& s) { view(s); }
+void volatileText(volatile std::string& s) { changing(s); }
 void qualified(Box<app::Part>* b) { app::pointer(b); }`,
   });
 
@@ -500,6 +504,42 @@ void qualified(Box<app::Part>* b) { app::pointer(b); }`,
       ['sharedOther', 'pointee#1~std::shared_ptr<Other>'],
       ['shortName', 'spelled#1~std::shared_ptr<Item>'],
       ['text', 'view#1~string_view'],
+      ['volatileText', 'changing#1~Volatile'],
+    ]);
+  });
+});
+
+describe('C++ overloads on instances with types from other libraries', () => {
+  const result = useFixture('cpp-open-instance-overloads', {
+    'main.cpp': `#include <cstddef>
+#include <cstdint>
+#include <memory>
+using std::shared_ptr;
+template<class T> struct Box {};
+void two(Box<std::uint32_t>*) {}
+void two(const Box<std::size_t>*) {}
+void one(Box<std::uint32_t>*) {}
+void one(const Box<std::uint32_t>*) {}
+void other(std::shared_ptr<char>) {}
+void other(...) {}
+void unknown(Box<std::uint64_t>* b) { two(b); }
+void sameType(Box<std::uint32_t>* b) { one(b); }
+void constant(const Box<std::uint32_t>* b) { one(b); }
+void shortName(shared_ptr<int> p) { other(p); }
+void sameShortName(shared_ptr<char> p) { other(p); }`,
+  });
+
+  // unknown has no call: std::uint64_t is std::size_t on some targets only.
+  it('does not take two instances for one type', () => {
+    const targets = getRelationships(result(), 'CALLS').map(({ source, rel }) => [
+      source,
+      rel.targetId.replace(/^.*?:.*?:/, ''),
+    ]);
+    expect(targets.sort()).toEqual([
+      ['constant', 'one#1~Box~shape:Box:const:pointer:1'],
+      ['sameShortName', 'other#1~std::shared_ptr<char>'],
+      ['sameType', 'one#1~Box~shape:Box:none:pointer:1'],
+      ['shortName', 'other'],
     ]);
   });
 });

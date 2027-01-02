@@ -839,6 +839,7 @@ function buildDefFromDeclarationMatch(
   const isExplicit = parseBooleanCapture(match['@declaration.is-explicit']);
   const isDeleted = parseBooleanCapture(match['@declaration.is-deleted']);
   const isSynthetic = parseBooleanCapture(match['@declaration.is-synthetic']);
+  const isForwardDeclaration = match['@declaration.forward'] !== undefined;
   const restrictedVisibility =
     facts?.restrictedVisibility ?? match['@declaration.restricted-visibility']?.text;
   const typeNamespaceOnly = match['@declaration.type-namespace-only'] !== undefined;
@@ -886,6 +887,7 @@ function buildDefFromDeclarationMatch(
     ...(isOverloadSignature ? { isOverloadSignature: true } : {}),
     ...(isDeleted === true ? { isDeleted: true } : {}),
     ...(isSynthetic === true ? { isSynthetic: true } : {}),
+    ...(isForwardDeclaration && { isForwardDeclaration }),
     ...(restrictedVisibility !== undefined ? { restrictedVisibility } : {}),
     ...(typeNamespaceOnly ? { typeNamespaceOnly: true as const } : {}),
     ...(valueNamespaceRestrictions && { valueNamespaceRestrictions }),
@@ -2622,6 +2624,7 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@declaration.literal-member-name',
   '@declaration.graph-position',
   '@declaration.is-synthetic',
+  '@declaration.forward',
   '@declaration.is-exported',
   '@declaration.var-owner',
   '@declaration.property-owner-origin',

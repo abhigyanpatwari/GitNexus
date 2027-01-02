@@ -106,11 +106,12 @@ export function cppStandardFactoryElement(spelling: string, isStandard: (name: s
 // Extraction can expose a provisional element type. The qualified call
 // spelling survives for finalization, where namespace bindings are visible.
 function cppBindingTypeName(type: string, source: TypeRef['source']) {
-  if (source === 'constructor-inferred') {
-    const element = cppStandardFactoryElement(type, (ns) => ns === 'std' || ns === '::std');
-    if (element) return normalizeCppTypeName(element, { preserveGlobal: true });
-  }
-  return normalizeCppTypeName(type);
+  if (source !== 'constructor-inferred') return normalizeCppTypeName(type);
+  const element = cppStandardFactoryElement(type, (ns) => ns === 'std' || ns === '::std');
+  if (element) return normalizeCppTypeName(element, { preserveGlobal: true });
+  // Without its "::", ::make would be looked up in the enclosing namespaces first.
+  const preserveGlobal = type.startsWith('::') && cppQualifiedTail(type) === type.slice(2).trim();
+  return normalizeCppTypeName(type, { preserveGlobal });
 }
 
 function cppFieldSpelling(type: string, effectiveType: string): string | undefined {

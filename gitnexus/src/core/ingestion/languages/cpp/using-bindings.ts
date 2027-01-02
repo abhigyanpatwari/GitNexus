@@ -250,15 +250,17 @@ function linkNamespaceChildren(nodes: ReadonlyMap<ScopeId, NamespaceNode>): void
 type Located = Pick<Scope, 'filePath' | 'range'>;
 type IncludesOf = (file: ParsedFile) => Iterable<HeaderEvent>;
 
-/** The first include of each file that reads a library header which is not
- * indexed. A missing project header does not show that ::std exists. */
+/** The first include of each file that reads a standard header which is not
+ * indexed. Only these have no directory and no extension, as in <vector>. Any
+ * other missing header does not show that ::std exists. */
 function missingLibraryHeaders(
   parsedFiles: readonly ParsedFile[],
   includesOf: IncludesOf,
 ): Located[] {
   return parsedFiles.flatMap((file) => {
     const library = file.parsedImports.filter(
-      (include) => include.kind === 'wildcard' && include.isSystem,
+      (include) =>
+        include.kind === 'wildcard' && include.isSystem && !/[./]/.test(include.targetRaw ?? ''),
     );
     if (!library.length) return [];
     const found = new Set(Array.from(includesOf(file), ({ range }) => range.startLine));
@@ -384,9 +386,9 @@ function aliasDestination(
     if (bound === null || bound === 'std') return bound;
     const target = bound ?? name;
     if (opened(target)) return target;
-    // An unindexed library header still declares ::std directly. That hides
-    // any std nominated by a using-directive in the global namespace.
-    if (absolute && name === 'std' && libraryHeaders.some(visible)) return name;
+    // An unindexed library header still declares ::std. A using-directive can
+    // make plain std ambiguous, but ::std finds this declaration first.
+    if (name === 'std' && libraryHeaders.some(visible)) return name;
   };
   const lookup = (path: string, part: string, unqualified: boolean) => {
     const pending = new Set([path]);

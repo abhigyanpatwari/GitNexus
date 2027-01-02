@@ -168,7 +168,7 @@ void unknownSize(Store<sizeof(Item)> s) { s.run(); }
 void number(Store<5> s) { s.run(); }`,
   });
 
-  it('compares only sizes that every target agrees on', () => {
+  it('compares only sizes that LP64 and LLP64 targets agree on', () => {
     const targets = getRelationships(result(), 'CALLS').map(({ source, rel }) => [
       source,
       rel.targetId.replace(/^\w+:|#.*$/g, ''),
@@ -177,6 +177,80 @@ void number(Store<5> s) { s.run(); }`,
       ['fixedSize', 'special.h:Store<4>.run'],
       ['number', 'store.h:Store.run'],
       ['otherSize', 'store.h:Store.run'],
+    ]);
+  });
+});
+
+describe('C++ class specializations on the size of a built-in type', () => {
+  const result = useFixture('cpp-sizeof-builtin', {
+    'main.cpp': `template<unsigned long N> struct Store { void run() {} };
+template<> struct Store<1> { void run() {} };
+template<> struct Store<2> { void run() {} };
+template<> struct Store<4> { void run() {} };
+template<> struct Store<8> { void run() {} };
+template<int N, class T> struct Pair { void run() {} };
+template<> struct Pair<sizeof(long), int> { void run() {} };
+template<class...> struct List { void run() {} };
+template<class T> struct List<T, int> { void run() {} };
+template<int...> struct Numbers { void run() {} };
+template<> struct Numbers<1, sizeof(long)> { void run() {} };
+void unsignedInt(Store<sizeof(unsigned)> s) { s.run(); }
+void boolean(Store<sizeof(bool)> s) { s.run(); }
+void unsignedShort(Store<sizeof(unsigned short int)> s) { s.run(); }
+void longLong(Store<sizeof(unsigned long long int)> s) { s.run(); }
+void constInt(Store<sizeof(const int)> s) { s.run(); }
+void character(Store<sizeof(char16_t)> s) { s.run(); }
+void otherType(Pair<8, double> p) { p.run(); }
+void sameSize(Pair<sizeof(long), int> p) { p.run(); }
+void impossibleSize(Pair<0, int> p) { p.run(); }
+void targetSize(Pair<8, int> p) { p.run(); }
+void shorter(List<char> l) { l.run(); }
+void sameLength(List<char, int> l) { l.run(); }
+void shorterNumbers(Numbers<1> n) { n.run(); }`,
+  });
+
+  // targetSize has no call: long has 4 or 8 bytes.
+  it('leaves only a size open that depends on the target', () => {
+    const targets = getRelationships(result(), 'CALLS').map(({ source, rel }) => [
+      source,
+      rel.targetId.replace(/^\w+:main\.cpp:|\.run#.*$/g, ''),
+    ]);
+    expect(targets.sort()).toEqual([
+      ['boolean', 'Store<1>'],
+      ['character', 'Store<2>'],
+      ['constInt', 'Store<4>'],
+      ['impossibleSize', 'Pair'],
+      ['longLong', 'Store<8>'],
+      ['otherType', 'Pair'],
+      ['sameLength', 'List<T, int>'],
+      ['sameSize', 'Pair<sizeof(long), int>'],
+      ['shorter', 'List'],
+      ['shorterNumbers', 'Numbers'],
+      ['unsignedInt', 'Store<4>'],
+      ['unsignedShort', 'Store<2>'],
+    ]);
+  });
+});
+
+describe('C++ bases from an unnamed namespace', () => {
+  const result = useFixture('cpp-unnamed-namespace-base', {
+    'main.cpp': `namespace n {
+namespace { struct Outer { struct Base { void run() {} }; }; }
+struct Hidden : Outer::Base {};
+}
+namespace m { struct Outer { struct Base { void run() {} }; }; struct Named : Outer::Base {}; }
+struct Outer { struct Base { void run() {} }; };
+struct Global : Outer::Base {};
+void hidden(n::Hidden x) { x.run(); }
+void named(m::Named x) { x.run(); }
+void global(Global x) { x.run(); }`,
+  });
+
+  it('prefers the base in the namespace of the class', () => {
+    expect(calls(result())).toEqual([
+      ['global', 'Method:main.cpp:Outer.Base.run#0'],
+      ['hidden', expect.stringMatching(/^Method:main\.cpp:n\.@\w+\.Outer\.Base\.run#0$/)],
+      ['named', 'Method:main.cpp:m.Outer.Base.run#0'],
     ]);
   });
 });
@@ -633,6 +707,7 @@ describe('C++ return types declared in the same file', () => {
     'main.cpp': `typedef struct { int x; } First, *Pointer, Second;
 typedef struct Tag { int x; } Named;
 struct Other {};
+using Code = int;
 namespace api {
 template<class T> First joined(T);
 template<class T> Second joined(T) { return {}; }
@@ -650,6 +725,13 @@ template<class T> Other early(T);
 template<class T> v1::Item inlined(T);
 template<class T> lib::Item inlined(T) { return {}; }
 inline namespace v2 { struct Item {}; }
+template<class T> Code conditional(T);
+template<class T> Other conditional(T);
+#if WIDE
+using Code = long;
+#else
+using Code = char;
+#endif
 }
 void joined() { api::joined(1); }
 void pointer() { api::pointer(1); }
@@ -671,6 +753,7 @@ void inlined() { lib::inlined(1); }`,
   it('separates types that differ where the function is declared', () => {
     expect(returnNames(result(), /^layered$/)).toEqual(['First', 'Pointer']);
     expect(returnNames(result(), /^early$/)).toEqual(['Item', 'Other']);
+    expect(returnNames(result(), /^conditional$/)).toEqual(['Code', 'Other']);
   });
 });
 
@@ -689,6 +772,10 @@ template<class T> std::enable_if_t<(sizeof(T) > 0), R> joined(T);
 template<class T> std::enable_if_t<(sizeof(T) > 0), S> joined(T) { return {}; }
 template<class T> std::enable_if_t<(sizeof(T) > 0), U> number(T);
 template<class T> std::enable_if_t<(sizeof(T) > 0), unsigned int> number(T) { return 1; }
+template<class T> decltype(pick(T{}, "int")) text(T);
+template<class T> decltype(pick(T{}, "signed int")) text(T);
+template<class T> decltype(sizeof(unsigned) + T{}) words(T);
+template<class T> decltype(sizeof(unsigned int) + T{}) words(T) { return {}; }
 }
 void joined() { api::joined(1); }
 void number() { api::number(1); }`,
@@ -700,6 +787,14 @@ void number() { api::number(1); }`,
       'std::enable_if_t<!held<T>, W>',
     ]);
     expect(calls(result()).map(([source]) => source)).toEqual(['joined', 'number']);
+  });
+
+  it('compares the words of a type but the exact text of a string', () => {
+    expect(returnNames(result(), /^words$/)).toEqual(['']);
+    expect(returnNames(result(), /^text$/)).toEqual([
+      'decltype(pick(T{}, "int"))',
+      'decltype(pick(T{}, "signed int"))',
+    ]);
   });
 });
 
@@ -799,6 +894,15 @@ namespace N { namespace { struct X { void stop(); }; } }`,
   it('ignores an unnamed namespace that follows the function', () => {
     expect(calls(result())).toEqual([['before', 'Method:main.cpp:N.X.run#0']]);
   });
+
+  const sameLine = useFixture('cpp-later-class-same-line', {
+    'main.cpp': `namespace N { void early(N::X x) { x.run(); } namespace { struct X { void run() {} }; } }
+void late(N::X x) { x.run(); }`,
+  });
+
+  it('also ignores one that follows on the same line', () => {
+    expect(getRelationships(sameLine(), 'CALLS').map(({ source }) => source)).toEqual(['late']);
+  });
 });
 
 describe('C++ lambda parameters in a template argument', () => {
@@ -809,15 +913,24 @@ template<int> struct Box;
 template<> struct Box<[]<class N = Local, int i = N::value>() { return i; }()> { struct Inner {}; };
 template<> struct Box<[]<class N = Local, int i = ::N::value>() { return i; }()> { struct Inner {}; };
 template<> struct Box<[]<class N = Local, int i = int{3}, int k = [] { return 1; }(), int j = ::N::value>() { return i + j + k; }()> { struct Inner {}; };
-template<> struct Box<[] { return 31; }() + ::N::value> { struct Inner {}; };`,
+template<> struct Box<[] { return 31; }() + ::N::value> { struct Inner {}; };
+template<class> struct Empty;
+template<> struct Empty<decltype([]<class N> requires (N::value > 0) {})> { struct Inner {}; };
+template<> struct Empty<decltype([]<class N> requires (::N::value > 0) {})> { struct Inner {}; };`,
   });
 
   it('keeps the :: of a name that the parameters can shadow', () => {
-    const inner = [...result().graph.iterNodes()]
-      .map(({ id }) => id)
-      .filter((id) => id.endsWith('.Inner'))
-      .map((id) => id.slice('Struct:main.cpp:Box<'.length, -'>.Inner'.length));
-    expect(inner.sort()).toEqual([
+    const innerOf = (name: string) =>
+      [...result().graph.iterNodes()]
+        .map(({ id }) => id)
+        .filter((id) => id.startsWith(`Struct:main.cpp:${name}<`) && id.endsWith('.Inner'))
+        .map((id) => id.slice(`Struct:main.cpp:${name}<`.length, -'>.Inner'.length))
+        .sort();
+    expect(innerOf('Empty')).toEqual([
+      'decltype([]<class N>requires(.N.value>0){})',
+      'decltype([]<class N>requires(N.value>0){})',
+    ]);
+    expect(innerOf('Box')).toEqual([
       '[]<class N=Local,int i=.N.value>(){return i;}()',
       '[]<class N=Local,int i=N.value>(){return i;}()',
       '[]<class N=Local,int i=int{3},int k=[]{return 1;}(),int j=.N.value>(){return i+j+k;}()',
@@ -933,11 +1046,30 @@ template<class T> Pair<char, Item> two() { return {}; }
 template<class T> lib::Own<> three();
 template<class T> lib::Own<lib::Later> three() { return {}; }
 template<class T> Box<> different();
-template<class T> Box<char> different();`,
+template<class T> Box<char> different();
+struct Far {};
+template<class T, class U = T> struct Renamed;
+template<class A = int, class B> struct Renamed {};
+template<class T> Renamed<> four();
+template<class T> Renamed<int, int> four() { return {}; }
+namespace near {
+template<class T, class U = Far> struct Placed;
+struct Far {};
+template<class T = int, class U> struct Placed {};
+template<class T> Placed<> five();
+template<class T> Placed<int, ::Far> five() { return {}; }
+template<class T> Placed<> six();
+template<class T> Placed<int, Far> six();
+}`,
   });
 
   it('uses the defaults of every declaration', () => {
     expect(returnNames(result(), /^(?:one|two|three)$/)).toEqual(['', '', '']);
     expect(returnNames(result(), /^different$/)).toEqual(['Box<>', 'Box<char>']);
+  });
+
+  it('reads a default with the parameter names and the position of its declaration', () => {
+    expect(returnNames(result(), /^(?:four|five)$/)).toEqual(['', '']);
+    expect(returnNames(result(), /^six$/)).toEqual(['Placed<>', 'Placed<int, Far>']);
   });
 });

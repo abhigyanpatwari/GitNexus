@@ -19,8 +19,12 @@ import {
 } from '../../scope-resolution/passes/overload-narrowing.js';
 import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
-import { findReceiverTypeBinding } from '../../scope-resolution/scope/walkers.js';
 import {
+  findClassBindingInScope,
+  findReceiverTypeBinding,
+} from '../../scope-resolution/scope/walkers.js';
+import {
+  CPP_GLOBAL_NAMESPACE,
   qualifiedDeclarations,
   qualifiedNsMemberIndex,
   splitCppQualifiedCallee,
@@ -40,6 +44,7 @@ import {
   cppDeclarationsOfNode,
   groupCppRedeclarations,
   findCallableBindingsAndAdlBlocker,
+  hasBody,
 } from './callable-bindings.js';
 import { cppArityCompatibility } from './arity.js';
 import { normalizeCppTemplateArgType } from './arity-metadata.js';
@@ -54,6 +59,7 @@ import {
 import { isCppNamespaceQualifierShadowed } from './qualified-name-claims.js';
 import type { CppConstraintPayload } from './constraint-extractor.js';
 import { integerId, splitIntegerArgument } from './integer-literal.js';
+import { assumedCppResult, cppTransformedType } from './assumed-results.js';
 import type { cppTypeNameAt } from './member-lookup.js';
 import type { cppFactoryTypeArgument, CppDefaultSource } from './ctad.js';
 import {
@@ -230,6 +236,17 @@ function declaredElsewhere(
   if (!caller) return [];
   const included = cppIncludeClosure(scopes)(caller.filePath);
   return members.filter((def) => !included.has(def.filePath));
+}
+
+/** A system header can supply ::close(fd). A function that no visible file declares
+ * is not its target then. The libraries have few global templates. */
+function mayNameLibraryFunction(
+  site: QualifiedCallsite | undefined,
+  explicit: readonly string[] | undefined,
+) {
+  const written = site?.rawQualifiedName ?? '';
+  if (explicit || !written.startsWith('::')) return false;
+  return splitCppQualifiedCallee(written)?.receiver === CPP_GLOBAL_NAMESPACE;
 }
 
 function signedInt(text: string) {
@@ -535,17 +552,8 @@ export function cppIndexedFactory(
     return { type, written: type.declaredSpelling, operand: index.operand };
 }
 
-export function resolveCppQualifiedCallee(
-  callee: string,
-  caller: ScopeId,
-  scopes: ScopeResolutionIndexes,
-  position: TypeRef['lookupPosition'],
-  lookup: QualifiedLookup,
-): QualifiedCallee | undefined {
-  if (!position || !callee.includes('::')) return;
-  const pass = qualifiedProducers.get(scopes);
-  const site = pass?.calls.get(producerKey(caller, position));
-  if (!pass || !site) return;
+/** The path and the arguments that the source gives this call. */
+function writtenCall(callee: string, site: ReferenceSite) {
   // A binding can enclose several calls. Check the whole spelling, keeping
   // any leading global qualifier that type normalization stripped.
   const written = writtenCallee(site);
@@ -559,7 +567,28 @@ export function resolveCppQualifiedCallee(
   const explicit = hasExplicitArguments(parts.member, site.name)
     ? explicitArguments(parts.member)
     : undefined;
-  if (explicit === null) return;
+  return explicit === null ? undefined : { written, parts, explicit };
+}
+
+export function resolveCppQualifiedCallee(
+  callee: string,
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  position: TypeRef['lookupPosition'],
+  lookup: QualifiedLookup,
+): QualifiedCallee | undefined {
+  if (!position || !callee.includes('::')) return;
+  const pass = qualifiedProducers.get(scopes);
+  const site = pass?.calls.get(producerKey(caller, position));
+  // The result of a direct call ::hold<User>().go() can be any type. A binding
+  // such as auto x = ::make<User>() is taken as the type that it names.
+  const isDirect = !!site && comparePositions(site.atRange, position) === 0;
+  const global = () => assumedGlobalResult(callee, position, caller, scopes, isDirect);
+  // ::Item{} is not a call.
+  if (!pass || !site) return global();
+  const call = writtenCall(callee, site);
+  if (!call) return;
+  const { written, parts, explicit } = call;
   // The index uses the declared name. The site keeps the template-id for
   // filtering non-template overloads and reading explicit type arguments.
   const producer = resolveCppQualifiedNamespaceMember(
@@ -574,16 +603,22 @@ export function resolveCppQualifiedCallee(
   if (producer === 'ambiguous') return;
   // A stored std::make_unique<T>() keeps its written form. Its members need
   // both the wrapper and the element, and the return type names one of them.
-  if (
-    producer?.namespacePrefix === 'std' &&
-    comparePositions(site.atRange, position) !== 0 &&
-    cppStandardFactoryElement(written, () => true)
-  )
-    return;
+  const isStandard = producer?.namespacePrefix === 'std';
+  if (isStandard && !isDirect && cppStandardFactoryElement(written, () => true)) return;
   const owner = producer && pass.index.ownerScopeByDefId.get(producer.nodeId);
+  // ns::Ref<Dog>(p) constructs a class. An arrow on it calls its operator.
+  const isClass = () => !!lookup.argumentCategory(`${parts.receiver}::${site.name}`, site, scopes);
+  const assumed = () => (isDirect ? undefined : assumedResult(parts.receiver, explicit, site));
   let selected: QualifiedCallee | undefined = producer;
-  if (!producer) selected = classFactoryResult(parts.receiver, explicit, site, lookup, scopes);
+  if (!producer)
+    selected =
+      classFactoryResult(parts.receiver, explicit, site, lookup, scopes) ??
+      global() ??
+      (isClass() ? undefined : assumed());
   else if (owner) selected = factoryResult(producer, owner, explicit, site, lookup, scopes);
+  // The body of an auto function does not always show what it returns.
+  if (selected && !selected.returnAnnotation && isDeducedResult(selected))
+    selected = assumed() ?? selected;
   if (selected?.returnAnnotation) pass.results.set(position, selected.returnAnnotation);
   return selected;
 }
@@ -630,6 +665,51 @@ function copiedResult(type: TypeRef): TypeRef {
   return { ...type, declaredSpelling: words.join(' ') };
 }
 
+/** The result of a call ::name() if the global namespace declares no function of that name.
+ * It can be a class, or come from a using-directive. If ::make<User> has no declaration
+ * here at all, it most likely returns a User. */
+function assumedGlobalResult(
+  callee: string,
+  position: NonNullable<TypeRef['lookupPosition']>,
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  isDirect: boolean,
+): QualifiedCallee | undefined {
+  if (!callee.startsWith('::')) return;
+  if (splitCppQualifiedCallee(callee)?.receiver !== CPP_GLOBAL_NAMESPACE) return;
+  const written = callee.slice(CPP_GLOBAL_NAMESPACE.length).trim();
+  const file = scopes.scopeTree.getScope(caller)?.filePath;
+  const global = file && scopes.moduleScopes.byFilePath.get(file);
+  if (!global) return;
+  const [, name, type] = /^(\p{XID_Continue}+)\s*<\s*(\p{XID_Continue}+)\s*>$/u.exec(written) ?? [];
+  const isFactory = name && !findClassBindingInScope(global, name, scopes);
+  if (isFactory && isDirect) return;
+  const returnAnnotation: TypeRef = {
+    rawName: isFactory ? type : written,
+    declaredAtScope: isFactory ? caller : global,
+    lookupPosition: position,
+    lookupPurpose: isFactory ? 'type' : 'value',
+    source: 'return-annotation',
+  };
+  return { nodeId: '', filePath: '', type: 'Function', qualifiedName: written, returnAnnotation };
+}
+
+const isDeducedResult = ({ returnType }: SymbolDefinition) =>
+  CPP_PLACEHOLDER_TYPES.has(returnType ?? '');
+
+/** The stored result of a function that nothing here describes. */
+function assumedResult(
+  receiver: string,
+  explicit: readonly string[] | undefined,
+  { name, inScope, atRange }: ReferenceSite,
+): QualifiedCallee | undefined {
+  if (!explicit?.length) return;
+  const qualifiedName = `${receiver}::${name}`;
+  const returnAnnotation = assumedCppResult(receiver, name, explicit[0], inScope, atRange);
+  if (!returnAnnotation) return;
+  return { nodeId: '', filePath: '', type: 'Function', qualifiedName, returnAnnotation };
+}
+
 // A name-keyed type binding cannot hold two return types for make.
 // Keep the type of the selected declaration, including its lookup scope.
 function factoryResult(
@@ -641,9 +721,10 @@ function factoryResult(
   scopes: ScopeResolutionIndexes,
 ): QualifiedCallee | undefined {
   const facts = templateFacts(producer, lookup);
-  const isDeduced = CPP_PLACEHOLDER_TYPES.has(producer.returnType ?? '');
-  const returnType = isDeduced ? facts?.deducedReturn : producer.returnType;
-  if (!returnType) return producer;
+  const isDeduced = isDeducedResult(producer);
+  const written = isDeduced ? facts?.deducedReturn : producer.returnType;
+  if (!written) return producer;
+  const returnType = cppTransformedType(written) ?? written;
   const declared: TypeRef = {
     rawName: normalizeCppTypeName(returnType, { preserveGlobal: true }),
     declaredSpelling: returnType,
@@ -699,20 +780,22 @@ function eligibleMemberDeclarations(
     candidates.length > 1 && candidates.some((def) => def.templateConstraints)
       ? candidates.map((def) => namedTemplateSlots(def, lookup))
       : candidates;
-  const { startLine } = callsite?.atRange ?? {};
-  const unread = declaredByUnreadPrototype(
-    members,
-    (file) =>
-      !caller ||
-      startLine === undefined ||
-      file === caller.filePath ||
-      cppHeaderVisibleBefore(scopes, caller.filePath, startLine, file),
-  );
+  const site = callsite?.atRange;
+  const unread = declaredByUnreadPrototype(members, (file, at) => {
+    if (!caller || !site) return true;
+    if (file === caller.filePath) return comparePositions(at, site) <= 0;
+    return cppHeaderVisibleBefore(scopes, caller.filePath, site.startLine, file);
+  });
   const seen = members.filter(
     (def) =>
       visible?.(def) ?? (unread.has(def) || declarationVisible(def, callsite, caller, scopes)),
   );
-  const available = seen.length ? seen : declaredElsewhere(members, caller, scopes);
+  const isOnlyVisible = seen.length > 0 || mayNameLibraryFunction(callsite, explicit);
+  const elsewhere = isOnlyVisible ? seen : declaredElsewhere(members, caller, scopes);
+  // If every declaration is in a file we know, the one before the call is
+  // unreadable, as in DECLARE(f). A definition below the call still names it.
+  const available =
+    isOnlyVisible || elsewhere.length ? elsewhere : members.filter((def) => hasBody(def, scopes));
   const declarations = inheritedTemplateDefaults(available, explicit?.length ?? 0, scopes).filter(
     (def) => acceptsExplicitArguments(def, explicit, callsite, scopes, lookup),
   );
@@ -820,8 +903,21 @@ export function resolveCppQualifiedNamespaceMember(
   const call = explicitCall(viable, callsite, explicit, lookup, scopes);
   const selected = narrowQualifiedCall(viable, callsite, call, !!alias);
   if (callsite && !producer) return declarationAnchor(selected, members, scopes);
-  if (!selected || selected === 'ambiguous') return 'ambiguous';
-  return visibleReturnDeclaration(declarations, selected, scopes);
+  if (typeof selected === 'object') return visibleReturnDeclaration(declarations, selected, scopes);
+  return sameResult(selected, viable);
+}
+
+/** The result of a tie is known if all of the overloads return the same type. */
+function sameResult(
+  selected: 'ambiguous' | undefined,
+  overloads: readonly SymbolDefinition[],
+): QualifiedTarget {
+  if (!selected) return 'ambiguous';
+  const written = (def: SymbolDefinition) =>
+    JSON.stringify([def.returnType, def.typeParameters?.map((parameter) => parameter.name)]);
+  const [first, ...others] = overloads;
+  const isKnown = first.returnType && !CPP_PLACEHOLDER_TYPES.has(first.returnType);
+  return isKnown && others.every((def) => written(def) === written(first)) ? first : 'ambiguous';
 }
 
 // The graph keeps the first occurrence of a same-file function ID. Use its

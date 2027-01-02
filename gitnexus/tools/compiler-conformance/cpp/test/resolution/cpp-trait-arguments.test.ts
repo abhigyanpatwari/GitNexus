@@ -16,12 +16,15 @@ const PAIR = (trait: string, name: string, head = 'class T', args = 'T') =>
     )
     .join('\n');
 
-/** The callers linked to an overload whose condition holds (or is negated). */
-function callers(result: PipelineResult, negated: boolean) {
+/** The links to an overload whose condition holds (or is negated). */
+function links(result: PipelineResult, negated: boolean) {
   return getRelationships(result, 'CALLS')
     .filter(({ rel }) => rel.targetId.includes('!') === negated)
-    .map(({ source }) => source)
-    .sort();
+    .sort((a, b) => `${a.source} ${a.target}`.localeCompare(`${b.source} ${b.target}`));
+}
+
+function callers(result: PipelineResult, negated: boolean) {
+  return links(result, negated).map(({ source }) => source);
 }
 
 describe('C++ type traits of project types', () => {
@@ -56,23 +59,101 @@ void referenceType() { api::object<Value&>(); }`,
 
   // No trait here knows a union, so unionType has no call.
   it('knows an enum from a class', () => {
-    expect(callers(result(), false)).toEqual([
-      'classType',
-      'enumAlias',
-      'memberAlias',
-      'nestedClass',
-      'nestedEnum',
-      'plainEnum',
-      'strongEnum',
-      'templateType',
-      'typedefClass',
+    const named = (negated: boolean) =>
+      links(result(), negated).map(({ source, target }) => `${source} ${target}`);
+    expect(named(false)).toEqual([
+      'classType object',
+      'enumAlias enumeration',
+      'memberAlias object',
+      'nestedClass object',
+      'nestedEnum enumeration',
+      'plainEnum enumeration',
+      'strongEnum enumeration',
+      'templateType object',
+      'typedefClass object',
     ]);
-    expect(callers(result(), true)).toEqual([
-      'memberNumber',
-      'plainEnum',
-      'pointerType',
-      'referenceType',
-      'strongEnum',
+    expect(named(true)).toEqual([
+      'memberNumber object',
+      'plainEnum object',
+      'pointerType object',
+      'referenceType object',
+      'strongEnum object',
+    ]);
+  });
+});
+
+describe('C++ type traits of a class that shares its name with a template parameter', () => {
+  const result = useFixture('cpp-trait-parameter-names', {
+    'main.cpp': `#include <type_traits>
+struct T {};
+struct Key {};
+${PAIR('is_class', 'object')}
+template<class Key> struct Map { void member() { api::object<Key>(); } void outside(); };
+template<class Key> void Map<Key>::outside() { api::object<Key>(); }
+template<class Key> void parameter() { api::object<Key>(); }
+template<class T> void global() { api::object<::T>(); }
+void key() { api::object<Key>(); }
+void qualified() { api::object<::T>(); }
+void plain() { api::object<T>(); }
+void number() { api::object<int>(); }`,
+  });
+
+  it('asks the scopes around the name whether it is a parameter', () => {
+    expect(callers(result(), false)).toEqual(['global', 'key', 'plain', 'qualified']);
+    expect(callers(result(), true)).toEqual(['number']);
+  });
+});
+
+describe('C++ own versions of enable_if', () => {
+  const result = useFixture('cpp-trait-own-enable-if', {
+    'main.cpp': `#include <type_traits>
+namespace ignoring {
+template<bool B, class T> using enable_if_t = T;
+template<class T> enable_if_t<std::is_integral_v<T>, int> any(T) { return 0; }
+}
+void ignored() { ignoring::any(1.5); }`,
+  });
+  const standard = useFixture('cpp-trait-copied-enable-if', {
+    'main.cpp': `#include <type_traits>
+namespace own {
+template<bool B, class T = void> struct enable_if {};
+template<class T> struct enable_if<true, T> { using type = T; };
+template<class T> typename enable_if<std::is_integral<T>::value, int>::type pick(T) { return 0; }
+template<class T> typename enable_if<!std::is_integral<T>::value, int>::type pick(T) { return 1; }
+}
+void floating() { own::pick(1.5); }
+void integer() { own::pick(1); }`,
+  });
+
+  it('keeps an overload if its enable_if accepts every condition', () => {
+    expect(getRelationships(result(), 'CALLS').map(({ source }) => source)).toEqual(['ignored']);
+  });
+
+  it('applies the condition if the template has the usual specialization', () => {
+    expect(callers(standard(), false)).toEqual(['integer']);
+    expect(callers(standard(), true)).toEqual(['floating']);
+  });
+});
+
+describe('C++ constness of a deduced template argument', () => {
+  const result = useFixture('cpp-trait-deduced-const', {
+    'main.cpp': `#include <type_traits>
+template<class T> struct Box {};
+template<class T> requires std::is_const_v<T> void check(Box<T>) {}
+template<class T> requires (!std::is_const_v<T>) void check(Box<T>) {}
+void constant(Box<const int> b) { check(b); }
+void plain(Box<int> b) { check(b); }
+void reference(Box<const int&> b) { check(b); }`,
+  });
+
+  it('does not take a reference to const for const', () => {
+    const lines = new Map<string, unknown>();
+    result().graph.forEachNode((node) => lines.set(node.id, node.properties.startLine));
+    const calls = getRelationships(result(), 'CALLS');
+    expect(calls.map(({ source, rel }) => [source, lines.get(rel.targetId)]).sort()).toEqual([
+      ['constant', 2],
+      ['plain', 3],
+      ['reference', 3],
     ]);
   });
 });

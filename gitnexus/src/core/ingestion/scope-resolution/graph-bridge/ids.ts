@@ -499,13 +499,14 @@ function resolveDefGraphIdUncached(
     // constraints route to their distinct graph nodes via this key.
     // Must run before the parameter-types key because both overloads
     // share the latter.
+    let sharesConstraints = false;
     if (
       (def.type === 'Function' || def.type === 'Method') &&
       def.templateConstraints !== undefined
     ) {
       const cHit = lookupTagged(templateConstraintsIdTag(def.templateConstraints));
-      // AMBIGUOUS_POSITION is empty.
       if (cHit) return cHit;
+      sharesConstraints = cHit === AMBIGUOUS_POSITION;
     }
     if (isOverloadableCallable(def.type)) {
       const shapeTag = parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses, true);
@@ -514,6 +515,9 @@ function resolveDefGraphIdUncached(
         if (shapeHit !== undefined) return shapeHit || undefined;
       }
     }
+    // The keys below name the first overload with these types, so they cannot
+    // tell apart overloads that share their constraints.
+    if (sharesConstraints) return undefined;
     // Overload disambiguation: when the def carries parameter types,
     // try the parameter-typed key first so same-name same-arity
     // overloads route to their distinct graph nodes. Constructors are

@@ -11,7 +11,7 @@
  *   - `capturedByFile`                         (member-lookup.ts)
  *   - `factsByFile` via `cppImplicitObjectFacts` (implicit-object.ts)
  *   - `declarationsByFile`                     (using-bindings.ts)
- *   - `namesByFile`                            (unread-prototypes.ts)
+ *   - `prototypesByFile` / `filesByName`        (unread-prototypes.ts)
  *   - `operatorsByFile`                        (arrow-operators.ts)
  *
  * On the worker path those maps are filled in the WORKER process and lost

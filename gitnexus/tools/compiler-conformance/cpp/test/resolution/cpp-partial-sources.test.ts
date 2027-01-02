@@ -53,6 +53,50 @@ void otherOverload() { two::load(1); }`,
   });
 });
 
+describe('C++ prototypes behind an export macro that follow a call', () => {
+  const result = useFixture('cpp-macro-prototype-later', {
+    'main.cpp': `struct Status {};
+namespace app { void open(double) {} }
+void early() { app::open(1); }
+namespace app {
+API_EXPORT Status open(int);
+Status open(int) { return {}; }
+}
+void late() { app::open(1); }`,
+  });
+
+  it('declares the function only for the calls after it', () => {
+    expect(
+      getRelationships(result(), 'CALLS').map(({ source, rel }) => [source, rel.targetId]),
+    ).toEqual([
+      ['early', 'Function:main.cpp:open#1~double'],
+      ['late', 'Function:main.cpp:open#1~int'],
+    ]);
+  });
+});
+
+describe('C++ prototypes behind an export macro on template instances', () => {
+  const result = useFixture('cpp-macro-prototype-instances', {
+    'api.h': `struct Status {};
+template<class T> struct Box {};
+namespace api { API_EXPORT Status load(Box<int>); }`,
+    'int.cpp': `#include "api.h"
+namespace api { Status load(Box<int> b) { return {}; } }`,
+    'double.cpp': `#include "api.h"
+namespace api { Status load(Box<double> b) { return {}; } }`,
+    'main.cpp': `#include "api.h"
+void empty() { api::load({}); }
+void unknown() { api::load(elsewhere()); }`,
+  });
+
+  it('declares only the function with the same template arguments', () => {
+    expect(calls(result())).toEqual([
+      ['empty', 'int.cpp:load'],
+      ['unknown', 'int.cpp:load'],
+    ]);
+  });
+});
+
 describe('C++ prototypes behind an export macro', () => {
   const result = useFixture('cpp-macro-prototypes', {
     'api.h': `#include <string>
@@ -140,7 +184,10 @@ void own(Handle<Opaque, int>& h) { h.own(); }`,
 
   it('finds members of a base whose template header the parser lost', () => {
     const inherited = calls(result()).filter(([caller]) => /weak|reset/.test(`${caller}`));
-    expect(inherited.map(([caller]) => caller)).toEqual(['reset', 'weak']);
+    expect(inherited).toEqual([
+      ['reset', 'box.h:Base.reset'],
+      ['weak', 'box.h:Base.weak'],
+    ]);
   });
 });
 

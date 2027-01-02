@@ -88,12 +88,11 @@ const CPP_SCOPE_QUERY = `
 ;; only this half can see the parameter list. The duplicate-declaration backfill
 ;; in scope-extractor.ts is what stops match order from deciding which twin
 ;; keeps the parameters.
-;; Keep the primary's parameters even when only a partial specialization
-;; has a body. Its omitted arguments still use the primary's defaults.
 (template_declaration
   parameters: (template_parameter_list) @declaration.type-parameters
   (class_specifier
-    name: (type_identifier) @declaration.name) @declaration.class)
+    name: (type_identifier) @declaration.name
+    body: (field_declaration_list)) @declaration.class)
 
 (template_declaration
   parameters: (template_parameter_list) @declaration.type-parameters
@@ -106,7 +105,8 @@ const CPP_SCOPE_QUERY = `
 (template_declaration
   parameters: (template_parameter_list) @declaration.type-parameters
   (struct_specifier
-    name: (type_identifier) @declaration.name) @declaration.struct)
+    name: (type_identifier) @declaration.name
+    body: (field_declaration_list)) @declaration.struct)
 
 (template_declaration
   parameters: (template_parameter_list) @declaration.type-parameters
@@ -115,6 +115,20 @@ const CPP_SCOPE_QUERY = `
       (type_identifier) @declaration.name
       (template_argument_list) @declaration.template-arguments)
     body: (field_declaration_list)) @declaration.struct)
+
+;; A primary template declared without a body still supplies the parameters
+;; and defaults of its specializations. Class lookups prefer a definition.
+(template_declaration
+  parameters: (template_parameter_list) @declaration.type-parameters
+  (class_specifier
+    name: (type_identifier) @declaration.name
+    !body) @declaration.class @declaration.forward)
+
+(template_declaration
+  parameters: (template_parameter_list) @declaration.type-parameters
+  (struct_specifier
+    name: (type_identifier) @declaration.name
+    !body) @declaration.struct @declaration.forward)
 
 ;; ─── Declarations — enum ─────────────────────────────────────────────
 (enum_specifier
@@ -823,6 +837,12 @@ const CPP_SCOPE_QUERY = `
 (call_expression
   function: (qualified_identifier
     name: [(qualified_identifier) (template_function)]) @reference.qualified-name) @reference.call.qualified
+
+;; ::make() names a function of the global namespace.
+(call_expression
+  function: (qualified_identifier
+    !scope
+    name: (identifier)) @reference.qualified-name) @reference.call.qualified
 
 ;; ─── References — member calls (obj.method() / ptr->method()) ───────
 (call_expression

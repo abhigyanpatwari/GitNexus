@@ -7,7 +7,7 @@ import {
   withoutTypeComments,
 } from '../../utils/type-parameters.js';
 import { combineCppCv, cppMethodQualifiers, type CppImplicitObject } from './implicit-object.js';
-import type { ConstraintExpr } from './constraint-extractor.js';
+import type { CppReturnGuard } from './constraint-extractor.js';
 import type { CppParameterKind } from './integer-literal.js';
 
 export function isCppMemberTemplate(template: SyntaxNode): boolean {
@@ -221,7 +221,7 @@ export interface CppTemplateFacts {
   /** What the body of an auto function returns, written like a declared type. */
   readonly deducedReturn?: string;
   /** What enable_if in the return type requires of the template arguments. */
-  readonly returnGuard?: ConstraintExpr;
+  readonly returnGuard?: CppReturnGuard;
 }
 
 const MAKE_FUNCTION = /^(?:::\s*)?std\s*::\s*make_(unique|shared|optional)\s*</;
@@ -279,28 +279,43 @@ function visibleLocal(use: SyntaxNode): SyntaxNode | undefined {
   }
 }
 
+const CLASS_PATH = /^(?:identifier|qualified_identifier|template_function)$/;
+
+const CAST = /^(?:static|dynamic|reinterpret|const)_cast\s*</;
+
+/** The type that static_cast<const T*>(p) names. */
+function castType(callee: SyntaxNode): ValueType | undefined {
+  const written = callee.descendantsOfType('type_descriptor')[0];
+  const type = written?.childForFieldName('type');
+  if (!type) return;
+  const { pointers, ref } = declaredNames(written.childForFieldName('declarator'));
+  return { name: type.text, cv: cppMethodQualifiers(written).cv, pointers, ref };
+}
+
 /** The type of an expression that names it. Any other call can return anything. */
-function constructedType(value: SyntaxNode, names: readonly string[]): ValueType | undefined {
+function constructedType(value: SyntaxNode): ValueType | undefined {
   const named = (name?: string, pointers = ''): ValueType | undefined =>
     name ? { name, cv: 'none', pointers, ref: '' } : undefined;
   const type = value.childForFieldName('type')?.text;
   if (value.type === 'compound_literal_expression') return named(type);
   if (value.type === 'new_expression') return named(type, '*');
   const callee = value.childForFieldName('function');
+  if (CAST.test(callee?.text ?? '')) return castType(callee);
   const made = MAKE_FUNCTION.exec(callee?.text ?? '')?.[1];
-  if (!made) return named(names.find((name) => name === callee?.text));
+  // Ref<T>(p) can also call a function, which the lookup of a class does not find.
+  if (!made) return named(callee && CLASS_PATH.test(callee.type) ? callee.text : undefined);
   // The arguments after the first are the types of the constructor arguments.
   const [args] = callee?.descendantsOfType('template_argument_list') ?? [];
   const element = args?.namedChildren.find((arg) => arg.type !== 'comment')?.text;
   return named(element && `std::${made === 'optional' ? made : made + '_ptr'}<${element}>`);
 }
 
-function valueType(value: SyntaxNode, names: readonly string[]): ValueType | undefined {
-  if (value.type !== 'identifier') return constructedType(value, names);
+function valueType(value: SyntaxNode): ValueType | undefined {
+  if (value.type !== 'identifier') return constructedType(value);
   // Every step moves to an earlier declaration, so this ends.
   const local = visibleLocal(value);
   return local?.parent
-    ? declaredType(local.parent, local, local.childForFieldName('value'), names)
+    ? declaredType(local.parent, local, local.childForFieldName('value'))
     : undefined;
 }
 
@@ -310,31 +325,30 @@ function declaredType(
   declaration: SyntaxNode,
   declarator: SyntaxNode | null,
   value: SyntaxNode | null | undefined,
-  names: readonly string[],
 ): ValueType | undefined {
   const type = declaration.childForFieldName('type');
   const { pointers, ref, isPart } = declaredNames(declarator);
   if (!type || isPart) return;
   let { cv } = cppMethodQualifiers(declaration);
-  // A constexpr variable is const, but a constexpr pointer can point to anything.
+  // A constexpr variable is const, but a constexpr pointer or reference can
+  // name anything.
   const isConstexpr = declaration.namedChildren.some((part) => part.text === 'constexpr');
-  if (isConstexpr && !pointers && declaration.type === 'declaration')
+  if (isConstexpr && !pointers && !ref && declaration.type === 'declaration')
     cv = combineCppCv(cv, 'const');
   if (type.type !== 'placeholder_type_specifier') return { name: type.text, cv, pointers, ref };
 
-  const source = value ? valueType(value, names) : undefined;
+  const source = value ? valueType(value) : undefined;
   // decltype(auto) has exactly the declared type of the name it returns.
   if (!source || type.text !== 'auto') return source;
   if (pointers && !source.pointers) return;
   // A copy loses the qualifiers of the value itself, but not those of a pointee.
   const kept = ref || source.pointers ? source.cv : 'none';
-  // A named variable is an lvalue, so auto&& refers to it like auto&.
-  const binds = ref === '&' || (ref && value?.type === 'identifier');
   return {
     name: source.name,
     cv: pointers === source.pointers ? combineCppCv(kept, cv) : kept,
     pointers: source.pointers,
-    ref: binds ? '&' : '',
+    // A named variable is an lvalue, so auto&& refers to it like auto&.
+    ref: ref && value?.type === 'identifier' ? '&' : ref,
   };
 }
 
@@ -347,25 +361,35 @@ function trailingReturnType(fn: SyntaxNode) {
   return trailing?.namedChildren.find((child) => child.type === 'type_descriptor');
 }
 
+const NESTED_FUNCTION = ['lambda_expression', 'function_definition'];
+const RETURN_CONTEXT = [
+  'return_statement',
+  'if_statement',
+  'preproc_if',
+  'preproc_ifdef',
+  ...NESTED_FUNCTION,
+];
+
 /** The values that a function returns itself. An instantiation keeps only some
  * of the branches of "if constexpr" and a build only some of those of "#if",
  * but both keep every other return. */
-function returnedValues(fn: SyntaxNode, body: SyntaxNode): (SyntaxNode | null)[] {
-  const certain: (SyntaxNode | null)[] = [];
+function returnedValues(body: SyntaxNode): (SyntaxNode | null)[] {
   const possible: (SyntaxNode | null)[] = [];
-  for (const statement of body.descendantsOfType('return_statement')) {
-    let scope = statement.parent;
-    let isOptional = false;
-    while (scope && !/^(?:lambda_expression|function_definition)$/.test(scope.type)) {
-      isOptional ||=
-        scope.type.startsWith('preproc_') ||
-        (scope.type === 'if_statement' && scope.children.some((part) => part.type === 'constexpr'));
-      scope = scope.parent;
-    }
-    if (scope?.id === fn.id) (isOptional ? possible : certain).push(statement.namedChild(0));
+  let nestedEnd = 0;
+  let optionalEnd = 0;
+  // The nodes are in source order, so one pass knows what encloses a return.
+  for (const node of body.descendantsOfType(RETURN_CONTEXT)) {
+    if (node.startIndex < nestedEnd) continue;
+    if (NESTED_FUNCTION.includes(node.type)) nestedEnd = node.endIndex;
+    else if (node.type !== 'return_statement') {
+      const isOptional =
+        node.type !== 'if_statement' || node.children.some((part) => part.type === 'constexpr');
+      if (isOptional) optionalEnd = Math.max(optionalEnd, node.endIndex);
+    } else if (node.startIndex < optionalEnd) possible.push(node.namedChild(0));
+    // All returns of an instantiation have the same type, so one is enough.
+    else return [node.namedChild(0)];
   }
-  // All returns of an instantiation have the same type, so one is enough.
-  return certain.length ? certain.slice(0, 1) : possible;
+  return possible;
 }
 
 const TYPE_DECLARATION = ['class', 'struct', 'union', 'enum']
@@ -384,13 +408,13 @@ function isLocalType(body: SyntaxNode, type: string): boolean {
 }
 
 /** Read the return type of an auto function template from its own returns. */
-export function cppDeducedReturn(fn: SyntaxNode, names: readonly string[]): string | undefined {
+export function cppDeducedReturn(fn: SyntaxNode): string | undefined {
   const body = fn.childForFieldName('body');
   const written = trailingReturnType(fn) ?? fn;
   if (!body || written.childForFieldName('type')?.type !== 'placeholder_type_specifier') return;
   const declarator = written.childForFieldName('declarator');
-  const types = returnedValues(fn, body).map((value) => {
-    const type = declaredType(written, declarator, value, names);
+  const types = returnedValues(body).map((value) => {
+    const type = declaredType(written, declarator, value);
     return type && (type.cv === 'none' ? '' : type.cv + ' ') + type.name + type.pointers + type.ref;
   });
   const [type] = types;
@@ -473,6 +497,19 @@ export function aliasArgumentCount(
     if (last) return end === spelling.length - 1 ? count : undefined;
     start = end + 1;
   }
+}
+
+/** O<int>::I becomes O::I. */
+export function cppPathWithoutArguments(path: string): string {
+  if (!path.includes('<')) return path;
+  let depth = 0;
+  let written = '';
+  for (const i of syntaxOffsets(path)) {
+    if (path[i] === '<') depth++;
+    else if (path[i] === '>') depth--;
+    else if (depth === 0) written += path[i];
+  }
+  return written;
 }
 
 /** An empty list has no arguments. A malformed one is null. */

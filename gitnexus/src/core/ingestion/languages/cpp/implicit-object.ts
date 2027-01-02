@@ -27,15 +27,18 @@ export interface CppMethodObject extends CppImplicitObject {
   readonly isStatic?: true;
 }
 
+/** The object before an arrow can be a wrapper with its own operator->. A "const auto"
+ * variable is const. The result of a call is const if the function says so. */
+export type CppArrowObject = true | 'const' | 'result';
+
 export type CppFieldAccess = 'restricted' | 'mutable' | 'independent';
 
 /** Per-file capture ranges survive worker transfer without retaining syntax trees. */
 export interface CppImplicitObjectFacts {
   readonly methods: Record<string, CppMethodObject>;
   readonly receivers: Record<string, CppImplicitObject>;
-  /** The pointer may be hidden behind a typedef in a different file. A const
-   * auto object can instead be a wrapper with its own operator->. */
-  arrows?: Record<string, true | 'const'>;
+  /** The pointer may be hidden behind a typedef in a different file. */
+  arrows?: Record<string, CppArrowObject>;
   /** Only fields whose access or cv rules differ from a public data member. */
   fields?: Record<string, CppFieldAccess>;
   /** Non-public aliases and nested types need an access check at the use. */
@@ -77,7 +80,7 @@ function validSiteValues(sites: unknown, allowed: readonly unknown[]): boolean {
 }
 
 function validArrowSites(sites: unknown): boolean {
-  return validSiteValues(sites, [true, 'const']);
+  return validSiteValues(sites, [true, 'const', 'result'] satisfies CppArrowObject[]);
 }
 
 export function setCppImplicitObjects(file: string, facts?: CppImplicitObjectFacts): void {
@@ -108,8 +111,8 @@ export function cppReceiverUsesArrow(file: string, site: ReferenceSite): boolean
   return factsByFile.get(file)?.arrows?.[sourceRangeKey(site.atRange)] !== undefined;
 }
 
-export function cppArrowObjectIsConst(file: string, site: ReferenceSite): boolean {
-  return factsByFile.get(file)?.arrows?.[sourceRangeKey(site.atRange)] === 'const';
+export function cppArrowObject(file: string, site: ReferenceSite): CppArrowObject | undefined {
+  return factsByFile.get(file)?.arrows?.[sourceRangeKey(site.atRange)];
 }
 
 export function cppFieldAccess(def: SymbolDefinition): CppFieldAccess | undefined {

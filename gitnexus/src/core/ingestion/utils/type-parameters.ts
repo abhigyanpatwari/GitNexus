@@ -258,12 +258,18 @@ function tokenBefore(text: string, i: number): number {
   return i;
 }
 
+/** Whether the "=" at `i` ends the name of an operator function, as in &S::operator== */
+function endsOperatorName(text: string, i: number): boolean {
+  while (i > 0 && '=!<>+-*/%&|^'.includes(text[i - 1])) i--;
+  return text.endsWith('operator', tokenBefore(text, i));
+}
+
 function angleOperatorEnd(text: string, i: number): number | undefined {
   const ch = text[i];
   // Both <= and <=> are single operators. Their angles do not delimit a list.
   if (ch === '<' && text[i + 1] === '=') return text[i + 2] === '>' ? i + 3 : i + 2;
   // In &S::operator => the final angle closes a list after the operator name.
-  if (ch === '=' && text[i + 1] === '>' && text.endsWith('operator', tokenBefore(text, i))) return;
+  if (ch === '=' && text[i + 1] === '>' && endsOperatorName(text, i)) return;
   if ((ch === '=' || ch === '-') && text[i + 1] === '>') return i + 2;
 }
 

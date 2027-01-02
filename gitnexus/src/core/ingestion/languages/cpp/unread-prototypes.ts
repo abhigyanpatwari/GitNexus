@@ -1,4 +1,4 @@
-import type { SymbolDefinition } from 'gitnexus-shared';
+import type { SourcePosition, SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { parameterShapeIdTag } from '../../utils/method-props.js';
 import { type CppArityInfo, computeCppDeclarationArity } from './arity-metadata.js';
@@ -9,7 +9,10 @@ import { type CppArityInfo, computeCppDeclarationArity } from './arity-metadata.
 export interface CppUnreadPrototype {
   /** With its namespaces, as in "app.open". */
   readonly name: string;
+  readonly at: SourcePosition;
   readonly signature?: string;
+  /** The template arguments of its parameter types. */
+  readonly templateArguments?: string;
   readonly count?: number;
 }
 
@@ -31,21 +34,29 @@ const pathOf = ({ namespacePrefix: path, qualifiedName: name = '' }: SymbolDefin
 const signatureOf = ({ parameterTypes: types, parameterTypeClasses }: CppArityInfo) =>
   types && types.join() + parameterShapeIdTag(types, parameterTypeClasses, true);
 
-/** The functions that an unread prototype in a visible file declares. Another
+const templateArgumentsOf = ({ parameterTypeClasses }: CppArityInfo) =>
+  JSON.stringify(parameterTypeClasses?.map((type) => type?.templateArguments ?? []));
+
+/** The functions that a visible unread prototype declares. Another
  * spelling of a parameter type still counts if no function has the exact types. */
 export function declaredByUnreadPrototype(
   functions: readonly SymbolDefinition[],
-  isVisible: (filePath: string) => boolean,
+  isVisible: (filePath: string, at: SourcePosition) => boolean,
 ): Set<SymbolDefinition> {
   const declared = new Set<SymbolDefinition>();
   for (const path of new Set(functions.map(pathOf))) {
-    const files = [...(filesByName.get(path) ?? [])].filter(isVisible);
-    const named = files.length ? functions.filter((def) => pathOf(def) === path) : [];
-    for (const { name, signature, count } of files.flatMap(cppUnreadPrototypes)) {
-      if (name !== path) continue;
-      const exact = named.filter((def) => signatureOf(def) === signature);
-      const similar = named.filter((def) => def.parameterTypes?.length === count);
-      for (const def of exact.length ? exact : similar) declared.add(def);
+    const prototypes = [...(filesByName.get(path) ?? [])].flatMap((file) =>
+      cppUnreadPrototypes(file).filter(({ name, at }) => name === path && isVisible(file, at)),
+    );
+    const named = prototypes.length ? functions.filter((def) => pathOf(def) === path) : [];
+    for (const prototype of prototypes) {
+      const similar = named.filter((def) => def.parameterTypes?.length === prototype.count);
+      const sameTypes = similar.filter((def) => signatureOf(def) === prototype.signature);
+      const exact = sameTypes.filter(
+        (def) => templateArgumentsOf(def) === prototype.templateArguments,
+      );
+      const closest = [exact, sameTypes, similar].find((defs) => defs.length) ?? [];
+      for (const def of closest) declared.add(def);
     }
   }
   return declared;
@@ -53,10 +64,13 @@ export function declaredByUnreadPrototype(
 
 function isUnreadPrototype(value: unknown): value is CppUnreadPrototype {
   if (!value || typeof value !== 'object') return false;
-  const { name, signature, count } = value as Partial<CppUnreadPrototype>;
+  const { name, at, signature, templateArguments, count } = value as Partial<CppUnreadPrototype>;
   return (
     typeof name === 'string' &&
+    typeof at?.startLine === 'number' &&
+    typeof at.startCol === 'number' &&
     (signature === undefined || typeof signature === 'string') &&
+    (templateArguments === undefined || typeof templateArguments === 'string') &&
     (count === undefined || typeof count === 'number')
   );
 }
@@ -73,19 +87,21 @@ export function setCppUnreadPrototypes(filePath: string, prototypes: unknown): v
   }
 }
 
-function unreadName(node: SyntaxNode): string | undefined {
+function unreadFunction(node: SyntaxNode) {
   if (!node.children.some((part) => part.type === '::' && part.isMissing)) return;
   const name = node.childForFieldName('name');
-  if (name?.type === 'identifier') return name.text;
-  // In "API Status* open(int);" the name is inside the pointer declarator.
-  const [fn] = name?.descendantsOfType('function_declarator') ?? [];
-  return fn?.childForFieldName('declarator')?.text;
+  if (name?.type === 'identifier') return { name: name.text };
+  // In "API Status* open(int);" the pointer declarator contains the name and
+  // the parameters.
+  const [declarator] = name?.descendantsOfType('function_declarator') ?? [];
+  const inner = declarator?.childForFieldName('declarator')?.text;
+  return inner ? { name: inner, declarator } : undefined;
 }
 
 function unreadPrototype(node: SyntaxNode): CppUnreadPrototype[] {
-  const name = unreadName(node);
-  if (!name) return [];
-  const path = [name];
+  const fn = unreadFunction(node);
+  if (!fn) return [];
+  const path = [fn.name];
   let declaration = node;
   for (let parent = node.parent; parent; parent = parent.parent) {
     // A member is visible wherever its class is.
@@ -94,9 +110,18 @@ function unreadPrototype(node: SyntaxNode): CppUnreadPrototype[] {
     const namespace = parent.type === 'namespace_definition' && parent.childForFieldName('name');
     if (namespace) path.unshift(...namespace.text.split('::').map((part) => part.trim()));
   }
-  const arity = computeCppDeclarationArity(declaration);
+  const { row, column } = declaration.startPosition;
+  const arity = computeCppDeclarationArity(fn.declarator ?? declaration);
   const count = arity.parameterTypes?.length;
-  return [{ name: path.join('.'), signature: signatureOf(arity), count }];
+  return [
+    {
+      name: path.join('.'),
+      at: { startLine: row + 1, startCol: column },
+      signature: signatureOf(arity),
+      templateArguments: templateArgumentsOf(arity),
+      count,
+    },
+  ];
 }
 
 export function captureCppUnreadPrototypes(root: SyntaxNode, filePath: string): void {

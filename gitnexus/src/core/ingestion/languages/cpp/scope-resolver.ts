@@ -50,6 +50,7 @@ import {
   collapseCppRedeclarations,
   findCallableBindingsAndAdlBlocker,
   populateCppIncludedOverloads,
+  comparePositions,
 } from './callable-bindings.js';
 import { applyCppCaptureSideChannel } from './capture-side-channel.js';
 import { clearCppInlineNamespaces, populateCppInlineNamespaceScopes } from './inline-namespaces.js';
@@ -96,6 +97,7 @@ import {
   cppTemplateFacts,
   cppTypeNameAt,
   resolveCppReceiverMember,
+  sameCppParameterType,
 } from './member-lookup.js';
 
 import {
@@ -177,20 +179,30 @@ function isDeclaredGlobally(def: SymbolDefinition) {
 // Outer<long>.X map to different base nodes during inheritance resolution.
 function qualifySpecializedNestedTypes(parsed: ParsedFile) {
   const owners = new Map<string, string>();
-  for (const def of parsed.localDefs) {
-    if (!isClassLike(def.type) || !def.qualifiedName || def.nodeId === def.ownerId) continue;
+  const renamed = new Map<string, { readonly from: string; readonly to: string }>();
+  const qualify = (def: SymbolDefinition, qualifiedName: string) => {
+    if (def.nodeId === def.ownerId) {
+      // A member template has a second definition with the same name. The injected
+      // name has one more segment and stays as it is.
+      const name = renamed.get(def.nodeId);
+      if (name?.from === qualifiedName) def.qualifiedName = name.to;
+      return;
+    }
     const parent = def.ownerId && owners.get(def.ownerId);
-    if (!parent && !def.templateArguments?.length) continue;
+    if (!parent && !def.templateArguments?.length) return;
     const prefix = parent ? parent + '.' : '';
-    const name = parent
-      ? def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1)
-      : def.qualifiedName;
-    if (parent) def.qualifiedName = prefix + name;
-    const segment = def.templateArguments?.length
-      ? cppEnclosingTypeSegment(name, def.templateArguments, isDeclaredGlobally(def))
-      : name;
-    owners.set(def.nodeId, prefix + segment);
-  }
+    let name = qualifiedName;
+    if (parent) {
+      name = qualifiedName.slice(qualifiedName.lastIndexOf('.') + 1);
+      def.qualifiedName = prefix + name;
+      renamed.set(def.nodeId, { from: qualifiedName, to: def.qualifiedName });
+    }
+    if (def.templateArguments?.length)
+      name = cppEnclosingTypeSegment(name, def.templateArguments, isDeclaredGlobally(def));
+    owners.set(def.nodeId, prefix + name);
+  };
+  for (const def of parsed.localDefs)
+    if (isClassLike(def.type) && def.qualifiedName) qualify(def, def.qualifiedName);
 }
 
 /**
@@ -314,7 +326,11 @@ export const cppScopeResolver: ScopeResolver = {
       namespaceName: (scope) => cppNamespaceName(scope, 'graph'),
       transparentNamespaceVisible: (scopes, { filePath, range }, def) =>
         filePath === def.filePath
-          ? (def.declarationRange?.startLine ?? 0) <= range.endLine
+          ? !def.declarationRange ||
+            comparePositions(def.declarationRange, {
+              startLine: range.endLine,
+              startCol: range.endCol,
+            }) <= 0
           : cppHeaderVisibleBefore(scopes, filePath, range.endLine, def.filePath),
       lookupPrefix: (prefix) =>
         prefix.includes('@anon')
@@ -397,7 +413,10 @@ export const cppScopeResolver: ScopeResolver = {
     populateCppTypeAliasScopes(parsedFiles, indexes);
     populateCppQualifiedProducers(parsedFiles, indexes);
     populateCppCtadBindings(parsedFiles, indexes);
-    populateCppIncludedOverloads(indexes, cppTemplateReturnIdentity);
+    populateCppIncludedOverloads(indexes, {
+      returnIdentity: cppTemplateReturnIdentity,
+      sameParameterType: sameCppParameterType,
+    });
   },
 
   // Simple `isSuperReceiver` returns false for C++. Real super
@@ -528,8 +547,11 @@ export const cppScopeResolver: ScopeResolver = {
     cppAliasReceiverOwner(receiver, scopes, site),
   resolveReceiverMember: (owner, name, site, scopes, model) => {
     const result = cppQualifiedResultAt(site, scopes);
-    if (result && cppAliasReceiverOwner(result, scopes, site) === null)
-      return { kind: 'inapplicable', candidateIds: [] };
+    // For make()->go(), this is the class that the arrow reaches, which
+    // can differ from the returned wrapper.
+    const reached = result && cppAliasReceiverOwner(result, scopes, site);
+    if (reached === null) return { kind: 'inapplicable', candidateIds: [] };
+    if (reached) owner = reached;
     const args = explicitMemberArguments(site, name);
     if (args === null) return { kind: 'unknown', candidateIds: [] };
     if (args) site = args.site;

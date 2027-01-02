@@ -25,7 +25,7 @@ import {
 } from '../../../../src/core/ingestion/languages/cpp/capture-side-channel.js';
 
 import {
-  cppArrowObjectIsConst,
+  cppArrowObject,
   cppImplicitObjectFacts,
   cppReceiverUsesArrow,
   setCppImplicitObjects,
@@ -392,7 +392,7 @@ template<auto M, class U> struct Box {};`,
   it('preserves arrow syntax before an alias from a header is bound', () => {
     const file = 'pointer.cpp';
     const source =
-      'void f(Ptr p, Ref r) { const auto c = make(); p->read(); r.read(); c->read(); }';
+      'void f(Ptr p, Ref r) { const auto c = make(); p->read(); r.read(); c->read(); make()->read(); }';
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ captures');
     const payload = JSON.parse(JSON.stringify(collectCppCaptureSideChannel(file)));
@@ -405,12 +405,13 @@ template<auto M, class U> struct Box {};`,
         .map((site) => [
           site.explicitReceiver?.name,
           cppReceiverUsesArrow(file, site),
-          cppArrowObjectIsConst(file, site),
+          cppArrowObject(file, site),
         ]),
     ).toEqual([
-      ['p', true, false],
-      ['r', false, false],
-      ['c', true, true],
+      ['p', true, true],
+      ['r', false, undefined],
+      ['c', true, 'const'],
+      ['make()', true, 'result'],
     ]);
   });
 

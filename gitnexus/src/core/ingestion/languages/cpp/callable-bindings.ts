@@ -23,6 +23,11 @@ import {
   possiblySameReturnType,
   type CppReturnType,
 } from './return-type-terms.js';
+import {
+  joinQualifiedSpellings,
+  unqualifiedSignature,
+  type SameParameterType,
+} from './qualified-spellings.js';
 import { cppTemplateSignature } from './template-signature.js';
 import type { cppTemplateReturnIdentity } from './type-aliases.js';
 
@@ -74,9 +79,9 @@ function includedOverloads(
 /** A literal include exposes every overload declared in the header's module scope. */
 export function populateCppIncludedOverloads(
   indexes: ScopeResolutionIndexes,
-  returnIdentity?: typeof cppTemplateReturnIdentity,
+  comparison?: Pick<CallableFacts, 'returnIdentity' | 'sameParameterType'>,
 ): void {
-  if (returnIdentity) callableDefinitionScopes.set(indexes.scopeTree, { returnIdentity });
+  if (comparison) callableDefinitionScopes.set(indexes.scopeTree, { ...comparison });
   const augmentations = indexes.bindingAugmentations as Map<ScopeId, Map<string, BindingRef[]>>;
   for (const [scopeId, names] of indexes.bindings) {
     for (const [name, bindings] of names) {
@@ -236,10 +241,15 @@ function addClaimedConstructors(
 
 interface CallableFacts {
   readonly returnIdentity?: typeof cppTemplateReturnIdentity;
+  readonly sameParameterType?: SameParameterType;
   definitions?: {
     readonly files: ReadonlySet<string>;
     readonly anchors: ReadonlySet<string>;
     readonly unnamed: ReadonlyMap<string, readonly string[]>;
+    /** Every call to a function compares all its declarations. */
+    readonly signatures: WeakMap<SymbolDefinition, string | SymbolDefinition>;
+    /** The signatures without namespaces. */
+    readonly unqualified: Map<string, string>;
   };
 }
 
@@ -274,7 +284,13 @@ function callableDefinitionIndex(scopes: ScopeResolutionIndexes) {
         collectUnnamedFunctions(scope, scopes, unnamed);
       }
     }
-    facts.definitions = { files, anchors, unnamed };
+    facts.definitions = {
+      files,
+      anchors,
+      unnamed,
+      signatures: new WeakMap(),
+      unqualified: new Map(),
+    };
     callableDefinitionScopes.set(scopes.scopeTree, facts);
   }
   return facts.definitions;
@@ -359,7 +375,7 @@ function redeclarationGroups(
   defs: readonly SymbolDefinition[],
   scopes: ScopeResolutionIndexes,
 ): RedeclarationGroup[] {
-  return sharedCallableSignatures(defs, scopes).flatMap((group) => {
+  return joinedSpellings(sharedCallableSignatures(defs, scopes), scopes).flatMap((group) => {
     const separate = returnGroups(group, scopes);
     return separate
       ? withPossibleRedeclarations(separate)
@@ -380,14 +396,33 @@ function sharedCallableSignatures(
   defs: readonly SymbolDefinition[],
   scopes: ScopeResolutionIndexes,
 ) {
+  const { signatures } = callableDefinitionIndex(scopes);
   const groups = new Map<string | SymbolDefinition, SymbolDefinition[]>();
   for (const def of defs) {
-    const key = callableSignature(def, scopes) ?? def;
+    const key = signatures.get(def) ?? callableSignature(def, scopes) ?? def;
+    signatures.set(def, key);
     const group = groups.get(key);
     if (group) group.push(def);
     else groups.set(key, [def]);
   }
   return [...groups.values()];
+}
+
+function joinedSpellings(
+  groups: readonly (readonly SymbolDefinition[])[],
+  scopes: ScopeResolutionIndexes,
+) {
+  const { sameParameterType } = callableDefinitionScopes.get(scopes.scopeTree) ?? {};
+  if (groups.length < 2 || !sameParameterType) return groups;
+  const { signatures, unqualified } = callableDefinitionIndex(scopes);
+  const keyOf = (def: SymbolDefinition) => {
+    const signature = signatures.get(def);
+    if (typeof signature !== 'string') return;
+    const key = unqualified.get(signature) ?? unqualifiedSignature(signature);
+    unqualified.set(signature, key);
+    return key;
+  };
+  return joinQualifiedSpellings(groups, keyOf, sameParameterType, (def) => hasBody(def, scopes));
 }
 
 /** The declarations with the signature of the first one that also share its graph ID.
@@ -433,7 +468,7 @@ export function comparePositions(a: SourcePosition, b: SourcePosition) {
 /** The last visible prototype depends on include order in this translation
  * unit. Follow literal includes at their source positions, including through
  * forwarding headers. A body in another file cannot make a default visible. */
-export function visiblePrototypes(
+function visiblePrototypes(
   group: readonly SymbolDefinition[],
   scopes: ScopeResolutionIndexes,
   caller: LookupSite,
@@ -479,7 +514,7 @@ function declarationsAndIncludes(
   return events.sort((a, b) => comparePositions(b.at, a.at));
 }
 
-function hasBody(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+export function hasBody(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
   const anchor = definitionIdPosition(def.nodeId, def.filePath);
   const key = anchor && `${def.filePath}\0${anchor.line}\0${anchor.column}`;
   return !!key && callableDefinitionIndex(scopes).anchors.has(key);

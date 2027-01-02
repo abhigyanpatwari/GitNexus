@@ -48,7 +48,11 @@ import {
   setCppHeaderCallbacks,
   type CppAdlArgInfo,
 } from './adl.js';
-import { markCppInlineNamespaceRange, splitCppQualifiedCallee } from './inline-namespaces.js';
+import {
+  CPP_GLOBAL_NAMESPACE,
+  markCppInlineNamespaceRange,
+  splitCppQualifiedCallee,
+} from './inline-namespaces.js';
 import { extractCppTemplateConstraints } from './constraint-extractor.js';
 import { captureCppMemberLookupFacts } from './member-lookup.js';
 import { captureCppArrowOperators } from './arrow-operators.js';
@@ -58,6 +62,7 @@ import {
   cppMethodQualifiers,
   setCppImplicitObjects,
   type CppImplicitObject,
+  type CppArrowObject,
   type CppImplicitObjectFacts,
   type CppFieldAccess,
   type CppMethodObject,
@@ -401,6 +406,32 @@ function unevaluatedAt(ancestor: SyntaxNode): boolean | undefined {
   }
 }
 
+/** When `run` may hold a callback, the shared callable capture reports ::run() as an
+ * ordinary call. The query has already reported it as a qualified one. */
+function repeatsGlobalCall(match: CaptureMatch): boolean {
+  const call = match['@reference.call.free']?.text;
+  return call !== undefined && /^::\s*[^\s:<(]+\s*\(/.test(call);
+}
+
+/** The qualifier of a call. In ::run() it is the global namespace, which has no node. */
+function captureCppQualifier(
+  callee: SyntaxNode,
+  terminal: SyntaxNode | null,
+  nodeMap: Record<string, SyntaxNode>,
+  grouped: Record<string, Capture>,
+): boolean {
+  const tag = '@reference.receiver';
+  const receiver = terminal?.parent?.childForFieldName('scope');
+  if (receiver) {
+    nodeMap[tag] = receiver;
+    grouped[tag] = nodeToCapture(tag, receiver);
+    return true;
+  }
+  if (!callee.text.startsWith('::')) return false;
+  grouped[tag] = syntheticCapture(tag, callee, CPP_GLOBAL_NAMESPACE);
+  return true;
+}
+
 /** Keep the written path for namespace lookup and the terminal receiver
  * for class and base lookup. Definitions keep their whole owning scope. */
 function captureCppQualifiedName(
@@ -421,12 +452,7 @@ function captureCppQualifiedName(
     nodeMap['@reference.name'] = name;
     grouped['@reference.name'] = nodeToCapture('@reference.name', name);
     // In p->Key::run() the receiver is p. Key qualifies the member.
-    if (!member) {
-      const receiver = terminal?.parent?.childForFieldName('scope');
-      if (!receiver) return false;
-      nodeMap['@reference.receiver'] = receiver;
-      grouped['@reference.receiver'] = nodeToCapture('@reference.receiver', receiver);
-    }
+    if (!member && !captureCppQualifier(callee, terminal, nodeMap, grouped)) return false;
   }
   const candidate = nodeMap['@declaration.qualified-candidate'];
   return !candidate || captureCppQualifiedDeclaration(candidate, nodeMap, grouped);
@@ -1016,7 +1042,8 @@ export function emitCppScopeCaptures(
   setCppImplicitObjects(filePath, objectFacts);
   captureCppCtadFacts(ctad, filePath, lookupFullTypeSpellingForIdentifier, cppNumberLiteralClass);
 
-  out.push(...synthesizeCallableFlowCaptures(tree.rootNode, CPP_CALLABLE_CAPTURE_OPTIONS));
+  const flow = synthesizeCallableFlowCaptures(tree.rootNode, CPP_CALLABLE_CAPTURE_OPTIONS);
+  out.push(...flow.filter((match) => !repeatsGlobalCall(match)));
   attachCppUsingClaims(out, filePath);
   return out;
 }
@@ -1258,10 +1285,17 @@ function recordCppMemberObject(
   const key = sourceRangeKey(call.range);
   if (arrow) {
     facts.arrows ??= {};
-    const auto = declarator && classifyAutoObject(declarator);
-    facts.arrows[key] = auto?.cv.includes('const') ? 'const' : true;
+    facts.arrows[key] = arrowObject(receiver, declarator);
   }
   if (object) facts.receivers[key] = object;
+}
+
+function arrowObject(receiver: SyntaxNode, declarator?: SyntaxNode): CppArrowObject {
+  // decltype(auto) keeps the exact type of the result, and auto copies it.
+  const type = declarator?.parent?.childForFieldName('type')?.text.replaceAll(/\s/g, '');
+  if (receiver.type === 'call_expression' || type === 'decltype(auto)') return 'result';
+  const auto = declarator && classifyAutoObject(declarator);
+  return auto?.cv.includes('const') ? 'const' : true;
 }
 
 /** A named by-value auto variable is an lvalue. Its initializer determines
@@ -1322,14 +1356,6 @@ function captureCppAutoBinding(grouped: Record<string, Capture>, init: SyntaxNod
       receiver,
     );
     grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', field);
-  } else if (call && globalTemplateArgument(rhs)) {
-    // ::make<User>() has no namespace to look in. Like make<User>(), it starts
-    // from the argument.
-    grouped['@type-binding.constructor'] = nodeToCapture('@type-binding.constructor', init);
-    grouped['@type-binding.type'] = nodeToCapture(
-      '@type-binding.type',
-      globalTemplateArgument(rhs)!,
-    );
   } else if (call && isCppQualifiedCallee(rhs)) {
     // Keep the whole qualified callee for lookup by call site. A user
     // factory can return a type unrelated to its template arguments.
@@ -1364,18 +1390,6 @@ function captureIndexedFactory(grouped: Record<string, Capture>, receiver: Synta
       receiver,
       chain,
     );
-}
-
-/** User in ::make<User>. With a second argument, as in ::convert<From, To>, the
- * result can be either one. */
-function globalTemplateArgument(callee: SyntaxNode): SyntaxNode | undefined {
-  if (callee.type !== 'qualified_identifier' || callee.childForFieldName('scope')) return;
-  const template = callee.childForFieldName('name');
-  if (template?.type !== 'template_function') return;
-  const args = template.childForFieldName('arguments')?.namedChildren;
-  const only = args?.length === 1 ? args[0] : undefined;
-  const type = only?.type === 'type_descriptor' ? only.childForFieldName('type') : null;
-  return type?.type === 'type_identifier' && only?.namedChildCount === 1 ? type : undefined;
 }
 
 /** A qualified function, function template or class used in an initializer. */
@@ -1626,7 +1640,7 @@ function emitCppInheritanceCaptures(root: SyntaxNode, out: CaptureMatch[], fileP
           // qualified node instead of the first-inserted same-tail one (#1982). The
           // bare `@reference.name` stays the V1 simple-name contract; the qualifier
           // is an additive sidecar resolution tries first (see resolveInheritanceBaseInScope).
-          const qualifiedBaseName = extractQualifiedBaseName(base.node);
+          const qualifiedBaseName = extractQualifiedBaseName(base.node, true);
           const args = findTemplateTypeNode(base.node)?.childForFieldName('arguments');
           out.push({
             '@reference.inherits': nodeToCapture('@reference.inherits', base.node),
@@ -1885,12 +1899,13 @@ function extractBaseLookupName(baseNode: SyntaxNode): string {
  * resolution can pick the matching same-tail nested base via the full-path
  * QualifiedNameIndex instead of the first-inserted same-tail sibling.
  */
-function extractQualifiedBaseName(baseNode: SyntaxNode): string {
+function extractQualifiedBaseName(baseNode: SyntaxNode, keepScopeArguments = false): string {
   if (baseNode.type === 'template_type') {
     const nameNode = baseNode.childForFieldName('name');
-    return nameNode !== null ? extractQualifiedBaseName(nameNode) : '';
+    return nameNode !== null ? extractQualifiedBaseName(nameNode, keepScopeArguments) : '';
   }
-  if (baseNode.type === 'qualified_identifier') return qualifiedBasePath(baseNode);
+  if (baseNode.type === 'qualified_identifier')
+    return qualifiedBasePath(baseNode, keepScopeArguments);
   if (
     baseNode.type === 'namespace_identifier' ||
     baseNode.type === 'type_identifier' ||
@@ -1901,12 +1916,16 @@ function extractQualifiedBaseName(baseNode: SyntaxNode): string {
   return '';
 }
 
-function qualifiedBasePath(baseNode: SyntaxNode): string {
+/** The arguments in O<int>::I can select a specialization of O. */
+function qualifiedBasePath(baseNode: SyntaxNode, keepScopeArguments: boolean): string {
   if (!baseNode.text.includes('<')) return baseNode.text;
   const scope = baseNode.childForFieldName('scope');
   const name = baseNode.childForFieldName('name');
-  const left = scope && extractQualifiedBaseName(scope);
-  const right = name && extractQualifiedBaseName(name);
+  const left =
+    keepScopeArguments && scope?.type === 'template_type'
+      ? withoutTypeComments(scope.text)
+      : scope && extractQualifiedBaseName(scope);
+  const right = name && extractQualifiedBaseName(name, keepScopeArguments);
   if (!right) return left ?? '';
   if (left) return left + '::' + right;
   return !scope && baseNode.firstChild?.type === '::' ? '::' + right : right;

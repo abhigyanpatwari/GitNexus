@@ -107,6 +107,35 @@ describe('pairwise conversion target preferences', () => {
   });
 });
 
+describe('the best of many ranked overloads', () => {
+  const ranks: Record<string, number> = { Exact: 0, Near: 1, Far: 2 };
+  const conversionRankFn = (_argument: string, parameter: string) => ranks[parameter];
+  const overload = (...parameterTypes: string[]) =>
+    mkDef({ nodeId: parameterTypes.join(), parameterCount: 2, parameterTypes });
+  const narrow = (...definitions: SymbolDefinition[]) =>
+    narrowOverloadCandidates(definitions, 2, ['A', 'B'], { conversionRankFn }).map(
+      (def) => def.nodeId,
+    );
+  const best = overload('Exact', 'Near');
+  const others = [
+    overload('Near', 'Near'),
+    overload('Exact', 'Far'),
+    overload('Far', 'Near'),
+    overload('Far', 'Far'),
+  ];
+
+  it('is found at every position', () => {
+    for (let i = 0; i <= others.length; i++)
+      expect(narrow(...others.slice(0, i), best, ...others.slice(i))).toEqual(['Exact,Near']);
+  });
+
+  it('does not exist if another overload is better for one argument', () => {
+    const rival = overload('Near', 'Exact');
+    expect(narrow(rival, ...others, best)).toEqual(['Near,Exact', 'Exact,Near']);
+    expect(narrow(best, ...others, rival)).toEqual(['Exact,Near', 'Near,Exact']);
+  });
+});
+
 describe('narrowOverloadCandidates — definitive block declaration conversions', () => {
   const prototype = mkDef({
     nodeId: 'record:int',

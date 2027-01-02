@@ -87,6 +87,41 @@ describe('ambiguous parameter shapes without a source position', () => {
   );
 });
 
+describe('overloads that share their constraints', () => {
+  const file = 'overloads.cpp';
+  const templateConstraints = [{ kind: 'trait', name: 'is_integral_v', args: ['T'] }];
+  const lookup = (names: readonly string[]) => {
+    const graph = createKnowledgeGraph();
+    for (const [index, suffix] of names.entries())
+      graph.addNode({
+        id: `Function:${file}:choose#1~${suffix}`,
+        label: 'Function',
+        properties: {
+          filePath: file,
+          name: 'choose',
+          startLine: index,
+          parameterTypes: [suffix],
+          templateConstraints,
+        },
+      });
+    return buildGraphNodeLookup(graph);
+  };
+  const def = {
+    type: 'Function',
+    qualifiedName: 'choose',
+    parameterCount: 1,
+    templateConstraints,
+  } as const;
+
+  it('does not take the first one for a definition without a position', () => {
+    expect(resolveDefGraphId(file, def, lookup(['T', 'U']))).toBeUndefined();
+  });
+
+  it('still finds the only overload with the constraints', () => {
+    expect(resolveDefGraphId(file, def, lookup(['T']))).toBe(`Function:${file}:choose#1~T`);
+  });
+});
+
 interface Candidate {
   id: string;
   label?: NodeLabel;

@@ -1,8 +1,9 @@
-import type { SymbolDefinition } from 'gitnexus-shared';
+import type { SourcePosition, SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { comparePositions } from './callable-bindings.js';
 import { cppTypedefName } from './captures.js';
 import { cppMethodQualifiers } from './implicit-object.js';
-import { parameterKind } from './member-lookup.js';
+import { cppNodePosition, inheritedClassDefault, parameterKind } from './member-lookup.js';
 import { cppReturnTypeIdentity } from './return-type-terms.js';
 import {
   cppParameterSlots,
@@ -15,9 +16,11 @@ interface DeclaredType {
   readonly def: SymbolDefinition;
   readonly facts?: CppTemplateFacts;
   readonly scope: string;
-  readonly at: number;
-  /** Where the names in its target or in its defaults are looked up. */
-  readonly lookupAt: number;
+  readonly at: SourcePosition;
+  /** Where the names in its target or in its own defaults are looked up. */
+  readonly lookupAt: SourcePosition;
+  /** Another branch of an #if declares a different type of this name. */
+  readonly isUnclear?: true;
 }
 
 const TYPE_TAG = /^(?:class|struct|union|enum)_specifier$/;
@@ -55,7 +58,7 @@ function declaredType(
     declaredType: target,
     typeParameters: params && cppTypeParameters(params),
   };
-  const at = node.startIndex;
+  const at = cppNodePosition(node);
   return { def, facts, scope, at, lookupAt: at };
 }
 
@@ -67,21 +70,23 @@ function redeclaredType(previous: DeclaredType, next: DeclaredType): DeclaredTyp
   const after = next.facts?.parameterSlots ?? [];
   if (!after.some(({ defaultType }) => defaultType)) return previous;
   if (before.length !== after.length) return null;
-  const { at } = previous;
-  if (!before.some(({ defaultType }) => defaultType)) return { ...next, at };
-  // A default can name an earlier parameter of its own declaration. Only the
-  // branches of an #if can give one parameter two defaults.
-  const conflicts = ({ name, defaultType }: CppParameterSlot, i: number) =>
-    name !== after[i].name || (!!defaultType && !!after[i].defaultType);
-  if (before.some(conflicts)) return null;
-  const parameterSlots = after.map((slot, i) => (slot.defaultType ? slot : before[i]));
+  const parameterSlots: CppParameterSlot[] = [];
+  for (const [i, slot] of after.entries()) {
+    const { defaultType: value, defaultPosition = previous.lookupAt } = before[i];
+    // Only the branches of an #if can give one parameter two defaults.
+    if (value && slot.defaultType) return null;
+    // Each declaration can name the parameters differently.
+    const inherited = value && inheritedClassDefault(value, i, before, after, defaultPosition);
+    if (value && !inherited) return null;
+    parameterSlots.push(inherited ? { ...slot, ...inherited } : slot);
+  }
   const typeParameters = parameterSlots.map(({ name = '', defaultType }) => ({
     name,
     defaultType,
   }));
   return {
     ...next,
-    at,
+    at: previous.at,
     def: { ...next.def, typeParameters },
     facts: { ...next.facts, parameterSlots },
   };
@@ -90,19 +95,22 @@ function redeclaredType(previous: DeclaredType, next: DeclaredType): DeclaredTyp
 /** The types a file declares at namespace scope, by qualified name. An include
  * graph is not available yet, so a name from a header stays unknown here. */
 export class CppNamespaceTypes {
-  // Conditional branches can declare different types of the same name.
-  private readonly types = new Map<string, DeclaredType | null>();
+  private readonly types = new Map<string, DeclaredType>();
   // By simple name, the paths through an unnamed or inline namespace.
-  private readonly added = new Map<string, { readonly path: string; readonly at: number }[]>();
-  readonly defs = { get: (id: string) => this.types.get(id)?.def };
+  private readonly added = new Map<
+    string,
+    { readonly path: string; readonly at: SourcePosition }[]
+  >();
+  readonly defs = { get: (id: string) => this.get(id)?.def };
 
   private declare(name: string | undefined, scope: string, node: SyntaxNode, target?: string) {
     if (!name) return;
     const path = scope ? scope + '::' + name : name;
     const type = declaredType(path, scope, node, target);
     const previous = this.types.get(path);
-    if (previous !== undefined) {
-      this.types.set(path, previous && redeclaredType(previous, type));
+    if (previous) {
+      const merged = previous.isUnclear ? null : redeclaredType(previous, type);
+      this.types.set(path, merged ?? { ...previous, isUnclear: true });
       return;
     }
     this.types.set(path, type);
@@ -151,18 +159,18 @@ export class CppNamespaceTypes {
 
   /** The type that a path denotes before a position, or null if it is unclear.
    * A direct member hides one that an unnamed or inline namespace adds. */
-  private member(path: string, at: number) {
+  private member(path: string, at: SourcePosition) {
     const direct = this.types.get(path);
-    if (direct === null || (direct && direct.at < at)) return direct;
+    if (direct && comparePositions(direct.at, at) < 0) return direct.isUnclear ? null : direct;
     const name = path.slice(path.lastIndexOf(':') + 1);
     const added = this.added
       .get(name)
-      ?.filter((entry) => entry.at < at && namesPath(path, entry.path));
-    if (added?.length) return added.length > 1 ? null : this.types.get(added[0].path);
+      ?.filter((entry) => comparePositions(entry.at, at) < 0 && namesPath(path, entry.path));
+    if (added?.length) return (added.length === 1 && this.get(added[0].path)) || null;
   }
 
   /** Lexical lookup from a namespace, ignoring declarations that follow the use. */
-  find(name: string, from: { readonly scope: string; readonly at: number }) {
+  find(name: string, from: { readonly scope: string; readonly at: SourcePosition }) {
     const absolute = name.startsWith('::');
     const path = absolute ? name.slice(2) : name;
     let scope = absolute ? '' : from.scope;
@@ -175,7 +183,8 @@ export class CppNamespaceTypes {
   }
 
   get(id: string) {
-    return this.types.get(id) ?? undefined;
+    const type = this.types.get(id);
+    return type?.isUnclear ? undefined : type;
   }
 }
 
@@ -198,7 +207,7 @@ export interface CppTemplateReturn {
   readonly dependent: boolean;
   readonly params: readonly SyntaxNode[];
   readonly scope: string;
-  readonly at: number;
+  readonly at: SourcePosition;
 }
 
 /** Identify a template's return type as far as this file declares it. */
@@ -214,8 +223,11 @@ export function cppFileReturnIdentity(result: CppTemplateReturn, types: CppNames
     definitions: types,
     resolve: (name, origin, role) => {
       if (typeof role === 'object') return;
-      const alias = origin && 'nodeId' in origin ? types.get(origin.nodeId) : undefined;
-      const type = types.find(name, alias ? { scope: alias.scope, at: alias.lookupAt } : result);
+      const writer = origin && 'nodeId' in origin ? origin : undefined;
+      const from = writer && types.get(writer.nodeId);
+      // An inherited default brings the position of the declaration that wrote it.
+      const at = writer?.nameRange ?? from?.lookupAt;
+      const type = types.find(name, from && at ? { scope: from.scope, at } : result);
       return type?.def.type === 'Typedef' ? type.def : type?.def.nodeId;
     },
     facts: ({ nodeId }) => types.get(nodeId)?.facts,

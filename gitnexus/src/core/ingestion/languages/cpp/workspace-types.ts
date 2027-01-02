@@ -11,7 +11,10 @@ import type {
   TypeRef,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { findReceiverTypeBinding } from '../../scope-resolution/scope/walkers.js';
+import {
+  bindsTypeParameter,
+  findReceiverTypeBinding,
+} from '../../scope-resolution/scope/walkers.js';
 import { classifyCppParameterType } from './arity-metadata.js';
 import { combineCppCv } from './implicit-object.js';
 import { enclosingNamespaces } from './inline-namespaces.js';
@@ -63,10 +66,12 @@ const pathsByName = new Map<string, Set<string>>();
 const otherTypes = new Map<string, boolean>();
 const parameterNames = new Set<string>();
 const declaredTraits = new Set<string>();
+/** Own versions of enable_if and enable_if_t. True if a false condition removes the overload. */
+const enableIfs = new Map<string, boolean>();
 
 function declaredType(def: SymbolDefinition): DeclaredType | undefined {
   const path = [def.namespacePrefix, def.qualifiedName]
-    .filter((part) => part)
+    .filter(Boolean)
     .join('.')
     .replaceAll('.', '::');
   switch (def.type) {
@@ -87,17 +92,32 @@ function declaredType(def: SymbolDefinition): DeclaredType | undefined {
   }
 }
 
+/** "using enable_if_t = T" accepts every condition, and so does a class enable_if
+ * without a specialization. */
+function addEnableIf({ qualifiedName, type, declaredType, templateArguments }: SymbolDefinition) {
+  const name = /(?:^|\.)(enable_if(?:_t)?)$/.exec(qualifiedName ?? '')?.[1];
+  if (!name) return;
+  const before = enableIfs.get(name);
+  const isAlias = type === 'Typedef' || type === 'TypeAlias';
+  const isStandard = isAlias
+    ? before !== false && /\benable_if/.test(declaredType ?? '')
+    : before || !!templateArguments;
+  enableIfs.set(name, isStandard);
+}
+
 export function indexCppWorkspaceTypes(files: readonly ParsedFile[]): void {
   declaredTypes.clear();
   pathsByName.clear();
   otherTypes.clear();
   parameterNames.clear();
   declaredTraits.clear();
+  enableIfs.clear();
   lookup = undefined;
   for (const def of files.flatMap((file) => file.localDefs)) {
     const trait = /(?:^|\.)(is_\w+?)(?:_v)?$/.exec(def.qualifiedName ?? '')?.[1];
     if (trait) declaredTraits.add(trait);
     for (const { name } of def.typeParameters ?? []) parameterNames.add(name);
+    addEnableIf(def);
     const type = declaredType(def);
     if (!type) continue;
     const name = type.path.slice(type.path.lastIndexOf(':') + 1);
@@ -125,6 +145,11 @@ export function isCppTemplateParameterName(name: string): boolean {
 /** Whether the project has its own trait of that name. */
 export function cppDeclaresTrait(name: string): boolean {
   return declaredTraits.has(name.replace(/_v$/, ''));
+}
+
+/** Whether the project gives enable_if or enable_if_t a meaning of its own. */
+export function cppRedefinesEnableIf(name: string): boolean {
+  return enableIfs.get(name) === false;
 }
 
 /** The call behind a constraint check. */
@@ -193,8 +218,13 @@ function findAt(name: string, use: TypeUse | undefined): DeclaredType | null | u
 
 /** Names that no lookup here can settle: a template parameter, and a member of an
  * instance, because a specialization can declare its own Box<int>::Item. */
-function isOpenName(name: string): boolean {
-  return name.includes('<') || name.split('::').some((part) => parameterNames.has(part));
+function isOpenName(name: string, use: TypeUse | undefined): boolean {
+  if (name.includes('<')) return true;
+  // Only the first name of a path can be a parameter, and ::T never is one.
+  const [first] = name.split('::');
+  if (!parameterNames.has(first)) return false;
+  const scopes = lookup?.scopes.deref();
+  return !use || !scopes || bindsTypeParameter(use.scope, first, scopes);
 }
 
 // These aliases are integers on every platform.
@@ -260,7 +290,8 @@ function typeName(shape: ParameterTypeClass): string {
 
 /** Find a written name at its use, or the target of an alias in the alias's `owner`. */
 function findNamed(name: string, use: ReturnType<typeof typeUse>, owner: string | undefined) {
-  if (isOpenName(name)) return null;
+  // The target of an alias can name a parameter of the class around the alias.
+  if (isOpenName(name, owner === undefined ? use : undefined)) return null;
   return owner === undefined ? findAt(name, use) : findDeclared(name, owner);
 }
 

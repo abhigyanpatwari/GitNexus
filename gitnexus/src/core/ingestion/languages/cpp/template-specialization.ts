@@ -23,6 +23,7 @@ import {
   canonicalArrayExtent,
   characterId,
   integerId,
+  measuredSize,
   splitIntegerArgument,
   type CppParameterKind,
 } from './integer-literal.js';
@@ -137,9 +138,12 @@ export function parseCppTypeTerm(
   // Keep a nested sizeof(type) comparable with a written default without
   // guessing a target ABI or evaluating a scope-dependent expression.
   if (trimmed.startsWith('sizeof')) {
-    const type = /^sizeof\s*\(([^()]*)\)$/.exec(trimmed)?.[1].trim();
-    if (type && CPP_FUNDAMENTAL_POINTEE.test(type)) {
-      const words = type.replace(/\s+/g, ' ');
+    const type = /^sizeof\s*\(([^()]*)\)$/.exec(trimmed)?.[1];
+    const words = type
+      ?.split(/\s+/)
+      .filter((word) => word && !/^(?:const|volatile)$/.test(word))
+      .join(' ');
+    if (words && CPP_FUNDAMENTAL_POINTEE.test(words)) {
       const canonical = FUNDAMENTAL_ALIASES[words] ?? words;
       return { kind: 'named', name: `sizeof(${canonical})`, qualifier: '', cv: EMPTY_CV };
     }
@@ -940,6 +944,45 @@ function specializationArguments(args: readonly string[], kinds: ParameterKinds)
   });
 }
 
+/** sizeof(int) is 4 on LP64 and LLP64 targets. A size_t argument to auto stays a size. */
+function withFixedSizes(terms: readonly CppTypeTerm[], kinds: ParameterKinds) {
+  return terms.map((term, i) => {
+    const kind = kinds?.[i];
+    if (!kind || kind === 'type' || kind === 'auto' || term.kind !== 'named') return term;
+    return { ...term, name: measuredSize(term.name) };
+  });
+}
+
+const TARGET_WIDTHS = new Map([
+  ['sizeof(long)', ['4', '8']],
+  ['sizeof(unsigned long)', ['4', '8']],
+  ['sizeof(wchar_t)', ['2', '4']],
+]);
+
+/** The size of any other type can be every number except zero. */
+function mayEqualSize(left: CppTypeTerm, right: CppTypeTerm): boolean {
+  if (left.kind !== 'named' || right.kind !== 'named' || left.name === right.name) return false;
+  const isSize = (name: string) => name.startsWith('sizeof(');
+  const [size, other] = isSize(left.name) ? [left.name, right.name] : [right.name, left.name];
+  if (!isSize(size) || isSize(other)) return isSize(other);
+  const number = /^[1-9]\d*/.exec(other)?.[0];
+  // The type of the parameter can follow the expression.
+  const widths = TARGET_WIDTHS.get(size.split('\0', 1)[0]);
+  return !!number && (!widths || widths.includes(number));
+}
+
+/** Whether the pattern matches if its unknown sizes have the wanted values. */
+function mayMatchBySize(
+  patterns: readonly CppTypeTerm[],
+  wanted: readonly CppTypeTerm[],
+  params: ReadonlySet<string> = new Set(),
+): boolean {
+  if (patterns.length !== wanted.length) return false;
+  const assumed = patterns.map((term, i) => (mayEqualSize(term, wanted[i]) ? wanted[i] : term));
+  const isOpen = assumed.some((term, i) => term !== patterns[i]);
+  return isOpen && canUnifyTermSequence(assumed, wanted, params, false);
+}
+
 type SpecializationPatterns = (
   def: SymbolDefinition,
   params?: ReadonlySet<string>,
@@ -997,17 +1040,26 @@ export function matchCppTemplateSpecializations(
 
   const bound = bind?.(parsedWanted);
   if (bound) return bound;
-  return matchCppSpecializationTerms(candidates, parsedWanted, (def, params) => {
-    // Prefer the source spelling. Guessing where to split a legacy key like
-    // `unsignedint` would also change a user-defined identifier with that spelling.
-    const written = facts?.(def)?.specializationArguments;
-    const args = written ? typeApplicationArguments(written) : def.templateArguments;
-    if (args?.length !== parsedWanted.length) return;
-    return specializationPatterns(
-      specializationArguments(args, kinds),
-      written ? 'source' : params,
-    );
-  });
+  const wanted = withFixedSizes(parsedWanted, kinds);
+  return matchCppSpecializationTerms(
+    candidates,
+    wanted,
+    (def, params) => {
+      // Prefer the source spelling. Guessing where to split a legacy key like
+      // `unsignedint` would also change a user-defined identifier with that spelling.
+      const written = facts?.(def)?.specializationArguments;
+      const args = written ? typeApplicationArguments(written) : def.templateArguments;
+      if (args?.length !== parsedWanted.length) return;
+      const patterns = specializationPatterns(
+        specializationArguments(args, kinds),
+        written ? 'source' : params,
+      );
+      return patterns && withFixedSizes(patterns, kinds);
+    },
+    // A lookup that sees only a specialization cannot tell whether the parameter
+    // is auto. The next one sees the primary template too.
+    !!kinds,
+  );
 }
 
 // Qualified bases already have their aliases and defaults bound. Share
@@ -1015,8 +1067,15 @@ export function matchCppTemplateSpecializations(
 export function matchCppSpecializationTerms(
   candidates: readonly SymbolDefinition[],
   parsedWanted: readonly CppTypeTerm[],
-  patternsFor: SpecializationPatterns,
+  readPatterns: SpecializationPatterns,
+  comparesSizes = true,
 ): readonly SymbolDefinition[] | 'ambiguous' {
+  let isOpen = false;
+  const patternsFor: SpecializationPatterns = (def, params) => {
+    const patterns = readPatterns(def, params);
+    isOpen ||= comparesSizes && !!patterns && mayMatchBySize(patterns, parsedWanted, params);
+    return patterns;
+  };
   // 1. Explicit full specializations (`template<> struct S<int*>`) take precedence.
   const { uniqueExplicit, partialCandidates } = collectSpecializations(
     candidates,
@@ -1042,7 +1101,8 @@ export function matchCppSpecializationTerms(
     }
   }
 
-  return selectPartialSpecialization(matchingPartials);
+  // A specialization with that size would be a better match than any of these.
+  return isOpen ? 'ambiguous' : selectPartialSpecialization(matchingPartials);
 }
 
 function selectPartialSpecialization(

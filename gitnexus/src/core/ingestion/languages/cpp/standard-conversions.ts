@@ -328,8 +328,15 @@ function arithmeticConversionRank(from: string, to: string, arg?: Shape): number
   return from === 'float' && to === 'double' ? 1 : 2;
 }
 
+/** An argument is captured as "enum:n::Color" or "enum:unscoped:n::Color". */
+export function withoutEnumKind(type: string): string {
+  // Ranking asks this for every pair of types, and few of them are enums.
+  return type.startsWith('enum:') ? type.replace(/^enum:(?:unscoped:)?/, '') : type;
+}
+
 function conversionType(type: string, shape?: Shape): string {
-  return cppNestedConversionType(shape?.typeIdentity ?? typeSpelling(type), shape);
+  const name = shape?.typeIdentity ?? typeSpelling(withoutEnumKind(type));
+  return cppNestedConversionType(name, shape);
 }
 
 /** Whether the rank assumes that two template instances are equal without proof. */
@@ -353,7 +360,9 @@ export function standardStringViewRank(
   const from = conversionType(argType, arg);
   const isString = from === 'std::string' || from === 'std::wstring';
   const isView = conversionType(paramType, param) === from + '_view';
-  return isString && isView && acceptsTemporary(param) ? 4 : Infinity;
+  // The conversion function is const, so a volatile string cannot call it.
+  const converts = isString && isView && !arg?.cv.includes('volatile');
+  return converts && acceptsTemporary(param) ? 4 : Infinity;
 }
 
 /** Only conversions established by the argument and parameter sidecars participate. */
@@ -371,10 +380,11 @@ export function cppStandardConversionRank(
   const target = conversionType(paramType, param);
   const isInstance = arg?.templateArguments && param?.templateArguments && !from.includes('>::');
   const sameInstance = isInstance && sameCppTemplateInstance(arg, param);
+  const isSameName = sameCppConversionClass(from, target);
   // The bare names of Box<int> and Box<char> are equal.
-  if (isInstance && from === target && sameInstance === false) return Infinity;
+  if (isInstance && isSameName && sameInstance === false) return Infinity;
   const isSame = isInstance && sameInstance !== false;
-  const to = isSame || sameCppConversionClass(from, target) ? from : target;
+  const to = isSame || isSameName ? from : target;
   if (isCppPointerTypeClass(arg) || isCppPointerTypeClass(param)) {
     return pointerConversionRank(argType, from, to, arg, param);
   }
@@ -388,7 +398,10 @@ export function cppStandardConversionRank(
 
 /** Two parameters can spell one type with different qualifiers. */
 export function isSameConversionType(left: Shape, right: Shape): boolean {
-  return conversionType(left.base, left) === conversionType(right.base, right);
+  const type = conversionType(left.base, left);
+  if (type !== conversionType(right.base, right)) return false;
+  const isInstance = left.templateArguments && right.templateArguments && !type.includes('>::');
+  return !isInstance || sameCppTemplateInstance(left, right) === true;
 }
 
 /** The order of two pointer parameters whose cv sets cross, when they do. */

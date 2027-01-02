@@ -384,11 +384,17 @@ void call() { api::work(); }`;
     'main.cpp': '#include <vector>\n' + source,
   });
   const sameName = useFixture('cpp-global-std-same-name', {
-    'other/api.h': 'void unrelated();',
-    'main.cpp': '#include <sdk/api.h>\n' + source,
+    'other/vector': 'void unrelated();',
+    'main.cpp': '#include <vector>\n' + source,
+  });
+  const notStandard = useFixture('cpp-global-std-other-library', {
+    'main.cpp': '#include <unistd.h>\n#include <sdk/api>\n' + source,
   });
   const project = useFixture('cpp-global-std-project-header', {
     'main.cpp': '#include "config.h"\n' + source,
+  });
+  const unqualified = useFixture('cpp-global-std-unqualified', {
+    'main.cpp': '#include <vector>\n' + source.replace('::std', 'std'),
   });
   const later = useFixture('cpp-global-std-later-header', {
     'main.cpp': source.replace('void call()', '#include <vector>\nvoid call()'),
@@ -397,6 +403,7 @@ void call() { api::work(); }`;
   it.each([
     ['no header', own],
     ['a missing project header', project],
+    ['a header that is not part of the standard library', notStandard],
     ['a library header after the alias', later],
   ] as const)('finds the nominated std with %s', (_, result) => {
     expect(getRelationships(result(), 'CALLS').map(({ target }) => target)).toEqual(['work']);
@@ -405,6 +412,7 @@ void call() { api::work(); }`;
   it.each([
     ['is not indexed', standard],
     ['only shares its name with an indexed file', sameName],
+    ['makes the name std ambiguous', unqualified],
   ] as const)('expects a hidden global std if a library header %s', (_, result) => {
     expect(getRelationships(result(), 'CALLS')).toEqual([]);
   });
