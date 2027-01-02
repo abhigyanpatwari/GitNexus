@@ -978,7 +978,7 @@ function two() { const api = require('./auth_grpc_pb'); }`,
 import * as auth from './generated/auth';
 import * as rest from './rest';
 new auth.AuthServiceClient('localhost:1', grpc.credentials.createInsecure());
-new rest.UserServiceClient('localhost:2', { credentials: 'include' });`,
+new rest.UserServiceClient('localhost:2', { credentials: 'include', createSsl: true });`,
         );
 
         const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
@@ -997,6 +997,11 @@ new rest.UserServiceClient('localhost:2', { credentials: 'include' });`,
       ['js', 'const [services] = rest;'],
       ['js', 'for (const services of rest) {}'],
       ['js', 'services = rest;'],
+      ['js', 'services &&= rest;'],
+      ['js', '{ class services {} }'],
+      ['ts', '{ class services {} }'],
+      ['ts', '{ abstract class services {} }'],
+      ['ts', '{ enum services {} }'],
       ['js', 'function services() {}'],
       ['js', "import { rest as services } from './rest';"],
       ['js', 'try {} catch (services) {}'],
@@ -1015,6 +1020,8 @@ new rest.UserServiceClient('localhost:2', { credentials: 'include' });`,
         `import * as services from './auth_grpc_pb';
 const copy = services;
 this.copy = services;
+const getServices = () => services;
+class Login extends services.Login {}
 function one() { const services = require("./auth_grpc_pb"); }
 register(services, services.Login);
 new services.AuthServiceClient(1);`,

@@ -27,7 +27,7 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  * `Parser.Query` is not portable across grammar objects.
  */
 
-const GRPC_CREDENTIALS_RE = /\bcreate(?:Insecure|Ssl)\b/;
+const GRPC_CREDENTIALS_RE = /\.\s*create(?:Insecure|Ssl)\s*\(/;
 const SERVICE_CLIENT_RE = /^(\w+Service)Client$/;
 const CAPITALIZED_SERVICE_RE = /^[A-Z]\w+$/;
 
@@ -123,14 +123,18 @@ const IMPORT_EQUALS_SPEC: PatternSpec<Record<string, never>> = {
 };
 
 // Every plain name in the file, and the nodes in which such a name gets a new meaning:
-// a variable, a parameter, a part of a destructuring pattern, a function, a loop, an import or
-// an assignment.
+// a variable, a parameter, a part of a destructuring pattern, a function, a class, a loop,
+// an import or an assignment.
 const NAME_SPECS: PatternSpec<Record<string, never>>[] = [
   { meta: {}, query: `(identifier) @name` },
   { meta: {}, query: `(shorthand_property_identifier_pattern) @name` },
 ];
+const TYPE_NAME_SPEC: PatternSpec<Record<string, never>> = {
+  meta: {},
+  query: `(type_identifier) @name`, // the name of a class in TypeScript
+};
 const DECLARATION_RE =
-  /declarator$|parameters?$|pattern$|^arrow_function$|^function|^(?:assignment_expression|for_in_statement|catch_clause|import_specifier)$/;
+  /declarator$|parameters?$|pattern$|^arrow_function$|^function|^(?:assignment_expression|augmented_assignment_expression|class|class_declaration|abstract_class_declaration|enum_declaration|internal_module|for_in_statement|catch_clause|import_specifier)$/;
 
 // Detect whether the file uses `loadPackageDefinition` (gRPC dynamic
 // proto loader). Matches either a bare call or an `obj.loadPackageDefinition(...)`
@@ -195,7 +199,7 @@ function compileBundle(language: Parser.Language, name: string): NodeGrpcPattern
       language === JavaScript ? MODULE_SPECS : [...MODULE_SPECS, IMPORT_EQUALS_SPEC],
       'modules',
     ),
-    names: mk(NAME_SPECS, 'names'),
+    names: mk(language === JavaScript ? NAME_SPECS : [...NAME_SPECS, TYPE_NAME_SPEC], 'names'),
     loadPackageDefinition: mk(LOAD_PACKAGE_DEFINITION_SPECS, 'load-package-definition'),
   };
 }
@@ -290,11 +294,11 @@ function moduleSources(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): Map<st
   for (const { captures } of runCompiledPatterns(bundle.names, tree)) {
     const node = captures.name;
     if (!node?.parent || !sources.has(node.text) || moduleNodes.has(node.startIndex)) continue;
-    // `const copy = services` uses the name, it does not declare it
+    // `const copy = services` and `() => services` use the name, they do not declare it
     const value =
       node.parent.type === 'variable_declarator'
         ? node.parent.childForFieldName('value')
-        : node.parent.childForFieldName('right');
+        : (node.parent.childForFieldName('right') ?? node.parent.childForFieldName('body'));
     const isValue = value?.startIndex === node.startIndex;
     if (DECLARATION_RE.test(node.parent.type) && !isValue) ambiguous.add(node.text);
   }
