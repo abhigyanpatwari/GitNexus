@@ -28,7 +28,7 @@ def test_render_augment_script_skips_curl():
     assert "gitnexus augment" in script
 
 
-TEXT = 'type: "CALLS" \\ "C:\\new"\n\tnext & line'
+TEXT = 'type: "CALLS" \\ "C:\\new" & é' + "".join(map(chr, range(1, 32))) + "end"
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
@@ -54,6 +54,6 @@ def test_tools_send_valid_json(tmp_path, key, args, payload, legacy):
     script = tmp_path / "tool.sh"
     script.write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
-    result = subprocess.run([BASH, script.as_posix(), *args], capture_output=True, text=True, check=True)
+    result = subprocess.run([BASH, script.as_posix(), *args], capture_output=True, check=True, encoding="utf-8")
 
     assert json.loads(result.stdout) == payload

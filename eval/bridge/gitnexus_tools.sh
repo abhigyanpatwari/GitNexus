@@ -18,12 +18,16 @@ GITNEXUS_EVAL_URL="http://127.0.0.1:${GITNEXUS_EVAL_PORT}"
 
 # Print a string as JSON, with quotes around it.
 _gitnexus_json_string() {
-    local text="$1"
+    local text="$1" code octal char escape
     text="${text//\\/\\\\}"
     text="${text//\"/\\\"}"
-    text="${text//$'\n'/\\n}"
-    text="${text//$'\r'/\\r}"
-    text="${text//$'\t'/\\t}"
+    # JSON allows no raw control characters, such as line breaks and tabs.
+    for ((code = 1; code < 32; code++)); do
+        printf -v octal '%03o' "$code"
+        printf -v char "\\$octal"
+        printf -v escape '\\u%04x' "$code"
+        text=${text//"$char"/$escape}
+    done
     printf '"%s"' "$text"
 }
 
