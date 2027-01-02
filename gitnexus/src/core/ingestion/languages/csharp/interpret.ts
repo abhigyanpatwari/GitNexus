@@ -108,7 +108,10 @@ export function interpretCsharpTypeBinding(captures: CaptureMatch): ParsedTypeBi
   if (captures['@type-binding.extent'])
     return {
       boundName: nameCap.text,
-      rawTypeName: withoutNullable,
+      // A cast's qualifier is looked up through the written type, as a parameter's is.
+      rawTypeName: captures['@csharp.cast-target']
+        ? stripQualifier(withoutNullable)
+        : withoutNullable,
       source: 'annotation',
       ...(captures['@csharp.dynamic-store'] ? { declaredSpelling: 'dynamic' } : {}),
     };
