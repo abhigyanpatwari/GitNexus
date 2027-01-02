@@ -899,6 +899,29 @@ export const authClient = new AuthServiceClient('localhost:50051', credentials.c
       expect(consumers[0].contractId).toBe('grpc::auth.v1.AuthService/*');
     });
 
+    it.each([
+      ['ts', "import * as services from './generated/auth_grpc_pb';", ''],
+      ['js', "const services = require('./generated/auth_grpc_pb');", ''],
+      // A file can also load other services at runtime
+      [
+        'ts',
+        "import * as services from './generated/auth_grpc_pb';",
+        'const proto = grpc.loadPackageDefinition(definition);',
+      ],
+    ])('finds a generated client through its module (.%s, %s %s)', async (extension, ...lines) => {
+      writeFile(
+        `src/auth.client.${extension}`,
+        `${lines.join('\n')}
+export const authClient = new services.AuthServiceClient('localhost:50051', credentials);`,
+      );
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+
+      expect(contracts.map((c) => `${c.role} ${c.contractId}`)).toEqual([
+        'consumer grpc::AuthService/*',
+      ]);
+    });
+
     it('test_extract_ts_non_service_client_constructor_is_ignored', async () => {
       writeFile(
         'proto/auth.proto',

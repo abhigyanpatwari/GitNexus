@@ -16,7 +16,8 @@ import type { GrpcDetection, GrpcLanguagePlugin } from './types.js';
  *   - Provider: NestJS `@GrpcMethod('Service', 'Method')` decorators
  *   - Consumer: NestJS `@GrpcClient(...) readonly x!: XxxServiceClient`
  *   - Consumer: `client.getService<X>('AuthService')`
- *   - Consumer: `new XxxServiceClient(...)` (generated client constructor)
+ *   - Consumer: `new XxxServiceClient(...)` or `new services.XxxServiceClient(...)`
+ *     (generated client constructor)
  *   - Consumer: `new foo.bar.Xxx(...)` when the file uses
  *     `loadPackageDefinition` (gRPC dynamic proto loader)
  *
@@ -72,7 +73,7 @@ const NEW_SIMPLE_CTOR_SPEC: PatternSpec<Record<string, never>> = {
   `,
 };
 
-// `new foo.bar.XxxService(...)` — qualified constructor.
+// `new foo.bar.XxxService(...)` or `new services.XxxServiceClient(...)` — qualified constructor.
 const NEW_QUALIFIED_CTOR_SPEC: PatternSpec<Record<string, never>> = {
   meta: {},
   query: `
@@ -272,8 +273,9 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
     });
   }
 
-  // ─── Consumer: new XxxServiceClient(...) ─────────────────────────
-  for (const match of runCompiledPatterns(bundle.newSimpleCtor, tree)) {
+  // ─── Consumer: new XxxServiceClient(...), new services.XxxServiceClient(...) ──
+  const qualifiedCtors = runCompiledPatterns(bundle.newQualifiedCtor, tree);
+  for (const match of [...runCompiledPatterns(bundle.newSimpleCtor, tree), ...qualifiedCtors]) {
     const ctorNode = match.captures.ctor;
     if (!ctorNode) continue;
     const svcMatch = SERVICE_CLIENT_RE.exec(ctorNode.text);
@@ -297,10 +299,11 @@ function scanBundle(bundle: NodeGrpcPatternBundle, tree: Parser.Tree): GrpcDetec
   // file (expensive on large files).
   const usesLoadPackage = runCompiledPatterns(bundle.loadPackageDefinition, tree).length > 0;
   if (usesLoadPackage) {
-    for (const match of runCompiledPatterns(bundle.newQualifiedCtor, tree)) {
+    for (const match of qualifiedCtors) {
       const ctorNode = match.captures.ctor;
       if (!ctorNode) continue;
       if (!CAPITALIZED_SERVICE_RE.test(ctorNode.text)) continue;
+      if (SERVICE_CLIENT_RE.test(ctorNode.text)) continue; // a generated client, see above
       out.push({
         role: 'consumer',
         serviceName: ctorNode.text,
