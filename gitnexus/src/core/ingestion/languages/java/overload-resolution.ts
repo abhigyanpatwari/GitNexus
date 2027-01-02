@@ -1000,6 +1000,16 @@ function parseType(spelling: string, context: TypeContext, state: State, depth =
   const cached = state.types.get(key);
   if (cached !== undefined) return cached;
   let text = spelling.trim().replace(TYPE_ANNOTATION, '').replaceAll(/\s+/g, '');
+  // The brackets of `? extends User[]` belong to the bound, not to the wildcard.
+  if (text.startsWith('?')) {
+    const bound = text.startsWith('?extends') ? text.slice('?extends'.length) : undefined;
+    const wildcard: JavaType =
+      bound === undefined
+        ? UNKNOWN_JAVA_TYPE
+        : { kind: 'unknown', upperBound: parseType(bound, context, state, depth + 1) };
+    state.types.set(key, wildcard);
+    return wildcard;
+  }
   let dimensions = 0;
   while (text.endsWith('[]')) {
     dimensions++;
@@ -1009,11 +1019,6 @@ function parseType(spelling: string, context: TypeContext, state: State, depth =
   let type: JavaType;
   if (JAVA_PRIMITIVES.has(text as JavaPrimitive))
     type = { kind: 'primitive', name: text as JavaPrimitive };
-  else if (text.startsWith('?extends'))
-    type = {
-      kind: 'unknown',
-      upperBound: parseType(text.slice('?extends'.length), context, state, depth + 1),
-    };
   else {
     const open = text.indexOf('<');
     const name = open < 0 ? text : text.slice(0, open);

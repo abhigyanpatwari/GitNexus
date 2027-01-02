@@ -1,5 +1,5 @@
 import { parameterTypes } from './method-signatures.js';
-import { javaTypeTextWithoutTrivia } from './type-spelling.js';
+import { javaTrailingDimensions, javaTypeTextWithoutTrivia } from './type-spelling.js';
 import type { CaptureMatch, Range } from 'gitnexus-shared';
 import { synthesizeJavaTypeIdentity, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { synthesizeJavaRecordComponentAccessorCaptures } from './record-components.js';
@@ -473,20 +473,20 @@ export function captureJavaOverloadFacts(
         node.childForFieldName('type') ??
         node.namedChildren.find(
           (child) =>
+            !child.isExtra &&
             child.type !== 'modifiers' &&
             child.type !== 'variable_declarator' &&
             child.id !== name?.id,
         );
-      const dimensions =
-        node.childForFieldName('dimensions')?.text ??
-        declarator?.childForFieldName('dimensions')?.text ??
-        '';
+      const dimensions = javaTrailingDimensions(node) || javaTrailingDimensions(declarator);
       if (scope !== undefined)
         addBinding(
           name?.text,
           type === undefined || type === null
             ? undefined
-            : type.text + dimensions + (node.type === 'spread_parameter' ? '[]' : ''),
+            : javaTypeTextWithoutTrivia(type) +
+                dimensions +
+                (node.type === 'spread_parameter' ? '[]' : ''),
           node,
           scope,
           depth,
@@ -506,15 +506,14 @@ export function captureJavaOverloadFacts(
           : lexicalScopes.has(parent.type),
       );
       const type = declaration.childForFieldName('type');
-      const dimensions = node.childForFieldName('dimensions')?.text ?? '';
       if (scope !== undefined)
         addBinding(
           node.childForFieldName('name')?.text,
           type?.text === 'var'
             ? constructedType(node.childForFieldName('value'))
-            : type?.text === undefined
-              ? undefined
-              : type.text + dimensions,
+            : type
+              ? javaTypeTextWithoutTrivia(type) + javaTrailingDimensions(node)
+              : undefined,
           node,
           scope,
           depth,
@@ -528,7 +527,7 @@ export function captureJavaOverloadFacts(
       if (statement !== undefined && body !== null && body !== undefined) {
         addBinding(
           node.childForFieldName('name')?.text,
-          type === null || type.text === 'var' ? undefined : type.text,
+          type === null || type.text === 'var' ? undefined : javaTypeTextWithoutTrivia(type),
           node,
           statement,
           depth,
@@ -538,18 +537,16 @@ export function captureJavaOverloadFacts(
         );
       }
     } else if (node.type === 'enhanced_for_statement') {
-      const type = node.childForFieldName('type')?.text;
+      const type = node.childForFieldName('type');
       const body = node.childForFieldName('body');
       const value = node.childForFieldName('value');
       const name = node.childForFieldName('name')?.text;
-      if (type === 'var' && body && value && name)
+      if (type?.text === 'var' && body && value && name)
         enhancedForNodes.push({ name, body: rangeOf(body), value });
       if (body !== null)
         addBinding(
           node.childForFieldName('name')?.text,
-          type === undefined
-            ? undefined
-            : type + (node.childForFieldName('dimensions')?.text ?? ''),
+          type ? javaTypeTextWithoutTrivia(type) + javaTrailingDimensions(node) : undefined,
           node,
           body,
           depth + 1,
@@ -562,16 +559,19 @@ export function captureJavaOverloadFacts(
     ) {
       // A pattern variable hides a field of its name only where it matched.
       const named = node.type === 'instanceof_expression';
-      const name = named ? node.childForFieldName('name') : node.namedChildren.at(-1);
-      const type = named ? node.childForFieldName('right') : node.namedChildren.at(-2);
+      const parts = named ? [] : node.namedChildren.filter((child) => !child.isExtra);
+      const name = named ? node.childForFieldName('name') : parts.at(-1);
+      const type = named ? node.childForFieldName('right') : parts.at(-2);
       if (name?.type === 'identifier' && type) {
-        const scope = enclosing(node, (parent) => lexicalScopes.has(parent.type)) ?? root;
+        const spelling = type.text === 'var' ? undefined : javaTypeTextWithoutTrivia(type);
         for (const { start, end } of visibleSpans(node, name.endIndex))
           addBinding(
             name.text,
-            type.text === 'var' ? undefined : type.text,
+            spelling,
             node,
-            scope,
+            // A loop condition also binds after the loop, outside the loop's own scope.
+            enclosing(node, (parent) => lexicalScopes.has(parent.type) && parent.endIndex >= end) ??
+              root,
             depth,
             start,
             false,
@@ -757,7 +757,7 @@ export function captureJavaOverloadFacts(
       case 'cast_expression':
       case 'object_creation_expression': {
         const type = node.childForFieldName('type');
-        return type === null ? UNKNOWN : typed(type.text);
+        return type === null ? UNKNOWN : typed(javaTypeTextWithoutTrivia(type));
       }
       case 'array_creation_expression': {
         const type = node.childForFieldName('type');
@@ -767,7 +767,7 @@ export function captureJavaOverloadFacts(
             ?.length ?? 0);
         return type === null || dimensions === 0
           ? UNKNOWN
-          : typed(type.text + '[]'.repeat(dimensions));
+          : typed(javaTypeTextWithoutTrivia(type) + '[]'.repeat(dimensions));
       }
       case 'unary_expression': {
         const operand = node.childForFieldName('operand') ?? node.namedChildren[0];
@@ -805,7 +805,10 @@ export function captureJavaOverloadFacts(
           name,
           arguments: args.map((arg) => expression(arg, depth + 1)),
           typeArguments:
-            node.childForFieldName('type_arguments')?.namedChildren.map((type) => type.text) ?? [],
+            node
+              .childForFieldName('type_arguments')
+              ?.namedChildren.filter((type) => !type.isExtra)
+              .map((type) => javaTypeTextWithoutTrivia(type)) ?? [],
           at: rangeOf(node),
           shadowed: valueQualifier(owner),
         };

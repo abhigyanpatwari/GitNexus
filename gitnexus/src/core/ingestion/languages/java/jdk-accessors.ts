@@ -1,12 +1,18 @@
 import { ITERABLE_TYPES, MAP_TYPES } from './declared-type-captures.js';
-import { UNKNOWN_JAVA_TYPE, type JavaReferenceType, type JavaType } from './overload-types.js';
+import {
+  JAVA_KEY_SET_VIEW,
+  UNKNOWN_JAVA_TYPE,
+  type JavaReferenceType,
+  type JavaType,
+} from './overload-types.js';
 
-/** What an accessor returns: a type argument of its receiver, or a JDK type of one. */
+/** What an accessor returns: a type argument of its receiver, or a JDK type of some. */
 interface Accessor {
   /** Argument counts of the overloads that return it. Another count (the
    * `remove(Object)` of a collection, say) is a different method. */
   readonly arity: readonly number[];
-  readonly argument: number;
+  /** The receiver's type arguments the result has: one, unless `wrapper` takes more. */
+  readonly arguments: readonly number[];
   readonly wrapper?: string;
 }
 type Accessors = ReadonlyMap<string, Accessor>;
@@ -18,11 +24,12 @@ const returning = (
   argument: number,
   methods: Readonly<Record<string, readonly number[]>>,
 ): [string, Accessor][] =>
-  Object.entries(methods).map(([name, arity]) => [name, { arity, argument }]);
+  Object.entries(methods).map(([name, arity]) => [name, { arity, arguments: [argument] }]);
 
 // The table does not repeat which collection declares which method: a call that
 // compiles names a method its receiver has, and each name and argument count
-// returns the same type argument in every JDK collection.
+// returns the same type argument in every JDK collection. `keySet` is the one
+// method that some classes declare with a narrower type.
 const COLLECTION: Accessors = new Map<string, Accessor>([
   ...returning(0, {
     get: [1],
@@ -48,15 +55,21 @@ const COLLECTION: Accessors = new Map<string, Accessor>([
     removeFirst: [0],
     removeLast: [0],
   }),
-  ['iterator', { arity: [0], argument: 0, wrapper: ITERATOR }],
-  ['listIterator', { arity: [0, 1], argument: 0, wrapper: LIST_ITERATOR }],
+  ['iterator', { arity: [0], arguments: [0], wrapper: ITERATOR }],
+  ['listIterator', { arity: [0, 1], arguments: [0], wrapper: LIST_ITERATOR }],
 ]);
 const MAP: Accessors = new Map<string, Accessor>([
   ...returning(0, { firstKey: [0], lastKey: [0] }),
   ...returning(1, { get: [1], getOrDefault: [2], remove: [1], computeIfAbsent: [2] }),
-  ['keySet', { arity: [0], argument: 0, wrapper: 'java.util.Set' }],
-  ['values', { arity: [0], argument: 1, wrapper: 'java.util.Collection' }],
+  ['keySet', { arity: [0], arguments: [0], wrapper: 'java.util.Set' }],
+  ['values', { arity: [0], arguments: [1], wrapper: 'java.util.Collection' }],
 ]);
+const withKeySet = (keySet: Accessor): Accessors => new Map([...MAP, ['keySet', keySet]]);
+const NAVIGABLE_KEYS = withKeySet({
+  arity: [0],
+  arguments: [0],
+  wrapper: 'java.util.NavigableSet',
+});
 
 interface Family {
   readonly parameters: number;
@@ -67,6 +80,19 @@ const MAP_FAMILY: Family = { parameters: 2, accessors: MAP };
 const FAMILIES: ReadonlyMap<string, Family> = new Map<string, Family>([
   ...[...ITERABLE_TYPES].map((name): [string, Family] => [name, COLLECTION_FAMILY]),
   ...[...MAP_TYPES].map((name): [string, Family] => [name, MAP_FAMILY]),
+  ...['ConcurrentNavigableMap', 'ConcurrentSkipListMap'].map((name): [string, Family] => [
+    `java.util.concurrent.${name}`,
+    { parameters: 2, accessors: NAVIGABLE_KEYS },
+  ]),
+  [
+    'java.util.concurrent.ConcurrentHashMap',
+    {
+      parameters: 2,
+      accessors: withKeySet({ arity: [0], arguments: [0, 1], wrapper: JAVA_KEY_SET_VIEW }),
+    },
+  ],
+  // A `Set<K>` that also keeps the map's value type.
+  [JAVA_KEY_SET_VIEW, { parameters: 2, accessors: COLLECTION }],
   [ITERATOR, { parameters: 1, accessors: new Map(returning(0, { next: [0] })) }],
   [
     LIST_ITERATOR,
@@ -107,9 +133,10 @@ export function jdkAccessorResult(
     receiver.arguments.length !== family?.parameters
   )
     return UNKNOWN_JAVA_TYPE;
-  const argument = receiver.arguments[accessor.argument]!;
+  const results = accessor.arguments.map((index) => receiver.arguments[index]!);
   if (accessor.wrapper !== undefined)
-    return { kind: 'reference', name: accessor.wrapper, arguments: [argument] };
+    return { kind: 'reference', name: accessor.wrapper, arguments: results };
+  const argument = results[0]!;
   // Reading through `? extends User` gives a `User` (JLS 5.1.10).
   return argument.kind === 'unknown' ? (argument.upperBound ?? argument) : argument;
 }
