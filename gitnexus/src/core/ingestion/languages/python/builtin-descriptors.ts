@@ -387,6 +387,8 @@ function isCaseCapture(identifier: SyntaxNode): boolean {
 
 /** Is `node` inside a `match` case pattern? */
 function inCasePattern(node: SyntaxNode): boolean {
+  // A pattern holds no calls. Skip the walk: it reads every ancestor.
+  if (node.parent?.type === 'call' || node.parent?.type === 'argument_list') return false;
   for (let parent = node.parent; parent !== null; parent = parent.parent) {
     if (parent.type === 'case_pattern') return true;
   }
