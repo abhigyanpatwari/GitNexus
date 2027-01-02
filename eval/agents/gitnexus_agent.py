@@ -89,7 +89,7 @@ def _search_option(tool: str, token: str) -> tuple[str, str | None]:
 # Read one shell argument at a time. Quoted fragments can adjoin plain text (-e"foo").
 _FRAGMENT = re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*+"|[^\s'"\\;&|()<>`]+''')
 _EXPANSION = re.compile(r"\$[\w{(@*#?$!\[\-]|`")
-_BRACE_EXPANSION = re.compile(r"\{(?:[^{}]*,[^{}]*|[^{}]*\.\.[^{}]*)\}")
+_BRACE_EXPANSION = re.compile(r"\{[^,{]*+,[^{}]*+\}|\{[^.{}]*+\.\.[^{}]*+\}")
 
 
 def _literal_fragment(raw: str, *, before_single_quote: bool) -> str:
@@ -126,39 +126,50 @@ def _search_words(arguments: str):
             raise ValueError("Command substitution")
         if not parts or arguments[pos:pos + 1] in ("'", '"', "\\", "`"):
             raise ValueError("Incomplete or dynamic argument")
-        yield "".join(parts)
+        yield "".join(partdef _skip_shell_redirection(arguments: str, pos: int) -> int | None:
+    if not (arguments.startswith("&>", pos) or arguments[pos] in "<>"):
+        return None
+    pos += 2 if arguments.startswith("&>", pos) else 1
+    if pos < len(arguments) and arguments[pos] in "><&":
+        pos += 1
+    while pos < len(arguments) and arguments[pos] in " \t\r":
+        pos += 1
+    return pos
+
+
+def _skip_command_substitution(arguments: str, pos: int) -> int:
+    depth = 1
+    pos += 2
+    while pos < len(arguments) and depth:
+        if arguments[pos] == "\\":
+            pos += 2
+            continue
+        if arguments[pos] == "(":
+            depth += 1
+        elif arguments[pos] == ")":
+            depth -= 1
+        pos += 1
+    return pos
 
 
 def _after_shell_command(arguments: str) -> str:
     """Skip an opaque script, redirections, and positional arguments to a separator."""
     pos = 0
     while pos < len(arguments):
-        if arguments.startswith("&>", pos) or arguments[pos] in "<>":
-            pos += 2 if arguments.startswith("&>", pos) else 1
-            if pos < len(arguments) and arguments[pos] in "><&":
-                pos += 1
-            while pos < len(arguments) and arguments[pos] in " \t\r":
-                pos += 1
+        redirected = _skip_shell_redirection(arguments, pos)
+        if redirected is not None:
+            pos = redirected
             continue
-        if arguments[pos] in ";&|\n":
+        char = arguments[pos]
+        if char in ";&|\n":
             return arguments[pos + 1:]
-        if arguments[pos] in " \t\r":
+        if char in " \t\r":
             pos += 1
             continue
-        if arguments[pos] == "#":
+        if char == "#":
             return arguments[pos:].partition("\n")[2]
         if arguments.startswith("$(", pos):
-            depth = 1
-            pos += 2
-            while pos < len(arguments) and depth:
-                if arguments[pos] == "\\":
-                    pos += 2
-                    continue
-                if arguments[pos] == "(":
-                    depth += 1
-                elif arguments[pos] == ")":
-                    depth -= 1
-                pos += 1
+            pos = _skip_command_substitution(arguments, pos)
             continue
         fragment = _FRAGMENT.match(arguments, pos)
         if not fragment:
@@ -167,134 +178,142 @@ def _after_shell_command(arguments: str) -> str:
     return ""
 
 
+def _advance_shell_comment_state(state: dict[str, bool], char: str) -> None:
+    if state["comment"]:
+        if char in "\r\n":
+            state["comment"] = False
+            state["word_start"] = True
+        return
+    if state["escaped"]:
+        state["escaped"] = False
+        state["word_start"] = False
+        return
+    if char == "\\" and not state["single"]:
+        state["escaped"] = True
+        state["word_start"] = False
+        return
+    if char == "'" and not state["double"]:
+        state["single"] = not state["single"]
+        state["word_start"] = False
+        return
+    if char == '"' and not state["single"]:
+        state["double"] = not state["double"]
+        state["word_start"] = False
+        return
+    if not state["single"] and not state["double"] and char in " \t\r\n;&|()<>":
+        state["word_start"] = True
+        return
+    if not state["single"] and not state["double"] and char == "#" and state["word_start"]:
+        state["comment"] = True
+        return
+    state["word_start"] = False
+
+
 def _in_shell_comment(command: str, end: int) -> bool:
     """Return whether *end* falls after an unquoted shell comment marker."""
     if re.search(r"\$\([^)]*(?:^|[;\n]\s*)#", command[:end], re.M):
         return True
-    """Return whether *end* falls after an unquoted shell comment marker."""
-    single = double = escaped = comment = False
-    word_start = True
+    state = {"single": False, "double": False, "escaped": False, "comment": False, "word_start": True}
     for char in command[:end]:
-        if comment:
-            if char in "\r\n":
-                comment = False
-                word_start = True
-            continue
-        if escaped:
-            escaped = False
-            word_start = False
-            continue
-        if char == "\\" and not single:
-            escaped = True
-            word_start = False
-            continue
-        if char == "'" and not double:
-            single = not single
-            word_start = False
-            continue
-        if char == '"' and not single:
-            double = not double
-            word_start = False
-            continue
-        if not single and not double and char in " \t\r\n;&|()<>":
-            word_start = True
-            continue
-        if not single and not double and char == "#" and word_start:
-            comment = True
-            continue
-        word_start = False
-    return comment
+        _advance_shell_comment_state(state, char)
+    return state["comment"]
+
+
+def _advance_backtick(command: str, index: int, state: dict[str, bool]) -> int:
+    if command[index] == "\\":
+        return min(index + 2, len(command))
+    if command[index] == chr(96):
+        state["substitution_backtick"] = False
+    return index + 1
+
+
+def _advance_substitution_quote(command: str, index: int, state: dict[str, bool | int]) -> int:
+    char = command[index]
+    if state["substitution_escaped"]:
+        state["substitution_escaped"] = False
+        return index + 1
+    if char == "\\" and not state["substitution_single"]:
+        state["substitution_escaped"] = True
+        return index + 1
+    if char == "'" and not state["substitution_double"]:
+        state["substitution_single"] = not state["substitution_single"]
+    elif char == '"' and not state["substitution_single"]:
+        state["substitution_double"] = not state["substitution_double"]
+    elif not state["substitution_single"] and not state["substitution_double"]:
+        if command.startswith("$(", index):
+            state["substitution_depth"] += 1
+            return index + 2
+        if char == ")":
+            state["substitution_depth"] -= 1
+            if state["substitution_depth"] == 0:
+                state["substitution_single"] = False
+                state["substitution_double"] = False
+    return index + 1
+
+
+def _advance_outer_quote(command: str, index: int, state: dict[str, bool | int]) -> int:
+    char = command[index]
+    if state["comment"]:
+        if char in "\r\n":
+            state["comment"] = False
+            state["word_start"] = True
+        return index + 1
+    if state["escaped"]:
+        state["escaped"] = False
+        state["word_start"] = False
+        return index + 1
+    if char == "\\" and not state["single"]:
+        state["escaped"] = True
+        state["word_start"] = False
+        return index + 1
+    if char == "'" and not state["double"]:
+        state["single"] = not state["single"]
+        state["word_start"] = False
+        return index + 1
+    if char == '"' and not state["single"]:
+        state["double"] = not state["double"]
+        state["word_start"] = False
+        return index + 1
+    if char == chr(96) and not state["single"]:
+        state["substitution_backtick"] = True
+        return index + 1
+    if char == "$" and not state["single"] and command.startswith("$(", index):
+        state["substitution_depth"] = 1
+        state["substitution_single"] = False
+        state["substitution_double"] = False
+        state["substitution_escaped"] = False
+        return index + 2
+    if not state["single"] and not state["double"] and char in " \t\r\n;&|()<>":
+        state["word_start"] = True
+        return index + 1
+    if not state["single"] and not state["double"] and char == "#" and state["word_start"]:
+        state["comment"] = True
+        return index + 1
+    state["word_start"] = False
+    return index + 1
 
 
 def _in_shell_quote(command: str, end: int) -> bool:
     """Return whether *end* falls inside an unclosed shell quote."""
-    single = double = escaped = comment = False
-    word_start = True
-    substitution_depth = 0
-    substitution_single = substitution_double = substitution_escaped = False
-    substitution_backtick = False
+    state: dict[str, bool | int] = {
+        "single": False, "double": False, "escaped": False, "comment": False,
+        "word_start": True, "substitution_depth": 0, "substitution_single": False,
+        "substitution_double": False, "substitution_escaped": False, "substitution_backtick": False,
+    }
     index = 0
     while index < end:
-        char = command[index]
-        if substitution_backtick:
-            if char == "\\":
-                index += 2
-                continue
-            if char == "`":
-                substitution_backtick = False
-            index += 1
-            continue
-        if substitution_depth:
-            if substitution_escaped:
-                substitution_escaped = False
-                index += 1
-                continue
-            if char == "\\" and not substitution_single:
-                substitution_escaped = True
-                index += 1
-                continue
-            if char == "'" and not substitution_double:
-                substitution_single = not substitution_single
-            elif char == '"' and not substitution_single:
-                substitution_double = not substitution_double
-            elif not substitution_single and not substitution_double:
-                if command.startswith("$(", index):
-                    substitution_depth += 1
-                    index += 1
-                elif char == ")":
-                    substitution_depth -= 1
-                    if substitution_depth == 0:
-                        substitution_single = substitution_double = False
-            index += 1
-            continue
-        if comment:
-            if char in "\r\n":
-                comment = False
-                word_start = True
-            index += 1
-            continue
-        if escaped:
-            escaped = False
-            word_start = False
-            index += 1
-            continue
-        if char == "\\" and not single:
-            escaped = True
-            word_start = False
-            index += 1
-            continue
-        if char == "'" and not double:
-            single = not single
-            word_start = False
-            index += 1
-            continue
-        if char == '"' and not single:
-            double = not double
-            word_start = False
-            index += 1
-            continue
-        if char == "`" and not single:
-            substitution_backtick = True
-            index += 1
-            continue
-        if char == "$" and not single and command.startswith("$(", index):
-            substitution_depth = 1
-            substitution_single = substitution_double = substitution_escaped = False
-            index += 2
-            continue
-        if not single and not double and char in " \t\r\n;&|()<>":
-            word_start = True
-            index += 1
-            continue
-        if not single and not double and char == "#" and word_start:
-            comment = True
-            index += 1
-            continue
-        word_start = False
-        index += 1
-    if substitution_depth:
-        return substitution_single or substitution_double
-    return (single or double) and not substitution_backtick
+        if state["substitution_backtick"]:
+            index = _advance_backtick(command, index, state)
+        elif state["substitution_depth"]:
+            index = _advance_substitution_quote(command, index, state)
+        else:
+            index = _advance_outer_quote(command, index, state)
+    if state["substitution_depth"]:
+        return bool(state["substitution_single"] or state["substitution_double"])
+    return bool((state["single"] or state["double"]) and not state["substitution_backtick"])
+
+
+ck
 
 
 def _shell_at_command_position(command: str, start: int) -> bool:
