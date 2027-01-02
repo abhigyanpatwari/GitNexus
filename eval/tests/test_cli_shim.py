@@ -253,6 +253,65 @@ def test_cli_arm_report_compares_arms_and_counts_shell_calls(tmp_path):
     assert "baseline_cli vs baseline: cost_usd: -15.4% (1/1 pairs)" in markdown
 
 
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ('echo "example; gitnexus query foo"', {}),
+        ("echo 'abc && gitnexus help' | gitnexus impact foo", {"impact": 1}),
+        ("echo ok # ; gitnexus impact foo", {}),
+        ("  gitnexus query foo", {"query": 1}),
+        ("echo ok # gitnexus help\n  gitnexus query foo", {"query": 1}),
+        ("echo '# ; gitnexus query' && gitnexus help", {"help": 1}),
+        ("echo foo#bar; gitnexus help", {"help": 1}),
+        (r"echo test\; gitnexus help", {}),
+        ("echo ';' gitnexus help", {}),
+        ("gitnexus impact foo && gitnexus help", {"impact": 1, "help": 1}),
+        ("echo $(gitnexus query foo) `gitnexus help`", {"query": 1, "help": 1}),
+        ('echo "$(gitnexus query foo)"', {"query": 1}),
+        ('echo "`gitnexus help`"', {"help": 1}),
+        ("echo '$(gitnexus query foo)'", {}),
+        (r'echo "\$(gitnexus query foo)"', {}),
+        ('echo "$(echo "example; gitnexus help")" && gitnexus query foo', {"query": 1}),
+        ("! gitnexus impact missingDirection", {"impact": 1}),
+    ],
+)
+def test_cli_transcript_counts_commands_not_examples(tmp_path, command, expected):
+    assert _transcript_commands(tmp_path, command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("cat <<'EOF'\n\"\nEOF\ngitnexus query foo", {"query": 1}),
+        ("cat <<'E'OF\ngitnexus help\nEOF\ngitnexus query x", {"query": 1}),
+        ("cat <<E\\ OF\nE\ngitnexus help\nE OF\ngitnexus query x", {"query": 1}),
+        ("cat <<EOF\ngitnexus help\nEOF\ngitnexus impact x", {"impact": 1}),
+        ('cat <<- "END TEXT" # comment\n\tgitnexus help\n\tEND TEXT\ngitnexus query x', {"query": 1}),
+        ("cat <<A <<\\B | gitnexus help\nA\n'\nB\ngitnexus query x", {"help": 1, "query": 1}),
+        ("cat <<EOF\n EOF\ngitnexus help\nEOF\ngitnexus query x", {"query": 1}),
+        ("cat <<EOF\ngitnexus help", {}),
+        ("echo '<<EOF' \"<<END\" # <<TEXT\ngitnexus help", {"help": 1}),
+        ("cat <<<word\ngitnexus help", {"help": 1}),
+        ("echo $((1 << 2))\ngitnexus help", {"help": 1}),
+        ('echo "$((arithmetic << 2))"\ngitnexus help', {"help": 1}),
+        ('echo "$(echo $(cat <<EOF\ngitnexus help\nEOF\n))"\ngitnexus query x', {"query": 1}),
+    ],
+)
+def test_cli_transcript_heredoc_boundaries(tmp_path, command, expected):
+    assert _transcript_commands(tmp_path, command) == expected
+
+
+def _transcript_commands(tmp_path, command):
+    from workflow_bench.cli_arm_report import cli_commands
+
+    call = {"type": "tool_use", "name": "Bash", "input": {"command": command}}
+    event = {"type": "assistant", "message": {"content": [call]}}
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(json.dumps(event) + "\n")
+    row = {"transcript_artifacts": [{"path": transcript.name}]}
+    return cli_commands(row, tmp_path)
+
+
 def _two_task_paired() -> list[dict]:
     return [_report_row(arm, 0, cost, task=task)
             for arm in ("baseline_nomcp", "baseline") for task, cost in (("cheap", 1.0), ("dear", 9.0))]

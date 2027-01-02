@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import statistics
 from collections import Counter
 from pathlib import Path
@@ -20,8 +21,102 @@ from .session_diagnostics import public_cell_diagnostics, render_diagnostics
 ARMS = ("baseline_nomcp", "baseline", "baseline_cli")
 EXPOSURE = {"baseline_nomcp": "none", "baseline": "stdio-only", "baseline_cli": "stdio-only"}
 METRICS = ("cost_usd", "duration_s", "num_turns", "cache_read_input_tokens", "output_tokens")
-# Command position only: `npm --prefix gitnexus test` names this repo's package, not the CLI.
-_CLI_COMMAND = re.compile(r"(?:^|[;&|(`\n]\s*|\$\(\s*)gitnexus\s+([a-z_-]+)")
+_CLI_COMMAND = re.compile(r"(?:![ \t]+)*gitnexus[ \t]+([a-z_-]+)(?=$|[\s;&|()<>`])")
+# Only substitutions and escapes interrupt double-quoted text. Single
+# quotes are opaque. Keep comments separate from embedded '#' in paths.
+_SHELL_TOKEN = re.compile(r"""\\.|'[^']*+'?|\$\(\(?|\(\(|<<<|<<-?|[ \t\r]+|[^\s\\'"#$`;&|()<>]++|.""", re.S)
+_HEREDOC_PART = re.compile(r"""'[^'\n]*+'|"(?:\\.|[^"\\\n]++)*+"|\\.|[^\s;&|()<>'"\\]++""")
+_QUOTED_TOKEN = re.compile(r'\\.|\$\(\(?|[^"$`\\]++|.', re.S)
+_OPENERS = {'"': '"', "(": ")", "$(": ")", "`": "`"}
+
+
+def _command_boundary(raw: str, endings: list[str]) -> bool:
+    """A substitution opens a command even inside double quotes."""
+    if endings and (raw == endings[-1] or (raw == ")" and endings[-1] == "))")):
+        endings.pop()
+        return False
+    if raw in ("$((", "(("):
+        endings.extend((")", "))"))
+        return False
+    if endings and endings[-1] == '"' and raw not in ("$(", "`"):
+        return False
+    if raw in _OPENERS:
+        endings.append(_OPENERS[raw])
+        return raw != '"'
+    return raw in (";", "&", "|", "\n")
+
+
+def _skip_heredocs(command: str, pos: int, pending: list[tuple[str, bool]]) -> int:
+    # Bash reads queued bodies in redirection order after the command line.
+    for delimiter, strip_tabs in pending:
+        while pos < len(command):
+            end = command.find("\n", pos)
+            if end < 0:
+                return len(command)
+            line = command[pos:end]
+            pos = end + 1
+            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                break
+    pending.clear()
+    return pos
+
+
+def _after_token(command: str, token: re.Match, endings: list[str], pending: list[tuple[str, bool]]) -> int:
+    if token[0] == "\n":
+        return _skip_heredocs(command, token.end(), pending)
+    # A shift inside ((...)) or $((...)) is not a redirection.
+    if token[0] not in ("<<", "<<-") or "))" in endings:
+        return token.end()
+    # Adjacent quoted and bare fragments form one delimiter (<<'E'OF).
+    start = token.end()
+    while start < len(command) and command[start] in " \t":
+        start += 1
+    end = start
+    while part := _HEREDOC_PART.match(command, end):
+        end = part.end()
+    try:
+        (delimiter,) = shlex.split(command[start:end])
+    except ValueError:
+        return token.end()
+    pending.append((delimiter, token[0] == "<<-"))
+    return end
+
+
+def _next_token(command: str, pos: int, quoted: bool, word_start: bool) -> re.Match | None:
+    if quoted:
+        return _QUOTED_TOKEN.match(command, pos)
+    if word_start and command[pos] == "#":
+        pos = command.find("\n", pos)
+        if pos < 0:
+            return None
+    return _SHELL_TOKEN.match(command, pos)
+
+
+def _shell_tokens(command: str):
+    endings = []
+    pending = []
+    pos = 0
+    word_start = True
+    while pos < len(command):
+        quoted = bool(endings) and endings[-1] == '"'
+        token = _next_token(command, pos, quoted, word_start)
+        if token is None:
+            return
+        raw = token[0]
+        separator = _command_boundary(raw, endings)
+        word_start = separator or raw.isspace() or raw in ("<", ">")
+        if separator or not raw.isspace():
+            yield token, separator
+        pos = token.end() if quoted else _after_token(command, token, endings, pending)
+
+
+def _invocations(command: str):
+    """Inspect command positions without executing or expanding the transcript."""
+    at_start = True
+    for token, separator in _shell_tokens(command):
+        if at_start and (call := _CLI_COMMAND.match(command, token.start())):
+            yield call[1]
+        at_start = separator
 
 
 def _rows(path: Path) -> list[dict[str, Any]]:
@@ -63,7 +158,7 @@ def cli_commands(row: dict[str, Any], results_dir: Path) -> Counter:
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "tool_use" and part.get("name") == "Bash":
                     command = str((part.get("input") or {}).get("command", ""))
-                    counts.update(match.group(1) for match in _CLI_COMMAND.finditer(command))
+                    counts.update(_invocations(command))
     return counts
 
 
