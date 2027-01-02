@@ -438,15 +438,24 @@ function headEndpointId(endpoint: CrossLink['to'], normalized: string): string {
   );
 }
 
-// Only index successfully stored providers. If one symbol serves several
-// methods on the same path, dispatch order decides which row handles HEAD.
+// Matching already chose each link's provider, possibly by a manifest UID.
+// Only registrations on that endpoint can decide between its GET and HEAD rows.
 function headProviderIds(rows: ReadonlyMap<StoredContract, string>) {
+  const byEndpoint = new Map<string, StoredContract[]>();
+  for (const provider of rows.keys()) {
+    const key = headEndpointId(provider, normalizeContractId(provider.contractId));
+    const providers = byEndpoint.get(key);
+    if (providers) providers.push(provider);
+    else byEndpoint.set(key, [provider]);
+  }
   const result = new Map<string, string>();
-  for (const provider of preferExplicitHead([...rows.keys()])) {
-    const normalized = normalizeContractId(provider.contractId);
-    const key = headEndpointId(provider, normalized);
-    const id = rows.get(provider);
-    if (id && (!result.has(key) || normalized.startsWith('http::HEAD::'))) result.set(key, id);
+  for (const [key, providers] of byEndpoint) {
+    const eligible = providers.length === 1 ? providers : preferExplicitHead(providers);
+    const winner =
+      eligible.find((p) => normalizeContractId(p.contractId).startsWith('http::HEAD::')) ??
+      eligible[0];
+    const id = winner && rows.get(winner);
+    if (id) result.set(key, id);
   }
   return result;
 }

@@ -126,20 +126,20 @@ export function normalizeContractId(id: string): string {
   }
 }
 
-/**
- * The ids under which consumers can find a provider. C and C++ projects usually add their
- * `include` folder to the search path, so `include/acme/auth.h` is used as `acme/auth.h`.
- */
+/** Local header lookup and cross-repo matching use the same include roots. */
+export function includeSearchPaths(file: string): string[] {
+  const paths = [file];
+  const folders = file.split('/');
+  for (const [i, folder] of folders.entries()) {
+    if (folder === 'include' || folder === 'inc') paths.push(folders.slice(i + 1).join('/'));
+  }
+  return paths;
+}
+
 function providerKeys(contractId: string): string[] {
   const id = normalizeContractId(contractId);
   if (!id.startsWith('include::')) return [id];
-  const folders = id.slice('include::'.length).split('/');
-  const shorter = folders.flatMap((folder, index) =>
-    folder === 'include' || folder === 'inc'
-      ? [`include::${folders.slice(index + 1).join('/')}`]
-      : [],
-  );
-  return [id, ...shorter];
+  return includeSearchPaths(id.slice('include::'.length)).map((file) => 'include::' + file);
 }
 
 function httpMatchingKeys(id: string, index: Map<string, StoredContract[]>): string[] {

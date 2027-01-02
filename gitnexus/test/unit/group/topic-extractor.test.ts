@@ -609,6 +609,55 @@ else:
       expect(rows.map((row) => row.contractId).sort()).toEqual(['topic::outer', 'topic::second']);
     });
 
+    it('resolves Python function defaults before parameters and later assignments', async () => {
+      writeFile(
+        'app/reader.py',
+        `from kafka import KafkaConsumer
+reader = KafkaConsumer()
+late = Events()
+def run(
+    reader=reader.subscribe(['default']),
+    KafkaConsumer=KafkaConsumer().subscribe(['factory']),
+    other=late.subscribe(['late']),
+):
+    reader.subscribe(['shadowed'])
+    KafkaConsumer().subscribe(['mock'])
+reader = Events()
+late = KafkaConsumer()
+KafkaConsumer = Events
+run()
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::default',
+        'topic::factory',
+      ]);
+    });
+
+    it('stops following a Python Kafka receiver when an import replaces it', async () => {
+      writeFile(
+        'app/reader.py',
+        `from kafka import KafkaConsumer
+reader = KafkaConsumer()
+from events import reader as other
+reader.subscribe(['kept'])
+from events import reader
+reader.subscribe(['replaced'])
+reader = KafkaConsumer()
+import events as reader
+reader.subscribe(['alias'])
+reader = KafkaConsumer()
+import reader.events
+reader.subscribe(['module'])
+reader = KafkaConsumer()
+reader.subscribe(['restored'])
+`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual(['topic::kept', 'topic::restored']);
+    });
+
     it('respects Python lambda parameters that shadow Kafka receivers and factories', async () => {
       writeFile(
         'app/reader.py',
@@ -851,6 +900,25 @@ Listener().subscribe(['out-of-scope'])
       ]);
     });
 
+    it('resolves GroupTopics through the file’s kafka-go import alias', async () => {
+      writeFile(
+        'orders.go',
+        `package app
+import kg "github.com/segmentio/kafka-go"
+var cfg = kg.ReaderConfig{GroupTopics: []string{"orders", "returns"}}`,
+      );
+      writeFile(
+        'other.go',
+        `package app
+import kg "example.org/kafka"
+import "example.com/kafka"
+var alerts = kg.ReaderConfig{GroupTopics: []string{"alerts"}}
+var notes = kafka.ReaderConfig{GroupTopics: []string{"notes"}}`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId)).toEqual(['topic::orders', 'topic::returns']);
+    });
+
     it('requires the string slice and callback arguments of SubscribeTopics', async () => {
       writeFile(
         'src/consumer.go',
@@ -1014,6 +1082,43 @@ func run() { client.Consume(ctx, []string{"other-package"}, handler) }`,
         'topic::field',
         'topic::global',
         'topic::subscription',
+      ]);
+    });
+
+    it('resolves promoted Kafka methods unless the wrapper declares its own', async () => {
+      writeFile(
+        'types.go',
+        `package app
+import "github.com/IBM/sarama"
+import "github.com/confluentinc/confluent-kafka-go/v2/kafka"
+type Worker struct { sarama.ConsumerGroup; *kafka.Consumer }
+type Named struct { ConsumerGroup sarama.ConsumerGroup; Consumer *kafka.Consumer }
+type Local struct { sarama.ConsumerGroup; *kafka.Consumer }`,
+      );
+      writeFile(
+        'methods.go',
+        `package app
+func (*Local) Consume(ctx any, names []string, handler any) {}
+func (Local) SubscribeTopics(names []string, callback any) {}`,
+      );
+      writeFile(
+        'run.go',
+        `package app
+func run(w *Worker, n Named, own *Local) {
+  w.Consume(ctx, []string{"orders"}, handler)
+  w.SubscribeTopics([]string{"events"}, nil)
+  n.Consume(ctx, []string{"named"}, handler)
+  n.SubscribeTopics([]string{"notifications"}, nil)
+  own.Consume(ctx, []string{"override"}, handler)
+  own.SubscribeTopics([]string{"local"}, nil)
+  own.ConsumerGroup.Consume(ctx, []string{"explicit"}, handler)
+}`,
+      );
+      const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(rows.map((row) => row.contractId).sort()).toEqual([
+        'topic::events',
+        'topic::explicit',
+        'topic::orders',
       ]);
     });
 

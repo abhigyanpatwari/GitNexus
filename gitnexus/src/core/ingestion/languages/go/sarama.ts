@@ -7,34 +7,45 @@ import { getGoParser } from './query.js';
 import { GoRouteBindings } from './route-bindings.js';
 
 type KafkaClient = 'sarama' | 'confluent';
+type KafkaFields = { named: Map<string, KafkaClient>; embedded: Set<KafkaClient> };
 type KafkaReceiver = { client: KafkaClient } | { struct: string };
 type TopicCaptures = Readonly<Record<string, SyntaxNode>>;
+
+const CONFLUENT_IMPORTS = new Set([
+  'github.com/confluentinc/confluent-kafka-go/kafka',
+  'github.com/confluentinc/confluent-kafka-go/v2/kafka',
+  'gopkg.in/confluentinc/confluent-kafka-go.v1/kafka',
+]);
+
+function kafkaImportPrefix(alias: string | undefined, name: string) {
+  return alias === '.' ? '' : (alias ?? name) + '.';
+}
 
 // Imports belong to the declaring file. Resolve the exported names before
 // sharing a variable or a field with another file in the same package.
 function kafkaImports(root: SyntaxNode) {
   const types = new Map<string, KafkaClient>();
   const factories = new Map<string, KafkaClient>();
-  for (const spec of root.descendantsOfType('import_spec')) {
+  const specs = root.descendantsOfType('import_spec');
+  // Import-free snippets historically use kafka.ReaderConfig.
+  const readers = new Set<string>(specs.length ? [] : ['kafka']);
+  for (const spec of specs) {
     const path = stringLiteral(spec.childForFieldName('path'));
     const alias = spec.childForFieldName('name')?.text;
     if (alias === '_') continue;
+    if (path === 'github.com/segmentio/kafka-go') readers.add(alias ?? 'kafka');
     if (path === 'github.com/IBM/sarama' || path === 'github.com/Shopify/sarama') {
-      const prefix = alias === '.' ? '' : (alias ?? 'sarama') + '.';
+      const prefix = kafkaImportPrefix(alias, 'sarama');
       types.set(prefix + 'ConsumerGroup', 'sarama');
       factories.set(prefix + 'NewConsumerGroup', 'sarama');
       factories.set(prefix + 'NewConsumerGroupFromClient', 'sarama');
-    } else if (
-      path === 'github.com/confluentinc/confluent-kafka-go/kafka' ||
-      path === 'github.com/confluentinc/confluent-kafka-go/v2/kafka' ||
-      path === 'gopkg.in/confluentinc/confluent-kafka-go.v1/kafka'
-    ) {
-      const prefix = alias === '.' ? '' : (alias ?? 'kafka') + '.';
+    } else if (path && CONFLUENT_IMPORTS.has(path)) {
+      const prefix = kafkaImportPrefix(alias, 'kafka');
       types.set(prefix + 'Consumer', 'confluent');
       factories.set(prefix + 'NewConsumer', 'confluent');
     }
   }
-  return { types, factories };
+  return { types, factories, readers };
 }
 
 type KafkaImports = ReturnType<typeof kafkaImports>;
@@ -77,7 +88,8 @@ function receiverEvidence(
 
 function newTopicDeclarations() {
   return {
-    fields: new Map<string, Map<string, KafkaClient> | null>(),
+    fields: new Map<string, KafkaFields | null>(),
+    methods: new Set<string>(),
     globals: new Map<string, KafkaReceiver | null>(),
   };
 }
@@ -88,17 +100,30 @@ function collectKafkaFields(spec: SyntaxNode, imports: KafkaImports, facts: Topi
   const name = spec.childForFieldName('name');
   const type = spec.childForFieldName('type');
   if (!name || type?.type !== 'struct_type' || type.hasError) return;
-  const fields = new Map<string, KafkaClient>();
+  const fields: KafkaFields = { named: new Map(), embedded: new Set() };
   for (const field of type.firstNamedChild?.namedChildren ?? []) {
     const target = unwrappedType(field.childForFieldName('type'));
     if (!target) continue;
     const client = imports.types.get(receiverName(target) ?? '');
     if (!client) continue;
     const names = field.childrenForFieldName('name');
-    if (!names.length) fields.set((target.childForFieldName('name') ?? target).text, client);
-    for (const id of names) fields.set(id.text, client);
+    if (!names.length) {
+      fields.named.set((target.childForFieldName('name') ?? target).text, client);
+      fields.embedded.add(client);
+    }
+    for (const id of names) fields.named.set(id.text, client);
   }
   facts.fields.set(name.text, facts.fields.has(name.text) ? null : fields);
+}
+
+function collectKafkaMethod(node: SyntaxNode, facts: TopicDeclarations) {
+  const name = node.childForFieldName('name')?.text;
+  if (name !== 'Consume' && name !== 'SubscribeTopics') return;
+  const receiver = node
+    .childForFieldName('receiver')
+    ?.namedChildren.find((child) => child.type === 'parameter_declaration');
+  const owner = unwrappedType(receiver?.childForFieldName('type') ?? null);
+  if (owner) facts.methods.add(owner.text + '.' + name);
 }
 
 function collectKafkaGlobals(spec: SyntaxNode, imports: KafkaImports, facts: TopicDeclarations) {
@@ -126,6 +151,9 @@ function collectTopicDeclarations(
       case 'type_spec':
         collectKafkaFields(node, imports, facts);
         break;
+      case 'method_declaration':
+        collectKafkaMethod(node, facts);
+        break;
       case 'var_spec':
         collectKafkaGlobals(node, imports, facts);
         break;
@@ -142,6 +170,7 @@ function goTopicContext(root: SyntaxNode, shared?: TopicDeclarations) {
   return {
     imports,
     bindings: new GoRouteBindings(root),
+    hasMethod: (method: string) => local.methods.has(method) || shared?.methods.has(method),
     fields: (name: string) =>
       local.fields.has(name) ? local.fields.get(name) : shared?.fields.get(name),
     global: (name: string) =>
@@ -161,7 +190,10 @@ function isKafkaReceiver(
   const matches = (evidence: KafkaReceiver | null) => {
     if (!evidence) return false;
     if ('client' in evidence) return !field && evidence.client === client;
-    return !!field && context.fields(evidence.struct)?.get(field) === client;
+    const fields = context.fields(evidence.struct);
+    if (field) return fields?.named.get(field) === client;
+    const method = client === 'sarama' ? 'Consume' : 'SubscribeTopics';
+    return !!fields?.embedded.has(client) && !context.hasMethod(evidence.struct + '.' + method);
   };
   const binding = bindings.lookup(owner);
   if (!binding) return matches(context.global(owner.text) ?? null);
@@ -175,7 +207,7 @@ function isKafkaReceiver(
 function bindGoTopics(shared?: TopicDeclarations) {
   const contexts = new WeakMap<Tree, ReturnType<typeof goTopicContext>>();
   return (value: SyntaxNode, captures: TopicCaptures) => {
-    const receiver = captures.group ?? captures.subscriber;
+    const receiver = captures.group ?? captures.subscriber ?? captures.readerPackage;
     if (receiver) {
       const tree = receiver.tree;
       let context = contexts.get(tree);
@@ -183,7 +215,13 @@ function bindGoTopics(shared?: TopicDeclarations) {
         context = goTopicContext(tree.rootNode, shared);
         contexts.set(tree, context);
       }
-      if (!isKafkaReceiver(receiver, captures.group ? 'sarama' : 'confluent', context)) return null;
+      if (captures.readerPackage) {
+        const imported = context.imports.readers.has(receiver.text);
+        if (!imported || context.bindings.lookup(receiver)) return null;
+      } else {
+        const client = captures.group ? 'sarama' : 'confluent';
+        if (!isKafkaReceiver(receiver, client, context)) return null;
+      }
     }
     return stringLiteral(value);
   };
@@ -217,7 +255,13 @@ export function prepareGoTopics(
     const facts = newTopicDeclarations();
     await inSeries(siblings, async (sibling) => {
       const text = file === sibling ? source : readFile(sibling);
-      if (!text || !/\b(?:type|var)\b/.test(text) || inferGoPackageName(text) !== name) return;
+      if (
+        !text ||
+        !/\b(?:type|var|Consume|SubscribeTopics)\b/.test(text) ||
+        inferGoPackageName(text) !== name
+      ) {
+        return;
+      }
       await releaseTrees();
       try {
         const tree = parseSourceSafe(getGoParser(), text, undefined, undefined, sibling);

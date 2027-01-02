@@ -8,6 +8,7 @@ import type { WorkspaceModuleResolver } from '../../ingestion/languages/index.js
 import {
   decodeIdentifierEscapes,
   decodeStringLiteral,
+  prototypePropertyKey,
 } from '../../ingestion/utils/ecmascript-literals.js';
 import {
   bindingOwner,
@@ -196,45 +197,92 @@ interface ModuleExports {
 type LocalBinding = ExportBinding & { declaredAt?: number };
 
 function commonJsValue(
-  root: SyntaxNode,
   value: SyntaxNode | null,
   locals: ReadonlyMap<string, LocalBinding>,
+  shadowsRequire: (node: SyntaxNode) => boolean,
 ): ExportBinding[] {
   if (!value) return [];
-  if (value.type === 'identifier') {
+  if (value.type === 'identifier' || value.type === 'shorthand_property_identifier') {
     const local = locals.get(value.text);
     // A CommonJS assignment reads its right-hand side immediately.
     if (local?.declaredAt !== undefined && local.declaredAt >= value.startIndex) return [];
     return [local ?? { name: value.text }];
   }
-  const source = requiredModule(value);
+  const member = value.type === 'member_expression';
+  const source = requiredModule(member ? value.childForFieldName('object') : value);
   if (source) {
-    if (localRequireScopes(root).shadows(value)) return [];
+    if (shadowsRequire(value)) return [];
+    const property = value.childForFieldName('property');
+    if (property) return [{ name: prototypePropertyKey(property.text), source, mode: 'require' }];
     return [{ name: 'default', source, mode: 'require', wholeModule: true }];
   }
   const name = value.childForFieldName('name')?.text;
   return name ? [{ name }] : [];
 }
 
-function commonJsDefault(
+function recordCommonJsProperty(
+  named: Map<string, ExportBinding>,
+  name: string,
+  [binding]: ExportBinding[],
+) {
+  if (binding) named.set(name, binding);
+  else named.delete(name);
+}
+
+function commonJsProperties(
+  object: SyntaxNode,
+  named: Map<string, ExportBinding>,
+  read: (value: SyntaxNode | null) => ExportBinding[],
+) {
+  for (const item of object.namedChildren) {
+    const shorthand = item.type === 'shorthand_property_identifier';
+    const key = shorthand ? item : item.childForFieldName('key');
+    if (!key) {
+      if (item.type === 'spread_element') named.clear();
+      continue;
+    }
+    const name =
+      key.type === 'computed_property_name'
+        ? staticString(key.firstNamedChild)
+        : prototypePropertyKey(key.text);
+    if (name === null) {
+      named.clear();
+      continue;
+    }
+    recordCommonJsProperty(named, name, read(shorthand ? item : item.childForFieldName('value')));
+  }
+}
+
+function recordCommonJsExports(
   root: SyntaxNode,
+  table: ModuleExports,
   locals: ReadonlyMap<string, LocalBinding>,
-): ExportBinding[] {
-  const statements = root.namedChildren;
-  for (let i = statements.length - 1; i >= 0; i--) {
-    const node = statements[i];
+) {
+  let scopes: ReturnType<typeof localRequireScopes> | undefined;
+  const shadows = (node: SyntaxNode) => {
+    scopes ??= localRequireScopes(root);
+    return scopes.shadows(node);
+  };
+  const read = (value: SyntaxNode | null) => commonJsValue(value, locals, shadows);
+  let attached = true;
+  for (const node of root.namedChildren) {
     if (node.type !== 'expression_statement') continue;
     const assignment = node.firstNamedChild;
     if (assignment?.type !== 'assignment_expression') continue;
     const left = assignment.childForFieldName('left');
-    if (
-      left?.childForFieldName('object')?.text !== 'module' ||
-      left.childForFieldName('property')?.text !== 'exports'
-    )
-      continue;
-    return commonJsValue(root, assignment.childForFieldName('right'), locals);
+    const target = left?.childForFieldName('object')?.text;
+    const name = left?.childForFieldName('property')?.text;
+    const value = assignment.childForFieldName('right');
+    if (target === 'module' && name === 'exports') {
+      // Replacing the object also detaches the original exports alias.
+      attached = false;
+      table.named.clear();
+      table.commonJs = read(value);
+      if (value?.type === 'object') commonJsProperties(value, table.named, read);
+    } else if (name && (target === 'module.exports' || (attached && target === 'exports'))) {
+      recordCommonJsProperty(table.named, name, read(value));
+    }
   }
-  return [];
 }
 
 function recordDeclaration(declaration: SyntaxNode, named: Map<string, ExportBinding>) {
@@ -303,8 +351,9 @@ function collectExports(root: SyntaxNode): ModuleExports {
   const table: ModuleExports = {
     named: new Map(),
     stars: [],
-    commonJs: commonJsDefault(root, locals),
+    commonJs: [],
   };
+  recordCommonJsExports(root, table, locals);
   for (const node of root.namedChildren) {
     if (node.type !== 'export_statement') continue;
     const declaration = node.childForFieldName('declaration');
@@ -345,6 +394,9 @@ async function readExports(
   if (direct) return [direct];
   // Star exports exclude default. Destructuring require() reads a property.
   if (name === 'default') return mode === 'require' ? [] : table.commonJs;
+  // A whole-object forward also exposes the named properties of the target.
+  const forwarded = table.commonJs[0];
+  if (forwarded?.wholeModule) return [{ name, source: forwarded.source, mode: 'require' }];
   return table.stars.map((source) => ({ name, source }));
 }
 

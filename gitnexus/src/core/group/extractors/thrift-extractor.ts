@@ -1,3 +1,4 @@
+import type { BigIntStats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { inSeries } from '../../../lib/utils.js';
@@ -207,9 +208,9 @@ async function indexThriftPaths(repoPath: string) {
         const target = path.resolve(path.dirname(link), await fs.readlink(link));
         if (!(await fs.lstat(target)).isFile()) return;
       } else if (!entry.isFile()) continue;
-      if (!entry.name.endsWith('.thrift')) continue;
+      const key = entry.name.toLowerCase();
+      if (!key.endsWith('.thrift')) continue;
       const relative = normalizeThriftPath(file);
-      const key = path.posix.basename(relative);
       const group = pathsByName.get(key) ?? [];
       group.push(relative);
       pathsByName.set(key, group);
@@ -221,19 +222,40 @@ async function indexThriftPaths(repoPath: string) {
   }
 }
 
+async function sameIndexedPath(repoPath: string, file: string, stat: BigIntStats) {
+  if (stat.ino === 0n) return false;
+  const indexed = await fs.lstat(path.join(repoPath, file), { bigint: true }).catch(() => null);
+  return indexed?.ino === stat.ino && indexed.dev === stat.dev;
+}
+
+async function matchesIncludeSuffix(repoPath: string, file: string, suffixes: string[]) {
+  const candidate = '/' + file;
+  if (suffixes.some((suffix) => candidate.endsWith('/' + suffix))) return true;
+  // Only a case variant needs a filesystem probe. Check the spelling the
+  // compiler would actually look up beneath this possible search directory.
+  const folded = candidate.toLowerCase();
+  for (const suffix of suffixes) {
+    if (!folded.endsWith('/' + suffix.toLowerCase())) continue;
+    const root = file.split('/').slice(0, -suffix.split('/').length);
+    const requested = path.join(repoPath, ...root, suffix);
+    const stat = await fs.lstat(requested, { bigint: true }).catch(() => null);
+    if (stat && (await sameIndexedPath(repoPath, file, stat))) return true;
+  }
+  return false;
+}
+
 function searchIncludePaths(repoPath: string) {
   let index: ReturnType<typeof indexThriftPaths> | undefined;
   return async (suffixes: string[], candidate: string) => {
     index ??= indexThriftPaths(repoPath);
     const pathsByName = await index;
-    const files = pathsByName?.get(path.posix.basename(candidate)) ?? [];
-    return (
-      files.includes(candidate) &&
-      !files.some(
-        (file) =>
-          file !== candidate && suffixes.some((suffix) => ('/' + file).endsWith('/' + suffix)),
-      )
-    );
+    const files = pathsByName?.get(path.posix.basename(candidate).toLowerCase());
+    if (!files?.includes(candidate)) return false;
+    for (const file of files) {
+      if (file !== candidate && (await matchesIncludeSuffix(repoPath, file, suffixes)))
+        return false;
+    }
+    return true;
   };
 }
 
@@ -251,14 +273,14 @@ async function relativeIncludes(
     const match = candidates.find(
       ({ thriftPath }) => thriftPath.toLowerCase() === file.toLowerCase(),
     );
-    if (match && file !== match.thriftPath && stat.isFile() && stat.ino !== 0n) {
-      const indexed = await fs
-        .lstat(path.join(repoPath, match.thriftPath), { bigint: true })
-        .catch(() => null);
-      if (indexed?.ino === stat.ino && indexed.dev === stat.dev) {
-        relative.add(match.thriftPath);
-        return;
-      }
+    if (
+      match &&
+      file !== match.thriftPath &&
+      stat.isFile() &&
+      (await sameIndexedPath(repoPath, match.thriftPath, stat))
+    ) {
+      relative.add(match.thriftPath);
+      return;
     }
     relative.add(file);
   });
@@ -302,11 +324,14 @@ async function findParentService(
   const ends = matching
     .map((entry) => entry.replace(/^(?:\.\.\/)+/, ''))
     .filter((entry) => entry.includes('/'));
-  const searched = candidates.filter((info) =>
-    ends.some((end) => `/${info.thriftPath}`.endsWith(`/${end}`)),
-  );
-  if (searched.length !== 1) return;
-  return (await isUnique(ends, searched[0].thriftPath)) ? searched[0] : undefined;
+  if (ends.length === 0) return;
+  let searched: ThriftServiceInfo | undefined;
+  for (const info of candidates) {
+    if (!(await matchesIncludeSuffix(repoPath, info.thriftPath, ends))) continue;
+    if (searched) return;
+    searched = info;
+  }
+  if (searched && (await isUnique(ends, searched.thriftPath))) return searched;
 }
 
 function thriftSourceScanSymbolUid(

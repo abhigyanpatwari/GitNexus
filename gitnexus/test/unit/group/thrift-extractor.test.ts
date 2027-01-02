@@ -302,6 +302,48 @@ service LoopB extends LoopA { void b() }`,
     },
   );
 
+  it.each([
+    ['vendor/Common/base.thrift', 'same', ['own']],
+    ['vendor/common/Base.THRIFT', 'same', ['own']],
+    ['vendor/Common/base.thrift', 'missing', ['own', 'ping']],
+    ['legacy/Common/Base.thrift', 'same', ['own', 'ping']],
+    ['legacy/Common/Base.thrift', 'missing', ['own']],
+    ['legacy/Common/Base.thrift', 'different', ['own']],
+    ['legacy/common/base.thrift', 'same', ['own', 'ping']],
+  ] as const)(
+    'checks the filesystem for a case variant of a search include at %s (%s file)',
+    async function lookupCaseVariant(file, result, expected) {
+      writeFile('.gitnexusignore', 'vendor/\n');
+      if (file.startsWith('vendor/')) {
+        writeFile('legacy/common/base.thrift', 'service Base { void ping() }');
+      }
+      writeFile(file, 'service Base { void ping() }');
+      writeFile(
+        'idl/client.thrift',
+        'include "common/base.thrift"\nservice Client extends base.Base { void own() }',
+      );
+
+      const stat = fsp.lstat;
+      const target = path.join(tmpDir, file);
+      const include = path.join(tmpDir, file.split('/')[0], 'common/base.thrift');
+      const resolved = {
+        same: target,
+        missing: path.join(tmpDir, 'missing.thrift'),
+        different: path.join(tmpDir, 'idl/client.thrift'),
+      }[result];
+      const lookup = vi.spyOn(fsp, 'lstat').mockImplementation(function mockStat(request, options) {
+        return stat(request === include ? resolved : request, options);
+      });
+      try {
+        const { servicesByName } = await buildThriftContext(tmpDir);
+        expect(servicesByName.get('Client')?.[0].methods).toEqual(expected);
+        if (target === include) expect(lookup).not.toHaveBeenCalledWith(target, expect.anything());
+      } finally {
+        lookup.mockRestore();
+      }
+    },
+  );
+
   it('does not replace an external include with an unrelated in-repo service', async () => {
     writeFile('base.thrift', 'service Base { void external() }');
     writeFile('repo/base.thrift', 'service Base { void wrong() }');

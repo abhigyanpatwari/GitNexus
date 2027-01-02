@@ -24,7 +24,7 @@ import {
 } from '../../../src/core/group/bridge-db.js';
 import { getGroupSyncLockDir, withGroupSyncLock } from '../../../src/core/group/group-lock.js';
 import { BRIDGE_SCHEMA_VERSION } from '../../../src/core/group/bridge-schema.js';
-import { runExactMatch } from '../../../src/core/group/matching.js';
+import { runExactMatch, withoutDeclaredProvider } from '../../../src/core/group/matching.js';
 import { retryRename } from '../../../src/storage/fs-atomic.js';
 import type { BridgeHandle, CrossLink } from '../../../src/core/group/types.js';
 import { makeContract } from './fixtures.js';
@@ -609,6 +609,47 @@ describe('writeBridge + read', () => {
       }
     },
   );
+
+  itLbugReopen('stores HEAD on the handler selected for each consumer', async () => {
+    const client = { repo: 'client', role: 'consumer', contractId: 'http::HEAD::/items' } as const;
+    const contracts = [
+      makeContract({
+        ...client,
+        symbolUid: 'pinned',
+        meta: { source: 'manifest', providerRepo: 'backend', providerUid: 'list' },
+      }),
+      makeContract({ ...client, symbolUid: 'regular' }),
+      makeContract({
+        contractId: 'http::GET::/items',
+        symbolUid: 'list',
+        meta: { acceptsHead: true },
+      }),
+      makeContract({ contractId: 'http::HEAD::/items', symbolUid: 'status' }),
+      makeContract({ contractId: 'http::POST::/save', symbolUid: 'list' }),
+    ];
+    const { matched } = runExactMatch(contracts);
+    expect(matched.map((link) => link.to.symbolUid)).toEqual(['list', 'status']);
+    await writeBridge(tmpDir, {
+      contracts: contracts.map((c) => withoutDeclaredProvider(c)),
+      crossLinks: matched,
+      missingRepos: [],
+      repoSnapshots: {},
+    });
+    const handle = await openBridgeDbReadOnly(tmpDir);
+    if (!handle) throw new Error('Expected the bridge to open');
+    try {
+      const rows = await queryBridge(
+        handle,
+        'MATCH (a:Contract)-[:ContractLink]->(b:Contract) RETURN a.symbolUid AS caller, b.contractId AS route ORDER BY caller',
+      );
+      expect(rows).toEqual([
+        { caller: 'pinned', route: 'http::GET::/items' },
+        { caller: 'regular', route: 'http::HEAD::/items' },
+      ]);
+    } finally {
+      await closeBridgeDb(handle);
+    }
+  });
 
   itLbugReopen('links each endpoint to the row of its own contract', async () => {
     const endpoint = (role: 'consumer' | 'provider', contractId: string, symbolUid: string) =>

@@ -316,12 +316,25 @@ function referenceParameters(node: SyntaxNode) {
   return params?.some((p) => p.childForFieldName('reference_modifier')) ? params : undefined;
 }
 
-function argumentVariable(argument: SyntaxNode) {
+function argumentValue(argument: SyntaxNode) {
   let value = argument.namedChildren.find((child) => !child.isExtra && child.type !== 'name');
   while (value?.type === 'parenthesized_expression') {
     value = value.namedChildren.find((child) => !child.isExtra);
   }
+  return value;
+}
+
+function argumentVariable(argument: SyntaxNode) {
+  const value = argumentValue(argument);
   return value?.type === 'variable_name' ? value.text : undefined;
+}
+
+function callbackArgument(call: SyntaxNode) {
+  const argument = call.childForFieldName('arguments')?.namedChildren.find((arg) => {
+    const name = arg.childForFieldName('name');
+    return arg.type === 'argument' && (!name || name.text === 'callback');
+  });
+  return argument && argumentValue(argument);
 }
 
 // PHP passes a variable by reference according to the declaration, even
@@ -380,17 +393,22 @@ function globalFunctions(root: SyntaxNode) {
       .descendantsOfType(['function_definition', 'anonymous_function', 'arrow_function'])
       .map((node) => [definition(node), referenceParameters(node)] as const),
   );
+  const callbackTarget = (callee: SyntaxNode, globals?: GlobalWrites) => {
+    if (callee.type === 'anonymous_function' || callee.type === 'arrow_function')
+      return definition(callee);
+    if (callee.type !== 'variable_name' && !isPhpString(callee)) return;
+    // PHP uses a callable string as a fully qualified name, ignoring use aliases.
+    const literal = isPhpString(callee)
+      ? phpStringText(callee)
+      : resolveLocalStringLiteral(callee, globals);
+    if (!literal || literal.includes('{')) return null;
+    return fold(literal.replaceAll('\\\\', '\\').replace(/^\\/, ''));
+  };
   const calledFunction = (call: SyntaxNode, globals?: GlobalWrites) => {
     const callee = directCallee(call);
     if (!callee) return;
-    if (callee.type === 'anonymous_function' || callee.type === 'arrow_function')
-      return definition(callee);
-    if (callee.type === 'variable_name') {
-      // PHP uses a callable string as a fully qualified name, ignoring use aliases.
-      const literal = resolveLocalStringLiteral(callee, globals);
-      if (!literal || literal.includes('{')) return null;
-      return fold(literal.replaceAll('\\\\', '\\').replace(/^\\/, ''));
-    }
+    if (['anonymous_function', 'arrow_function', 'variable_name'].includes(callee.type))
+      return callbackTarget(callee, globals);
     const name = fold(callee.text);
     if (name.startsWith('\\')) return name.slice(1);
     const scope = namespaceAt(call);
@@ -399,7 +417,15 @@ function globalFunctions(root: SyntaxNode) {
     const local = scope.prefix + name.replace(/^namespace\\/, '');
     return callee.type === 'name' && !declared.has(local) ? name : local;
   };
-  return { definition, calledFunction, declared };
+  const invokedFunction = (call: SyntaxNode, globals?: GlobalWrites) => {
+    const name = calledFunction(call, globals);
+    if (name !== 'call_user_func' && name !== 'call_user_func_array')
+      return { name, params: name && declared.get(name) };
+    // The dispatcher's arguments are not the callback's by-reference parameters.
+    const callback = callbackArgument(call);
+    return { name: callback && callbackTarget(callback, globals), params: undefined };
+  };
+  return { definition, invokedFunction, declared };
 }
 
 // A nested function or closure does not execute when its parent is called.
@@ -411,9 +437,8 @@ function globalWriterGraph(
   const callers = new Map<string | null, { site: number; caller?: string }[]>();
   const references = new Map<string, Set<number>>();
   for (const call of calls) {
-    const name = functions.calledFunction(call, globals);
+    const { name, params } = functions.invokedFunction(call, globals);
     if (name === undefined || (name !== null && !functions.declared.has(name))) continue;
-    const params = name && functions.declared.get(name);
     if (params) {
       for (const variable of referenceArguments(call, params)) {
         const sites = references.get(variable) ?? new Set<number>();

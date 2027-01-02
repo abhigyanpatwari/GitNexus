@@ -928,7 +928,7 @@ function muxParameters(fn: Parser.SyntaxNode, imports: RouterImports) {
 
 type MuxHelper = { file: string; params: Map<number, number> };
 type MuxHelpers = Map<string, MuxHelper | null>;
-// An explicit mux has one binding. DefaultServeMux belongs to each caller's program.
+// A parameter may forward another binding or receive concrete routers from several callers.
 type MuxBinding = string | Set<string>;
 type MuxAliases = Map<string, MuxBinding | null>;
 type GoMuxContext = { aliases: MuxAliases; prepared: Set<string>; programs: Map<string, string[]> };
@@ -956,17 +956,64 @@ function serveMuxParameters(
   return helpers;
 }
 
+type MuxPackageAliases = Map<string, Map<string, string | null>>;
+
+// Collect only package declarations. Locals are resolved in their lexical scope at each call.
+function collectMuxAliases(root: Parser.SyntaxNode, key: string, aliases: MuxPackageAliases) {
+  const refs = aliases.get(key) ?? new Map<string, string | null>();
+  for (const decl of root.namedChildren) {
+    if (decl.type !== 'var_declaration') continue;
+    for (const spec of varSpecs(decl)) {
+      const values = codeChildren(spec.childForFieldName('value'));
+      spec.childrenForFieldName('name').forEach((name, index) => {
+        const value = values[index];
+        const target = value?.type === 'identifier' ? value.text : null;
+        refs.set(name.text, refs.has(name.text) ? null : target);
+      });
+    }
+  }
+  if (refs.size) aliases.set(key, refs);
+}
+
+function addMuxHelperAliases(packages: Map<string, MuxHelpers>, aliases: MuxPackageAliases) {
+  for (const [key, refs] of aliases) {
+    const helpers = packages.get(key);
+    if (!helpers) continue;
+    for (const [name, target] of refs) {
+      if (!target || refs.has(target) || helpers.has(name)) continue;
+      const helper = helpers.get(target);
+      if (helper) helpers.set(name, helper);
+    }
+  }
+}
+
+function muxProgramIds(programs: string[]) {
+  return programs.map((key) => `${DEFAULT_MUX}:${key}`);
+}
+
+// Only named constructor results have concrete, reusable IDs. A forwarded
+// parameter still needs a single unambiguous binding to follow.
+function isNamedMux(arg: Parser.SyntaxNode | undefined, depth = 0): boolean {
+  if (arg?.type !== 'identifier' || depth > MAX_GROUP_DEPTH) return false;
+  const value = findBinding(arg);
+  if (!value || value === CONFLICT) return false;
+  return value.type === 'call_expression' || isNamedMux(value, depth + 1);
+}
+
 function mergeMuxBinding(
   previous: MuxBinding | null | undefined,
   binding: string | null,
   programs: string[] | undefined,
+  named: boolean,
 ): MuxBinding | null {
-  if (binding !== DEFAULT_MUX || !programs) {
+  if (!binding) return null;
+  if (!named && (binding !== DEFAULT_MUX || !programs)) {
     return previous === undefined || previous === binding ? binding : null;
   }
-  if (previous === undefined) return new Set(programs);
+  const ids = binding === DEFAULT_MUX && programs ? muxProgramIds(programs) : [binding];
+  if (previous === undefined) return new Set(ids);
   if (!(previous instanceof Set)) return null;
-  for (const key of programs) previous.add(key);
+  for (const id of ids) previous.add(id);
   return previous;
 }
 
@@ -980,7 +1027,8 @@ function muxArguments(
     const router = args[index] && stdlibRouter(args[index], caller.imports, caller.mounted);
     const binding = router?.serveMux ? muxBindingId(caller.file, router.binding) : null;
     const param = muxBindingId(helper.file, offset);
-    aliases.set(param, mergeMuxBinding(aliases.get(param), binding, caller.programs));
+    const named = !!binding && isNamedMux(args[index]);
+    aliases.set(param, mergeMuxBinding(aliases.get(param), binding, caller.programs, named));
   }
 }
 
@@ -1019,6 +1067,18 @@ function muxCallBindings(stmt: Parser.SyntaxNode, names: Set<string>) {
   for (const name of left) if (name.type === 'identifier') names.add(name.text);
 }
 
+// A package variable can be reassigned by a sibling before a registration runs.
+function muxAliasWrites(stmt: Parser.SyntaxNode, helpers: MuxHelpers, aliases: MuxAliases) {
+  for (const id of codeChildren(stmt.childForFieldName('left'))) {
+    if (id.type !== 'identifier') continue;
+    const helper = helpers.get(id.text);
+    if (!helper || isLocalName(id)) continue;
+    for (const offset of helper.params.values()) {
+      aliases.set(muxBindingId(helper.file, offset), null);
+    }
+  }
+}
+
 // Only unify a parameter with its argument if the resolved calls agree.
 function sharedMuxParameters(
   root: Parser.SyntaxNode,
@@ -1035,6 +1095,7 @@ function sharedMuxParameters(
     'var_spec',
   ])) {
     if (call.type !== 'call_expression') {
+      if (call.type === 'assignment_statement') muxAliasWrites(call, helpers, aliases);
       muxCallBindings(call, names);
       continue;
     }
@@ -1207,11 +1268,13 @@ async function prepareGoMuxes(args: GoPrepareArgs): Promise<GoMuxContext | undef
       const mod = groups.size > 1 ? muxModuleForDir(dir, args.readFile, modules) : null;
       if (!mod && files.length < 2) return;
       const local = new Set<string>();
+      const variableFiles: string[] = [];
       candidates.set(dir, local);
       await inSeries(files, async (file) => {
         const source = args.readFile(file);
         if (!source) return;
         const checkHelpers = /\bServeMux\b/.test(source);
+        if (files.length > 1 && /\bvar\b/.test(source)) variableFiles.push(file);
         if (!checkHelpers && !muxProgramImports(source, mod)) return;
         await releaseTrees();
         const root = args.parseSource(args.parser, source)?.rootNode;
@@ -1231,6 +1294,16 @@ async function prepareGoMuxes(args: GoPrepareArgs): Promise<GoMuxContext | undef
           local.add(key);
         }
       });
+      if (!local.size || !variableFiles.length) return;
+      const variables: MuxPackageAliases = new Map();
+      await inSeries(variableFiles, async (file) => {
+        const source = args.readFile(file);
+        if (!source) return;
+        await releaseTrees();
+        const root = args.parseSource(args.parser, source)?.rootNode;
+        if (root) collectMuxAliases(root, muxPackageKey(file, muxPackageName(root)), variables);
+      });
+      addMuxHelperAliases(packages, variables);
     });
     // File + declaration offset uniquely identifies a binding across packages.
     const aliases: MuxAliases = new Map();
@@ -1297,12 +1370,8 @@ function recordMuxRoutes(
 ) {
   // Only ServeMux gives GET registrations implicit HEAD coverage.
   if (detection.method === 'GET') detection.acceptsHead = true;
-  if (binding instanceof Set) {
-    programs = [...binding];
-    binding = DEFAULT_MUX;
-  }
-  const ids = binding === DEFAULT_MUX ? programs.map((key) => `${DEFAULT_MUX}:${key}`) : [binding];
-  for (const id of ids) {
+  const ids = binding === DEFAULT_MUX ? muxProgramIds(programs) : binding;
+  for (const id of typeof ids === 'string' ? [ids] : ids) {
     out.push({ ...detection, routerId: host ? JSON.stringify([id, host]) : id });
   }
 }

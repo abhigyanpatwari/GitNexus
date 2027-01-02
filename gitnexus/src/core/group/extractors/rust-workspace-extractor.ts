@@ -224,17 +224,72 @@ const FIXED_CFG = new Map([
   ['true', true],
 ]);
 
+// codeOnly has already replaced strings with opaque IDs. Only commas
+// outside nested predicates separate entries in all(...) or cfg_attr(...).
+function cfgOperands(body: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (const token of body.matchAll(/[(),]/g)) {
+    if (token[0] === '(') depth++;
+    else if (token[0] === ')') depth--;
+    else if (depth === 0) {
+      parts.push(body.slice(start, token.index));
+      start = token.index + 1;
+    }
+  }
+  if (start < body.length) parts.push(body.slice(start));
+  return parts;
+}
+
+function cfgAtom(predicate: string) {
+  const inverse = /^not\((.+)\)$/.exec(predicate);
+  const flag = inverse?.[1] ?? predicate;
+  const enabled = inverse === null;
+  const value = FIXED_CFG.get(flag);
+  return { flag, enabled, fixed: value === undefined ? undefined : value === enabled };
+}
+
+// cfg_attr(P, cfg(Q)) keeps the item when P is false or Q is true.
+function* cfgAttr(body: string) {
+  const [when, ...attributes] = cfgOperands(body);
+  if (!when) return;
+  const gate = cfgAtom(when);
+  if (gate.fixed === false) return;
+  for (const attr of attributes) {
+    if (!attr.startsWith('cfg(')) continue;
+    const predicate = attr.slice(4, -1);
+    if (gate.fixed === true) {
+      yield predicate;
+      continue;
+    }
+    const item = cfgAtom(predicate);
+    if (item.fixed === true || predicate === when) continue;
+    const disabled = gate.enabled ? `not(${when})` : gate.flag;
+    yield item.fixed === false || item.flag === gate.flag
+      ? disabled
+      : `any(${disabled},${predicate})`;
+  }
+}
+
+function* cfgPredicates(attributes: string) {
+  for (const attr of attributes.matchAll(/#\s*\[\s*cfg(_attr)?\s*\(([^[\]]*)\)\s*\]/g)) {
+    const body = attr[2].replaceAll(/\s+/g, '');
+    const predicates = attr[1] ? cfgAttr(body) : [body];
+    for (const predicate of predicates) {
+      if (predicate.startsWith('all(')) yield* cfgOperands(predicate.slice(4, -1));
+      else yield predicate;
+    }
+  }
+}
+
 // A null condition is impossible. An empty map is unconditionally true.
 function cfgCondition(attributes: string) {
   const required = new Map<string, boolean>();
-  for (const attr of attributes.matchAll(/#\s*\[\s*cfg\s*\(([^[\]]*)\)\s*\]/g)) {
-    const predicate = attr[1].replaceAll(/\s+/g, '');
-    const inverse = /^not\((.+)\)$/.exec(predicate);
-    const flag = inverse?.[1] ?? predicate;
-    const value = FIXED_CFG.get(flag) ?? required.get(flag);
-    const enabled = inverse === null;
-    if (value === undefined) required.set(flag, enabled);
-    else if (value !== enabled) return null;
+  for (const predicate of cfgPredicates(attributes)) {
+    const { flag, enabled, fixed } = cfgAtom(predicate);
+    if (fixed === false || required.get(flag) === !enabled) return null;
+    if (fixed === undefined) required.set(flag, enabled);
   }
   return required;
 }
@@ -257,20 +312,38 @@ function cfgOverlap(left: ReadonlyMap<string, boolean>, right: ReadonlyMap<strin
   return true;
 }
 
+function cfgValue(flag: string, active: ReadonlyMap<string, boolean> | undefined) {
+  const known = active?.get(flag);
+  if (known !== undefined || !flag.startsWith('any(')) return known;
+  // A single guaranteed alternative covers a cfg_attr implication.
+  for (const predicate of cfgOperands(flag.slice(4, -1))) {
+    const item = cfgAtom(predicate);
+    if (item.fixed === true || active?.get(item.flag) === item.enabled) return true;
+  }
+  return undefined;
+}
+
 function shadowsImport(
   cfg: ReadonlyMap<string, boolean> | undefined,
   active: ReadonlyMap<string, boolean> | undefined,
   seen: Map<string, boolean>,
 ) {
   if (!cfg?.size) return true;
-  // With two unresolved guards, conservatively keep a possible local shadow.
-  if (active?.size) return cfgOverlap(cfg, active);
-  // An unconditional use can still resolve externally unless the local
-  // declarations cover every build, e.g. cfg(test) and cfg(not(test)).
-  if (cfg.size !== 1) return false;
-  const [[flag, value]] = cfg;
-  if (seen.get(flag) === !value) return true;
-  seen.set(flag, value);
+  // Drop predicates guaranteed by the import. A local module shadows every
+  // active build only if nothing remains or a complementary pair covers it.
+  const missing: string[] = [];
+  for (const [flag, value] of cfg) {
+    const enabled = cfgValue(flag, active);
+    if (enabled === value) continue;
+    if (enabled !== undefined) return false;
+    missing.push(value ? flag : `not(${flag})`);
+  }
+  if (!missing.length) return true;
+  const { flag, enabled } = cfgAtom(
+    missing.length === 1 ? missing[0] : `all(${missing.join(',')})`,
+  );
+  if (seen.get(flag) === !enabled) return true;
+  seen.set(flag, enabled);
   return false;
 }
 

@@ -456,19 +456,79 @@ describe('RustWorkspaceExtractor', () => {
       [],
     ],
     [
-      'with an active or possibly active local module',
-      '#[cfg(test)] mod shared;\n#[cfg(debug_assertions)]\nuse shared::Local;',
+      'on non-Unix platforms with the API feature enabled',
+      '#[cfg(unix)] mod shared;\n#[cfg(feature = "api")] use shared::Foo;',
+      ['Foo'],
+    ],
+    [
+      'when every build enabling the import enables the module',
+      '#[cfg(unix)] mod shared;\n#[cfg(unix)] #[cfg(feature = "api")] use shared::Local;',
       [],
     ],
     [
-      'with opposite feature gates, retaining possible overlap with a different feature',
-      '#[cfg(feature = "mock")]\n#[allow(unused)]\npub(crate) mod shared;\n#[cfg(not(feature="mock"))]\nuse shared::Foo;\n#[cfg(not(feature="other"))]\nuse shared::Local;',
+      'when all import conditions include the module guard',
+      '#[cfg(unix)] mod shared;\n#[cfg(all(unix, feature="api"))] use shared::Local;',
+      [],
+    ],
+    [
+      'when complementary local modules cover the import guard',
+      '#[cfg(unix)] #[cfg(test)] mod shared;\n#[cfg(unix)] #[cfg(not(test))] mod shared;\n#[cfg(unix)] use shared::Local;',
+      [],
+    ],
+    [
+      'when complementary compound guards cover every build',
+      '#[cfg(all(unix, test))] mod shared;\n#[cfg(not(all(unix, test)))] mod shared;\nuse shared::Local;',
+      [],
+    ],
+    [
+      'when cfg_attr disables a local module for a feature',
+      '#[cfg_attr(feature="external", cfg(any()))] mod shared { pub struct Foo; }\nuse shared::Foo;\n#[cfg(not(feature="external"))] use shared::Local;',
       ['Foo'],
     ],
     [
-      'with equivalent raw and ordinary feature names and an unrelated raw feature',
-      '#[cfg(feature = r#"mock"#)] mod shared;\n#[cfg(not(feature = "mock"))] use shared::Foo;\n#[cfg(not(feature = r##"other"##))] use shared::Local;',
+      'when cfg_attr lists a disabling guard alongside an unrelated attribute',
+      '#[cfg_attr(feature="external", allow(dead_code), cfg(any()))] mod shared;\nuse shared::Foo;',
       ['Foo'],
+    ],
+    [
+      'when cfg_attr selects a nonconstant gate',
+      '#[cfg_attr(feature="external", cfg(unix))] mod shared;\nuse shared::Foo;\n#[cfg(unix)] use shared::Local;\n#[cfg(not(feature="external"))] use shared::Hidden;',
+      ['Foo'],
+    ],
+    [
+      'when a negated cfg_attr leaves the module enabled for the import',
+      '#[cfg_attr(not(feature="api"), cfg(any()))] mod shared;\n#[cfg(feature="api")] use shared::Local;',
+      [],
+    ],
+    [
+      'when an inactive cfg_attr leaves a local module unconditional',
+      '#[cfg_attr(any(), cfg(any()))] mod shared;\nuse shared::Local;',
+      [],
+    ],
+    [
+      'when cfg_attr cannot remove a local module',
+      '#[cfg_attr(test, allow(dead_code), cfg(all()))] mod shared;\nuse shared::Local;',
+      [],
+    ],
+    [
+      'when cfg_attr always disables an import',
+      '#[cfg_attr(all(), cfg(any()))] use shared::Hidden;',
+      [],
+    ],
+    [
+      'in debug builds outside tests',
+      '#[cfg(test)] mod shared;\n#[cfg(debug_assertions)]\nuse shared::Local;',
+      ['Local'],
+    ],
+    [
+      'with opposite feature gates and an independent feature',
+      '#[cfg(feature = "mock")]\n#[allow(unused)]\npub(crate) mod shared;\n#[cfg(not(feature="mock"))]\nuse shared::Foo;\n#[cfg(not(feature="other"))]\nuse shared::Local;',
+      ['Foo', 'Local'],
+    ],
+    [
+      'with equivalent raw and ordinary feature names and an unrelated raw feature',
+      '#[cfg(feature = r#"mock"#)] mod shared;\n#[cfg(not(feature = "mock"))] use shared::Foo;\n#[cfg(not(feature = r##"other"##))] use shared::Local;\n#[cfg(feature = "mock")] use shared::Hidden;',
+      ['Foo', 'Local'],
     ],
     [
       'with a plain raw feature name in the negated predicate',

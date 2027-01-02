@@ -134,7 +134,7 @@ function collectMixDefinitions(code: string) {
     // A keyword argument (`do:`) has no matching `end`.
     if (token[0] === 'do' && code[token.index + 2] === ':') continue;
     const bodyStart = token.index + token[0].length;
-    if (token[2] && !'[@'.includes(code[bodyStart])) continue;
+    if (token[2] && !'[@('.includes(code[bodyStart])) continue;
     if (token[1] || token[2]) {
       finish(token.index);
       current = token[1] ?? token[2];
@@ -298,7 +298,7 @@ function resolveModule(expr: string, aliases: Map<string, string>): string {
 
 // Advance to each reference in order so a nested alias cannot escape its block.
 function aliasScopes(code: string) {
-  const markers = /(?<![\w.:])(?:defp?|do:?|fn|case|else|end)(?![\w:])|[()[\]{};\n]/g;
+  const markers = /(?<![\w.:])(?:defp?|do|fn|case|cond|receive|else|end)\b|[()[\]{};\n]/g;
   const clauseHead = /[^;\n]*?->/y;
   let marker = markers.exec(code);
   let aliases = new Map<string, string>();
@@ -333,17 +333,17 @@ function aliasScopes(code: string) {
   function advanceMarker(token: string, index: number) {
     if (token.length === 1) {
       handleDelimiter(token, index);
-    } else if (token === 'def' || token === 'defp') {
-      aliases = inline?.parent ?? aliases;
-      inline = undefined;
-      defining = true;
-    } else if (token === 'do:') {
-      if (defining) {
+    } else if (code[index + token.length] === ':') {
+      if (token === 'do' && defining) {
         inline = { parent: aliases, depth: parents.length, brackets: 0 };
         aliases = new Map(aliases);
         defining = false;
       }
-    } else if (token === 'case') {
+    } else if (token === 'def' || token === 'defp') {
+      aliases = inline?.parent ?? aliases;
+      inline = undefined;
+      defining = true;
+    } else if (token === 'case' || token === 'cond' || token === 'receive') {
       clauseScopes.add(parents.length);
     } else handleBlock(token);
   }

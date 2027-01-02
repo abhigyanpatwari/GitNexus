@@ -14,11 +14,17 @@ function subscriptionBinding(statement: SyntaxNode, local: string) {
   if (statement.type !== 'import_from_statement' && statement.type !== 'import_statement') {
     return statement.childForFieldName('name')?.text === local ? null : undefined;
   }
+  return importBinding(statement, local);
+}
+
+function importBinding(statement: SyntaxNode, local: string) {
   const module = statement.childForFieldName('module_name')?.text;
   for (const entry of statement.childrenForFieldName('name')) {
     const name = (entry.childForFieldName('name') ?? entry).text;
-    if ((entry.childForFieldName('alias')?.text ?? name) === local)
-      return module ? `${module}.${name}` : name;
+    const alias = entry.childForFieldName('alias')?.text;
+    // An unaliased "import a.b" binds a, while "from a import b" binds b.
+    const imported = !module && !alias ? name.split('.')[0] : name;
+    if ((alias ?? imported) === local) return module ? `${module}.${name}` : imported;
   }
   return undefined;
 }
@@ -51,14 +57,21 @@ function* invocationPath(call: SyntaxNode, statement: SyntaxNode) {
   }
 }
 
+// Defaults run in the enclosing scope when the function is defined.
+function inFunctionBody(scope: SyntaxNode, use: SyntaxNode) {
+  if (scope.type !== 'function_definition' && scope.type !== 'lambda') return false;
+  const body = scope.childForFieldName('body');
+  return body !== null && body.startIndex <= use.startIndex;
+}
+
 // A closure observes its outer bindings at each invocation. When no direct
 // call is visible, use the enclosing block's final bindings.
-function* subscriptionScope(statement: SyntaxNode) {
+function* subscriptionScope(statement: SyntaxNode, use: SyntaxNode) {
   const definition =
     statement.type === 'decorated_definition'
       ? statement.childForFieldName('definition')
       : statement;
-  if (definition?.type !== 'function_definition') {
+  if (!definition || !inFunctionBody(definition, use)) {
     yield priorStatements(statement.previousNamedSibling);
     return;
   }
@@ -78,10 +91,11 @@ function* subscriptionScope(statement: SyntaxNode) {
 
 function* subscriptionBindings<T>(
   statement: SyntaxNode,
+  use: SyntaxNode,
   resolve: (node: SyntaxNode) => T | undefined,
 ) {
   const seen = new Set<number>();
-  for (const path of subscriptionScope(statement)) {
+  for (const path of subscriptionScope(statement, use)) {
     for (const prev of path) {
       if (seen.has(prev.id)) break;
       seen.add(prev.id);
@@ -94,12 +108,9 @@ function* subscriptionBindings<T>(
 }
 
 function subscriptionShadowed(scope: SyntaxNode, name: SyntaxNode) {
-  const lambdaBody = scope.type === 'lambda' && scope.childForFieldName('body');
   return (
     subscriptionLoop(scope, name) ||
-    ((scope.type === 'function_definition' ||
-      (lambdaBody && lambdaBody.startIndex <= name.startIndex)) &&
-      shadowsFactory(scope, name.text))
+    (inFunctionBody(scope, name) && shadowsFactory(scope, name.text))
   );
 }
 
@@ -109,7 +120,9 @@ function* subscriptionTarget(name: SyntaxNode) {
     if (subscriptionShadowed(cur, name)) return;
     if (cur.parent?.type !== 'module' && cur.parent?.type !== 'block') continue;
     let found = false;
-    for (const binding of subscriptionBindings(cur, (prev) => subscriptionBinding(prev, local))) {
+    for (const binding of subscriptionBindings(cur, name, (prev) =>
+      subscriptionBinding(prev, local),
+    )) {
       found = true;
       if (binding) yield binding;
     }
@@ -156,8 +169,10 @@ function subscriptionLoop(loop: SyntaxNode, receiver: SyntaxNode) {
 }
 
 function subscriptionAssignment(statement: SyntaxNode, receiver: SyntaxNode) {
-  const assignments = subscriptionBindings(statement, (prev) => {
+  const assignments = subscriptionBindings(statement, receiver, (prev) => {
     if (subscriptionLoop(prev, receiver)) return false;
+    if (prev.type === 'import_statement' || prev.type === 'import_from_statement')
+      return importBinding(prev, receiver.text) === undefined ? undefined : false;
     if (prev.type !== 'expression_statement') return;
     const assignment = prev.firstNamedChild;
     if (

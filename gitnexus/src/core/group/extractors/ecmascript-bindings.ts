@@ -67,6 +67,8 @@ export function bindingScope(owner: Parser.SyntaxNode): Parser.SyntaxNode {
   ) {
     scope = scope.parent;
   }
+  // Parameters are initialized before the function body's var environment exists.
+  if (hoisted) return scope.childForFieldName('body') ?? scope;
   return scope;
 }
 

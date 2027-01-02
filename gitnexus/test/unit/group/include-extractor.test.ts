@@ -268,6 +268,25 @@ int main() { return 0; }`,
       },
     );
 
+    it.each([
+      ['demo/ext/api.h', true],
+      ['src/ext/api.h', false],
+      ['lib/include/ext/api.h', false],
+      ['inc/ext/api.h', false],
+    ] as const)(
+      'checks the search location of %s for a normalized include',
+      async (header, external) => {
+        writeFile(header, '#pragma once');
+        writeFile('src/main.cpp', '#include "./ext/api.h"');
+        const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+        expect(
+          contracts.some((c) => c.role === 'provider' && c.symbolRef.filePath === header),
+        ).toBe(true);
+        const consumers = contracts.filter((c) => c.role === 'consumer').map((c) => c.contractId);
+        expect(consumers).toEqual(external ? ['include::ext/api.h'] : []);
+      },
+    );
+
     it('scans .cu files for includes and resolves local .cuh headers', async () => {
       writeFile('include/kernel.cuh', '#pragma once\nvoid launchKernel();');
       writeFile(

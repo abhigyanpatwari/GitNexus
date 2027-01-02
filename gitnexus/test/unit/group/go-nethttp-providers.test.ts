@@ -739,6 +739,53 @@ func RegisterHead(m *http.ServeMux) { m.HandleFunc("HEAD /items", status) }`,
     ).toEqual(expected);
   });
 
+  it.each([
+    ['install(m)', ['status']],
+    ['alias := m; registerHead(m); install(alias)', ['status']],
+    ['n := http.NewServeMux(); registerHead(n); install(m)', ['status']],
+    ['install := func(*http.ServeMux) {}; install(m)', ['list', 'status']],
+    ['install(m); registerHead(unknown())', ['list', 'status']],
+    ['install(m); registerHead(http.NewServeMux())', ['list', 'status']],
+  ] as const)('resolves a package-level ServeMux helper alias in %s', async (calls, expected) => {
+    expect(
+      await goHeadHandlers({
+        'main.go': `package main
+import "net/http"
+func main() {
+  m := http.NewServeMux()
+  m.HandleFunc("GET /items", list)
+  ${calls}
+  http.Head("/items")
+}`,
+        'alias.go': 'package main\nvar install = registerHead',
+        'head.go': `package main
+import "net/http"
+func registerHead(m *http.ServeMux) { m.HandleFunc("HEAD /items", status) }`,
+      }),
+    ).toEqual(expected);
+  });
+
+  it('ignores a package helper alias reassigned by a sibling file', async () => {
+    expect(
+      await goHeadHandlers({
+        'main.go': `package main
+import "net/http"
+func main() {
+  m := http.NewServeMux()
+  m.HandleFunc("GET /items", list)
+  install(m)
+  http.Head("/items")
+}`,
+        'alias.go': 'package main\nvar install = registerHead',
+        'init.go':
+          'package main\nimport "net/http"\nfunc init() { install = func(*http.ServeMux) {} }',
+        'head.go': `package main
+import "net/http"
+func registerHead(m *http.ServeMux) { m.HandleFunc("HEAD /items", status) }`,
+      }),
+    ).toEqual(['list', 'status']);
+  });
+
   it('keeps a GET fallback when a sibling file passes a different mux to the same helper', async () => {
     expect(
       await goHeadHandlers({

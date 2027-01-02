@@ -1192,6 +1192,22 @@ function demo(credentials) { new api.FakeServiceClient('localhost:4', credential
       },
     );
 
+    it.each(['js', 'ts'])(
+      'keeps body var declarations out of parameter defaults (.%s)',
+      async (ext) => {
+        writeFile(
+          `src/client.${ext}`,
+          `import * as services from './auth_grpc_pb';
+function connect(client = new services.AuthServiceClient(1)) {
+  if (ready) { var services = mock; }
+  return new services.OtherServiceClient(1);
+}`,
+        );
+        const rows = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+        expect(rows.map((c) => c.contractId)).toEqual(['grpc::AuthService/*']);
+      },
+    );
+
     it('does not shadow an imported gRPC module with a function return type', async () => {
       writeFile(
         'src/client.ts',

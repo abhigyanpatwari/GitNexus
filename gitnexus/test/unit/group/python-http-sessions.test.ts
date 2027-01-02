@@ -87,6 +87,40 @@ describe('Python HTTP sessions and clients', () => {
     expect(consumers(code)).toEqual([]);
   });
 
+  it.each([
+    ['requests', 'Session'],
+    ['httpx', 'Client'],
+    ['httpx', 'AsyncClient'],
+    ['aiohttp', 'ClientSession'],
+  ])('tracks HEAD and OPTIONS on %s.%s', (module, factory) => {
+    expect(
+      consumers(`import ${module}
+s = ${module}.${factory}()
+s.head('/health')
+s.options('/items')
+cache.head('/unrelated')
+`),
+    ).toEqual([
+      [`python-${module}`, 'HEAD', '/health'],
+      [`python-${module}`, 'OPTIONS', '/items'],
+    ]);
+  });
+
+  it('respects lambda parameters while retaining defaults and captured clients', () => {
+    expect(
+      consumers(`import requests
+s = requests.Session()
+shadow = lambda s: s.get('/cache')
+nested = lambda s=None: lambda: s.get('/nested')
+default = lambda s=s.get('/default'): s
+outer = lambda event: s.get('/captured')
+`),
+    ).toEqual([
+      ['python-requests', 'GET', '/default'],
+      ['python-requests', 'GET', '/captured'],
+    ]);
+  });
+
   it('resolves client imports in the scope of each constructor', () => {
     expect(
       consumers(`import httpx as web
@@ -188,6 +222,25 @@ class Api:
         self.client.get('/items')
     def __init__(self):
         self.client = httpx.Client()
+`,
+    ],
+    [
+      'an instance client across distinct receiver names',
+      `import httpx
+class Api:
+    def __init__(self):
+        self.client = httpx.Client()
+    def read(this: 'Api'):
+        this.client.get('/items')
+        shadow = lambda this: this.client.get('/cache')
+        this = fake
+        this.client.get('/rebound')
+    @staticmethod
+    def static(other):
+        other.client.get('/other')
+    @classmethod
+    def shared(cls):
+        cls.client.get('/class')
 `,
     ],
     [

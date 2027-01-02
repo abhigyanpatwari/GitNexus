@@ -171,6 +171,16 @@ func f(x any) {
     expect(links).toMatchObject([{ contract: 'org/lib::Token', providerFile: 'z/token.go' }]);
   });
 
+  it('keeps an unreadable Go package from claiming a symbol in another folder', async () => {
+    const links = await linksFor({
+      'lib/models/generated.go':
+        'package models\ntype Config struct{}\n//' + 'x'.repeat(512 * 1024),
+      'lib/other/config.go': 'package other\ntype Config struct{}\n',
+      'app/main.go': 'package main\nimport m "org/lib/models"\nvar _ m.Config\n',
+    });
+    expect(links).toEqual([]);
+  });
+
   it('selects the parent module when the longer workspace prefix lacks the imported directory', async () => {
     await writeFile('lib/go.mod', 'module org/lib\n');
     await writeFile('lib/nested/legacy/model.go', 'package legacy\ntype Config struct{}\n');
@@ -647,6 +657,7 @@ func run() { lib := lib.Config{}; _ = lib.Port; _ = hidden.Ghost }
 
   it('does not attribute imports from the current nested module to a required parent', async () => {
     await writeFile('lib/go.mod', 'module org/lib\n');
+    await writeFile('lib/config.go', 'package lib\ntype Config struct{}\n');
     await writeFile('app/go.mod', 'module org/lib/v2\nrequire org/lib v1.0.0\n');
     await writeFile(
       'app/main.go',

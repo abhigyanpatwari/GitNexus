@@ -724,6 +724,28 @@ describe('NodeWorkspaceExtractor', () => {
     ]);
   });
 
+  it.each([
+    "const { Foo } = require('./foo'); module.exports = { Foo };",
+    "const { Foo: Impl } = require('./foo'); module.exports = { Foo: Impl };",
+    "const { Foo: Impl } = require('./foo'); module.exports = { 'Foo': Impl };",
+    "const { Foo } = require('./foo'); module.exports = { ['Foo']: Foo };",
+    "const { Foo } = require('./foo'); module.exports = { Foo }; exports.Foo = Other;",
+    "const { Foo } = require('./foo'); exports.Foo = Other; module.exports = { Foo };",
+    "const { Foo } = require('./foo'); module.exports.Foo = Foo;",
+    "const { Foo } = require('./foo'); exports.Foo = Foo;",
+    "module.exports = require('./foo');",
+    "exports.Foo = require('./foo').Foo;",
+  ])('pins a named CommonJS re-export to its defining file in %s', async (barrel) => {
+    const links = await linksFor("const { Foo } = require('@myorg/shared');", {
+      'index.js': barrel,
+      'foo.js': 'class Foo {} module.exports = { Foo };',
+      'other.js': 'class Foo {}',
+    });
+    expect(links.map((link) => [link.contract, link.providerFile])).toEqual([
+      ['@myorg/shared::Foo', 'foo.js'],
+    ]);
+  });
+
   it('follows a destructured require through a CommonJS export assignment', async () => {
     const links = await linksFor("const Service = require('@myorg/shared');", {
       'index.js': "const { Foo: Impl } = require('./foo'); module.exports = Impl;",
@@ -827,6 +849,7 @@ describe('NodeWorkspaceExtractor', () => {
     ["function load(require) { require = stub; } const Service = require('@myorg/shared');", true],
     ["const Service = require('@myorg/shared'); { require = stub; }", true],
     ["function load(require) {} const X = require('@myorg/shared');", true],
+    ["function load(x = (() => { const X = require('@myorg/shared'); })()) { var require; }", true],
     ["interface T { m(require: string): void } const X = require('@myorg/shared');", true],
     ["declare function f(require: string): void; const X = require('@myorg/shared');", true],
     ["type F = (require: string) => void; const X = require('@myorg/shared');", true],

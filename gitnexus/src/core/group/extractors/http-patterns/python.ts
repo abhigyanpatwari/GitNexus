@@ -573,6 +573,12 @@ function bindingKey(scope: Parser.SyntaxNode | null, name: string) {
   return `${scope?.startIndex ?? 'module'}:${name}`;
 }
 
+// Instance attributes outlive the method's choice of receiver name. Keep
+// their keys distinct from class-body names and method-local assignments.
+function instanceBindingKey(owner: Parser.SyntaxNode, target: Parser.SyntaxNode) {
+  return bindingKey(owner, '.' + (target.childForFieldName('attribute')?.text ?? target.text));
+}
+
 type ClientBinding = {
   offset: number;
   kind: 'module' | 'factory' | 'client' | 'placeholder' | 'other';
@@ -608,7 +614,7 @@ function recordBinding(
   // Clearing the client at context exit affects later uses in that method,
   // but does not compete with its initialisation on entry.
   if (kind === 'placeholder' && (method === '__aexit__' || method === '__exit__')) return;
-  const attribute = bindingKey(owner, target.text);
+  const attribute = instanceBindingKey(owner, target);
   if (method === '__init__') {
     bindings.set(attribute, [binding]);
   } else {
@@ -730,11 +736,15 @@ function recordAssignment(bindings: ClientBindings, node: Parser.SyntaxNode) {
   recordBinding(bindings, target, factory ? 'client' : 'other', { factory, offset });
 }
 
+function parameterName(param: Parser.SyntaxNode) {
+  return (
+    param.childForFieldName('name') ?? (param.type === 'identifier' ? param : param.firstNamedChild)
+  );
+}
+
 function shadowParameters(bindings: ClientBindings, node: Parser.SyntaxNode) {
   for (const param of node.namedChildren) {
-    const name =
-      param.childForFieldName('name') ??
-      (param.type === 'identifier' ? param : param.firstNamedChild);
+    const name = parameterName(param);
     if (name?.type === 'identifier') recordBinding(bindings, name, 'other');
   }
 }
@@ -782,6 +792,18 @@ function shadowsInComprehension(client: Parser.SyntaxNode) {
   return false;
 }
 
+function shadowsInLambda(client: Parser.SyntaxNode) {
+  for (let scope = client.parent; scope; scope = scope.parent) {
+    if (scope.type !== 'lambda') continue;
+    const body = scope.childForFieldName('body');
+    if (!body || client.startIndex < body.startIndex) continue;
+    const params = scope.childForFieldName('parameters');
+    if (params?.namedChildren.some((param) => parameterName(param)?.text === client.text))
+      return true;
+  }
+  return false;
+}
+
 function instanceBinding(
   bindings: ClientBindings,
   owner: Parser.SyntaxNode,
@@ -792,7 +814,7 @@ function instanceBinding(
   if (method.childForFieldName('name')?.text === '__init__') return;
   const receiver = client.childForFieldName('object')?.text;
   if (!receiver || receiverRebound(bindings, method, receiver, client.startIndex)) return;
-  const key = bindingKey(owner, client.text);
+  const key = instanceBindingKey(owner, client);
   const entry = bindings.get(key)?.at(-1);
   if (entry && entry.kind !== 'placeholder') return entry;
   const candidates = bindings.get(key + ':setup');
@@ -806,6 +828,16 @@ function receiverRebound(
   receiver: string,
   use: number,
 ) {
+  const decorators = method.parent;
+  if (
+    decorators?.type === 'decorated_definition' &&
+    decorators.namedChildren.some(
+      (node) =>
+        node.type === 'decorator' &&
+        ['classmethod', 'staticmethod'].includes(node.firstNamedChild?.text ?? ''),
+    )
+  )
+    return true;
   const first = method.childForFieldName('parameters')?.firstNamedChild;
   const parameter = first?.type === 'typed_parameter' ? first.firstNamedChild : first;
   const local = bindings.get(bindingKey(method, receiver)) ?? [];
@@ -832,7 +864,8 @@ function trackedHttpClientModule(
   clientNode: Parser.SyntaxNode,
 ): string | undefined {
   const object = clientNode.childForFieldName('object');
-  if (shadowsInComprehension(object ?? clientNode)) return;
+  const target = object ?? clientNode;
+  if (shadowsInComprehension(target) || shadowsInLambda(target)) return;
   const receiver = object?.text;
   let scope = enclosingScope(clientNode.parent);
   let entry: ClientBinding | undefined;
@@ -863,7 +896,7 @@ const HTTP_CLIENT_VERB_PATTERNS = compilePatterns({
         (call
           function: (attribute
             object: (_) @client
-            attribute: (identifier) @method (#match? @method "^(get|post|put|delete|patch)$"))
+            attribute: (identifier) @method (#match? @method "^(get|post|put|delete|patch|head|options)$"))
           arguments: (argument_list . (string) @path))
       `,
     },

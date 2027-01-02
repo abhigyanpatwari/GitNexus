@@ -167,6 +167,39 @@ new Request('GET', $path);`),
   });
 
   it.each([
+    ["call_user_func('changePath');", []],
+    [String.raw`\call_user_func_array('changePath', []);`, []],
+    ["call_user_func_array(args: [], callback: 'changePath');", []],
+    ["$f='changePath'; call_user_func($f);", []],
+    ['invoke();', []],
+    ["call_user_func(function () { global $path; $path='/other'; });", []],
+    ["call_user_func('noop');", [['GET', '/api/users']]],
+    ['$later=call_user_func(...);', [['GET', '/api/users']]],
+  ] as const)('checks callbacks to global writers in %s', (call, expected) => {
+    expect(
+      consumers(`$path='/api/users';
+function changePath() { global $path; $path='/api/orders'; }
+function noop() {}
+function invoke() { call_user_func('changePath'); }
+${call}
+new Request('GET', $path);`),
+    ).toEqual(expected);
+  });
+
+  it('distinguishes the builtin dispatcher from a namespaced function', () => {
+    expect(
+      consumers(String.raw`namespace Local;
+function call_user_func($callback) {}
+function changePath() { global $path; $path='/api/orders'; }
+$path='/api/users';
+call_user_func('Local\\changePath');
+new Request('GET', $path);
+\call_user_func('Local\\changePath');
+new Request('POST', $path);`),
+    ).toEqual([['GET', '/api/users']]);
+  });
+
+  it.each([
     ['reset();', []],
     ['indirect();', []],
     ['replace($f);', []],

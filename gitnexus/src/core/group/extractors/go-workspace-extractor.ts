@@ -119,7 +119,6 @@ function compatibleNames(
 ) {
   // A known incompatible package must not come back under a guessed name.
   const names = new Map<string, PackageSource[]>();
-  if (!packages.length) names.set(importName(entry), []);
   for (const source of packages) {
     const { pkg } = source;
     if (!pkg.availableTo(content, file)) continue;
@@ -150,7 +149,8 @@ async function findImportPackage(
     const sources = await packageNames(candidate, importPath.slice(parent.length + 1));
     if (sources.length) return { modulePath: parent, packages: sources };
   }
-  return { modulePath: matched, packages };
+  // Without provider files a symbol lookup would search unrelated packages.
+  return undefined;
 }
 
 async function importOwners(
