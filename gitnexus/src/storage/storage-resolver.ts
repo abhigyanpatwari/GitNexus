@@ -700,6 +700,11 @@ export const inspectStoragePath = async (
   if (!repoMatches || (metadata.storagePath !== undefined && !storageMatches)) {
     state = 'foreign';
     reason = 'Storage metadata identifies a different repository or storage directory.';
+    // --force adopts only a slot inside the repository.
+    if (repositoryLocal) {
+      reason +=
+        ' If you moved or copied this repository, run `gitnexus analyze --force` in its folder.';
+    }
   } else if (!repositoryLocal && metadata.storagePath === undefined) {
     state = 'unowned';
     reason = 'External storage metadata does not bind the index to this storage directory.';
