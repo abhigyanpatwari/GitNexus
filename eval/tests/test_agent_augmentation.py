@@ -266,3 +266,18 @@ def test_shell_comments_and_wrappers_do_not_hide_searches(command, expected):
 def test_shell_sequences_and_nested_wrappers_are_safe(command, expected):
     assert GitNexusAgent._extract_search_pattern(command) == expected
     
+
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("bash -c 'bash -c \"rg needle src\"'", "needle"),
+        ("echo \"$(rg needle src)\"", "needle"),
+        ("echo \"\`rg needle src\`\"", "needle"),
+        ("sh -c 'echo ok' > /tmp/out && rg needle src", "needle"),
+    ],
+)
+def test_nested_substitutions_and_redirections_preserve_searches(command, expected):
+    assert GitNexusAgent._extract_search_pattern(command) == expected
+    
