@@ -2266,6 +2266,7 @@ export interface CLIConfig {
     | 'claude'
     | 'codex'
     | 'opencode'
+    | 'copilot'
     | 'grok'
     | 'minimax'
     | 'anthropic';
@@ -2273,6 +2274,7 @@ export interface CLIConfig {
   claudeModel?: string;
   codexModel?: string;
   opencodeModel?: string;
+  copilotModel?: string;
   grokModel?: string;
   /** Azure api-version query param (e.g. '2024-10-21'). Only used when provider is 'azure'. */
   apiVersion?: string;
