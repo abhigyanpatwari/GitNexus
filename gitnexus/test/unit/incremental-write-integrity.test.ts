@@ -1,5 +1,14 @@
 import { execFile, type ExecFileException } from 'node:child_process';
-import { appendFile, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  appendFile,
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import lbug from '@ladybugdb/core';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -125,6 +134,90 @@ describe('hybrid graph writes (real LadybugDB)', () => {
     },
     120_000,
   );
+
+  it('adds and removes the folders above added and deleted files', async () => {
+    using _connection = useNativeConnection();
+    const repo = await setupMiniRepo('gitnexus-hybrid-folders-');
+    const { lbugPath } = getStoragePaths(repo.dbPath);
+    const readFolders = async () => {
+      await adapter.initLbug(lbugPath);
+      const folders = await adapter.executeQuery(
+        'MATCH (n:Folder) RETURN n.filePath AS path ORDER BY path',
+      );
+      const contained = await adapter.executeQuery(
+        "MATCH (f:Folder)-[r:CodeRelation]->(n) WHERE r.type = 'CONTAINS' RETURN f.id AS parent, n.id AS child ORDER BY parent, child",
+      );
+      await adapter.closeLbug();
+      return {
+        folders: folders.map((row) => row.path),
+        contained: contained.map(({ parent, child }) => [parent, child]),
+      };
+    };
+    try {
+      initGitRepo(repo.dbPath);
+      await mkdir(path.join(repo.dbPath, 'docs/guide/old'), { recursive: true });
+      await writeFile(path.join(repo.dbPath, 'docs/keep.ts'), 'export {};\n');
+      await writeFile(path.join(repo.dbPath, 'docs/guide/old/note.ts'), 'export {};\n');
+      commitAll(repo.dbPath, 'nested folders');
+      await runFullAnalysis(repo.dbPath, options, callbacks);
+      const before = await readFolders();
+      expect(before.folders).toEqual(['docs', 'docs/guide', 'docs/guide/old', 'src']);
+
+      // `manual` and `manual/new` hold no file themselves, only folders.
+      await rm(path.join(repo.dbPath, 'docs/guide'), { recursive: true });
+      await mkdir(path.join(repo.dbPath, 'manual/new/deep'), { recursive: true });
+      await writeFile(path.join(repo.dbPath, 'manual/new/deep/note.ts'), 'export {};\n');
+      commitAll(repo.dbPath, 'move nested folders');
+      const result = await runFullAnalysis(repo.dbPath, options, callbacks);
+
+      expect(result.incrementalStats).toMatchObject({ deletedFiles: 1, writeMode: 'incremental' });
+      const after = await readFolders();
+      expect(after.folders).toEqual(['docs', 'manual', 'manual/new', 'manual/new/deep', 'src']);
+      expect(after.contained).toContainEqual(['Folder:manual/new', 'Folder:manual/new/deep']);
+      const forced = await runFullAnalysis(repo.dbPath, { ...options, force: true }, callbacks);
+      expect(result.stats).toEqual(forced.stats);
+      expect(after).toEqual(await readFolders());
+    } finally {
+      await adapter.closeLbug();
+      await repo.cleanup();
+    }
+  }, 120_000);
+
+  it('stays incremental when a file is added below a large folder', async () => {
+    using _connection = useNativeConnection();
+    const repo = await setupMiniRepo('gitnexus-hybrid-large-folder-');
+    const skipFts = { ...options, skipFts: true };
+    try {
+      initGitRepo(repo.dbPath);
+      await mkdir(path.join(repo.dbPath, 'src/lib'));
+      await writeFile(path.join(repo.dbPath, 'src/lib/keep.ts'), 'export {};\n');
+      // Rewriting `src` would count the link to each of these files.
+      for (let i = 0; i < MAX_INCREMENTAL_MUTATION_ROWS; i++)
+        await writeFile(path.join(repo.dbPath, `src/note${i}.txt`), '');
+      commitAll(repo.dbPath, 'large folder');
+      await runFullAnalysis(repo.dbPath, skipFts, callbacks);
+
+      await writeFile(path.join(repo.dbPath, 'src/lib/new.ts'), 'export {};\n');
+      await mkdir(path.join(repo.dbPath, 'src/other/deep'), { recursive: true });
+      await writeFile(path.join(repo.dbPath, 'src/other/deep/new.ts'), 'export {};\n');
+      commitAll(repo.dbPath, 'add files below it');
+      const result = await runFullAnalysis(repo.dbPath, skipFts, callbacks);
+
+      expect(result.incrementalStats?.writeMode).toBe('incremental');
+      await adapter.initLbug(getStoragePaths(repo.dbPath).lbugPath);
+      const parents = await adapter.executeQuery(
+        "MATCH (f:Folder)-[r:CodeRelation]->(n:Folder) WHERE r.type = 'CONTAINS' RETURN f.id AS parent, n.id AS child ORDER BY child",
+      );
+      expect(parents.map(({ parent, child }) => [parent, child])).toEqual([
+        ['Folder:src', 'Folder:src/lib'],
+        ['Folder:src', 'Folder:src/other'],
+        ['Folder:src/other', 'Folder:src/other/deep'],
+      ]);
+    } finally {
+      await adapter.closeLbug();
+      await repo.cleanup();
+    }
+  }, 120_000);
 
   it.each(['corrupt', 'version', 'missing', 'periodic', 'dirty'] as const)(
     'recovers an unreadable old graph without discarding its bytes (%s)',

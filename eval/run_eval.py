@@ -278,6 +278,11 @@ def _update_preds(preds_path: Path, instance_id: str, model_name: str, result: d
         preds_path.write_text(json.dumps(data, indent=2))
 
 
+def _count_completed(results: list[dict]) -> int:
+    """Count submitted patches, not exit statuses such as exception names."""
+    return sum(1 for result in results if result.get("submission"))
+
+
 def run_configuration(
     model_name: str,
     mode_name: str,
@@ -334,7 +339,7 @@ def run_configuration(
         "mode": mode_name,
         "config": config,
         "total_instances": len(results),
-        "completed": sum(1 for r in results if r["exit_status"] not in [None, "error"]),
+        "completed": _count_completed(results),
         "total_cost": sum(r.get("cost", 0) for r in results),
         "total_api_calls": sum(r.get("n_calls", 0) for r in results),
         "results": results,
@@ -387,7 +392,15 @@ def matrix(
     output: str = typer.Option(str(DEFAULT_OUTPUT_DIR), "-o", "--output", help="Output directory"),
     redo: bool = typer.Option(False, "--redo", help="Redo existing instances"),
 ):
-    """Run the full evaluation matrix: all models x all modes."""
+    """Run each model/mode pair once in first-seen order, even with --redo."""
+    models = [name.strip() for option in models for name in option.split(",")]
+    if any(not name for name in models):
+        raise typer.BadParameter("Empty model name in list", param_hint="--models")
+
+    # Each pair owns one run directory and one entry in the matrix summary.
+    models = list(dict.fromkeys(models))
+    modes = list(dict.fromkeys(modes))
+
     output_dir = Path(output)
     instances = load_instances(subset, split, slice_spec, filter_spec)
 
@@ -493,7 +506,7 @@ def _print_summary(results: list[dict], model: str, mode: str):
     table.add_column("Value")
 
     total = len(results)
-    completed = sum(1 for r in results if r.get("submission"))
+    completed = _count_completed(results)
     total_cost = sum(r.get("cost", 0) for r in results)
     total_calls = sum(r.get("n_calls", 0) for r in results)
 
@@ -531,7 +544,7 @@ def _print_matrix_summary(all_results: dict[str, list[dict]]):
 
     for run_id, results in sorted(all_results.items()):
         total = len(results)
-        completed = sum(1 for r in results if r.get("submission"))
+        completed = _count_completed(results)
         cost = sum(r.get("cost", 0) for r in results)
         calls = sum(r.get("n_calls", 0) for r in results)
         gn_calls = sum(r.get("gitnexus_metrics", {}).get("total_tool_calls", 0) for r in results)

@@ -10,11 +10,12 @@ Reads evaluation results and generates comparative analysis:
 - Augmentation hit rates
 
 Usage:
-    python -m analysis.analyze_results /path/to/results
-    python -m analysis.analyze_results /path/to/results --format markdown
-    python -m analysis.analyze_results /path/to/results --swebench-eval  # run actual test verification
+    python -m analysis.analyze_results summary /path/to/results
+    python -m analysis.analyze_results summary /path/to/results --format markdown
+    python -m analysis.analyze_results summary /path/to/results --swebench-eval  # run actual test verification
 """
 
+import csv
 import json
 import logging
 import subprocess
@@ -210,17 +211,21 @@ def summary(
     subset: str = typer.Option("lite", "--subset", help="SWE-bench subset (for --swebench-eval)"),
 ):
     """Generate comparative analysis of evaluation results."""
+    renderers = {"table": _print_table, "markdown": _print_markdown, "json": _print_json, "csv": _print_csv}
+    if format not in renderers:
+        raise typer.BadParameter(f"Expected one of {', '.join(renderers)}, got {format!r}", param_hint="--format")
+
     results_path = Path(results_dir)
     if not results_path.exists():
         console.print(f"[red]Results directory not found: {results_path}[/red]")
         raise typer.Exit(1)
 
     runs = load_run_results(results_path)
-    if not runs:
-        console.print("[yellow]No evaluation results found[/yellow]")
-        raise typer.Exit(0)
-
-    console.print(f"\n[bold]Found {len(runs)} evaluation runs[/bold]\n")
+    if format not in ("json", "csv"):
+        if not runs:
+            console.print("[yellow]No evaluation results found[/yellow]")
+            raise typer.Exit(0)
+        console.print(f"\n[bold]Found {len(runs)} evaluation runs[/bold]\n")
 
     # Compute metrics per run
     all_metrics = {}
@@ -239,14 +244,16 @@ def summary(
 
         all_metrics[run_id] = metrics
 
-    if format == "table":
-        _print_table(all_metrics)
-    elif format == "markdown":
-        _print_markdown(all_metrics)
-    elif format == "json":
-        console.print(json.dumps(all_metrics, indent=2))
-    elif format == "csv":
-        _print_csv(all_metrics)
+    renderers[format](all_metrics)
+
+
+def _format_delta(value: float, baseline: float) -> str:
+    """Show a relative change only when the baseline defines a percentage."""
+    if baseline == 0:
+        return "n/a"
+    delta = (value - baseline) / baseline * 100
+    color = "green" if delta < 0 else "red"
+    return f"[{color}]{delta:+.1f}%[/{color}]"
 
 
 @app.command()
@@ -324,20 +331,9 @@ def compare_modes(
         for mode in mode_order:
             if mode == "baseline":
                 continue
-            mode_cost = metrics[mode]["avg_cost"]
-            mode_calls = metrics[mode]["avg_api_calls"]
-
-            cost_delta = ((mode_cost - baseline_cost) / max(baseline_cost, 0.001)) * 100
-            calls_delta = ((mode_calls - baseline_calls) / max(baseline_calls, 1)) * 100
-
-            cost_str = f"{cost_delta:+.1f}%"
-            calls_str = f"{calls_delta:+.1f}%"
-
-            # Color-code: negative is good (cheaper/fewer calls)
-            cost_color = "green" if cost_delta < 0 else "red"
-            calls_color = "green" if calls_delta < 0 else "red"
-
-            console.print(f"  {mode} vs baseline: cost [{cost_color}]{cost_str}[/{cost_color}], calls [{calls_color}]{calls_str}[/{calls_color}]")
+            cost = _format_delta(metrics[mode]["avg_cost"], baseline_cost)
+            calls = _format_delta(metrics[mode]["avg_api_calls"], baseline_calls)
+            console.print(f"  {mode} vs baseline: cost {cost}, calls {calls}")
 
     console.print(table)
 
@@ -429,16 +425,24 @@ def _print_markdown(all_metrics: dict):
         print(f"| {run_id} | {m['model']} | {m['mode']} | {m['n_instances']} | {m['n_with_patch']} | {m['patch_rate']:.0%} | ${m['total_cost']:.2f} | {m['total_api_calls']} | {gn} |")
 
 
+def _print_json(all_metrics: dict):
+    print(json.dumps(all_metrics, indent=2))
+
+
 def _print_csv(all_metrics: dict):
     """Print CSV output."""
-    print("run_id,model,mode,n_instances,n_with_patch,patch_rate,total_cost,avg_cost,total_api_calls,avg_api_calls,total_gn_tool_calls,total_augment_hits,augment_hit_rate")
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow([
+        "run_id", "model", "mode", "n_instances", "n_with_patch", "patch_rate", "total_cost",
+        "avg_cost", "total_api_calls", "avg_api_calls", "total_gn_tool_calls", "total_augment_hits", "augment_hit_rate",
+    ])
     for run_id, m in sorted(all_metrics.items()):
-        print(
-            f"{run_id},{m['model']},{m['mode']},{m['n_instances']},{m['n_with_patch']},"
-            f"{m['patch_rate']:.4f},{m['total_cost']:.4f},{m['avg_cost']:.4f},"
-            f"{m['total_api_calls']},{m['avg_api_calls']:.1f},{m['total_gn_tool_calls']},"
-            f"{m['total_augment_hits']},{m['augment_hit_rate']:.4f}"
-        )
+        writer.writerow([
+            run_id, m["model"], m["mode"], m["n_instances"], m["n_with_patch"],
+            f"{m['patch_rate']:.4f}", f"{m['total_cost']:.4f}", f"{m['avg_cost']:.4f}",
+            m["total_api_calls"], f"{m['avg_api_calls']:.1f}", m["total_gn_tool_calls"],
+            m["total_augment_hits"], f"{m['augment_hit_rate']:.4f}",
+        ])
 
 
 if __name__ == "__main__":

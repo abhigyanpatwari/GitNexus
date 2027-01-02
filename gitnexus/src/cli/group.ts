@@ -7,11 +7,15 @@ import { logger } from '../core/logger.js';
 import { formatIndexStatusCell } from './group-status-format.js';
 import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 
-async function writeGroupConfig(groupDir: string, config: GroupConfig): Promise<void> {
+function dumpGroupConfig(config: GroupConfig): string {
+  const yaml = createRequire(import.meta.url)('js-yaml') as typeof import('js-yaml');
+  return yaml.dump(config);
+}
+
+async function writeGroupConfig(groupDir: string, content: string): Promise<void> {
   const { writeFile } = await import('node:fs/promises');
   const { join } = await import('node:path');
-  const yaml = createRequire(import.meta.url)('js-yaml') as typeof import('js-yaml');
-  await writeFile(join(groupDir, 'group.yaml'), yaml.dump(config), 'utf-8');
+  await writeFile(join(groupDir, 'group.yaml'), content, 'utf-8');
 }
 
 type FlagValue = string | boolean | undefined;
@@ -56,6 +60,27 @@ async function loadConfiguredGroup(groupDir: string, name: string) {
   }
 }
 
+interface GroupQueryResult {
+  partial?: boolean;
+  results: Array<Record<string, unknown> & { _repo: string; _rrf_score: number }>;
+  per_repo: Array<{ repo: string; count: number; warning?: string }>;
+}
+
+function printGroupQueryResults({ results, per_repo }: GroupQueryResult): void {
+  for (const { repo, warning } of per_repo) {
+    if (warning) console.log(`  Warning [${repo}] ${warning}`);
+  }
+  console.log(`Results (top ${results.length}):\n`);
+  for (const result of results) {
+    const label =
+      [result.summary, result.heuristicLabel, result.name].find(
+        (value): value is string => typeof value === 'string' && value.trim().length > 0,
+      ) ?? 'unnamed';
+    console.log(`  [${result._repo}] ${label} (rrf: ${result._rrf_score.toFixed(4)})`);
+  }
+  if (results.length === 0) console.log('  No matching execution flows found.');
+}
+
 export function registerGroupCommands(program: Command): void {
   const group = program
     .command('group')
@@ -82,9 +107,14 @@ export function registerGroupCommands(program: Command): void {
       const groupDir = getGroupDir(getDefaultGitnexusDir(), groupName);
       const config = await loadConfiguredGroup(groupDir, groupName);
       if (!config) return;
+      if (!registryName.trim()) {
+        logger.error('Registry name must not be blank');
+        process.exitCode = 1;
+        return;
+      }
       config.repos[groupPath] = registryName;
 
-      await writeGroupConfig(groupDir, config);
+      await writeGroupConfig(groupDir, dumpGroupConfig(config));
       console.log(`Added ${registryName} as "${groupPath}" to group "${groupName}"`);
       console.log(`Run: gitnexus group sync ${groupName}`);
     });
@@ -97,7 +127,7 @@ export function registerGroupCommands(program: Command): void {
       const groupDir = getGroupDir(getDefaultGitnexusDir(), groupName);
       const config = await loadConfiguredGroup(groupDir, groupName);
       if (!config) return;
-      if (!(repoPath in config.repos)) {
+      if (!Object.hasOwn(config.repos, repoPath)) {
         logger.error(`Repo path "${repoPath}" not found in group "${groupName}"`);
         process.exitCode = 1;
         return;
@@ -109,7 +139,19 @@ export function registerGroupCommands(program: Command): void {
         }
         if (Object.keys(config.consul_services).length === 0) delete config.consul_services;
       }
-      await writeGroupConfig(groupDir, config);
+      const content = dumpGroupConfig(config);
+      const { parseGroupConfig } = await import('../core/group/config-parser.js');
+      try {
+        parseGroupConfig(content);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        logger.error(
+          `Cannot remove "${repoPath}" from "${groupName}". Update group.yaml first: ${reason}`,
+        );
+        process.exitCode = 1;
+        return;
+      }
+      await writeGroupConfig(groupDir, content);
       console.log(`Removed "${repoPath}" from group "${groupName}"`);
     });
 
@@ -559,7 +601,7 @@ export function registerGroupCommands(program: Command): void {
         try {
           await backend.init();
 
-          console.log(`Searching "${queryText}" across group "${name}"...\n`);
+          if (!opts.json) console.log(`Searching "${queryText}" across group "${name}"...\n`);
 
           const raw = await backend.getGroupService().groupQuery({
             name,
@@ -573,22 +615,12 @@ export function registerGroupCommands(program: Command): void {
             return;
           }
 
-          const merged = raw as {
-            results: Array<Record<string, unknown>>;
-            per_repo: Array<{ repo: string; count: number }>;
-          };
-
+          const result = raw as GroupQueryResult;
+          if (result.partial === true) process.exitCode = 1;
           if (opts.json) {
-            console.log(JSON.stringify(raw, null, 2));
+            console.log(JSON.stringify(result, null, 2));
           } else {
-            console.log(`Results (top ${merged.results.length}):\n`);
-            for (const p of merged.results) {
-              const label = (p.summary || p.heuristicLabel || p.name || 'unnamed') as string;
-              console.log(`  [${p._repo}] ${label} (rrf: ${(p._rrf_score as number).toFixed(4)})`);
-            }
-            if (merged.results.length === 0) {
-              console.log('  No matching execution flows found.');
-            }
+            printGroupQueryResults(result);
           }
         } finally {
           await backend.disconnect().catch(() => {});

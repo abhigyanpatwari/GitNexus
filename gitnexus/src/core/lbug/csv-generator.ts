@@ -21,6 +21,7 @@ import { assertValidGraphNodeId } from '../graph/node-identity.js';
 import { NodeTableName, RELATION_SCHEMA } from './schema.js';
 import type { ContentRetention } from '../../storage/repo-meta.js';
 import { VALID_NODE_TABLES, parseRelationSchemaPairs, RelPairRouter } from './rel-pair-routing.js';
+import { isSpringConfigNode } from '../ingestion/frameworks/spring/config-bindings.js';
 import { parseTruthyEnv } from '../ingestion/utils/env.js';
 import { SYMBOL_NODE_LABELS } from '../ingestion/utils/symbol-labels.js';
 import { applyCjkSegmentationIfEnabled } from '../search/cjk-segmentation.js';
@@ -364,6 +365,8 @@ const extractContent = async (
   if (contentRetention === 'none' || (contentRetention === 'symbol' && node.label === 'File')) {
     return '';
   }
+  // Spring properties retain the key and its location. The source line also contains the value.
+  if (isSpringConfigNode(node)) return '';
   const filePath = node.properties.filePath;
   const prepared = await contentCache.get(filePath);
   const content = prepared.content;

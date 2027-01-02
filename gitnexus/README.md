@@ -335,7 +335,7 @@ gitnexus update                  # Install the latest published GitNexus (`npm i
 
 # Direct graph queries — the same tools the MCP server exposes, no MCP daemon needed
 gitnexus query "<concept>"                                    # Process-grouped hybrid search
-gitnexus query "buffer flush" --compact -l 2                  # First two distinct files, one pointer each
+gitnexus query "buffer flush" --compact -l 2                  # Top two ranked files, one pointer each
 gitnexus context <symbol> [--uid <uid> | --file <path>]       # 360° symbol view; flags disambiguate a shared name
 gitnexus context FrameReader.flushBuffer --compact --file frame.ts  # Preview up to three entries per group
 gitnexus status --compact --repo example                      # Check the registered index and search capabilities
@@ -349,10 +349,12 @@ gitnexus cypher "<query>"        # Run a raw Cypher query against the knowledge 
 gitnexus group create <name>                                   # Create a repository group
 gitnexus group add <group> <groupPath> <registryName>          # Add a repo to a group. <groupPath> is a hierarchy path (e.g. hr/hiring/backend); <registryName> is the repo's name from the registry (see `gitnexus list`)
 gitnexus group remove <group> <groupPath>                      # Remove a repo from a group by its hierarchy path
+                                                               # If removal would break links or socketio_servers, update group.yaml first.
 gitnexus group list [name]                                     # List groups, or show one group's config
 gitnexus group sync <name>                                     # Extract contracts and match across repos/services
 gitnexus group contracts <name>  # Inspect extracted contracts and cross-links
 gitnexus group query <name> <q>  # Search execution flows across all repos in a group
+                                 # Partial searches still print results and warnings but exit 1, including with --json.
 gitnexus group status <name>     # Check staleness of repos in a group
 gitnexus group impact <name> --target <symbol> --repo <groupPath>  # Cross-repo blast radius
 ```
@@ -361,7 +363,10 @@ gitnexus group impact <name> --target <symbol> --repo <groupPath>  # Cross-repo 
 analysis and then debounces scanner-admitted working-tree changes for 300 ms by
 default into serialized incremental refreshes. Events arriving during a run
 remain queued, and retryable failures retain the same batch with bounded
-backoff. Invalid `.gitnexusrc` or ignore-file reloads pause ordinary refreshes
+backoff. A new commit or a checkout also starts a refresh, so the index stays
+current with `HEAD` and follows branch switches. `--branch` pins the watcher to
+one named branch instead: while another branch is checked out, refreshes fail
+and are retried. Invalid `.gitnexusrc` or ignore-file reloads pause ordinary refreshes
 until the control file is fixed. Watch refreshes update only the graph: they
 intentionally skip AGENTS.md / CLAUDE.md injection and standard skill
 installation. Run a one-shot `gitnexus analyze` when those generated files need

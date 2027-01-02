@@ -24,6 +24,7 @@ import {
   type RepoConstants,
 } from '../../src/core/ingestion/route-extractors/python-const-resolver.js';
 import { pythonProvider } from '../../src/core/ingestion/languages/python.js';
+import { pythonRouteOperands } from '../../src/core/ingestion/languages/python/decorator-routes.js';
 import { shouldHarvestModuleConstants } from '../../src/core/ingestion/language-provider.js';
 
 const lit = (value: string): Operand => ({ kind: 'literal', value });
@@ -223,11 +224,26 @@ describe('resolvePythonImport', () => {
 
 const parser = new Parser();
 parser.setLanguage(Python);
-const extract = (src: string): ModuleConstants => extractPythonModuleConstants(parser.parse(src));
+const extract = (src: string): ModuleConstants =>
+  extractPythonModuleConstants(parser.parse(src), pythonRouteOperands);
 const repoFrom = (files: Record<string, string>): RepoConstants =>
   new Map(Object.entries(files).map(([k, src]) => [k, extract(src)]));
 
 describe('extractPythonModuleConstants', () => {
+  it('uses the same grouped, adjacent and escaped literals as the registered provider', () => {
+    const source = String.raw`BASE = ("/api")
+JOINED = (BASE + ("/" "items"))
+ESCAPED = "/\x70ay"
+DYNAMIC = f"/{user}"
+`;
+    const constants = extract(source);
+    expect(constants).toEqual(pythonProvider.extractModuleConstants?.(parser.parse(source)));
+    const files = new Map([['m.py', constants]]);
+    expect(resolveConstant('m.py', 'JOINED', files)).toBe('/api/items');
+    expect(resolveConstant('m.py', 'ESCAPED', files)).toBe('/pay');
+    expect(resolveConstant('m.py', 'DYNAMIC', files)).toBeNull();
+  });
+
   it('extracts a bare string literal', () => {
     const mcs = extract('X = "/a"\n');
     expect(mcs.literals.get('X')).toBe('/a');
