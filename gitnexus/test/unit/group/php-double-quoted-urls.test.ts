@@ -1,0 +1,53 @@
+import { describe, expect, it } from 'vitest';
+import Parser from 'tree-sitter';
+import PHP from 'tree-sitter-php';
+import { PHP_HTTP_PLUGIN } from '../../../src/core/group/extractors/http-patterns/php.js';
+import { normalizeConsumerPath } from '../../../src/core/group/extractors/http-route-extractor.js';
+
+const parser = new Parser();
+parser.setLanguage(PHP.php_only);
+
+const consumers = (code: string) =>
+  PHP_HTTP_PLUGIN.scan(parser.parse(`<?php\n${code}\n`))
+    .filter((d) => d.role === 'consumer')
+    .map((d) => [d.method, normalizeConsumerPath(d.path)]);
+
+describe('PHP consumers with a double-quoted URL', () => {
+  it.each([
+    ['Http::get("http://users/api/users");', 'GET', '/api/users'],
+    ['$client->post("/api/users");', 'POST', '/api/users'],
+    ['file_get_contents("http://users/api/users");', 'GET', '/api/users'],
+    ['new Request("PUT", "/api/users");', 'PUT', '/api/users'],
+    ['$verb = "PUT"; $path = "/api/users"; new Request($verb, $h . $path);', 'PUT', '/api/users'],
+    ['new Request("$verb", "/api/users");', '*', '/api/users'],
+    ['Http::get("/api/users/$id");', 'GET', '/api/users/{param}'],
+    ['Http::get("/api/users/{$id}/posts");', 'GET', '/api/users/{param}/posts'],
+    ['Http::get("/api/users/{$user->id}/posts");', 'GET', '/api/users/{param}/posts'],
+    ['Http::get("/api/users/{$user[\'id\']}");', 'GET', '/api/users/{param}'],
+    ['Http::get("/api/users/${id}");', 'GET', '/api/users/{param}'],
+    ['Http::get("http://$host/api/users/$id");', 'GET', '/api/users/{param}'],
+    [String.raw`Http::get("/api/us\x65rs/$id");`, 'GET', '/api/users/{param}'],
+    [String.raw`Http::get("/api/us\145rs");`, 'GET', '/api/users'],
+    [String.raw`Http::get("/api/us\u{65}rs");`, 'GET', '/api/users'],
+    [String.raw`Http::get("/api/\$users");`, 'GET', '/api/$users'],
+    ['Http::get("/api/users?page=$page");', 'GET', '/api/users'],
+  ])('reads %s', (code, method, path) => {
+    expect(consumers(code)).toEqual([[method, path]]);
+  });
+
+  it.each([
+    'Http::get("{$base}/api/users");',
+    '$cache->get("user:$id");',
+    'file_get_contents("/etc/$name");',
+    'file_get_contents("php://input");',
+    'new Request("GET", "$base/api/users");',
+    'Http::get("");',
+  ])('skips %s', (code) => {
+    expect(consumers(code)).toEqual([]);
+  });
+
+  it('gives the same result for both kinds of quotes', () => {
+    const double = '$client->delete("/api/users/me");';
+    expect(consumers(double)).toEqual(consumers(double.replaceAll('"', "'")));
+  });
+});

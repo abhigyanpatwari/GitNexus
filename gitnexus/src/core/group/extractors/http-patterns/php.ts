@@ -1,4 +1,5 @@
 import PHP from 'tree-sitter-php';
+import { decodePhpEscapeSequence } from '../../../ingestion/route-extractors/laravel.js';
 import {
   compilePatterns,
   runCompiledPatterns,
@@ -15,7 +16,8 @@ import type { HttpDetection, HttpLanguagePlugin } from './types.js';
  * Providers:
  *   - Laravel `Route::get/post/...`
  *
- * Consumers (string-literal URLs only, unless noted):
+ * Consumers (string-literal URLs only, unless noted; a variable inside a
+ * double-quoted URL is a path parameter):
  *   - Laravel HTTP client: `Http::get/post/put/delete/patch($url)`
  *   - Guzzle / generic object method: `$client->get/post/...($url)`
  *   - `file_get_contents($url)`
@@ -65,7 +67,7 @@ const HTTP_FACADE_SPEC: PatternSpec<Record<string, never>> = {
     (scoped_call_expression
       scope: (name) @scope (#eq? @scope "Http")
       name: (name) @method (#match? @method "^(get|post|put|delete|patch)$")
-      arguments: (arguments . (argument (string) @path)))
+      arguments: (arguments . (argument [(string) (encapsed_string)] @path)))
   `,
 };
 
@@ -74,7 +76,7 @@ const GUZZLE_MEMBER_SPEC: PatternSpec<Record<string, never>> = {
   query: `
     (member_call_expression
       name: (name) @method (#match? @method "^(get|post|put|delete|patch)$")
-      arguments: (arguments . (argument (string) @path)))
+      arguments: (arguments . (argument [(string) (encapsed_string)] @path)))
   `,
 };
 
@@ -83,7 +85,7 @@ const FILE_GET_CONTENTS_SPEC: PatternSpec<Record<string, never>> = {
   query: `
     (function_call_expression
       function: (name) @fn (#eq? @fn "file_get_contents")
-      arguments: (arguments . (argument (string) @path)))
+      arguments: (arguments . (argument [(string) (encapsed_string)] @path)))
   `,
 };
 
@@ -134,9 +136,19 @@ const PHP_PATTERNS: PhpPatternBundle = {
  * grammar wraps single / double-quoted literals differently depending
  * on content; we try both the raw `text` (with quotes) through
  * `unquoteLiteral`, and a fallback via the `string_value` / `string_content`
- * child nodes.
+ * child nodes. A variable or expression inside a double-quoted string
+ * (`encapsed_string`) becomes `{param}`.
  */
 function phpStringText(node: import('tree-sitter').SyntaxNode): string | null {
+  if (node.type === 'encapsed_string') {
+    return node.namedChildren
+      .map((part) => {
+        if (part.type === 'string_content') return part.text;
+        if (part.type === 'escape_sequence') return decodePhpEscapeSequence(part.text, true);
+        return '{param}';
+      })
+      .join('');
+  }
   const direct = unquoteLiteral(node.text);
   if (direct !== null && direct !== node.text) return direct;
   for (const child of node.children) {
@@ -145,6 +157,10 @@ function phpStringText(node: import('tree-sitter').SyntaxNode): string | null {
     }
   }
   return direct;
+}
+
+function isPhpString(node: import('tree-sitter').SyntaxNode): boolean {
+  return node.type === 'string' || node.type === 'encapsed_string';
 }
 
 /**
@@ -312,7 +328,7 @@ function resolveLocalStringLiteral(varNode: import('tree-sitter').SyntaxNode): s
             // older literal further back is shadowed by this one even when
             // this one isn't itself a resolvable string (`$v = f();`).
             const rhs = inner.childForFieldName('right');
-            return rhs && rhs.type === 'string' ? phpStringText(rhs) : null;
+            return rhs && isPhpString(rhs) ? phpStringText(rhs) : null;
           }
         }
       } else if (containsAssignmentTo(sibling, target)) {
@@ -455,7 +471,7 @@ export const PHP_HTTP_PLUGIN: HttpLanguagePlugin = {
       // concatenation chain (see `lastConcatVariable`) resolved to a
       // locally-assigned literal.
       let path: string | null = null;
-      if (pathArg.type === 'string') {
+      if (isPhpString(pathArg)) {
         path = phpStringText(pathArg);
       } else {
         const lastVar = lastConcatVariable(pathArg);
@@ -472,11 +488,13 @@ export const PHP_HTTP_PLUGIN: HttpLanguagePlugin = {
       // convention for a contract whose verb isn't pinned (see manifest
       // links, `http::*::`).
       let method: string | null = null;
-      if (methodArg.type === 'string') {
+      if (isPhpString(methodArg)) {
         method = phpStringText(methodArg);
       } else if (methodArg.type === 'variable_name') {
         method = resolveLocalStringLiteral(methodArg);
       }
+      // `"$verb"` does not pin the verb either.
+      if (method?.includes('{param}')) method = null;
 
       out.push({
         role: 'consumer',
