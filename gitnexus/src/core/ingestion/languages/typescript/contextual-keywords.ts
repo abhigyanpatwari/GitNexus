@@ -185,8 +185,10 @@ function keywordToken(node: Parser.SyntaxNode, context: ScriptContext | undefine
 
 function scriptKeywords(root: Parser.SyntaxNode, source: string, changes: Change[]) {
   const yieldName = source.includes('yield');
+  // A bound await can be the left operand of a binary + or - even when
+  // the native grammar accepts the right operand as a unary expression.
   const awaitName =
-    source.includes('await') && (root.hasError || /\bawait\s*(?:\(|\[|\/[*/])/u.test(source));
+    source.includes('await') && (root.hasError || /\bawait\s*(?:\(|\[|[+-]|\/[*/])/u.test(source));
   // In an ERROR root even a generator body can appear at program scope.
   if ((!yieldName && !awaitName) || root.isError) return;
   const module = hasEsmSyntax(root, source);
@@ -304,6 +306,24 @@ function separatedDeclaration(word: Parser.SyntaxNode, source: string) {
   return declarationHeads.has(owner.type);
 }
 
+// Some grammars already split the function but keep the inline comment
+// on the expression. Place its ASI boundary immediately after the name.
+function separatedAsync(word: Parser.SyntaxNode, source: string): boolean {
+  const owner = word.parent;
+  if (
+    word.type !== 'identifier' ||
+    word.text !== 'async' ||
+    owner?.type !== 'expression_statement' ||
+    owner.lastChild?.type !== 'comment'
+  )
+    return false;
+  const next = afterKeyword(owner);
+  return (
+    (next?.type === 'function_declaration' || next?.type === 'generator_function_declaration') &&
+    /[\r\n\u2028\u2029]/u.test(source.slice(word.endIndex, next.startIndex))
+  );
+}
+
 // A space already marks an exported assignment in the import projection.
 const bindingGap = '\t';
 
@@ -355,24 +375,58 @@ function ambiguousLetName(name: string, head: Parser.SyntaxNode, split: boolean)
   );
 }
 
+// A bare statement body cannot contain a lexical declaration. In sloppy
+// script code the line break can instead terminate an expression named let.
+function singleStatementLet(head: Parser.SyntaxNode, root: Parser.SyntaxNode, source: string) {
+  const statement = head.parent;
+  if (head.type !== 'let' || statement?.type !== 'lexical_declaration') return false;
+  const owner = statement.parent;
+  if (
+    owner?.type !== 'if_statement' &&
+    owner?.type !== 'else_clause' &&
+    owner?.type !== 'labeled_statement' &&
+    owner?.childForFieldName('body')?.id !== statement.id
+  )
+    return false;
+  if (hasEsmSyntax(root, source) || strictBody(root)) return false;
+  for (let node = owner; node; node = node.parent) {
+    if (node.type === 'class_body' || (node.type === 'statement_block' && strictBody(node)))
+      return false;
+  }
+  return true;
+}
+
 function letBindingChanges(root: Parser.SyntaxNode, source: string, changes: Change[]) {
   if (!source.includes('let')) return;
   const typed = !jsCachedTreeMatchesGrammar(root.tree);
-  for (const { index } of source.matchAll(/\blet(?=\s|\/[*/])/gu)) {
-    const at = afterTrivia(root, source, index + 3);
-    const separated = /[\r\n\u2028\u2029]/u.test(source.slice(index + 3, at));
-    if (!separated && !root.hasError) continue;
-    const head = root.descendantForIndex(index);
-    if (head.type !== 'identifier' || head.startIndex !== index || head.endIndex !== index + 3)
-      continue;
-    const word = root.descendantForIndex(at);
-    if (word.startIndex !== at) continue;
-    const name = word.text;
-    const split = separated && splitLexicalBinding(head, name);
-    if (split) joinLetTrivia(root, source, head.endIndex, at, changes);
-    if (typed && ambiguousLetName(name, head, split))
-      changes.push({ at, end: word.endIndex, token: bindingToken });
+  for (const { index } of source.matchAll(/\blet(?=\s|\/[*/])/gu))
+    separateLetBinding(root, source, index, typed, changes);
+}
+
+function separateLetBinding(
+  root: Parser.SyntaxNode,
+  source: string,
+  index: number,
+  typed: boolean,
+  changes: Change[],
+) {
+  const at = afterTrivia(root, source, index + 3);
+  const separated = /[\r\n\u2028\u2029]/u.test(source.slice(index + 3, at));
+  if (!separated && !root.hasError) return;
+  const head = root.descendantForIndex(index);
+  if (head.startIndex !== index || head.endIndex !== index + 3) return;
+  const word = root.descendantForIndex(at);
+  if (word.startIndex !== at) return;
+  if (separated && word.type === 'identifier' && singleStatementLet(head, root, source)) {
+    changes.push({ at: index, end: head.endIndex, token: 'l\\u0065t;' });
+    return;
   }
+  if (head.type !== 'identifier') return;
+  const name = word.text;
+  const split = separated && splitLexicalBinding(head, name);
+  if (split) joinLetTrivia(root, source, head.endIndex, at, changes);
+  if (typed && ambiguousLetName(name, head, split))
+    changes.push({ at, end: word.endIndex, token: bindingToken });
 }
 
 function validLetBinding(node: Parser.SyntaxNode) {
@@ -395,7 +449,8 @@ function declarationKeywordChanges(root: Parser.SyntaxNode, source: string, chan
     /\b(?:abstract|async|declare|interface|module|namespace|type)\b(?=[^\S\r\n\u2028\u2029]*(?:[\r\n\u2028\u2029]|\/[*/]))/gu;
   for (const { index: at, 0: name } of source.matchAll(candidates)) {
     const word = root.descendantForIndex(at);
-    if (word.type !== name || word.startIndex !== at || !separatedDeclaration(word, source))
+    if (word.startIndex !== at) continue;
+    if (word.type === name ? !separatedDeclaration(word, source) : !separatedAsync(word, source))
       continue;
     const escaped = String.raw`\u00${name.codePointAt(0)?.toString(16)}${name.slice(1)}`;
     changes.push({ at, end: word.endIndex, token: escaped + ';' });
@@ -520,6 +575,19 @@ function validAwaitOperand(root: Parser.SyntaxNode, at: number, end?: number) {
   );
 }
 
+// A grammar may parse a reserved word as a parameter but require recovery
+// for its uses. Check the binding in the enclosing context as well.
+function validArrowBindings(root: Parser.SyntaxNode, context: ScriptContext) {
+  for (const arrow of root.descendantsOfType('arrow_function')) {
+    const head = arrow.childForFieldName('parameter') ?? arrow.childForFieldName('parameters');
+    for (const name of boundNames(head)) {
+      if ((name.text === 'yield' || name.text === 'await') && !identifierContext(name, context))
+        return false;
+    }
+  }
+  return true;
+}
+
 export function validKeywordChanges(
   root: Parser.SyntaxNode,
   changes: readonly Change[],
@@ -527,6 +595,11 @@ export function validKeywordChanges(
 ): boolean {
   if (!changes.length) return true;
   const context = scriptContext(root, source);
+  if (
+    changes.some(({ token }) => token === escapedYield || token === escapedAwait) &&
+    !validArrowBindings(root, context)
+  )
+    return false;
   return changes.every(({ at, end, token }, index) => {
     const imported = validateImportKeyword(root, source, changes[index]);
     if (imported !== undefined) return imported;

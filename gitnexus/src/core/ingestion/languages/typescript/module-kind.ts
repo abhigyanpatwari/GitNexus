@@ -37,6 +37,8 @@ type DeclarationScope = ReceiverFacts & {
   containsJsx?: boolean;
   referencePaths?: string[];
   safeParamAccesses?: Record<string, ParamAccessGuard>;
+  /** Saved slot at function entry. False means no null check was present. */
+  savedIndexGuards?: Record<string, ParamAccessGuard | false>;
   paramDefaultSteps?: Record<string, number[]>;
   enumValues?: EnumValues;
   indexSignatures?: IndexSignatures;
@@ -125,11 +127,13 @@ export function recordParamGuards(
   filePath: string,
   sites: Record<string, ParamAccessGuard>,
   defaults: Record<string, number[]>,
+  savedIndexes?: Record<string, ParamAccessGuard | false>,
 ): void {
   const scope = pendingDeclarations(filePath);
   if (scope) {
     scope.safeParamAccesses = sites;
     scope.paramDefaultSteps = defaults;
+    if (savedIndexes) scope.savedIndexGuards = savedIndexes;
   }
 }
 

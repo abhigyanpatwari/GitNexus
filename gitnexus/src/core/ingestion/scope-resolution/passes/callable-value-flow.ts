@@ -1643,7 +1643,7 @@ function resolveOperandCandidates(
   );
 }
 
-type ClassWriteCell = { owner: ScopeId; members: Map<string, Range[]> };
+type ClassWriteCell = { owner: ScopeId; members: Map<string, CallableWrite[]> };
 const classWrites = new WeakMap<ScopeResolutionIndexes, Map<ScopeId, ClassWriteCell>>();
 const LITERAL_MEMBER = 'literal.';
 
@@ -1668,12 +1668,16 @@ function collectClassWrites(scopes: ScopeResolutionIndexes, scope: Scope, cell: 
     for (const range of ranges) {
       const slot = memberKey(name, scopes, scope.id, range);
       if (!slot) continue;
-      const write = range.sameValueAs
-        ? repeatedMemberWrite(scopes, scope.id, name, slot, ranges, range)
-        : range;
+      const write = repeatedMemberWrite(scopes, scope.id, name, slot, ranges, range);
+      // Match before grouping by slot, while both the spelling and the
+      // declaring scope of this particular write are still available.
+      const definite =
+        slot.startsWith(LITERAL_MEMBER) &&
+        definiteMemberWrites(scopes).has(memberWriteId(scope.id, name, range));
+      const update = definite ? { ...write, definite } : write;
       const updates = cell.members.get(slot);
-      if (updates) updates.push(write);
-      else cell.members.set(slot, [write]);
+      if (updates) updates.push(update);
+      else cell.members.set(slot, [update]);
     }
   }
 }
@@ -1706,14 +1710,27 @@ function sharesMemberWrites(scope: Scope) {
   return scope.kind === 'Block' || scope.kind === 'Object';
 }
 
-const literalWrites = new WeakMap<ScopeResolutionIndexes, WeakSet<Range>>();
+const literalWrites = new WeakMap<ScopeResolutionIndexes, ReadonlySet<string>>();
+
+// Evicting a scope shard recreates its ranges. Equal coordinates alone
+// can also describe different members or the same code in another file.
+function memberWriteId(scope: ScopeId, name: string, range: Range) {
+  return JSON.stringify([
+    scope,
+    name,
+    range.startLine,
+    range.startCol,
+    range.endLine,
+    range.endCol,
+  ]);
+}
 
 // A write range includes the destination. The value reference ends at the
 // same position for a direct store. Other writes cannot prove a new value.
 function definiteMemberWrites(scopes: ScopeResolutionIndexes) {
   const cached = literalWrites.get(scopes);
   if (cached) return cached;
-  const confirmed = new WeakSet<Range>();
+  const confirmed = new Set<string>();
   for (const site of scopes.referenceSites) {
     if (site.kind !== 'value-ref' || !site.propertyKey || !site.propertyOwner?.straightLine)
       continue;
@@ -1729,7 +1746,8 @@ function definiteMemberWrites(scopes: ScopeResolutionIndexes) {
       endLine,
       endCol,
     });
-    if (write?.endLine === endLine && write.endCol === endCol) confirmed.add(write);
+    if (write?.endLine === endLine && write.endCol === endCol)
+      confirmed.add(memberWriteId(site.inScope, name, write));
   }
   literalWrites.set(scopes, confirmed);
   return confirmed;
@@ -1737,13 +1755,12 @@ function definiteMemberWrites(scopes: ScopeResolutionIndexes) {
 
 // Keep the original binding histories through the last uncertain assignment.
 // A later definite assignment starts a new sequence shared by all aliases.
-function orderMemberWrites(cell: ClassWriteCell, scopes: ScopeResolutionIndexes) {
+function orderMemberWrites(cell: ClassWriteCell) {
   for (const [key, updates] of cell.members) {
     updates.sort((a, b) => a.startLine - b.startLine || a.startCol - b.startCol);
     if (!key.startsWith(LITERAL_MEMBER)) continue;
-    const definite = definiteMemberWrites(scopes);
     let start = updates.length;
-    while (start && definite.has(updates[start - 1])) start--;
+    while (start && updates[start - 1].definite) start--;
     if (start) updates.splice(0, start);
   }
 }
@@ -1769,7 +1786,7 @@ function classWriteCell(scopes: ScopeResolutionIndexes, scope: ScopeId) {
         blocks.push(child);
     }
   }
-  orderMemberWrites(cell, scopes);
+  orderMemberWrites(cell);
   classWrites.set(scopes, cache);
   return cell;
 }
@@ -1892,6 +1909,8 @@ function deferredRead(
 }
 
 type CallableWrite = NonNullable<ScopeLookupPolicy['callableWrites']>[string][number] & {
+  /** A straight-line literal member store confirmed before grouping aliases. */
+  readonly definite?: boolean;
   /** An earlier invocation installed this value on a different instance. */
   readonly original?: { slot: string; write: Range };
 };

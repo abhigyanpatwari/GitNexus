@@ -27,6 +27,16 @@ function moduleBoundary(statement: Parser.SyntaxNode, root: Parser.SyntaxNode, s
   }
 }
 
+// TSX may split a long reference into two valid text fragments. Only the
+// leading ampersand inside JSX text or a quoted attribute counts.
+function splitReference(token: Parser.SyntaxNode, at: number) {
+  if (token.startIndex !== at || token.endIndex !== at + 1) return false;
+  return (
+    token.type === 'jsx_text' ||
+    (token.type === 'string_fragment' && token.parent?.parent?.type === 'jsx_attribute')
+  );
+}
+
 function numericReferences(root: Parser.SyntaxNode, source: string, changes: Change[]) {
   // Both grammars cap numeric references at five decimal or six hex digits.
   // The temporary token is undone before validating the original range.
@@ -37,18 +47,19 @@ function numericReferences(root: Parser.SyntaxNode, source: string, changes: Cha
     // The first broken attribute can make later JSX look like a string.
     // A nonempty span steps over a missing node before the ampersand.
     const token = root.descendantForIndex(at, at + 1);
-    if (token.type !== '&' && !(displaced && token.type === 'string_fragment')) continue;
+    const split = splitReference(token, at);
+    if (!split && token.type !== '&' && !(displaced && token.type === 'string_fragment')) continue;
     const hex = source[at + 2] === 'x';
     if (Number.parseInt(match[0].slice(hex ? 3 : 2, -1), hex ? 16 : 10) > 0x10ffff) continue;
     changes.push({ at, end: at + match[0].length, token: '&#0;' });
-    displaced = true;
+    if (!split) displaced = true;
   }
 }
 
 export function jsxChanges(root: Parser.SyntaxNode, source: string): readonly Change[] {
-  if (!root.hasError || !source.includes('<')) return none;
+  if (!source.includes('<') || (!root.hasError && !source.includes('&#'))) return none;
   const changes: Change[] = [];
-  if (source.includes('import') || source.includes('export')) {
+  if (root.hasError && (source.includes('import') || source.includes('export'))) {
     for (const statement of root.namedChildren) {
       const change = moduleBoundary(statement, root, source);
       if (change) changes.push(change);

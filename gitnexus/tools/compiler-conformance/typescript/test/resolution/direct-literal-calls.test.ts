@@ -6,7 +6,7 @@ import { test, type TestContext } from 'node:test';
 import { loadParseCache, saveParseCache } from '../../../../../dist/storage/parse-cache.js';
 import { runtimeParseIdentity } from '../../../bundled-worker.mjs';
 import { writeFixtureRepo } from '../../../support/fixtures.js';
-import { assertCachedCalls } from '../../../support/cached-calls.js';
+import { assertCachedCalls, assertCallAt } from '../../../support/cached-calls.js';
 import { compareReports, relationshipSite } from '../../../compare.mjs';
 import { graphDeclaration } from '../../../gitnexus-report.mjs';
 import { compilerReport } from '../../compiler-report.mjs';
@@ -1522,6 +1522,109 @@ export function untouched(){
 }`;
   }
   await assertCachedValues(files, expected, 24);
+});
+
+test('distinguishes a returned callback from the getter, its setter and inherited data', async () => {
+  const source = `function saved() {}
+function other() {}
+function replacement() {}
+export function local() {
+  const obj = { get read() { const hidden = saved; return hidden; } };
+  const result = obj.read();
+  return result;
+}
+export function choice(ready = false) {
+  const obj = { get read() { return ready ? saved : other; }, set read(v) {} };
+  const alias = obj;
+  alias.read = replacement;
+  return obj.read();
+}
+export function changed() {
+  let selected = saved;
+  const obj = { get read() { return selected; }, set read(v) { selected = v; } };
+  obj.read = replacement;
+  return obj.read();
+}
+export function inherited() {
+  const parent = { get read() { return saved; }, set read(v) {} };
+  const obj = { __proto__: parent };
+  function set() { obj.read = replacement; }
+  set();
+  return obj.read();
+}
+export function writable() {
+  const parent = { read: saved };
+  const obj = { __proto__: parent };
+  obj.read = replacement;
+  return obj.read();
+}`;
+  const files = { 'access.ts': source, 'access.js': source };
+  const expected: string[] = [];
+  for (const file of Object.keys(files)) {
+    const fn = 'Function:' + file + ':';
+    for (const [caller, target] of [
+      ['local', 'saved'],
+      ['choice', 'saved'],
+      ['choice', 'other'],
+      ['changed', 'replacement'],
+      ['inherited', 'inherited.set@23:2'],
+      ['inherited', 'saved'],
+      ['writable', 'replacement'],
+    ])
+      expected.push(fn + caller + ' -> ' + fn + target);
+  }
+  await assertCachedCalls(files, expected, ({ graph }) => {
+    for (const file of Object.keys(files)) {
+      const fn = 'Function:' + file + ':';
+      for (const name of ['saved', 'other'])
+        assertCallAt(graph, fn + 'choice', fn + name, '13:9:13:19');
+      assert.ok(
+        graph.getRelationship('rel:CALLS:' + fn + 'changed->' + fn + 'replacement:19:9:19:19'),
+      );
+      assertCallAt(graph, fn + 'inherited', fn + 'saved', '26:9:26:19');
+    }
+  });
+});
+
+test('follows the getter on the object returned by a setup method', async () => {
+  const source = `function first() {}
+function other() {}
+function ignored() {}
+export function fresh(ready = false) {
+  const box = { setup() { return { get run() { return ready ? first : other; } }; } };
+  return box.setup().run();
+}
+export function same() {
+  const box = { setup() { this.run = ignored; return this; }, get run() { return first; }, set run(v) {} };
+  return box.setup().run();
+}
+export function saved() {
+  const menu = { get run() { const first = other; return first; }, set run(v) {} };
+  menu.run = ignored;
+  const box = { setup() { return menu; } };
+  return box.setup().run();
+}`;
+  for (const file of ['setup.js', 'setup.ts']) {
+    const fn = 'Function:' + file + ':';
+    const method = 'Method:' + file + ':';
+    const expected = [];
+    for (const [name, row, callbacks] of [
+      ['fresh', 4, ['first', 'other']],
+      ['same', 8, ['first']],
+      ['saved', 14, ['other']],
+    ] as const) {
+      expected.push(fn + name + ' -> ' + method + name + '.setup@' + row + ':16#0');
+      for (const callback of callbacks) expected.push(fn + name + ' -> ' + fn + callback);
+    }
+    await assertCachedCalls({ [file]: source }, expected, ({ graph }) => {
+      assert.ok(
+        graph.getNode(fn + 'ignored'),
+        'the function passed to the setter must still be indexed',
+      );
+      assertCallAt(graph, fn + 'same', fn + 'first', '10:9:10:26');
+      assertCallAt(graph, fn + 'saved', fn + 'other', '16:9:16:26');
+    });
+  }
 });
 
 test('resolves a getter result through an adjacent inert setter without installing its argument', async () => {

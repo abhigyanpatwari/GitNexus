@@ -12,6 +12,7 @@ import {
   isValueIdentifier,
   qualifiedHeritageName,
   unwrapLiteral,
+  unwrappedType,
   JS_IDENT_PART,
   literalMethodName,
   SIMPLE_IDENT_RE,
@@ -33,6 +34,7 @@ import {
   NUMBER_PARAMETER,
   TUPLE_BINDING_PREFIX,
   tupleBinding,
+  tupleElements,
   type TupleIndex,
   widenedIndex,
 } from './tuple-elements.js';
@@ -628,6 +630,26 @@ function arrayBindingSpelling(
   return tupleBinding('[' + declared + ']', [0], false, tupleDefault(binding));
 }
 
+/** JSDoc supplies a spelling instead of a type node. Keep each fixed slot small
+ * and defer nested paths, aliases and default values to the usual tuple projection. */
+export function emitJsDocTupleParams(pattern: SyntaxNode, type: string, out: CaptureMatch[]) {
+  const slots = tupleElements(type);
+  if (!slots) return;
+  for (const binding of arrayBindings(pattern)) {
+    if (binding.parentDefaults?.some(Boolean)) continue;
+    const { local, path, rest } = binding;
+    const slot = slots[path[0]];
+    const fixed = slot && !slot.startsWith('...') && !(rest && path.length === 1);
+    const spelling = tupleBinding(
+      fixed ? '[' + slot + ']' : type,
+      fixed ? [0, ...path.slice(1)] : path,
+      rest,
+      tupleDefault(binding),
+    );
+    emitArrayBinding(local, spelling, '@type-binding.parameter', out);
+  }
+}
+
 export function emitDestructuredParams(
   param: SyntaxNode,
   pattern: SyntaxNode,
@@ -726,17 +748,37 @@ function emitObjectParameter(param: SyntaxNode, emit: EmitParamField): void {
   }
 }
 
+// The parameter query sees the wrapper. Keep the same inner annotation as
+// an ungrouped array or nullable union.
+function emitGroupedParameter(param: SyntaxNode, pattern: SyntaxNode, out: CaptureMatch[]) {
+  const written = param.childForFieldName('type')?.lastNamedChild;
+  if (written?.type !== 'parenthesized_type') return;
+  const type = unwrappedType(written);
+  if (type && ['array_type', 'generic_type', 'union_type', 'readonly_type'].includes(type.type))
+    emitDirectParamBinding(pattern.text, type.text, pattern, out);
+}
+
 export function synthesizeTsDestructuredParamBindings(root: SyntaxNode, out: CaptureMatch[]): void {
   const emit = createParamFieldEmitter(out);
-  const bindings = root.descendantsOfType(['array_pattern', 'required_parameter']);
+  const bindings = root.descendantsOfType([
+    'array_pattern',
+    'required_parameter',
+    'optional_parameter',
+  ]);
   for (const pattern of bindings) {
     if (pattern.type === 'array_pattern' && pattern.parent?.type === 'variable_declarator') {
       emitDestructuredParams(pattern.parent, pattern, out);
     }
   }
   for (const param of bindings) {
+    if (param.type === 'array_pattern') continue;
+    const pattern = param.childForFieldName('pattern');
+    if (pattern?.type === 'identifier') {
+      emitGroupedParameter(param, pattern, out);
+      continue;
+    }
     if (param.type !== 'required_parameter') continue;
-    const array = arrayParameterPattern(param.childForFieldName('pattern'));
+    const array = arrayParameterPattern(pattern);
     if (array) emitDestructuredParams(param, array, out);
     else emitObjectParameter(param, emit);
   }
@@ -782,6 +824,45 @@ export function synthesizeJsDestructuredParamDefaults(
   }
 }
 
+// A guard of xs in `const x = xs.slice()[0]` belongs to the array, not to
+// x. Direct slots are looked up at the local declaration, calls at their span.
+function savedIndexGuard(access: SyntaxNode) {
+  const declaration = access.parent;
+  if (
+    declaration?.type !== 'variable_declarator' ||
+    declaration.parent?.childForFieldName('kind')?.type !== 'const'
+  )
+    return;
+  const local = declaration.childForFieldName('name');
+  if (local?.type !== 'identifier') return;
+  const base = access.childForFieldName('object');
+  const call = base?.type === 'call_expression' && base;
+  const method = call && call.childForFieldName('function');
+  const receiver =
+    method && method.type === 'member_expression' ? method.childForFieldName('object') : base;
+  if (receiver?.type !== 'identifier') return;
+  const statement = leadingStatement(access);
+  if (!statement) return;
+  const test = statementGuard(statement);
+  const guard = test ? nullishGuard(test.condition, receiver, test.positive) : false;
+  if (call) {
+    // A prior statement or a default initializer could install a different
+    // method. Only forward an immediate read from the incoming parameter.
+    const first = test?.condition?.parent ?? statement;
+    const body = first.parent;
+    const params = body?.parent?.childForFieldName('parameters');
+    if (
+      !params ||
+      body.parent.childForFieldName('body')?.id !== body.id ||
+      first.previousNamedSibling ||
+      (test && !guard) ||
+      params.namedChildren.some((param) => param.childForFieldName('value'))
+    )
+      return;
+  } else if (!guard) return;
+  return { position: positionOf(call || local), guard: guard ?? false };
+}
+
 /** A nullable parameter field may be dereferenced at an optional access or after an explicit guard. */
 export function recordParamAccessGuards(
   root: SyntaxNode,
@@ -799,13 +880,22 @@ export function recordParamAccessGuards(
   )
     return;
   const safe: Record<string, ParamAccessGuard> = {};
-  for (const access of root.descendantsOfType('member_expression')) {
+  let saved: Record<string, ParamAccessGuard | false> | undefined;
+  for (const access of root.descendantsOfType(['member_expression', 'subscript_expression'])) {
+    if (access.type === 'subscript_expression') {
+      const check = savedIndexGuard(access);
+      if (check) {
+        saved ??= {};
+        saved[check.position] = check.guard;
+      }
+      continue;
+    }
     const guard = guardedAccess(access);
     if (guard) safe[`${access.startPosition.row + 1}:${access.startPosition.column}`] = guard;
   }
   const defaults = parameterDefaultSteps(root);
-  if (Object.keys(safe).length || Object.keys(defaults).length)
-    recordParamGuards(filePath, safe, defaults);
+  if (saved || Object.keys(safe).length || Object.keys(defaults).length)
+    recordParamGuards(filePath, safe, defaults, saved);
 }
 
 // A bracketed literal and a dotted name refer to the same member.
@@ -1098,13 +1188,22 @@ export function nullishGuard(
 
 export type PreviousStatement = (statement: SyntaxNode) => SyntaxNode | null | undefined;
 
+export function emptyIndexBranch(node: SyntaxNode | null | undefined) {
+  return (
+    !node ||
+    node.type === 'empty_statement' ||
+    (node.type === 'statement_block' &&
+      node.namedChildren.every((child) => child.isExtra || child.type === 'empty_statement'))
+  );
+}
+
 function guardClause(guard: SyntaxNode | null | undefined) {
   if (guard?.type !== 'if_statement') return;
   const alternate = guard.childForFieldName('alternative');
   let consequence = guard.childForFieldName('consequence');
   if (alternate) {
-    if (consequence?.type !== 'statement_block' || consequence.namedChildCount !== 0) return;
-    consequence = alternate.firstNamedChild;
+    if (!emptyIndexBranch(consequence)) return;
+    consequence = alternate.lastNamedChild;
   }
   if (consequence?.type === 'statement_block' && consequence.namedChildCount === 1)
     consequence = consequence.firstNamedChild;

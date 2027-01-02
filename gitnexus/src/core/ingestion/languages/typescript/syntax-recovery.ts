@@ -13,6 +13,7 @@ import { blockChanges, validBlockChanges } from './statement-blocks.js';
 import { classFieldChanges, validClassFieldChanges } from './class-field-asi.js';
 import { inferChanges, validInferChanges } from './conditional-inference.js';
 import {
+  exportAttributeBreaks,
   exportAttributeChanges,
   importAttributeChanges,
   mergeAttributeChanges,
@@ -115,10 +116,18 @@ function projectSyntax(
   return candidate;
 }
 
-// ECMA-262 §§12.3–12.5. A block comment can supply the line terminator
-// after a restricted production. Class bodies use their own field rules.
+// The TypeScript scanner can end an empty return at the last inline
+// comment, leaving the comment with the line break outside the statement.
+function commentedReturnEnd(comment: Parser.SyntaxNode): number | undefined {
+  const statement = comment.previousSibling;
+  if (statement?.type !== 'return_statement' || statement.lastChild?.type !== 'comment') return;
+  const keyword = statement.firstChild;
+  if (keyword?.type === 'return' && statement.namedChildren.every((n) => n.type === 'comment'))
+    return keyword.endIndex;
+}
+
+// Class bodies use their own field rules.
 function hasAsiComment(comment: Parser.SyntaxNode, source: string): boolean {
-  if (!comment.text.startsWith('/*') || !/[\r\n\u2028\u2029]/u.test(comment.text)) return false;
   const parent = comment.parent;
   // A displaced member name can wrap the comment and parameters in ERROR.
   const owner = parent?.isError ? parent.parent : parent;
@@ -159,12 +168,15 @@ function hashbangChange(root: Parser.SyntaxNode, source: string): Change | undef
 }
 
 function lineTerminatorChanges(root: Parser.SyntaxNode, source: string): Change[] {
-  const changes: Change[] = [];
+  const changes = exportAttributeBreaks(root, source);
   if (!source.includes('/*') || (!root.hasError && !/\b(?:return|yield)\s*\/\*/u.test(source)))
     return changes;
   for (const comment of root.descendantsOfType('comment')) {
-    if (!hasAsiComment(comment, source)) continue;
-    const at = asiCommentPosition(comment);
+    // ECMA-262 §§12.3–12.5. A block comment can supply the line terminator.
+    if (!comment.text.startsWith('/*') || !/[\r\n\u2028\u2029]/u.test(comment.text)) continue;
+    const end = commentedReturnEnd(comment);
+    if (end === undefined && !hasAsiComment(comment, source)) continue;
+    const at = end ?? asiCommentPosition(comment);
     changes.push({ at, end: at, token: '\n' });
   }
   return changes;

@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { emitTsScopeCaptures } from '../../../../src/core/ingestion/languages/typescript/captures.js';
+import {
+  collectCommonJsModuleKind,
+  declarationScope,
+} from '../../../../src/core/ingestion/languages/typescript/module-kind.js';
 
 describe('TypeScript synthesized capture order', () => {
   it('invalidates a namespace-level guard when the namespace writes the binding', () => {
@@ -238,6 +242,42 @@ describe('TypeScript synthesized capture order', () => {
       'leftKey',
       'leftValue',
     ]);
+  });
+
+  it('defers the excluded constructor to the else call without a second lexical binding', () => {
+    const file = 'else-guard.ts';
+    const captures = emitTsScopeCaptures(
+      `import { Key, Value } from './owners.js';
+export function pick(repo: Key | Value) {
+  if (repo instanceof Key) repo.save();
+  else repo.save();
+}`,
+      file,
+    );
+    const scope = declarationScope(collectCommonJsModuleKind(file));
+    expect(
+      captures
+        .filter((capture) => capture['@type-binding.instanceof-narrow'])
+        .map((capture) => [
+          capture['@type-binding.type'].text,
+          capture['@type-binding.name'].range.startLine,
+        ]),
+    ).toEqual([['Key', 3]]);
+    expect(scope?.receiverGuards?.uses).toMatchObject({
+      '4:12': [
+        {
+          negate: true,
+          test: {
+            kind: 'instanceof',
+            type: {
+              rawName: 'Key',
+              lookupPurpose: 'value',
+              lookupPosition: { startLine: 3, startCol: 22, endLine: 3, endCol: 25 },
+            },
+          },
+        },
+      ],
+    });
   });
 
   it('uses the nearest guard for each receiver and leaves sibling branches alone', () => {

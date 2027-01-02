@@ -114,6 +114,8 @@ function validatedExportAttribute(
     while (owner?.type === 'comment') owner = owner.previousNamedSibling;
   }
   if (owner?.type !== 'export_statement' || !isModuleExportSite(owner)) return;
+  // The proof import must not hide a second WithClause on a native export.
+  if (owner.namedChildren.some((node) => node.type === 'import_attribute')) return;
   const path = owner.childForFieldName('source');
   const last = owner.lastChild;
   if (
@@ -171,7 +173,24 @@ function exportAttributeClose(root: Parser.SyntaxNode, source: string, from: num
   return 0;
 }
 
-/** Neither grammar has WithClause on re-exports. Validate the entire clause
+/** A native WithClause can absorb trailing comments up to the line break.
+ * Keep the ASI boundary at the closing brace. An explicit ';' stays put. */
+export function exportAttributeBreaks(root: Parser.SyntaxNode, source: string): Change[] {
+  const changes: Change[] = [];
+  if (!source.includes('with') || !source.includes('export') || !source.includes('/'))
+    return changes;
+  for (const node of root.namedChildren) {
+    if (node.type !== 'export_statement' || node.hasError || node.lastChild?.type !== 'comment')
+      continue;
+    const clause = beforeComments(node.lastChild);
+    if (clause?.type !== 'import_attribute' || !validImportAttributes(clause)) continue;
+    const at = clause.endIndex;
+    changes.push({ at, end: at, token: '\n' });
+  }
+  return changes;
+}
+
+/** For grammars missing WithClause on re-exports, validate the entire clause
  * and its trailing ASI boundary with the import production (§16.2.2). The
  * temporary import never reaches captures. Reparse the verified export with
  * its original semicolon or the one required by ASI, restoring all ranges. */

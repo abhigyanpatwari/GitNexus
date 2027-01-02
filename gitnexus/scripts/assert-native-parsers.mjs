@@ -13,8 +13,8 @@ import { Worker, isMainThread, workerData, parentPort } from 'node:worker_thread
 // One sample per grammar key. A key without a sample fails the check, so a new
 // grammar cannot ship without packaged coverage.
 const SAMPLES = {
-  javascript: 'function f(a) { return a + 1; }\n',
-  typescript: 'class A { m(x: number): void {} }\n',
+  javascript: "export * as class from './api.js'; export { value as if } from './api.js';\n",
+  typescript: "export type * from './api.js'; class A { static accessor value: number = 1; }\n",
   'typescript:tsx': 'const C = () => <div className="x">{1}</div>;\n',
   python: 'def f(x):\n    return x\n',
   java: 'class A { void m() {} }\n',
@@ -70,7 +70,7 @@ async function check(installedDir) {
     if (version !== '0.23.1') throw new Error(`expected nested JavaScript 0.23.1, got ${version}`);
     const parser = new Parser();
     parser.setLanguage(typescriptRequire('tree-sitter-javascript'));
-    const root = parser.parse(SAMPLES.javascript).rootNode;
+    const root = parser.parse('function f(a) { return a + 1; }').rootNode;
     if (root.hasError || root.namedChildCount === 0) {
       failures.push(
         `typescript:nested-javascript: parsed with errors: ${root.toString().slice(0, 200)}`,

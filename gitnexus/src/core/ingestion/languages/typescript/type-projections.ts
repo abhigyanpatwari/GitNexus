@@ -27,6 +27,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { publishedNamespaceMember } from '../../scope-resolution/scope/published-namespace-member.js';
 import { directYieldValue } from './iteration.js';
+import { importRequest } from './import-decomposer.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import {
   outerParenthesizedExpression,
@@ -860,15 +861,15 @@ function moduleProjection(type: SyntaxNode): Projection | undefined {
   const call = type.lastNamedChild;
   if (
     type.firstChild?.text === 'typeof' &&
-    call?.type === 'call_expression' &&
-    call.childForFieldName('function')?.type === 'import'
+    call?.type === 'import_type' &&
+    !call.childForFieldName('qualifier')
   )
-    return { kind: 'module', at: syntheticCapture('@import.statement', call, '').range };
+    return { kind: 'module', at: importRequest(call).range };
 }
 
 function projection(type: SyntaxNode, parameter?: string): Projection | undefined {
   if (type.hasError) return;
-  if (type.type === 'member_expression') return importTypeAlias(type);
+  if (type.type === 'import_type') return importTypeAlias(type);
   if (type.type === 'type_query') return moduleProjection(type);
   if (parameter) return projectionForParameter(type, parameter);
   const alias = name(type);
@@ -883,74 +884,39 @@ function projection(type: SyntaxNode, parameter?: string): Projection | undefine
   if (type.type === 'intersection_type') return intersectionProjection(type) ?? { kind: 'opaque' };
 }
 
-export function importTypePath(call: SyntaxNode | null, path = '') {
-  while (call?.type === 'member_expression') {
-    // On import types the grammar's property field can point through
-    // the object to the innermost name. Take this node's own property.
-    const property = call.lastNamedChild;
-    if (property?.type !== 'property_identifier') return;
-    const part = canonicalTypeScriptName(property.text);
-    path = path ? part + '.' + path : part;
-    call = call.childForFieldName('object');
-  }
-  if (
-    !path ||
-    call?.type !== 'call_expression' ||
-    call.childForFieldName('function')?.type !== 'import'
-  )
-    return;
-  return { path, call };
+// An unqualified import names an export assignment, never a default export.
+// Indexed access on a module query supplies its own key.
+export function importTypePath(call: SyntaxNode | null, key = '') {
+  if (call?.type !== 'import_type' || call.hasError) return;
+  const qualifier = call.childForFieldName('qualifier');
+  if (!qualifier) return { path: key, call };
+  const target = name(qualifier) ?? qualifiedHeritageName(qualifier);
+  if (target) return { path: key ? target + '.' + key : target, call };
 }
 
 /** An inline import names a published type without declaring a local binding. */
 function importTypeAlias(type: SyntaxNode, key?: string): TypeAliasProjection | undefined {
-  // A missing semicolon can split Item['field'] or Item[] after Item.
-  // The member alone then names the wrong receiver.
   if (type.parent?.hasError) return;
   const query = type.type === 'type_query' ? type : type.parent;
-  // A recovered generic import has an empty marker. Only a written typeof queries a value.
-  const value = query?.type === 'type_query' && query.firstChild?.text !== '';
-  let call: SyntaxNode | null = type;
-  if (type.type === 'type_query') {
-    const applied = type.firstNamedChild;
-    if (value) call = applied;
-    else if (applied?.type === 'instantiation_expression')
-      call = applied.childForFieldName('function');
-    else return;
-  }
-  const target = importApplicationTarget(call, key);
+  const target = importTypePath(type.type === 'type_query' ? type.lastNamedChild : type, key);
   if (!target) return;
-  const applied = call?.parent;
-  const args =
-    applied?.type === 'instantiation_expression'
-      ? applied
-          .childForFieldName('type_arguments')
-          ?.namedChildren.filter((n) => !n.isExtra)
-          .map(resultTypeArgument)
-      : undefined;
+  const args = target.call
+    .childForFieldName('type_arguments')
+    ?.namedChildren.filter((n) => !n.isExtra)
+    .map(resultTypeArgument);
   return {
     kind: 'import',
     type: target.path,
-    ...(value && { value: true }),
+    ...(query?.type === 'type_query' && query.firstChild?.text === 'typeof' && { value: true }),
     ...(args && { args }),
-    at: syntheticCapture('@import.statement', target.call, '').range,
+    at: importRequest(target.call).range,
   };
-}
-
-// The zero-width qualifier is an export assignment, never a named or
-// default export. Keep it out of importTypePath's reference captures.
-function importApplicationTarget(member: SyntaxNode | null, key?: string) {
-  if (!key && member?.type === 'member_expression' && member.lastNamedChild?.text === '') {
-    const call = member.childForFieldName('object');
-    if (call?.childForFieldName('function')?.type === 'import') return { call, path: '' };
-  }
-  return importTypePath(member, key);
 }
 
 function typeAliasApplication(type: SyntaxNode): Projection | undefined {
   if (type.type === 'type_query' && type.firstNamedChild?.type === 'identifier')
     return { kind: 'alias', type: 'typeof ' + canonicalTypeScriptName(type.firstNamedChild.text) };
-  if (type.type === 'type_query') return importTypeAlias(type);
+  if (type.type === 'type_query' || type.type === 'import_type') return importTypeAlias(type);
   if (type.type === 'union_type') return primitiveUnionProjection(type) ?? nullableAlias(type);
   if (
     type.type === 'literal_type' ||

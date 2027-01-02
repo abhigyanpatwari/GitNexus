@@ -1158,7 +1158,7 @@ function* readImmediateMembers(file: ParsedFile, indexes: ScopeResolutionIndexes
 
 interface CallbackField {
   name: string;
-  use?: CallbackInvocation;
+  uses: CallbackInvocation[];
 }
 
 interface CallbackSupply {
@@ -1281,6 +1281,21 @@ function callbackInvocations(
 }
 
 /** Match the exact formal and key of the function selected by ordinary call resolution. */
+// Each source can be consumed at several calls, including through
+// different aliases. Only collect the field selected at this invocation.
+function collectCallbackFields(
+  needed: Map<string, CallbackField>,
+  args: readonly CallbackArgument[],
+  use?: CallbackInvocation,
+) {
+  for (const arg of args) {
+    if (use && arg.name !== use.site.name) continue;
+    const field = needed.get(arg.source) ?? { name: arg.owner ?? '', uses: [] };
+    if (use && arg.index === use.index) field.uses.push(use);
+    needed.set(arg.source, field);
+  }
+}
+
 function callbackSources({
   selected,
   supplied,
@@ -1301,14 +1316,7 @@ function callbackSources({
       needed: new Map(),
       dynamic: dynamicScopesAt(file),
     };
-    // A different slot with the same property remains private to this invocation.
-    for (const arg of args) {
-      if (use && arg.name !== use.site.name) continue;
-      entry.needed.set(arg.source, {
-        name: arg.owner ?? '',
-        use: arg.index === use?.index ? use : undefined,
-      });
-    }
+    collectCallbackFields(entry.needed, args, use);
     if (entry.needed.size) byFile.set(file.filePath, entry);
   }
   return byFile;
@@ -1368,17 +1376,20 @@ export const resolveBoundPropertyCalls: NonNullable<ScopeResolver['resolveBoundP
   const privateRegistrations = new Map<ReferenceSite, { name: string }>();
   const sources = selected && callbackSources(selected);
   if (!sources?.size && !calls.size) return;
-  function add(file: ParsedFile, target: SymbolDefinition, use?: CallbackInvocation) {
-    if (!use || use.targets.size > MAX_PROPERTY_DISPATCH_FANOUT || changed(file, target)) return;
-    if (selectedInvocation({ def: target }, use.site, indexes, use.filePath)) {
-      use.targets.set(target.nodeId, target);
-      calls.set(use.site, use.targets);
+  function add(file: ParsedFile, target: SymbolDefinition, field?: CallbackField) {
+    if (!field || changed(file, target)) return;
+    for (const use of field.uses) {
+      if (use.targets.size > MAX_PROPERTY_DISPATCH_FANOUT) continue;
+      if (selectedInvocation({ def: target }, use.site, indexes, use.filePath)) {
+        use.targets.set(target.nodeId, target);
+        calls.set(use.site, use.targets);
+      }
     }
   }
   for (const { file, needed } of sources?.values() ?? []) {
     for (const def of file.localDefs) {
       if ((def.type !== 'Function' && def.type !== 'Method') || !def.declarationRange) continue;
-      add(file, def, needed.get(sourceRangeKey(def.declarationRange))?.use);
+      add(file, def, needed.get(sourceRangeKey(def.declarationRange)));
     }
   }
   function register(
@@ -1395,7 +1406,7 @@ export const resolveBoundPropertyCalls: NonNullable<ScopeResolver['resolveBoundP
     if (target?.type !== 'Function' || target.isOverloadSignature) return;
     const { file, dynamic } = entry;
     if (dynamic && dynamicLookup(dynamic, file, { ...site, callForm: 'free' }, indexes)) return;
-    add(file, target, field.use);
+    add(file, target, field);
   }
   return { calls, privateRegistrations, register };
 };

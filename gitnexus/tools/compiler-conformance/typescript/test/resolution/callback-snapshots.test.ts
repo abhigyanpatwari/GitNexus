@@ -13,6 +13,153 @@ for (const file of ['callbacks.js', 'callbacks.ts']) {
   const method = 'Method:' + file + ':';
   const caller = fn + 'run';
 
+  test('keeps numeric and named methods across sibling alias writes in ' + file, async () => {
+    const source = `function initial() { return 0; }
+function active() { return 1; }
+function final() { return 2; }
+export function run() {
+  const button = {
+    0() { return 3; },
+    next() { return 4; },
+    click: initial
+  };
+  const alias = button;
+  const key = 'click';
+  button.click = active;
+  for (let i = 0; i < 1; i++) alias[key] = final;
+  return [button[0](), button.next(), button.click(), button["0"]()];
+}`;
+    const zero = method + 'run.0@5:4#0';
+    const next = method + 'run.next@6:4#0';
+    await assertCachedCalls(
+      { [file]: source },
+      [zero, next, fn + 'final', zero].map((target) => caller + ' -> ' + target),
+      ({ graph }) => {
+        assertCallAt(graph, caller, zero, '14:10:14:21');
+        assertCallAt(graph, caller, next, '14:23:14:36');
+        assertCallAt(graph, caller, fn + 'final', '14:38:14:52');
+        assertCallAt(graph, caller, zero, '14:54:14:67');
+      },
+    );
+  });
+
+  test('keeps a method alongside calls to an inert callback in ' + file, async () => {
+    const source = `function first() { return 1; }
+export function run() {
+  const button = { "0": first, next() { return 2; } };
+  return [button["0"](), button.next(), button[0](), button["next"]()];
+}`;
+    const zero = 'Property:' + file + ':run.0@2:19';
+    const next = method + 'run.next@2:31#0';
+    await assertCachedCalls(
+      { [file]: source },
+      [fn + 'first', zero, next, fn + 'first', zero, next].map(
+        (target) => caller + ' -> ' + target,
+      ),
+      ({ graph }) => {
+        assertCallAt(graph, caller, fn + 'first', '4:10:4:23');
+        assertCallAt(graph, caller, zero, '4:10:4:23');
+        assertCallAt(graph, caller, next, '4:25:4:38');
+        assertCallAt(graph, caller, fn + 'first', '4:40:4:51');
+        assertCallAt(graph, caller, zero, '4:40:4:51');
+        assertCallAt(graph, caller, next, '4:53:4:69');
+      },
+    );
+  });
+
+  test('withholds a sibling method after a callback can redefine it in ' + file, async () => {
+    const source = `function initial() { return 0; }
+function replacement() { return 1; }
+export function run() {
+  const button = { next() { return 2; }, click: initial };
+  button.click = function () {
+    Object.defineProperty(this, 'next', { value: replacement });
+  };
+  button.click();
+  return button.next();
+}`;
+    await assertCachedCalls({ [file]: source }, []);
+  });
+
+  test('keeps a quoted callback when a different field changes in ' + file, async () => {
+    const source = `function first() { return 1; }
+function second() { return 2; }
+function active() { return 3; }
+export function run() {
+  const button = { "0": first, next: second };
+  button.next = active;
+  return [button["0"](), button.next(), button[0]()];
+}`;
+    await assertCachedCalls(
+      { [file]: source },
+      ['first', 'active', 'first'].map((name) => caller + ' -> ' + fn + name),
+      ({ graph }) => {
+        assertCallAt(graph, caller, fn + 'first', '7:10:7:23');
+        assertCallAt(graph, caller, fn + 'active', '7:25:7:38');
+        assertCallAt(graph, caller, fn + 'first', '7:40:7:51');
+      },
+    );
+  });
+
+  test('stores the value observed by a saved local in ' + file, async () => {
+    const source = `function first() {}
+function selected() {}
+function later() {}
+export function run() {
+  let callback = first;
+  callback = selected;
+  const saved = callback;
+  callback = later;
+  const box = { fire: saved };
+  const copy = { ...box };
+  return [saved(), box.fire(), copy.fire(), callback()];
+}`;
+    await assertCachedCalls(
+      { [file]: source },
+      [
+        ...['selected', 'selected', 'selected', 'later'].map((name) => caller + ' -> ' + fn + name),
+        caller + ' -> Property:' + file + ':run.fire@8:16',
+      ],
+      ({ graph }) => {
+        assertCallAt(graph, caller, fn + 'selected', '11:10:11:17');
+        assertCallAt(graph, caller, fn + 'selected', '11:19:11:29');
+        assertCallAt(graph, caller, fn + 'selected', '11:31:11:42');
+        assertCallAt(graph, caller, fn + 'later', '11:44:11:54');
+      },
+    );
+  });
+
+  for (const [label, setup] of [
+    ['an object', 'const settings = { tap: active }; ({ tap: box.run } = settings);'],
+    ['an array', 'const choices = [active]; [box.run] = choices;'],
+    ['a helper', 'function set() { let pick = initial; pick = active; box.run = pick; } set();'],
+  ]) {
+    test('keeps callbacks installed from ' + label + ' in ' + file, async () => {
+      const source = `function initial() {}
+function active() {}
+function later() {}
+export function run(ready = false) {
+  const box = { run: initial };
+  ${setup}
+  const saved = box.run;
+  const copy = { ...box };
+  box.run = later;
+  return [saved(), copy.run(), box.run()];
+}`;
+      const targets = ['active', 'active', 'later'];
+      if (label === 'a helper') targets.push('run.set@5:2');
+      await assertCachedCalls(
+        { [file]: source },
+        targets.map((name) => caller + ' -> ' + fn + name),
+        ({ graph }) => {
+          assertCallAt(graph, caller, fn + 'active', '10:10:10:17');
+          assertCallAt(graph, caller, fn + 'active', '10:19:10:29');
+          assertCallAt(graph, caller, fn + 'later', '10:31:10:40');
+        },
+      );
+    });
+  }
+
   test('keeps calls before a possible helper invocation in ' + file, async () => {
     const source = `function first() {}
 function next() {}
@@ -198,6 +345,44 @@ export function run(flag = false) {
     await assertCachedCalls({ [file]: source }, [caller + ' -> ' + method + 'run.install@9:4#0']);
   });
 
+  for (const [kind, action] of [
+    ['direct', 'box.update(); return box.run();'],
+    ['saved', 'box.update(); const saved = box.run; return saved();'],
+    ['chained', 'return box.update().run();'],
+  ]) {
+    test(
+      'uses the selected writer when returning the same receiver (' + kind + ') in ' + file,
+      async () => {
+        const source = `function first() {}
+function active() {}
+export function run() {
+  const box = {
+    run: first,
+    update() { this.run = first; return this; },
+    second() { this.run = active; return this; },
+    swap() { this.update = this.second; return this; }
+  };
+  box.swap();
+  ${action}
+}`;
+        const expected = [
+          caller + ' -> ' + method + 'run.swap@7:4#0',
+          caller + ' -> ' + method + 'run.second@6:4#0',
+          caller + ' -> ' + fn + 'active',
+        ];
+        if (kind === 'chained') expected.push(caller + ' -> Property:' + file + ':run.run@4:4');
+        await assertCachedCalls({ [file]: source }, expected, ({ graph }) => {
+          const at = action.indexOf('box.update()') + 2;
+          assertCallAt(graph, caller, method + 'run.second@6:4#0', '11:' + at + ':11:' + (at + 12));
+          if (kind === 'chained') {
+            assertCallAt(graph, caller, fn + 'active', '11:9:11:27');
+            assertCallAt(graph, caller, 'Property:' + file + ':run.run@4:4', '11:9:11:27');
+          }
+        });
+      },
+    );
+  }
+
   test('keeps a local snapshot of the method result across a reset in ' + file, async () => {
     const source = `function initial() {}
 function active() {}
@@ -334,6 +519,38 @@ ${writerObject}
       );
     },
   );
+
+  for (const [action, writes] of [
+    ['if (flag) old.install();', ['initial', 'active']],
+    ['for (let i=0; i<2; i++) old.install();', ['active']],
+    ['for (let i=0; i<0; i++) old.install();', ['initial']],
+  ] as const) {
+    test('orders a full receiver copy after ' + action + ' in ' + file, async () => {
+      const source = `function initial() {}
+function active() {}
+export function run(flag = false) {
+${writerObject}
+  ${action}
+  const menu = { ...old };
+  menu.update();
+  return menu.run();
+}`;
+      const targets = [method + 'run.install@7:4#0'];
+      for (const write of writes) {
+        targets.push(
+          method + (write === 'initial' ? 'run.update@5:4#0' : 'run.second@6:4#0'),
+          fn + write,
+        );
+      }
+      await assertCachedCalls(
+        { [file]: source },
+        targets.map((target) => caller + ' -> ' + target),
+        ({ graph }) => {
+          for (const write of writes) assertCallAt(graph, caller, fn + write, '13:9:13:19');
+        },
+      );
+    });
+  }
 
   test('withholds a copied writer after a conditional installation in ' + file, async () => {
     const source = `function initial() {}
@@ -648,6 +865,83 @@ export function run(flag = false) {
   const button = { click: initial };
   button.click = later;`;
 
+  test('orders counted alias writes without changing earlier reads in ' + file, async () => {
+    const cases = [
+      ['once', 'for (let i = 0; i < 1; i++) { alias[key] = source.click; }', 'active'],
+      ['repeat', 'for (let i = 2; i > 0; i--) alias["click"] = saved;', 'active'],
+      ['zero', 'for (let i = 1; i < 1; i++) { alias.click = source.click; }', 'later'],
+      ['skip', 'for (let i = 0; i < 1; i++) { continue; alias[key] = source.click; }', 'later'],
+      ['stop', 'for (let i = 0; i < 1; i++) { break; alias["click"] = active; }', 'later'],
+      [
+        'breakAfter',
+        'for (let i = 0; i < 2; i++) { alias.click = source.click; break; }',
+        'active',
+      ],
+    ];
+    const files: Record<string, string> = {};
+    const expected: string[] = [];
+    for (const [name, loop, current] of cases) {
+      const path = name + '-' + file;
+      files[path] = `${indirectWrite}
+  const key = 'click';
+  const alias = button;
+  const saved = source.click;
+  const earlier = button.click;
+  ${loop}
+  const live = button.click();
+  alias.click = initial;
+  return [earlier(), live, button.click(), saved()];
+}`;
+      const prefix = 'Function:' + path + ':';
+      for (const target of ['later', current, 'initial', 'active'])
+        expected.push(prefix + 'run -> ' + prefix + target);
+    }
+    await assertCachedCalls(files, expected, ({ graph }) => {
+      for (const [name, , current] of cases) {
+        const prefix = 'Function:' + name + '-' + file + ':';
+        assertCallAt(graph, prefix + 'run', prefix + current, '14:15:14:29');
+        assertCallAt(graph, prefix + 'run', prefix + 'later', '16:10:16:19');
+        assertCallAt(graph, prefix + 'run', prefix + 'initial', '16:27:16:41');
+        assertCallAt(graph, prefix + 'run', prefix + 'active', '16:43:16:50');
+      }
+    });
+  });
+
+  test('separates a skipped loop store from a deferred helper in ' + file, async () => {
+    const shared = `${indirectWrite}
+  const key = 'click';
+  const alias = button;
+  const old = button.click;`;
+    const conditional = `${shared}
+  for (let i = 0; i < 1; i++) {
+    if (flag) continue;
+    alias[key] = source.click;
+  }
+  return [old(), alias.click(), button.click()];
+}`;
+    await assertCachedCalls(
+      { [file]: conditional },
+      ['later', 'active', 'later', 'active', 'later'].map((name) => caller + ' -> ' + fn + name),
+      ({ graph }) => {
+        assertCallAt(graph, caller, fn + 'later', '16:10:16:15');
+        for (const span of ['16:17:16:30', '16:32:16:46']) {
+          assertCallAt(graph, caller, fn + 'later', span);
+          assertCallAt(graph, caller, fn + 'active', span);
+        }
+      },
+    );
+    const deferred = `${shared}
+  function install() {
+    for (let i = 0; i < 2; i++) alias.click = source.click;
+  }
+  return [old(), alias.click()];
+}`;
+    await assertCachedCalls({ [file]: deferred }, [
+      caller + ' -> ' + fn + 'later',
+      caller + ' -> ' + fn + 'later',
+    ]);
+  });
+
   for (const value of ['source.click', 'saved']) {
     test(
       'shares an alias write from ' + value + ' without changing earlier reads in ' + file,
@@ -674,6 +968,57 @@ export function run(flag = false) {
       },
     );
   }
+
+  test(
+    'copies an initialized callback through an alias before its source changes in ' + file,
+    async () => {
+      const source = `function initial() {}
+function active() {}
+function later() {}
+export function run() {
+  const source = { click: active };
+  const button = { click: initial };
+  const alias = button;
+  button.click = later;
+  const saved = button.click;
+  alias.click = source.click;
+  source.click = initial;
+  return [saved(), button.click(), alias.click(), source.click()];
+}`;
+      await assertCachedCalls(
+        { [file]: source },
+        ['later', 'active', 'active', 'initial'].map((name) => caller + ' -> ' + fn + name),
+        ({ graph }) => {
+          assertCallAt(graph, caller, fn + 'later', '12:10:12:17');
+          assertCallAt(graph, caller, fn + 'active', '12:19:12:33');
+          assertCallAt(graph, caller, fn + 'active', '12:35:12:48');
+          assertCallAt(graph, caller, fn + 'initial', '12:50:12:64');
+        },
+      );
+    },
+  );
+
+  test(
+    'withholds an alias copy after a computed write may replace its source in ' + file,
+    async () => {
+      const source = `function initial() {}
+function active() {}
+function later() {}
+export function run(flag = false) {
+  const button = { click: initial };
+  const alias = button;
+  button.click = later;
+  const saved = alias.click;
+  const source = { click: active, other: initial };
+  source[flag ? 'click' : 'other'] = initial;
+  alias.click = source.click;
+  return [saved(), button.click(), alias.click()];
+}`;
+      await assertCachedCalls({ [file]: source }, [caller + ' -> ' + fn + 'later'], ({ graph }) =>
+        assertCallAt(graph, caller, fn + 'later', '12:10:12:17'),
+      );
+    },
+  );
 
   test('keeps a computed alias write through a later self-assignment in ' + file, async () => {
     const source = `${indirectWrite}
@@ -760,6 +1105,70 @@ export function run(flag = false, replace = false) {
     },
   );
 
+  for (const [guard, retained] of [
+    ['flag', 'initial'],
+    ['!flag', 'active'],
+  ]) {
+    test(
+      'correlates the saved branch with an alias write under ' + guard + ' in ' + file,
+      async () => {
+        const source = `function initial() {}
+function active() {}
+function later() {}
+export function run(flag = false) {
+  const button = { click: initial };
+  const other = { click: active };
+  const alias = button;
+  button.click = other.click = flag ? active : initial;
+  if (${guard}) alias.click = later;
+  const selected = button.click();
+  return [selected, other.click()];
+}`;
+        await assertCachedCalls(
+          { [file]: source },
+          [retained, 'later', 'initial', 'active'].map((name) => caller + ' -> ' + fn + name),
+          ({ graph }) => {
+            for (const name of [retained, 'later'])
+              assertCallAt(graph, caller, fn + name, '10:19:10:33');
+            for (const name of ['initial', 'active'])
+              assertCallAt(graph, caller, fn + name, '11:20:11:33');
+          },
+        );
+      },
+    );
+  }
+
+  for (const [stores, receiver, guard, retained] of [
+    ['other.click = button.click', 'button', 'flag', 'initial'],
+    ['alias.click = other.click', 'button', '!flag', 'active'],
+    ['other.click = alias.click', 'alias', 'flag', 'initial'],
+  ]) {
+    test('correlates a chained store through ' + stores + ' in ' + file, async () => {
+      const source = `function initial() {}
+function active() {}
+function later() {}
+export function run(flag = false) {
+  const button = { click: initial };
+  const other = { click: active };
+  const alias = button;
+  ${stores} = flag ? active : initial;
+  if (${guard}) alias.click = later;
+  const result = ${receiver}.click();
+  return [result, other.click()];
+}`;
+      await assertCachedCalls(
+        { [file]: source },
+        [retained, 'later', 'initial', 'active'].map((name) => caller + ' -> ' + fn + name),
+        ({ graph }) => {
+          const call = receiver === 'alias' ? '10:17:10:30' : '10:17:10:31';
+          for (const name of [retained, 'later']) assertCallAt(graph, caller, fn + name, call);
+          for (const name of ['initial', 'active'])
+            assertCallAt(graph, caller, fn + name, '11:18:11:31');
+        },
+      );
+    });
+  }
+
   test('shares a definite copy after a conditional alias write in ' + file, async () => {
     const source = `${indirectWrite}
   const alias = button;
@@ -822,6 +1231,32 @@ export function run() {
     );
   });
 
+  test('keeps a local assign result separate from an unused argument in ' + file, async () => {
+    const source = `function initial() {}
+function next() {}
+function later() {}
+export function run() {
+  const button = { click: initial };
+  button.click = next;
+  const Object = { assign(a = {}, b = {}) { return { click: initial }; } };
+  const copy = Object.assign({}, button);
+  button.click = later;
+  return [copy.click(), button.click()];
+}`;
+    await assertCachedCalls(
+      { [file]: source },
+      [
+        caller + ' -> ' + method + 'run.assign@6:19#2',
+        caller + ' -> ' + fn + 'initial',
+        caller + ' -> ' + fn + 'later',
+      ],
+      ({ graph }) => {
+        assertCallAt(graph, caller, fn + 'initial', '10:10:10:22');
+        assertCallAt(graph, caller, fn + 'later', '10:24:10:38');
+      },
+    );
+  });
+
   test('respects a local Object and an overwritten assign in ' + file, async () => {
     const source = `function initial() {}
 function active() {}
@@ -868,6 +1303,35 @@ export function run() {
   return copy.click();
 }`;
     await assertCachedCalls({ [file]: source }, []);
+  });
+
+  test('does not recover the initializer for an uncertain saved callback in ' + file, async () => {
+    const source = `function initial() {}
+function active() {}
+function later() {}
+export function run(flag = false) {
+  const old = {
+    run: initial,
+    update() { this.run = initial; },
+    first() { this.run = active; },
+    second() { this.run = later; },
+    install() { this.update = this.second; },
+    restore() { this.update = this.first; }
+  };
+  const before = old.run;
+  old.install();
+  if (flag) old.restore();
+  old.update();
+  const saved = old.run;
+  return [before(), saved()];
+}`;
+    await assertCachedCalls(
+      { [file]: source },
+      [fn + 'initial', method + 'run.install@9:4#0', method + 'run.restore@10:4#0'].map(
+        (name) => caller + ' -> ' + name,
+      ),
+      ({ graph }) => assertCallAt(graph, caller, fn + 'initial', '18:10:18:18'),
+    );
   });
 
   test('withholds an earlier callback after an uncertain invocation in ' + file, async () => {

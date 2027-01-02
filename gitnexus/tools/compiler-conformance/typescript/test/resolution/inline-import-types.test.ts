@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { assertTypeScriptRejections } from './invalid-syntax.js';
 import { test } from 'node:test';
 import { compilerReport } from '../../compiler-report.mjs';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
@@ -32,16 +33,15 @@ export function checked() { const x = new Driver() satisfies (import('./lib.js')
         .map((g) => g['@import.statement'].range.startLine),
       [3, 4, 5, 6, 7, 8, 9, 10],
     );
-    for (const bad of [
-      'as (import(path).D)',
-      "as (import('m').D())",
-      "as (import('m').D().X)",
-      "as (import('m').D?.X)",
-      "as (import('m').D || Other)",
-      "as (import('m').D && Other)",
-      "as (import('m').D).read()",
-    ])
-      assert.equal(parse('const x = new C() ' + bad + ';').rootNode.hasError, true, bad);
+    assertTypeScriptRejections(parser, app, [
+      ['const x = new C() as (import(path).D);', 1141, true],
+      ["const x = new C() as (import('m').D());", 1005, true],
+      ["const x = new C() as (import('m').D().X);", 1005, true],
+      ["const x = new C() as (import('m').D?.X);", 1005, true],
+      ["const x = new C() as (import('m').D || Other);", 1005, false],
+      ["const x = new C() as (import('m').D && Other);", 1005, false],
+      ["const x = new C() as (import('m').D).read();", 1005, false],
+    ]);
     const methods = [
       ['simple', 'Device', '2:22'],
       ['stacked', 'Device', '2:22'],

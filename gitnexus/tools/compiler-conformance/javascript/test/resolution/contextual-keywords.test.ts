@@ -11,7 +11,7 @@ import { assertCachedCalls } from '../../../support/cached-calls.js';
 for (const file of ['names.ts', 'names.tsx']) {
   it('keeps await as a parameter of a non-async script arrow in ' + file, async () => {
     const parser = await createParserForLanguage(typescriptProvider.id, file);
-    for (const body of ['{}', 'await(1)', '{ return await + 1; }']) {
+    for (const body of ['{}', 'await(1)', '{ return await + 1; }', 'await - 4']) {
       const source = 'var f = (await) => ' + body;
       parse(source, { sourceType: 'script' });
       const raw = parser.parse(source);
@@ -503,6 +503,7 @@ function direct() { of(); }`;
       'class C { method() { yield(1); } }',
       'function* g() { yield = 1; }',
       'function* g() { yield => yield(); }',
+      'function* g() { (yield) => yield(); }',
       'function* g() { const fn = (yield) => 1; }',
       'for (async /*\n*/ of => of();;) { break; }',
       'for (async of values) { break; }',
@@ -561,6 +562,8 @@ for (const ext of ['js', 'ts', 'tsx']) {
     for (const source of [
       'var let = 0; a + let\nrun = fn;',
       'if (ready) let\nrun = fn;',
+      'while (ready) let\nrun = fn;',
+      'if (ready) use(); else let /*\n*/run = fn;',
       'let\n+ x;',
       'let\n(fn);',
     ]) {

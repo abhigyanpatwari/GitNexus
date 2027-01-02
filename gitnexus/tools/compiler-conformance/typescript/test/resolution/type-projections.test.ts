@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { assertTypeScriptRejections } from './invalid-syntax.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -878,8 +879,17 @@ for (const file of ['types.ts', 'types.tsx']) {
       const root = parse(source);
       assert.equal(root.hasError, false);
       const mark = root.descendantForIndex(prefix.length, prefix.length + 1);
+      assert.ok(mark.parent);
+      const parts = mark.parent.children.filter((n) => !n.isNamed);
+      const colon = parts.at(-1);
+      assert.ok(colon);
       assert.deepEqual(
-        [mark.type, mark.startIndex, mark.endIndex, mark.text],
+        [
+          parts.map((part) => part.type).join(''),
+          mark.startIndex,
+          colon.endIndex,
+          source.slice(mark.startIndex, colon.endIndex),
+        ],
         [token, prefix.length, prefix.length + marker.length, marker],
       );
       assert.equal(root.descendantsOfType('tuple_type')[0]?.text, '[string]');
@@ -924,19 +934,14 @@ export function read(a: Opt<'x'>, b: Add<'x'>, c: Clear<'x'>) {
         return [start, start + text.length, text];
       }),
     );
-    for (const invalid of [
-      'type X = [...[number?];',
-      'type X = [...[number\n?]];',
-      'type X = [...[number /*\r\n*/ ?]];',
-      'type X = [...[T ? U]];',
-      'const x = [...[value?]];',
-      'type X = [...[T?]]; const x = ;',
-    ]) {
-      const broken = parser.parse(invalid);
-      assert.ok(
-        (typescriptProvider.recoverParseTree?.(broken, invalid) ?? broken).rootNode.hasError,
-      );
-    }
+    assertTypeScriptRejections(parser, file, [
+      ['type X = [...[number?];', 1005, true],
+      ['type X = [...[number\n?]];', 1005, false],
+      ['type X = [...[number /*\r\n*/ ?]];', 1005, false],
+      ['type X = [...[T ? U]];', 1005, true],
+      ['const x = [...[value?]];', 1109, true],
+      ['type X = [...[T?]]; const x = ;', 1109, true],
+    ]);
   });
 
   test('retains type-only imports inside wrapped type operators in ' + file, async () => {
@@ -1020,7 +1025,21 @@ export function read(a: Opt<'x'>, b: Add<'x'>, c: Clear<'x'>) {
       ].join('\n');
       const raw = parser.parse(source);
       const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
-      assert.equal(tree.rootNode.hasError, false);
+      // Nonliteral outer requests are rejected by both parsers. The inner
+      // literal request on line 8 must still produce a type-only dependency.
+      const lines = source.split('\n');
+      assertTypeScriptRejections(parser, file, [
+        [lines[7], 1141, true],
+        [lines[9], 1141, true],
+      ]);
+      assert.deepEqual(
+        [...new Set(tree.rootNode.descendantsOfType('ERROR').map((n) => n.startPosition.row + 1))],
+        [8, 10],
+      );
+      assert.equal(
+        parser.parse(lines.filter((_, i) => i !== 7 && i !== 9).join('\n')).rootNode.hasError,
+        false,
+      );
       const groups = typescriptProvider.emitScopeCaptures?.(source, file, tree) ?? [];
       assert.deepEqual(
         groups
@@ -1054,20 +1073,15 @@ export function read(a: Opt<'x'>, b: Add<'x'>, c: Clear<'x'>) {
           [9, false, undefined],
         ],
       );
-      for (const invalid of [
-        "function f(items: import('./m').Item\n[]) {}",
-        "let value: import('./m', options).Item[];",
-        "let value: import('./m',).Item[];",
-        "let value: import('./m')?.Item[];",
-        "const value = import('./m').Item[];",
-        "type Broken = import('./m').Item<number> && Other;",
-        "const broken = value as import('./m').Item[].field;",
-      ]) {
-        const input = parser.parse(invalid);
-        assert.ok(
-          (typescriptProvider.recoverParseTree?.(input, invalid) ?? input).rootNode.hasError,
-        );
-      }
+      assertTypeScriptRejections(parser, file, [
+        ["function f(items: import('./m').Item\n[]) {}", 1005, false],
+        ["let value: import('./m', options).Item[];", 1005, true],
+        ["let value: import('./m',).Item[];", 1005, true],
+        ["let value: import('./m')?.Item[];", 1005, true],
+        ["const value = import('./m').Item[];", 1011, true],
+        ["type Broken = import('./m').Item<number> && Other;", 1005, false],
+        ["const broken = value as import('./m').Item[].field;", 1005, false],
+      ]);
     },
   );
 
@@ -1151,17 +1165,21 @@ export function read(a: Opt<'x'>, b: Add<'x'>, c: Clear<'x'>) {
       const [signature] = tree.rootNode.descendantsOfType('constructor_type');
       assert.equal(signature?.childForFieldName('type')?.text, result);
     }
-    for (const operand of [
-      '(infer U\nextends string ? 1 : 0)',
-      '(a: infer U extends string ? 1 : 0) => void',
-      'new () => infer U\nextends string ? 1 : 0',
-      'new (a: infer U extends string ? 1 : 0) => void',
-      'new () => (infer U) extends string ? 1 :',
-    ]) {
-      const invalid = 'type A<T> = T extends ' + operand + ' ? U : never';
-      const raw = parser.parse(invalid);
-      assert.ok((typescriptProvider.recoverParseTree?.(raw, invalid) ?? raw).rootNode.hasError);
-    }
+    assertTypeScriptRejections(parser, file, [
+      ['type A<T> = T extends (infer U\nextends string ? 1 : 0) ? U : never', 1005, false],
+      [
+        'type A<T> = T extends (a: infer U extends string ? 1 : 0) => void ? U : never',
+        1005,
+        false,
+      ],
+      ['type A<T> = T extends new () => infer U\nextends string ? 1 : 0 ? U : never', 1005, false],
+      [
+        'type A<T> = T extends new (a: infer U extends string ? 1 : 0) => void ? U : never',
+        1005,
+        false,
+      ],
+      ['type A<T> = T extends new () => (infer U) extends string ? 1 : ? U : never', 1005, true],
+    ]);
   });
 }
 

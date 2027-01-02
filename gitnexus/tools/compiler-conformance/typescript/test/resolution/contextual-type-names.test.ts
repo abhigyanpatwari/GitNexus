@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { assertTypeScriptRejections } from './invalid-syntax.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -48,22 +49,22 @@ type Original = (${name});`;
       );
       assert.equal(typescriptProvider.recoverParseTree?.(fixed, source), fixed);
     }
-    for (const source of [
-      'type Bad = (void) => string;',
-      'type Bad = (true) => unknown;',
-      'type Bad = false.Item;',
-      'type Bad = (string) => void.Item;',
-      'type Bad = null.Item;',
-      'type Bad = ((string)) => number;',
-      'const invalid = (void) => true;',
-      'const broken = void.Item;',
-      'export {}; declare const await: any; class Child extends await {}',
-      'export {}; declare const await: any; export declare class Child extends await {}',
-    ]) {
-      const raw = parser.parse(source);
-      assert.equal(raw.rootNode.hasError, true, source);
-      assert.equal(typescriptProvider.recoverParseTree?.(raw, source), raw, source);
-    }
+    assertTypeScriptRejections(parser, file, [
+      ['type Bad = (void) => string;', 1005, true],
+      ['type Bad = (true) => unknown;', 1005, true],
+      ['type Bad = false.Item;', 1005, true],
+      ['type Bad = (string) => void.Item;', 1005, true],
+      ['type Bad = null.Item;', 1005, true],
+      ['type Bad = ((string)) => number;', 1005, true],
+      ['const invalid = (void) => true;', 1109, true],
+      ['const broken = void.Item;', 1109, true],
+      ['export {}; declare const await: any; class Child extends await {}', 1109, false],
+      [
+        'export {}; declare const await: any; export declare class Child extends await {}',
+        1097,
+        false,
+      ],
+    ]);
   });
 }
 

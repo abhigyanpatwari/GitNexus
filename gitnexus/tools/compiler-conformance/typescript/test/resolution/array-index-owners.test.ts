@@ -3028,6 +3028,88 @@ export function asserted(xs: [Entry]) { const i = 2 as number; xs[i]?.save() }`,
   );
 });
 
+it('selects the guarded array element at the saved read and on replay', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-guarded-array-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = await createFileResultsFixture(
+    root,
+    {
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { strict: true, types: [], noEmit: true },
+      }),
+      'app.ts': `class Item { draw() {} }
+class Other { draw() {} }
+class Box { slice(): Other[] { return [] } }
+export function copied(xs: (Item[] | undefined)) {
+  if (!xs) return;
+  const current = xs.slice(0)[0];
+  return current.draw();
+}
+export function direct(xs: (Item[]) | null) {
+  if (xs !== null) { /* present */ } else { return; }
+  const current = xs[0];
+  return current.draw();
+}
+export function reversed(xs?: Item[]) {
+  if (xs) {
+    const current = xs.reverse()[0];
+    return current.draw();
+  }
+}
+export function readonlyList(xs: ReadonlyArray<Item> | undefined) {
+  if (xs === undefined) return;
+  const current = xs.slice()?.[0];
+  return current.draw();
+}
+export function custom(xs: Box) {
+  const current = xs.slice()[0];
+  return current.draw();
+}`,
+    },
+    bundledParseWorker,
+  );
+  const expected = arrayCallSites(compilerReport(fixture.repo));
+  assert.equal(expected.length, 6);
+  for (const phase of ['cold', 'reuse'] as const)
+    comparePublishedCalls(expected, locatedCalls((await fixture.run(phase)).graph), []);
+});
+
+it('withholds the element when the native method is replaced or its argument is invalid', async () => {
+  await assertCachedCalls(
+    {
+      'app.ts': `class Item { draw() {} }
+class Other { draw() {} }
+export function replaced(xs: Item[], other: Other) {
+  xs.slice = () => [other];
+  const current = xs.slice()[0];
+  return current.draw();
+}
+export function maybe(xs: Item[], other: Other, flag: boolean) {
+  if (flag) xs.reverse = () => [other];
+  const current = xs.reverse()[0];
+  return current.draw();
+}
+export function invalid(xs: Item[]) {
+  const current = xs.slice('bad')[0];
+  return current.draw();
+}
+export function incomplete(xs: Item[] | undefined | null) {
+  if (xs === null) return;
+  const current = xs[0];
+  return current.draw();
+}`,
+    },
+    [],
+    ({ graph }) => {
+      // Absence of a call is meaningful only if both candidate methods were indexed.
+      for (const name of ['Item', 'Other'])
+        assert.ok(graph.getNode('Method:app.ts:' + name + '.draw#0'));
+      for (const name of ['replaced', 'maybe', 'invalid', 'incomplete'])
+        assert.ok(graph.getNode('Function:app.ts:' + name));
+    },
+  );
+});
+
 it('saved indexed calls through optional parameters use the project null mode on replay', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-saved-index-mode-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

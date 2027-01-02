@@ -377,6 +377,9 @@ function* docImportTags(tags: string) {
     if (type) {
       through = type.through;
       yield { kind, at, start: type.start, group: type.group };
+    } else if (kind === 'callback') {
+      // The parameter and return tags carry the callback's types.
+      yield { kind, at, start, group: undefined };
     } else if (/^(?:augments|extends|implements)$/u.test(kind)) {
       through = docTagContents(tags, start, true) ?? start;
     }
@@ -442,6 +445,15 @@ function leadingDocumentation(doc: SyntaxNode, context: DocImportContext) {
   return false;
 }
 
+function standaloneTypeDeclaration(tags: string) {
+  // Use the same tag boundaries as the import scanner. A quoted tag in
+  // an unattached type does not turn the comment into a declaration.
+  for (const { kind } of docImportTags(joinJsDocLines(tags, true))) {
+    if (kind === 'typedef' || kind === 'callback') return true;
+  }
+  return false;
+}
+
 function attachedTypeImport(doc: SyntaxNode, tags: string, context: DocImportContext) {
   const owner = doc.parent?.type;
   if (owner === 'await_expression' && awaitContext(doc) === 'script') return false;
@@ -449,7 +461,9 @@ function attachedTypeImport(doc: SyntaxNode, tags: string, context: DocImportCon
   for (let depth = 0; next?.type === 'comment' && depth < MAX_CHAIN_DEPTH; depth++)
     next = next.nextNamedSibling;
   if (!next)
-    return owner === 'program' && tags.includes('@typedef') && leadingDocumentation(doc, context);
+    return (
+      owner === 'program' && leadingDocumentation(doc, context) && standaloneTypeDeclaration(tags)
+    );
   if (next.type === 'comment') return false;
   if (owner === 'formal_parameters' || INLINE_DOC_TARGETS.has(next.type)) return true;
   if (next.type === 'expression_statement')

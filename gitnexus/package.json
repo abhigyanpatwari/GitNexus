@@ -146,7 +146,7 @@
     "tree-sitter-python": "0.25.0",
     "tree-sitter-ruby": "0.23.1",
     "tree-sitter-rust": "0.24.0",
-    "tree-sitter-typescript": "0.23.2",
+    "tree-sitter-typescript": "npm:tree-sitter-typescript-next@0.25.7",
     "uuid": "^14.0.0"
   },
   "optionalDependencies": {

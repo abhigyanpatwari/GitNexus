@@ -4,23 +4,51 @@ Each entry in `manifest.json` replaces one `<package>/prebuilds/<tuple>` binary.
 
 ## Grammars
 
-These five exact npm releases ship x86-64 binaries in their `linux-arm64`
-prebuild directories: C++ 0.23.4, Java 0.23.5, Ruby 0.23.1, JavaScript 0.23.1
-(the TypeScript dependency), and TypeScript 0.23.2. The direct JavaScript 0.25.0
-package is unaffected. See GitNexus issue #3599.
+C++ 0.23.4, Java 0.23.5, Ruby 0.23.1 and JavaScript 0.23.1 (the TypeScript
+dependency) ship x86-64 binaries in their `linux-arm64` prebuild directories.
+See GitNexus issue #3599. The `tree-sitter-typescript` dependency now aliases
+`tree-sitter-typescript-next@0.25.7` for modern TypeScript syntax. It ships
+native TypeScript and TSX support for all six targets, including Linux ARM64.
 
 `manifest.json` records each immutable npm tarball URL, SHA-512 integrity,
 SHA-256, upstream commit, unchanged source-file hashes, replacement SHA-256,
-and build inputs. All generated parser C and scanner sources remain upstream
-bytes. The TypeScript binary retains both TypeScript and TSX exports.
+and build inputs. The Linux architecture repairs use unchanged upstream
+parser C and scanner sources.
 
 The committed replacements were cross-built using GCC/G++ 13.3.0, binutils
 2.42, node-gyp 11.5.0, node-addon-api 8.9.2 and Node 22.23.1 headers. Although
 the build sysroot contains glibc 2.39, `readelf` confirms the outputs require
 only GLIBC 2.17, GLIBCXX 3.4.21 and CXXABI 1.3.9, with a non-executable stack.
-All six language exports loaded and parsed using tree-sitter 0.25.1 under ARM64
+The repaired grammars loaded and parsed using tree-sitter 0.25.1 under ARM64
 Node 22.18.0, 22.23.1 and 24.19.0 via QEMU 8.2.2 user emulation. This is emulated
 execution evidence; the packaged-install CI job supplies native ARM64 evidence.
+
+## JavaScript module exports
+
+The direct `tree-sitter-javascript@0.25.0` grammar rejects reserved words as
+module export names, for example `export * as class from './api.js'`. Its six
+prebuilds add the grammar's reserved words as explicit identifier alternatives
+in `_module_export_name`. A reserved word imported as a local binding still
+requires an alias. The scanner, node types and TypeScript dependency's private
+JavaScript grammar are unchanged by this correction.
+
+The lockfile pins the original npm tarball. The rebuild script checks the
+original grammar and generated sources, then builds the parser with a small
+Node-API 8 binding using the upstream language type tag. It compares each
+build against the committed binary. Bundle preparation checks all six SHA-256
+digests before writing any dependency. The upstream MIT license accompanies
+the binaries.
+
+To reproduce on Linux with the development dependencies installed, use
+Node 22.23.3 with its headers under `include/node`, tree-sitter CLI 0.25.10
+and Zig 0.13.0. From `gitnexus/` pass the absolute paths of the two tools.
+
+```sh
+node tools/javascript-grammar/rebuild.mjs /path/to/zig /path/to/tree-sitter
+```
+
+Only the maintainer rebuild needs those compilers. Remove this correction when an upstream release
+passes the JavaScript keyword-export cases without parser recovery.
 
 ## Runtime
 

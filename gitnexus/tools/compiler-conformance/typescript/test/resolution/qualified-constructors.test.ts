@@ -145,6 +145,37 @@ export function runtime(api: any) { return new api.Group().plain().read(); }`,
   assert.equal(counts.EXTENDS, 1);
 });
 
+it('keeps a non-null namespace on direct and saved construction across replay', async () => {
+  await assertCachedCalls(
+    {
+      'models.ts': `export class Group { read() { return 1; } }
+export namespace Parts { export class Item {} }`,
+      'app.ts': `import * as api from './models.js';
+class Group { read() { return 2; } }
+export function direct() { return new api!.Group().read(); }
+export function saved() { const g = new api!.Group(); return g.read(); }
+export function nested() { return new api!.Parts!.Item(); }
+export function opaque() { return new (api as any)!.Parts!.Item(); }
+export function shadow(api: any) { return new api!.Group().read(); }
+export function erased() { return new (api as any)!.Group().read(); }`,
+    },
+    [
+      'Function:app.ts:nested -> Class:models.ts:Parts.Item',
+      ...['direct', 'saved'].flatMap((fn) => [
+        'Function:app.ts:' + fn + ' -> Class:models.ts:Group',
+        'Function:app.ts:' + fn + ' -> Method:models.ts:Group.read#0',
+      ]),
+    ],
+    ({ graph }) =>
+      assert.ok(
+        graph.getRelationship(
+          'rel:CALLS:Function:app.ts:direct->Method:models.ts:Group.read#0:3:34:3:57',
+        ),
+        'The original call range includes the non-null assertion.',
+      ),
+  );
+});
+
 it('tracks constructor copies through data properties and saved receivers', async (t) => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'gitnexus-copied-constructor-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

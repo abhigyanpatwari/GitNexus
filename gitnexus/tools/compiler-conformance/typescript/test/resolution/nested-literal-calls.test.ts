@@ -32,7 +32,8 @@ export function maybe(flag=false){
   const selected=flag?old:next;
   return selected.reset()
 }`;
-  // A getter and a choice of two receivers provide no unique reset body.
+  // A stable getter supplies both callback bodies at the call. The
+  // choice of two different receivers still has no unique reset method.
   await assertLiteralSites({ 'one.ts': source, 'two.js': source }, [
     ['passive', 'reset@3:22#0', '5:2:5:13'],
     ['passive', 'go@3:13', '6:9:6:17', 'Property'],
@@ -41,6 +42,8 @@ export function maybe(flag=false){
     ['copied', 'first', '13:9:13:17'],
     ['read', 'reset@15:22#0', '17:2:17:13'],
     ['read', 'first', '18:9:18:17'],
+    ['getter', 'first', '22:9:22:20'],
+    ['getter', 'other', '22:9:22:20'],
   ]);
 });
 

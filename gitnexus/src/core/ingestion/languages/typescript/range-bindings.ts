@@ -22,12 +22,17 @@ import {
   findReceiverTypeBinding,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
-import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import {
+  matchingOpenParen,
+  splitTopLevelArguments,
+  typeApplicationArguments,
+} from '../../utils/template-arguments.js';
+import { isArrayElementIndex } from '../../utils/ecmascript-literals.js';
 import { awaitedBinding } from './awaited.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { normalizeDestructureParamType } from './param-destructuring.js';
 import { canonicalTypeScriptName } from './identifiers.js';
-import { declarationScope } from './module-kind.js';
+import { declarationScope, type ParamAccessGuard } from './module-kind.js';
 import {
   classArgumentMatch,
   inlineFieldBinding,
@@ -43,6 +48,7 @@ import { collectionGuard, guardedObjectMember } from './union-receiver.js';
 import { checksIndexedReads, projectAugmentsArray } from './global-declarations.js';
 import { validateTsIndexElement } from './index-operand.js';
 import {
+  arrayElement,
   atSource,
   boundIndexSignature,
   builtInContainer,
@@ -72,6 +78,7 @@ import {
 } from './iteration.js';
 import {
   TUPLE_BINDING_PREFIX,
+  isReadonlySequence,
   tupleElements,
   writtenArrayElement,
   widenedIndex,
@@ -228,6 +235,35 @@ function assignedTupleSource(
       });
 }
 
+function ungroupArrayType(type: string) {
+  // Avoid repeated scans on arbitrarily nested annotations.
+  for (let i = 0; i < 8 && type.startsWith('(') && matchingOpenParen(type) === 0; i++)
+    type = type.slice(1, -1).trim();
+  return type;
+}
+
+function parameterArrayType(source: TypeRef, guard: ParamAccessGuard | false | undefined) {
+  if (source.source !== 'parameter-annotation' || !source.declaredSpelling) return;
+  const type = ungroupArrayType(source.declaredSpelling);
+  if (!type.includes('|')) return type;
+  if (!guard) return;
+  if (
+    guard !== true &&
+    splitTopLevelArguments(type, '|').includes(guard === 'undefined' ? 'null' : 'undefined')
+  )
+    return;
+  return ungroupArrayType(stripNullableUnion(type));
+}
+
+function guardedArraySpelling(
+  source: TypeRef,
+  guard: ParamAccessGuard,
+  indexes: ScopeResolutionIndexes,
+) {
+  const array = parameterArrayType(source, guard);
+  return array && arrayElement(array, source, indexes) ? array : undefined;
+}
+
 function projectedBinding(
   scope: ScopeId,
   binding: TypeRef,
@@ -235,6 +271,7 @@ function projectedBinding(
   indexes: ScopeResolutionIndexes,
   inlineTuples?: Map<string, readonly string[]>,
   parameter?: string,
+  guard?: ParamAccessGuard | false,
 ): TypeRef | undefined {
   const colon = marker.indexOf(':');
   const rest = marker.startsWith('*');
@@ -252,6 +289,8 @@ function projectedBinding(
     : binding;
   if (!source) return;
   let spelling = byValue ? (source.declaredSpelling ?? source.rawName) : name;
+  if (byValue && indexed && guard)
+    spelling = guardedArraySpelling(source, guard, indexes) ?? spelling;
   const projection = {
     inlineTuples,
     indexed,
@@ -840,6 +879,84 @@ function mapLookupValue(source: TypeRef, indexes: ScopeResolutionIndexes, actual
   return { def, declaredSpelling: value, source: resolved.source };
 }
 
+function arrayMethodReceiver(site: ReferenceSite) {
+  if (site.name !== 'slice' && site.name !== 'reverse') return;
+  if (site.receiverChain || site.spreadArguments || site.arity > (site.name === 'slice' ? 2 : 0))
+    return;
+  if (
+    site.arity &&
+    (site.argumentTypes?.length !== site.arity ||
+      site.argumentTypes.some((value) => value !== 'number' && value !== 'undefined'))
+  )
+    return;
+  return site.explicitReceiver?.name;
+}
+
+// A built-in slice or reverse preserves the array element type without a
+// project method to select. Keep project-defined calls on the normal path.
+export function bindSavedArrayElement(
+  site: ReferenceSite,
+  uses: readonly (ReferenceSite | CallResultAssignmentSite)[],
+  indexes: ScopeResolutionIndexes,
+  facts: ReturnType<typeof declarationScope>,
+) {
+  const name = arrayMethodReceiver(site);
+  if (!name) return false;
+  const use = uses[0];
+  if (
+    uses.length !== 1 ||
+    !('callSite' in use) ||
+    (use.element !== 'index' && use.element !== 'index-access')
+  )
+    return false;
+  const path = facts?.indexedResults?.[sourceRangeKey(site.atRange)];
+  const key = path?.length === 1 && path[0].kind === 'literal' && path[0].value;
+  if (!key || !key.startsWith('n:p:')) return false;
+  const index = Number(key.slice(4));
+  if (!isArrayElementIndex(index)) return false;
+  const source = findReceiverTypeBinding(site.inScope, name, indexes, {
+    purpose: 'value',
+    position: site.atRange,
+  });
+  if (!source?.bindingRange || projectAugmentsArray(source.declaredAtScope, indexes)) return false;
+  const guard = facts.savedIndexGuards?.[site.atRange.startLine + ':' + site.atRange.startCol];
+  if (guard === undefined) return false;
+  const parameter = source.bindingRange.startLine + ':' + source.bindingRange.startCol;
+  if (
+    facts.receiverGuards?.optionalParameters?.[parameter] &&
+    guard !== true &&
+    guard !== 'undefined'
+  )
+    return false;
+  const type = parameterArrayType(source, guard);
+  if (
+    !type ||
+    !arrayElement(type, source, indexes) ||
+    (site.name === 'reverse' && isReadonlySequence(type))
+  )
+    return false;
+  const scope = indexes.scopeTree.getScope(use.inScope);
+  if (!scope || scope.typeBindingTakeovers?.has(use.lhs) || scope.typeBindings.has(use.lhs))
+    return false;
+  const result = projectedSlot(
+    {
+      rawName: name,
+      declaredAtScope: use.inScope,
+      source: 'assignment-inferred',
+      bindingRange: use.callSite,
+    },
+    source,
+    type,
+    index,
+    false,
+    indexes,
+    { indexed: true, checked: checksIndexedReads(use.inScope, indexes) },
+  );
+  if (!result) return false;
+  (scope.typeBindings as Map<string, TypeRef>).set(use.lhs, storedTupleReceiver(result));
+  return true;
+}
+
 export function mapLookupResult(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
@@ -1045,12 +1162,15 @@ function populateFileRangeBindings(file: ParsedFile, indexes: ScopeResolutionInd
   let inlineTuples: Map<string, readonly string[]> | undefined;
   function projectTuple(scope: ScopeId, binding: TypeRef, spelling: string) {
     inlineTuples ??= new Map();
+    const range = binding.bindingRange;
     return projectedBinding(
       scope,
       binding,
       spelling.slice(TUPLE_BINDING_PREFIX.length),
       indexes,
       inlineTuples,
+      undefined,
+      range ? declarations?.savedIndexGuards?.[range.startLine + ':' + range.startCol] : undefined,
     );
   }
   let positional = false;

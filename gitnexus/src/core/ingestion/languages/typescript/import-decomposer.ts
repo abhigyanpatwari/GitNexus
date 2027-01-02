@@ -288,6 +288,10 @@ function rememberExportedAssignment(root: SyntaxNode, source: string, end: numbe
     statement.parent?.type !== 'program'
   )
     return false;
+  return rememberRequireExport(statement);
+}
+
+function rememberRequireExport(statement: SyntaxNode) {
   const clause = findChild(statement, 'import_require_clause');
   const name = clause && findChild(clause, 'identifier');
   const specifier = clause && extractSource(clause);
@@ -355,6 +359,18 @@ function validDeferredCall(call: SyntaxNode, at: number, end: number): boolean {
     importTypeMember(call)
   )
     return false;
+  return validDeferredArguments(args);
+}
+
+/** The grammar represents import.defer as a meta property, like import.meta. */
+export function deferredImportCall(call: SyntaxNode): boolean {
+  const fn = call.childForFieldName('function');
+  if (fn?.type !== 'meta_property' || fn.lastChild?.type !== 'defer' || call.hasError) return false;
+  const args = call.childForFieldName('arguments');
+  return !!args && !importTypeMember(call) && validDeferredArguments(args);
+}
+
+function validDeferredArguments(args: SyntaxNode): boolean {
   // One or two arguments, with an optional trailing comma and no holes.
   const values = args.children.filter((node) => node.type !== 'comment').slice(1, -1);
   return (
@@ -558,9 +574,14 @@ export function dynamicImportAllowsCode(options: SyntaxNode): boolean {
 }
 
 export function isDataModuleRequest(statement: SyntaxNode, attribute?: SyntaxNode): boolean {
-  if (!attribute && statement.type === 'export_statement')
-    return recoveredDataExports.get(statement.tree)?.has(statement.startIndex) === true;
-  if (!attribute && !statement.text.includes('with')) return false;
+  // Recovered exports keep the clause out of the tree. Native ones have
+  // the same import_attribute child as an import declaration.
+  if (
+    !attribute &&
+    statement.type === 'export_statement' &&
+    recoveredDataExports.get(statement.tree)?.has(statement.startIndex)
+  )
+    return true;
   const clause = attribute ?? findChild(statement, 'import_attribute');
   return clause?.firstChild?.type === 'with' && hasDataAttributes(clause.lastNamedChild);
 }
@@ -597,29 +618,53 @@ function resolutionModeValue(value: SyntaxNode): Capture | null {
 }
 
 /**
- * Decompose an import anchor. Handles three node types:
+ * Decompose static imports, re-exports, dynamic calls and inline type imports.
  *
  *   - `import_statement`             : all static import forms (incl. side-effect)
  *   - `export_statement` (w/ source) : re-exports
  *   - `call_expression` (import fn)  : dynamic `import()`
+ *   - `import_type`                  : erased type dependency
  */
 export function splitImportStatement(
   stmtNode: SyntaxNode,
   exportEvidence?: EsmExportEvidence,
 ): CaptureMatch[] {
   if (stmtNode.type === 'call_expression') return splitDynamicImport(stmtNode);
+  if (stmtNode.type === 'import_type') return splitImportType(stmtNode);
   const importing = stmtNode.type === 'import_statement';
   if (!importing && stmtNode.type !== 'export_statement') return [];
-  let matches = importing ? splitImport(stmtNode) : splitReexport(stmtNode);
-  if (importing && exportEvidence?.localSpecifiers && stmtNode.parent?.type === 'program') {
-    if (!matches.length) rememberAssignmentAliases(stmtNode, exportEvidence.localSpecifiers);
-    else matches = matches.concat(forwardedImportMatches(matches, exportEvidence.localSpecifiers));
-  }
+  const matches = importing
+    ? moduleImportMatches(stmtNode, exportEvidence)
+    : splitReexport(stmtNode);
   if (isDataModuleRequest(stmtNode)) return dataModuleMatches(stmtNode, matches);
   const loader = matches[0]?.['@import.type-only'] && typeImportLoader(stmtNode);
   if (!loader) return matches;
   return matches.map((match) =>
     match['@import.type-only'] ? { ...match, '@import.loader': loader } : match,
+  );
+}
+
+function moduleImportMatches(statement: SyntaxNode, evidence?: EsmExportEvidence): CaptureMatch[] {
+  const matches = splitImport(statement);
+  if (!isModuleImport(statement)) return matches;
+  // A native export import publishes the same namespace and aliases as
+  // the recovered form, after the local loader has checked the binding.
+  if (statement.parent?.type === 'export_statement') rememberRequireExport(statement);
+  const aliases = evidence?.localSpecifiers;
+  if (!aliases) return matches;
+  if (matches.length) return matches.concat(forwardedImportMatches(matches, aliases));
+  rememberAssignmentAliases(statement, aliases);
+  return matches;
+}
+
+function isModuleImport(statement: SyntaxNode): boolean {
+  const parent = statement.parent;
+  if (parent?.type === 'program') return true;
+  return (
+    parent?.type === 'export_statement' &&
+    parent.parent?.type === 'program' &&
+    !parent.hasError &&
+    parent.childForFieldName('declaration')?.id === statement.id
   );
 }
 
@@ -1397,6 +1442,14 @@ export function importTypeNameMatcher(root: SyntaxNode, prefixLength: number, al
 }
 
 export function typeImportOptions(call: SyntaxNode): Capture | null | undefined {
+  if (call.type === 'import_type') {
+    if (call.childForFieldName('source')?.type !== 'string') return null;
+    // In import(import('./key').Name).Value a damaged qualifier can span
+    // the outer ')'. Keep just the complete inner module request.
+    if (call.hasError && !completeInnerImport(call)) return null;
+    const options = call.childForFieldName('attributes');
+    return options ? importAttributesMode(options) : undefined;
+  }
   const args = call.childForFieldName('arguments');
   if (!args || args.hasError) return null;
   const tokens = args.children.filter((node) => node.type !== 'comment');
@@ -1404,6 +1457,19 @@ export function typeImportOptions(call: SyntaxNode): Capture | null | undefined 
   if (tokens.length === 3) return;
   const options = tokens[3];
   if (tokens.length !== 5 || tokens[2].type !== ',' || options.type !== 'object') return null;
+  return importAttributesMode(options);
+}
+
+function completeInnerImport(call: SyntaxNode): boolean {
+  if (!call.childForFieldName('qualifier')?.hasError) return false;
+  for (const child of call.children) {
+    if (child.hasError || child.isMissing) return false;
+    if (child.type === ')') return true;
+  }
+  return false;
+}
+
+function importAttributesMode(options: SyntaxNode): Capture | null | undefined {
   const [clause, extra] = options.namedChildren.filter((node) => node.type !== 'comment');
   if (extra || clause?.type !== 'pair' || clause.childForFieldName('key')?.text !== 'with')
     return null;
@@ -1433,7 +1499,47 @@ export function literalModuleSpecifier(node: SyntaxNode): string | undefined {
   if (node.type === 'string' || node.type === 'template_string') return literalMethodName(node);
 }
 
+/** An import_type includes the qualifier and type arguments. The request
+ * ends at its own closing parenthesis, even with nested import types. */
+export function importRequest(call: SyntaxNode): Capture {
+  const request = nodeToCapture('@import.statement', call);
+  if (call.type !== 'import_type') return request;
+  const close = call.children.find((child) => child.type === ')');
+  if (!close || close.endIndex === call.endIndex) return request;
+  const end = close.endPosition;
+  return {
+    ...request,
+    range: { ...request.range, endLine: end.row + 1, endCol: end.column },
+    text: request.text.slice(0, close.endIndex - call.startIndex),
+  };
+}
+
+function splitImportType(call: SyntaxNode, literal?: string): CaptureMatch[] {
+  const loader = typeImportOptions(call);
+  if (loader === null) return [];
+  const specifier = call.childForFieldName('source');
+  const source = literal ?? (specifier && literalModuleSpecifier(specifier));
+  if (source == null) return [];
+  // Scope extraction selects the widest import marker as its anchor.
+  // Keep all of them inside the request, before any qualifier or type argument.
+  const request = importRequest(call);
+  const part = (name: string, text: string): Capture => ({ name, text, range: request.range });
+  const match = {
+    '@import.statement': request,
+    '@import.kind': part('@import.kind', 'side-effect'),
+    '@import.source': part('@import.source', source),
+    '@import.name': part('@import.name', ''),
+    '@import.type-only': part('@import.type-only', ''),
+  };
+  return [loader ? { ...match, '@import.loader': loader } : match];
+}
+
 function splitDynamicImport(callNode: SyntaxNode): CaptureMatch[] {
+  if (
+    callNode.childForFieldName('function')?.type === 'meta_property' &&
+    !deferredImportCall(callNode)
+  )
+    return [];
   // `call_expression` shape for dynamic imports:
   //   function: (import)                   — named leaf node in tree-sitter-typescript
   //   arguments: (arguments (string) ...)  — first arg is the path
@@ -1466,18 +1572,7 @@ function splitDynamicImport(callNode: SyntaxNode): CaptureMatch[] {
 
   const source = literalModuleSpecifier(firstArg);
   if (source !== undefined) {
-    if (importTypeMember(callNode)) {
-      const loader = typeImportOptions(callNode);
-      if (loader === null) return [];
-      const match = buildImportMatch(callNode, {
-        kind: 'side-effect',
-        source,
-        name: '',
-        atNode: callNode,
-        typeOnly: true,
-      });
-      return [loader ? { ...match, '@import.loader': loader } : match];
-    }
+    if (importTypeMember(callNode)) return splitImportType(callNode, source);
     return [
       buildImportMatch(callNode, {
         kind: 'dynamic',

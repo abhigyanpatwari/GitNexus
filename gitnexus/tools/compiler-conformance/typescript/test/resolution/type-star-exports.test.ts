@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { assertTypeScriptRejections } from './invalid-syntax.js';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { parse } from '@babel/parser';
@@ -365,26 +366,30 @@ test('recovers a contextual export with one value or overload set', async () => 
       assert.equal(spec?.childForFieldName('name')?.text, 'type', text);
       assert.equal(spec?.startIndex, text.indexOf('export { type') + 'export { '.length, text);
     }
-    for (const text of [
-      'interface type {} const type = 1; function type() {} export { type };',
-      'type type = number; const type = 1; type type = string; export { type };',
-      'class type {} type type = number; export { type };',
-      'type type = string; enum type { Red } export { type };',
-      'interface type {} const type = 1; export { type, type };',
-      'function type() {} function type() {} export { type };',
-      'function type(): void; function type(x: number): void; export { type };',
-      'function type(): void; const gap = 1; function type() {} export { type };',
-      'function type(): void; function other(): void; function type() {} export { type };',
-      'declare function type(): void; function type() {} export { type };',
-      'export function type(): void; function type() {} export { type as run };',
-      'function type(): void; function type() {} const type = 1; export { type };',
-      'export function type(): void; export function type() {} export { type };',
-      'export function type(): void; export default function type() {} export { type };',
-    ]) {
-      const raw = parser.parse(text);
-      assert.ok(raw.rootNode.hasError, text);
-      assert.ok((typescriptProvider.recoverParseTree?.(raw, text) ?? raw) === raw, text);
-    }
+    assertTypeScriptRejections(parser, file, [
+      ['interface type {} const type = 1; function type() {} export { type };', 2300, false],
+      ['type type = number; const type = 1; type type = string; export { type };', 2451, false],
+      ['class type {} type type = number; export { type };', 2300, false],
+      ['type type = string; enum type { Red } export { type };', 2567, false],
+      ['interface type {} const type = 1; export { type, type };', 2300, false],
+      ['function type() {} function type() {} export { type };', 2393, false],
+      ['function type(): void; function type(x: number): void; export { type };', 2391, false],
+      ['function type(): void; const gap = 1; function type() {} export { type };', 2391, false],
+      [
+        'function type(): void; function other(): void; function type() {} export { type };',
+        2391,
+        false,
+      ],
+      ['declare function type(): void; function type() {} export { type };', 2384, false],
+      ['export function type(): void; function type() {} export { type as run };', 2383, false],
+      ['function type(): void; function type() {} const type = 1; export { type };', 2300, false],
+      ['export function type(): void; export function type() {} export { type };', 2323, false],
+      [
+        'export function type(): void; export default function type() {} export { type };',
+        2484,
+        false,
+      ],
+    ]);
   }
 });
 

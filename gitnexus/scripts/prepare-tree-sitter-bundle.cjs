@@ -6,7 +6,7 @@
  * ABI-compatible grammars still advertise older runtime peers, so bundling
  * alone leaves an invalid dependency tree. Admit only the runtime version we
  * tested, in only the audited manifests below. Audited upstream Linux
- * binaries that cannot load on a supported host are replaced before packing.
+ * binaries and the JavaScript grammar correction are installed before packing.
  */
 const fs = require('node:fs');
 const path = require('node:path');
@@ -24,7 +24,7 @@ const AUDITED_PEERS = new Map([
   ['tree-sitter-ruby@0.23.1', '^0.21.1'],
   ['tree-sitter-rust@0.24.0', '^0.22.1'],
   ['tree-sitter-javascript@0.23.1', '^0.21.1'],
-  ['tree-sitter-typescript@0.23.2', '^0.21.0'],
+  ['tree-sitter-typescript-next@0.25.7', '^0.25.0'],
 ]);
 // The runtime's Linux prebuilds need a newer libstdc++ than Ubuntu 22.04 and
 // Debian 12 provide (#4165). The grammars put x86-64 bytes in linux-arm64.
@@ -36,9 +36,27 @@ const REPAIRS = new Set([
   'tree-sitter-java@0.23.5/linux-arm64',
   'tree-sitter-ruby@0.23.1/linux-arm64',
   'tree-sitter-javascript@0.23.1/linux-arm64',
-  'tree-sitter-typescript@0.23.2/linux-arm64',
+]);
+// The direct grammar needs IdentifierName in module exports on every host.
+// Keep this distinct from the Linux-only architecture repair for nested 0.23.1.
+const JAVASCRIPT = 'tree-sitter-javascript@0.25.0';
+const JAVASCRIPT_HASHES = new Map([
+  ['linux-x64', '5eee4838fa921e4dd239fdad032c44c997a29b9f56e9b4d4464e72f217e1f73a'],
+  ['linux-arm64', '4c7ccbe4770dcf5a04a7c6a568f5ed119c456ad47298481281a06d5062242e2b'],
+  ['darwin-x64', 'ebbc5faf55956fb350d9d8dd6845b359492f8237bab93cab605f3dd1e0250eff'],
+  ['darwin-arm64', '27b0f8be67ed004b933db9ab28e036ba7b4d3c9119023186c6406c41fee5b37e'],
+  ['win32-x64', '25cddefc61249e5f67ec429df6bcfd59d1e76bf56d2398db213265f4826e44a3'],
+  ['win32-arm64', '023dfe3812c0312421820e30ed47a79b4e5655a15b2baf8f0ce5e91fffe6b7d9'],
 ]);
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+
+function readBinary(file, slot, sha256) {
+  const bytes = fs.readFileSync(file);
+  if (createHash('sha256').update(bytes).digest('hex') !== sha256) {
+    throw new Error(`Bundled prebuild checksum mismatch: ${slot}`);
+  }
+  return bytes;
+}
 
 // Maps each repaired `name@version` to its replacement binaries by tuple.
 function readRepairs(packageRoot) {
@@ -63,24 +81,35 @@ function readRepairs(packageRoot) {
     ) {
       throw new Error(`Unexpected bundled prebuild: ${slot}`);
     }
-    const bytes = fs.readFileSync(path.join(root, entry.file));
-    if (createHash('sha256').update(bytes).digest('hex') !== entry.sha256) {
-      throw new Error(`Bundled prebuild checksum mismatch: ${slot}`);
-    }
+    const bytes = readBinary(path.join(root, entry.file), slot, entry.sha256);
     if (!isNapiSharedObject(bytes, entry.tuple)) {
       throw new Error(`Bundled prebuild has the wrong format or architecture: ${slot}`);
     }
     repairs.set(identity, binaries.set(entry.tuple, bytes));
   }
-  return repairs;
+  const javascript = new Map();
+  for (const [tuple, sha256] of JAVASCRIPT_HASHES) {
+    const file = path.join(root, JAVASCRIPT, tuple, 'tree-sitter-javascript.node');
+    javascript.set(tuple, readBinary(file, `${JAVASCRIPT}/${tuple}`, sha256));
+  }
+  return repairs.set(JAVASCRIPT, javascript);
 }
 
-function prepareTreeSitterBundle(
-  packageRoot = path.resolve(__dirname, '..'),
-  { forPublication = false } = {},
-) {
-  const modulesRoot = path.join(packageRoot, 'node_modules');
-  const manifest = readJson(path.join(packageRoot, 'package.json'));
+// Package managers can hard-link installed files to their shared store.
+// Replace only this installation's directory entry and leave the store intact.
+function writePreparedFile(target, bytes) {
+  if (fs.readFileSync(target).equals(bytes)) return;
+  const work = fs.mkdtempSync(path.join(path.dirname(target), '.gitnexus-'));
+  try {
+    const file = path.join(work, 'replacement');
+    fs.writeFileSync(file, bytes, { mode: fs.statSync(target).mode });
+    fs.renameSync(file, target);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
+function validateGrammarPins(manifest, modulesRoot) {
   if (manifest.dependencies['tree-sitter'] !== RUNTIME) {
     throw new Error(`Tree-sitter bundle is only validated for runtime ${RUNTIME}`);
   }
@@ -97,15 +126,54 @@ function prepareTreeSitterBundle(
       throw new Error(`${name} must be bundled; consumers do not inherit npm overrides`);
     }
     const installed = readJson(path.join(modulesRoot, name, 'package.json'));
-    if (installed.version !== manifest.dependencies[name]) {
+    const identity = `${installed.name}@${installed.version}`;
+    const pin = name === 'tree-sitter-typescript' ? `npm:${identity}` : installed.version;
+    if (
+      pin !== manifest.dependencies[name] ||
+      (name === 'tree-sitter-typescript' && identity !== 'tree-sitter-typescript-next@0.25.7') ||
+      (name === 'tree-sitter-javascript' && identity !== JAVASCRIPT)
+    ) {
       throw new Error(`${name}: installed version differs from the exact package.json pin`);
     }
   }
+}
 
-  const repairs = readRepairs(packageRoot);
-  const repaired = [];
+function isPackageDirectory(entry, dir) {
+  if (entry.isDirectory()) return true;
+  return entry.isSymbolicLink() && fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory();
+}
+
+function collectBundlePackages(modulesRoot, repairs) {
+  const repaired = [
+    {
+      dir: fs.realpathSync(path.join(modulesRoot, 'tree-sitter-javascript')),
+      name: 'tree-sitter-javascript',
+      identity: JAVASCRIPT,
+    },
+  ];
   const patches = [];
   const visited = new Set();
+  function inspectPackage(dir) {
+    const file = path.join(dir, 'package.json');
+    if (!fs.existsSync(file)) return;
+    const pkg = readJson(file);
+    const identity = `${pkg.name}@${pkg.version}`;
+    // Only the direct JavaScript dependency above gets the syntax correction.
+    if (identity !== JAVASCRIPT && repairs.has(identity)) {
+      repaired.push({ dir, name: pkg.name, identity });
+    }
+    const original = AUDITED_PEERS.get(identity);
+    if (!original) return;
+    // Also accept bundles prepared before peers were pinned exactly, so
+    // an existing checkout can migrate through ordinary npm install.
+    const accepted = [original, `${original} || ${RUNTIME}`, RUNTIME];
+    if (!accepted.includes(pkg.peerDependencies?.['tree-sitter'])) {
+      throw new Error(`Unexpected tree-sitter peer metadata for ${identity}`);
+    }
+    pkg.peerDependencies['tree-sitter'] = RUNTIME;
+    patches.push({ file, pkg });
+  }
+
   function visit(modules) {
     if (!fs.existsSync(modules)) return;
     modules = fs.realpathSync(modules);
@@ -114,12 +182,7 @@ function prepareTreeSitterBundle(
     for (const entry of fs.readdirSync(modules, { withFileTypes: true })) {
       if (entry.name.startsWith('.')) continue;
       const dir = path.join(modules, entry.name);
-      if (
-        !entry.isDirectory() &&
-        (!entry.isSymbolicLink() || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory())
-      ) {
-        continue;
-      }
+      if (!isPackageDirectory(entry, dir)) continue;
       if (entry.name.startsWith('@')) {
         visit(dir);
         continue;
@@ -127,23 +190,7 @@ function prepareTreeSitterBundle(
       const realDir = fs.realpathSync(dir);
       if (visited.has(realDir)) continue;
       visited.add(realDir);
-      const file = path.join(realDir, 'package.json');
-      if (fs.existsSync(file)) {
-        const pkg = readJson(file);
-        const identity = `${pkg.name}@${pkg.version}`;
-        if (repairs.has(identity)) repaired.push({ dir: realDir, name: pkg.name, identity });
-        const original = AUDITED_PEERS.get(identity);
-        if (original) {
-          // Also accept bundles prepared before peers were pinned exactly, so
-          // an existing checkout can migrate through ordinary npm install.
-          const accepted = [original, `${original} || ${RUNTIME}`, RUNTIME];
-          if (!accepted.includes(pkg.peerDependencies?.['tree-sitter'])) {
-            throw new Error(`Unexpected tree-sitter peer metadata for ${pkg.name}@${pkg.version}`);
-          }
-          pkg.peerDependencies['tree-sitter'] = RUNTIME;
-          patches.push({ file, pkg });
-        }
-      }
+      inspectPackage(realDir);
       visit(path.join(realDir, 'node_modules'));
       // pnpm links packages into node_modules but places their dependencies
       // beside the real package. Follow that container without traversing the
@@ -158,9 +205,32 @@ function prepareTreeSitterBundle(
   if (patches.length !== AUDITED_PEERS.size || identities.size !== AUDITED_PEERS.size) {
     throw new Error('Tree-sitter dependency layout changed; revalidate the audited peer manifests');
   }
+  return { repaired, patches };
+}
 
-  const binaries = [];
+// node-gyp-build prefers local builds, even those for a publisher's other
+// architecture. Preserve consumer source builds during ordinary postinstall.
+function publicationShadows(dir) {
   const shadows = [];
+  for (const mode of ['Release', 'Debug']) {
+    const build = path.join(dir, 'build', mode);
+    if (!fs.existsSync(build)) continue;
+    for (const file of fs.readdirSync(build)) {
+      if (file.endsWith('.node')) shadows.push(path.join(build, file));
+    }
+  }
+  return shadows;
+}
+
+function prepareTreeSitterBundle(
+  packageRoot = path.resolve(__dirname, '..'),
+  { forPublication = false } = {},
+) {
+  const modulesRoot = path.join(packageRoot, 'node_modules');
+  validateGrammarPins(readJson(path.join(packageRoot, 'package.json')), modulesRoot);
+  const repairs = readRepairs(packageRoot);
+  const { repaired, patches } = collectBundlePackages(modulesRoot, repairs);
+  const binaries = [];
   for (const { dir, name, identity } of repaired) {
     for (const [tuple, bytes] of repairs.get(identity)) {
       const target = path.join(dir, 'prebuilds', tuple, `${name}.node`);
@@ -174,28 +244,22 @@ function prepareTreeSitterBundle(
       }
       binaries.push({ target, bytes });
     }
-    if (forPublication) {
-      // node-gyp-build prefers local build outputs over prebuilds, even when
-      // those outputs were compiled on the publisher's other architecture.
-      // Preserve legitimate consumer source builds during ordinary postinstall.
-      for (const mode of ['Release', 'Debug']) {
-        const build = path.join(dir, 'build', mode);
-        if (fs.existsSync(build)) {
-          for (const file of fs.readdirSync(build)) {
-            if (file.endsWith('.node')) shadows.push(path.join(build, file));
-          }
-        }
-      }
-    }
   }
+  // TypeScript ships its own ARM64 binary now, but a local build can still
+  // shadow the packaged prebuilds just as it did before the upgrade.
+  const shadows = forPublication
+    ? [path.join(modulesRoot, 'tree-sitter-typescript'), ...repaired.map(({ dir }) => dir)].flatMap(
+        publicationShadows,
+      )
+    : [];
 
   // Validate the complete set before writing, so dependency drift cannot leave
   // a partially prepared bundle behind. Repeated pack operations are idempotent.
   for (const { file, pkg } of patches) {
-    fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
+    writePreparedFile(file, Buffer.from(JSON.stringify(pkg, null, 2) + '\n'));
   }
   for (const { target, bytes } of binaries) {
-    if (!fs.readFileSync(target).equals(bytes)) fs.writeFileSync(target, bytes);
+    writePreparedFile(target, bytes);
   }
   for (const file of shadows) fs.unlinkSync(file);
   return patches.map(({ pkg }) => `${pkg.name}@${pkg.version}`);

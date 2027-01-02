@@ -39,8 +39,10 @@ import {
 import { lastOperand, propertyValueNode } from './property-assignment-loop.js';
 import {
   conditionName,
+  conditionalMemberStore,
   containsNode,
   expressionBranch,
+  guardedWriterCall,
   inertDeclaration,
   initialSpreadFields,
   invocationSite,
@@ -819,7 +821,15 @@ export type AliasWrite<Scope> = {
 
 // Only one possible named write can retain an unwritten path. Multiple
 // writes or an unknown key require the conservative replacement check.
-type MemberWrite = number | { at: number; from: number; until: number; inline: boolean };
+type MemberWrite =
+  | number
+  | {
+      at: number;
+      from: number;
+      until: number;
+      inline: boolean;
+      alternatives?: readonly [SyntaxNode, SyntaxNode];
+    };
 type MemberWrites = Map<string | undefined, MemberWrite>;
 
 export function literalWriteOffset(write?: MemberWrite, position?: number) {
@@ -1124,6 +1134,20 @@ function assignmentPattern(node: SyntaxNode | null | undefined) {
   return node?.type === 'object_pattern' || node?.type === 'array_pattern';
 }
 
+// With no intervening statement, the initializer of the preceding const
+// is still the source of a destructuring assignment. A later read could
+// instead observe changes through another reference to the same object.
+function adjacentPatternSource(value: SyntaxNode, write: SyntaxNode) {
+  const statement = outerParenthesizedExpression(write).parent;
+  if (statement?.type !== 'expression_statement') return;
+  const previous = statement.previousNamedSibling;
+  if (previous?.firstChild?.type !== 'const' || previous.namedChildCount !== 1) return;
+  const binding = previous.firstNamedChild;
+  const name = binding?.childForFieldName('name');
+  if (name?.type !== 'identifier' || name.text !== value.text) return;
+  return propertyValueNode(binding?.childForFieldName('value') ?? undefined);
+}
+
 function singlePatternStore(pattern: SyntaxNode, value: SyntaxNode) {
   if (pattern.namedChildCount !== 1 || value.namedChildCount !== 1) return;
   const field = pattern.firstNamedChild;
@@ -1151,6 +1175,8 @@ function callableAssignment(write: SyntaxNode) {
   let left = propertyValueNode(write.childForFieldName('left') ?? undefined);
   let right = propertyValueNode(write.childForFieldName('right') ?? undefined);
   if (left && right && assignmentPattern(left)) {
+    if (right.type === 'identifier') right = adjacentPatternSource(right, write);
+    if (!right) return;
     const store = singlePatternStore(left, right);
     if (!store) return;
     ({ left, right } = store);
@@ -1218,6 +1244,7 @@ function literalInvocation(member: SyntaxNode | null | undefined) {
 
 export interface LiteralReceivers<Scope> {
   readonly builtinAssign?: (scope: Scope) => boolean;
+  readonly storedCallback?: (value: SyntaxNode, scope: Scope) => SyntaxNode | undefined;
   /** Numeric keys in scripts depend on the file's strictness. */
   readonly filePath?: string;
   readonly returned?: ReturnedCallables;
@@ -1616,17 +1643,32 @@ function storedReceiver(prior: SyntaxNode | null, read: SyntaxNode, value: Synta
   );
 }
 
+type IdentityMethod = {
+  method: SyntaxNode;
+  self: true;
+  key?: never;
+  write?: never;
+  read?: never;
+  from?: never;
+};
+
 // A method may install a sibling as another writer. Only a single store
 // and an optional inert return can be replayed at the invocation site.
-function methodStore(method: SyntaxNode) {
+function methodStore(method: SyntaxNode): IdentityMethod | ReturnType<typeof methodAssignment> {
   if (!simpleLiteralParameters(method)) return;
   const body = method.childForFieldName('body');
   if (!body || body.namedChildCount > 3) return;
   let statement = body.lastNamedChild;
+  const self = statement?.type === 'return_statement' && statement.firstNamedChild?.type === 'this';
   if (statement?.type === 'return_statement') {
-    if (statement.firstNamedChild?.type !== 'string') return;
+    if (!self && statement.firstNamedChild?.type !== 'string') return;
     statement = statement.previousNamedSibling;
+    if (self && !statement) return { method, self };
   }
+  return methodAssignment(method, statement, self);
+}
+
+function methodAssignment(method: SyntaxNode, statement: SyntaxNode | null, self: boolean) {
   if (
     statement?.type !== 'expression_statement' ||
     statement.previousNamedSibling?.previousNamedSibling
@@ -1640,11 +1682,11 @@ function methodStore(method: SyntaxNode) {
   if (!read || member.type !== 'member_expression' || !value) return;
   const key = literalMemberName(member);
   if (!key || !storedReceiver(statement.previousNamedSibling, read, value)) return;
-  if (value.type === 'identifier') return { method, write, read, key };
+  if (value.type === 'identifier') return { method, write, read, key, self };
   if (value.type !== 'member_expression' || value.childForFieldName('object')?.type !== 'this')
     return;
   const from = literalMemberName(value);
-  if (from) return { method, write, read, key, from };
+  if (from) return { method, write, read, key, from, self };
 }
 
 // Only the last store survives a straight-line sequence on one field.
@@ -2033,6 +2075,10 @@ function passiveRecord<Scope>(
   return true;
 }
 
+type MethodResult = { root: SyntaxNode; method: SyntaxNode; callback: SyntaxNode | null };
+type MethodChoices = [SyntaxNode, SyntaxNode];
+type MethodSelection = SyntaxNode | MethodChoices | null;
+
 /** Resolve object methods and data fields only after checking all uses of
  * the root. A later write or escape can invalidate an earlier closure. */
 function captureNestedLiterals<Scope>(
@@ -2041,6 +2087,7 @@ function captureNestedLiterals<Scope>(
     bodyOf,
     firstLiteralRead,
     stableParameterGuard,
+    storedCallback,
     argumentReads,
     argumentSource,
     literalActivation,
@@ -2062,6 +2109,7 @@ function captureNestedLiterals<Scope>(
     spreadCopies,
     selectedMethods,
     copiedMethods,
+    methodResults,
     snapshots,
   }: {
     objects: Map<string, Map<Scope, SyntaxNode>>;
@@ -2074,7 +2122,8 @@ function captureNestedLiterals<Scope>(
     spreadOwners?: Map<string, SyntaxNode>;
     spreadCopies?: Map<number, number[]>;
     selectedMethods?: Map<number, SyntaxNode>;
-    copiedMethods?: Map<number, SyntaxNode | null>;
+    copiedMethods?: Map<number, MethodSelection>;
+    methodResults?: Map<number, MethodResult>;
     snapshots?: {
       observe(node: SyntaxNode, scope: Scope): void;
       finish(passive: PassiveSnapshotCall<Scope>): void;
@@ -2178,7 +2227,7 @@ function captureNestedLiterals<Scope>(
     const value =
       inner.type === 'member_expression'
         ? qualifiedHeritageName(inner)
-        : capturedValue(inner, owner, lookup, changed, false);
+        : (storedCallback?.(inner, owner) ?? capturedValue(inner, owner, lookup, changed, false));
     if (!value) return;
     const range = nodeToCapture('@reference.value-ref', identifier).range;
     const target = typeof value === 'string' ? value : canonicalTypeScriptName(value.text);
@@ -2201,6 +2250,44 @@ function captureNestedLiterals<Scope>(
     });
   }
 
+  function returnsConstant(owner: Scope, value: SyntaxNode) {
+    const fn = value.type === 'method_definition' ? value : argumentBinding(value, owner)?.value;
+    if (!fn || !simpleLiteralParameters(fn)) return false;
+    if (fn.childForFieldName('body')?.namedChildCount === 0) return true;
+    const result = singleReturnExpression(fn);
+    return result?.type !== 'object' && passiveInitializer(owner, result);
+  }
+
+  // An unknown callback can replace a sibling method through its receiver.
+  // Only skip that invalidation when every field has a known, inert body.
+  let constantRecords: Map<number, Map<string, SyntaxNode> | null> | undefined;
+  function constantRecord(root: SyntaxNode, owner: Scope) {
+    if (
+      unsafe.has(root.id) ||
+      mutations?.has(root.id + ':') ||
+      returned?.dynamicScopes ||
+      returned?.moduleWrites === 'dynamic'
+    )
+      return null;
+    constantRecords ??= new Map();
+    const known = constantRecords.get(root.id);
+    if (known !== undefined) return known;
+    // This is a read-only check. Registering assignment effects here can
+    // invalidate a local callback that shadows a writer of the same name.
+    const entries = literalBindings(root);
+    const constant =
+      entries &&
+      entries.size === root.namedChildCount &&
+      Array.from(entries.values()).every((field) => {
+        const fn = literalCallable(field);
+        return !!fn && returnsConstant(owner, fn);
+      })
+        ? entries
+        : null;
+    constantRecords.set(root.id, constant);
+    return constant;
+  }
+
   function inspectDirectMethod(
     root: SyntaxNode,
     call: SyntaxNode,
@@ -2211,9 +2298,10 @@ function captureNestedLiterals<Scope>(
     const raw = field?.childForFieldName('value');
     const value = literalCallable(field);
     if (value?.type === 'identifier' || value?.type === 'shorthand_property_identifier') {
-      // A data property can mutate sibling values via its receiver.
-      invoked ??= new Set();
-      invoked.add(root.id);
+      if (field?.parent?.id !== root.id || !constantRecord(root, owner)) {
+        invoked ??= new Set();
+        invoked.add(root.id);
+      }
       return recordDataProperty(root, owner, key, value, call);
     }
     if (raw && callableKinds.has(raw.type)) {
@@ -2909,6 +2997,14 @@ function captureNestedLiterals<Scope>(
     const use = returnedMemberCall(call);
     if (!use) return;
     const { next, name, site, key } = use;
+    // The invoked writer may have replaced a different method in this
+    // slot. Resolve the following call on its actual returned receiver.
+    const selected = methodResults?.get(call.id);
+    if (selected) {
+      publishExposedCall(next, selected.callback, undefined, selected.method);
+      returnedReceiver(next, name, selected.root, use.receiver, true);
+      return;
+    }
     const method = returnedFactory(
       (fields.get(root.id) ?? assignmentFields(root))?.get(key),
       owner,
@@ -3598,6 +3694,40 @@ function captureNestedLiterals<Scope>(
     return true;
   }
 
+  function guardedTargets(
+    copy: LiteralCopy<Scope>,
+    key: string,
+    call: SyntaxNode,
+    write: MemberWrite | undefined,
+  ) {
+    if (typeof write !== 'object' || !write.alternatives) return;
+    const { retained, blockedAt } = copy;
+    if (!retained || blockedAt <= call.startIndex || retained.uncertain?.has(undefined)) return;
+    return publishAlternatives(key, call, write.alternatives);
+  }
+
+  function publishAlternatives(key: string, call: SyntaxNode, choices: readonly SyntaxNode[]) {
+    if (!returned) return;
+    const site = sourceRangeKey(nodeToCapture('@reference.call.member', call).range);
+    returned.conditionalMembers ??= {};
+    returned.conditionalMembers[site] = choices.map((fn) => ({
+      name: key,
+      source: sourceRangeKey(nodeToCapture('@scope.function', fn).range),
+    }));
+    return true;
+  }
+
+  function retainsGuardedCall(
+    copy: LiteralCopy<Scope>,
+    call: SyntaxNode,
+    key: string | undefined,
+    writes?: MemberWrites,
+  ) {
+    if (writes !== copy.retained?.uncertain) return false;
+    if (key && guardedTargets(copy, key, call, writes?.get(key))) return true;
+    return checkLaterSetter(copy, call, key);
+  }
+
   function possibleReplacement(
     node: SyntaxNode,
     local: boolean,
@@ -3617,13 +3747,7 @@ function captureNestedLiterals<Scope>(
     if (!changedAtUse) {
       if (!copy || !possibleWriterCall(copy, key, before)) return;
       if (preservesSiblings(copy, key, before)) return call;
-    } else if (
-      local &&
-      copy &&
-      writes === copy.retained?.uncertain &&
-      checkLaterSetter(copy, call, key)
-    )
-      return call;
+    } else if (local && copy && retainsGuardedCall(copy, call, key, writes)) return call;
     // The unknown callback can also overwrite another field via this.
     if (copy?.retained) copy.blockedAt = Math.min(copy.blockedAt, before);
     return call;
@@ -6253,6 +6377,119 @@ function captureNestedLiterals<Scope>(
     return true;
   }
 
+  function assignedChoiceValue(write: SyntaxNode, scope: Scope, name: string, key: string) {
+    const target = write.childForFieldName('left');
+    const member = target && callableSource(target, false);
+    if (member?.key !== key || member.receiver !== name) return;
+    const value = write.childForFieldName('right');
+    // Either side can belong to the observed receiver. Only cross an
+    // adjacent store to an ordinary data field on the other object.
+    const nested = write.parent?.type === 'assignment_expression';
+    const peer = nested ? write.parent : value;
+    if (peer?.type !== 'assignment_expression') return value;
+    if (nested && peer.childForFieldName('right')?.id !== write.id) return;
+    const left = peer.childForFieldName('left');
+    const source = left && callableSource(left, false);
+    if (!source?.key || lookup(scope, source.receiver) !== scope) return;
+    const object = objects.get(source.receiver)?.get(scope);
+    if (!object || !literalCallable(fields.get(object.id)?.get(source.key))) return;
+    return nested ? value : peer.childForFieldName('right');
+  }
+
+  // Two writes controlled by the same stable flag are correlated. The
+  // initial choice survives only when the second assignment is skipped.
+  function correlatedStore(
+    writes: AliasWrite<Scope>[],
+    scope: Scope,
+    call: SyntaxNode,
+    key: string,
+  ) {
+    if (writes.length !== 2 || !argumentSource) return;
+    const [first, second] = writes;
+    const initial = first.write;
+    const edit = second.write;
+    if (
+      initial?.type !== 'assignment_expression' ||
+      edit?.type !== 'assignment_expression' ||
+      first.scope !== scope ||
+      bodyOf(second.scope) !== bodyOf(scope)
+    )
+      return;
+    const path = expressionBranch(edit);
+    const use = callStatement(call);
+    const parent = initial.parent;
+    const statement = parent?.type === 'assignment_expression' ? parent.parent : parent;
+    if (
+      !path ||
+      path.opposite ||
+      !use ||
+      singleBranch(path.branch)?.id !== edit.parent?.id ||
+      previousWriteStatement(use)?.id !== path.statement.id ||
+      statement?.type !== 'expression_statement' ||
+      previousWriteStatement(path.statement)?.id !== statement.id ||
+      !assignmentToMember(edit.parent, key, second.name)
+    )
+      return;
+    const choice = assignedChoiceValue(initial, scope, first.name, key);
+    if (choice?.type !== 'ternary_expression') return;
+    const guard = stableParameterGuard?.(scope, choice.childForFieldName('condition'));
+    const surviving = guard && branchChoice(path.statement, false, scope, guard);
+    if (!surviving) return;
+    const prior = choice.childForFieldName(surviving.selected ? 'consequence' : 'alternative');
+    const next = edit.childForFieldName('right');
+    const original = argumentBinding(prior, scope)?.value;
+    const replacement = argumentBinding(next, second.scope)?.value;
+    if (!prior || !next || !original || !replacement) return;
+    // An alias can own the only registration of the earlier callback.
+    // Supply both proven declarations as well as filtering stale targets.
+    publishAlternatives(key, call, [original, replacement]);
+    publishArgumentTargets(call, [
+      argumentSource(scope, prior),
+      argumentSource(second.scope, next),
+    ]);
+    return true;
+  }
+
+  function constantWriteKey(event: AliasWrite<Scope>) {
+    const write = event.write;
+    if (write?.type !== 'assignment_expression') return;
+    const left = write.childForFieldName('left');
+    const rhs = write.childForFieldName('right');
+    if (!left || rhs?.type !== 'identifier' || !returnsConstant(event.scope, rhs)) return;
+    const receiver = left.childForFieldName('object');
+    if (receiver?.type !== 'identifier' || canonicalTypeScriptName(receiver.text) !== event.name)
+      return;
+    return literalMemberName(left) ?? writtenKey?.(left, event.scope);
+  }
+
+  // Index the written keys once per private receiver, including its aliases.
+  // A write through a setter, a dynamic key or a possible writer stops the proof.
+  let writtenSlots: Map<LiteralCopy<Scope>, Set<string> | null> | undefined;
+  function constantSlots(copy: LiteralCopy<Scope>, entries: Map<string, SyntaxNode>) {
+    writtenSlots ??= new Map();
+    if (writtenSlots.has(copy)) return writtenSlots.get(copy);
+    const keys = new Set<string>();
+    writtenSlots.set(copy, null);
+    for (const event of copy.writes ?? []) {
+      const other = constantWriteKey(event);
+      if (!other || !entries.has(other)) return;
+      keys.add(other);
+    }
+    writtenSlots.set(copy, keys);
+    return keys;
+  }
+
+  function siblingCall(copy: LiteralCopy<Scope>, call: SyntaxNode, key: string) {
+    const { literal, owner } = copy;
+    if (call.type !== 'call_expression' || copy.retained?.source) return;
+    const entries = constantRecord(literal, owner);
+    if (!entries || constantSlots(copy, entries)?.has(key) !== false) return;
+    const fn = literalCallable(entries.get(key));
+    if (!fn) return;
+    if (fn.type === 'method_definition') recordLiteralCall(call, literal);
+    else publishExposedCall(call, fn);
+  }
+
   function retainedMethod(copy: LiteralCopy<Scope>, node: SyntaxNode, scope: Scope) {
     const writes = copy.writes;
     if (
@@ -6270,13 +6507,14 @@ function captureNestedLiterals<Scope>(
     if (key && bodyOf(scope) === bodyOf(copy.owner) && directArgumentCall(writes, scope, call, key))
       return;
     if (!key || copy.nested || scope !== copy.owner) return;
+    if (correlatedStore(writes, scope, call, key)) return;
     if (receiverReads)
       retainedReceiverRead(
         copy,
         call,
         fields.get(copy.literal.id)?.get(key) ?? copy.data?.get(key),
       );
-    if (!followingMemberCall(call) && !savedMemberCall(call)) return;
+    if (!followingMemberCall(call) && !savedMemberCall(call)) return siblingCall(copy, call, key);
     if (unchangedMethod(copy.literal, writes, key, call))
       recordLiteralCall(call, copy.literal, undefined, false, undefined, {
         root: copy.literal,
@@ -6294,8 +6532,9 @@ function captureNestedLiterals<Scope>(
     const call = literalInvocation(member);
     const key = member && literalMemberName(member);
     if (!call || !key) return;
-    if (transfer !== undefined && transfer?.type !== 'method_definition') {
-      publishExposedCall(call, transfer);
+    if (Array.isArray(selected)) return publishAlternatives(key, call, selected);
+    if (transfer !== undefined && selected?.type !== 'method_definition') {
+      publishExposedCall(call, selected);
       return true;
     }
     if (!selected) return;
@@ -6964,6 +7203,21 @@ function captureNestedLiterals<Scope>(
           };
   }
 
+  function publishFactoryField(call: SyntaxNode, root: SyntaxNode, origin?: SyntaxNode) {
+    if (root.type !== 'call_expression' || origin?.parent?.type !== 'return_statement')
+      return false;
+    const method = origin.parent.parent?.parent;
+    const name = root.parent?.childForFieldName('name');
+    const member = call.childForFieldName('function');
+    const key = member && literalMemberName(member);
+    if (!key || method?.type !== 'method_definition' || name?.type !== 'identifier') return false;
+    const target = literalCallable(fields.get(root.id)?.get(key));
+    if (!target) return false;
+    publishExposedCall(call, target, undefined, method);
+    returnedReceiver(call, key, origin, name, true);
+    return true;
+  }
+
   function publish(entry: (typeof pending)[number]) {
     if ('local' in entry) return publishInvocation(entry);
     if ('later' in entry) {
@@ -6987,9 +7241,11 @@ function captureNestedLiterals<Scope>(
       facts.literalValues ??= {};
       facts.literalValues[entry.key] = entry.target;
       if (!direct) return;
+      const origin = spreadOwners?.get(entry.key);
+      if (publishFactoryField(direct, entry.root, origin)) return;
       return recordLiteralCall(
         direct,
-        spreadOwners?.get(entry.key) ?? entry.root,
+        origin ?? entry.root,
         undefined,
         entry.savedValue,
         entry.shorthand,
@@ -7022,6 +7278,7 @@ export function localCallableAliases<Scope>(
   const valueAliases = receiverFacts?.valueAliases;
   const objects = new Map<string, Map<Scope, SyntaxNode>>();
   const fields = new Map<number, ReturnType<typeof literalBindings>>();
+  let localAssignResults: Map<number, Map<string, SyntaxNode>> | undefined;
   const events = orderedAssignWrites(writes ?? []);
   const changed = firstAliasWrites(events, lookup, literals?.builtinAssign);
   let copied: Map<number, LiteralCopy<Scope>> | undefined;
@@ -7181,15 +7438,85 @@ export function localCallableAliases<Scope>(
     return { ...event, write: field, activated: true, at: call.endIndex };
   }
 
+  // A local Object can shadow the builtin. A freshly declared method whose
+  // only operation returns a literal of outer names cannot expose its input.
+  function unusedAssignInput(event: AliasWrite<Scope>) {
+    const { read, scope } = event;
+    const call = read?.parent?.parent;
+    if (!read || !call || event.write || call.type !== 'call_expression') return false;
+    const args = freshAssignArguments(call);
+    if (args?.namedChildCount !== 2 || args.lastNamedChild?.id !== read.id) return false;
+    const host = call.childForFieldName('function')?.childForFieldName('object');
+    const object = host && literals?.stableBinding?.(host, scope)?.value;
+    if (object?.type !== 'object' || object.namedChildCount !== 1) return false;
+    const declaration = unannotatedLiteral(object, hasDeclaredType)?.parent;
+    const assignment = unannotatedLiteral(call, hasDeclaredType)?.parent;
+    if (
+      declaration?.firstChild?.type !== 'const' ||
+      declaration.namedChildCount !== 1 ||
+      assignment?.firstChild?.type !== 'const' ||
+      assignment.namedChildCount !== 1 ||
+      nextStatement(declaration)?.id !== assignment.id
+    )
+      return false;
+    const data = localAssignFields(object.firstNamedChild, scope);
+    if (!data) return false;
+    localAssignResults ??= new Map();
+    localAssignResults.set(call.id, data);
+    return true;
+  }
+
+  function localAssignFields(method: SyntaxNode | null, scope: Scope) {
+    if (
+      method?.type !== 'method_definition' ||
+      method.firstChild?.type !== 'property_identifier' ||
+      literalKey(method) !== 'assign'
+    )
+      return;
+    const params = method.childForFieldName('parameters');
+    if (!params || params.namedChildCount > 2) return;
+    const locals = new Set(['arguments']);
+    for (const param of params.namedChildren) {
+      const name = param.childForFieldName('pattern') ?? param.childForFieldName('left') ?? param;
+      if (name.type !== 'identifier') return;
+      const fallback = param.childForFieldName('value') ?? param.childForFieldName('right');
+      if (fallback && (fallback.type !== 'object' || fallback.namedChildCount)) return;
+      locals.add(canonicalTypeScriptName(name.text));
+    }
+    const value = directReturnValue(method);
+    if (value?.type !== 'object' || value.namedChildren.some((field) => field.type !== 'pair'))
+      return;
+    const data = namedDataFields(literalBindings(value));
+    if (!data?.size || data.size !== value.namedChildCount) return;
+    for (const field of data.values()) {
+      if (
+        field.childForFieldName('key')?.type !== 'property_identifier' ||
+        literalKey(field) === '__proto__'
+      )
+        return;
+      const source = literalCallable(field);
+      if (
+        !source ||
+        locals.has(canonicalTypeScriptName(source.text)) ||
+        literals?.stableBinding?.(source, scope)?.value?.type !== 'function_declaration'
+      )
+        return;
+    }
+    return data;
+  }
+
   function orderedAssignWrites(input: readonly AliasWrite<Scope>[]) {
     if (!literals?.builtinAssign || !input.length) return input;
     let adjusted: AliasWrite<Scope>[] | undefined;
     const targets = new Map<number, ReturnType<typeof namedDataFields>>();
     for (let i = 0; i < input.length; i++) {
+      if (unusedAssignInput(input[i])) {
+        adjusted ??= input.slice(0, i);
+        continue;
+      }
       const store = assignStore(input[i], targets);
-      if (!store) continue;
-      adjusted ??= input.slice();
-      adjusted[i] = store;
+      if (store) adjusted ??= input.slice(0, i);
+      adjusted?.push(store ?? input[i]);
     }
     return adjusted ?? input;
   }
@@ -7514,6 +7841,20 @@ export function localCallableAliases<Scope>(
     );
   }
 
+  // A local method may return its own object without reading either argument.
+  function assignedLocalResult(scope: Scope, name: SyntaxNode, value: SyntaxNode, change?: Change) {
+    const result = localAssignResults?.get(value.id);
+    if (!result || change?.escaped || change?.written || change?.reassigned) return false;
+    rememberAssignedObject(scope, name, value);
+    fields.set(value.id, result);
+    const range = nodeToCapture('@reference.value-ref', name).range;
+    spreadOwners ??= new Map();
+    for (const [key, field] of result) {
+      if (field.parent) spreadOwners.set(literalValueKey(range, key), field.parent);
+    }
+    return true;
+  }
+
   // An assignment to {} reads each own data field at the call, in source
   // order. As with a spread, later writes must stay on the original object.
   function registerAssignedCopy(
@@ -7528,6 +7869,7 @@ export function localCallableAliases<Scope>(
       unannotatedLiteral(value, hasDeclaredType)?.parent?.parent?.type !== 'statement_block'
     )
       return;
+    if (assignedLocalResult(scope, name, value, change)) return;
     if (!literals?.builtinAssign?.(scope) || (change?.escaped && !change.spreadReadsOnly))
       return guardWrites(scope, canonicalTypeScriptName(name.text), new Map([[undefined, 0]]));
     const sources: PrivateSource[] = [];
@@ -8021,7 +8363,7 @@ export function localCallableAliases<Scope>(
     if (!assignment) return;
     const memberKey = retainedWriteKey(assignment.left, event);
     if (!memberKey) return;
-    const value = assignment.right;
+    const value = literals?.storedCallback?.(assignment.right, event.scope) ?? assignment.right;
     if (
       !activated &&
       !directAssignment(write, alias) &&
@@ -8116,14 +8458,45 @@ export function localCallableAliases<Scope>(
     return !!result && ['number', 'string', 'true', 'false', 'null'].includes(result.type);
   }
 
-  function memberTransfer(event: AliasWrite<Scope>, owner: Scope) {
-    if (event.scope === owner || event.write?.type !== 'assignment_expression') return;
+  function guardedTransfer(event: AliasWrite<Scope>, owner: Scope) {
+    if (event.activated || !event.write) return;
+    const path = conditionalMemberStore(event.write);
+    if (
+      path &&
+      literals?.stableParameterGuard?.(owner, path.guard) &&
+      literals.bodyOf(event.scope) === literals.bodyOf(owner)
+    )
+      return path;
+  }
+
+  function memberTransfer(event: AliasWrite<Scope>, owner: Scope, alias: SyntaxNode) {
+    if (event.write?.type !== 'assignment_expression') return;
     const right = event.write.childForFieldName('right');
-    const source = right && callableSource(right, false);
-    if (!source?.key) return;
+    const guarded = guardedTransfer(event, owner);
+    // A plain field copy reads the source at the assignment. Only a
+    // statement in the declaration's block is unconditional here.
+    const local = !guarded && event.scope === owner;
+    if (local && (event.write.startIndex < alias.endIndex || !directAssignment(event.write, alias)))
+      return;
+    // A saved callback reads its source once, at the declarator. The
+    // assignment may run after a later mutation of that source object.
+    const saved =
+      (event.activated || guarded) && right?.type === 'identifier'
+        ? literals?.stableBinding?.(right, event.scope)
+        : undefined;
+    const read = saved && saved.owner === owner ? saved.value : undefined;
+    const value = read ?? right;
+    const source = value && callableSource(value, false);
+    const direct =
+      right?.type === 'identifier' &&
+      !event.activated &&
+      (guarded?.loop || (event.scope !== owner && firstClosureRead(event, owner) === Infinity));
+    if (!source?.key && !direct) return;
     const left = event.write.childForFieldName('left');
-    const key = left && retainedWriteKey(left, event);
-    if (key) return { key, source: source.receiver, from: source.key };
+    if (!left || left.childForFieldName('object')?.id !== event.read?.id) return;
+    const key = retainedWriteKey(left, event) ?? literals?.writtenKey?.(left, event.scope);
+    if (key)
+      return { key, source: source?.receiver, from: source?.key, read, guarded, right, local };
   }
 
   // Any call through another name for the same receiver can mutate it
@@ -8149,31 +8522,41 @@ export function localCallableAliases<Scope>(
   function savedMemberValue(
     owner: Scope,
     event: AliasWrite<Scope>,
-    { source, from }: NonNullable<ReturnType<typeof memberTransfer>>,
+    { source, from, read, guarded, right, local }: NonNullable<ReturnType<typeof memberTransfer>>,
     pending: ReadonlyMap<number, unknown>,
   ) {
     if (
-      !event.activated ||
+      (!event.activated && !guarded && !local) ||
       !literals?.uses ||
-      literals.returned?.dynamicScopes ||
-      lookup(event.scope, source) !== owner
+      literals.returned?.dynamicScopes
     )
       return;
+    if (!source || !from) {
+      if (
+        right &&
+        fixedCallback(right, owner) &&
+        lookup(event.scope, right.text) === lookup(owner, right.text)
+      )
+        return right;
+      return;
+    }
+    if (lookup(read ? owner : event.scope, source) !== owner) return;
     const root = objects.get(source)?.get(owner);
-    if (!root || root.endIndex >= event.at || pending.has(root.id)) return;
+    const at = read?.startIndex ?? event.at;
+    if (!root || root.endIndex >= at || pending.has(root.id)) return;
     const copy = copied?.get(root.id);
     const field = fields.get(root.id)?.get(from);
     if (
       !namedDataField(field) ||
       copy?.nested ||
       copy?.retained?.source ||
-      (copy?.blockedAt ?? Infinity) <= event.at ||
-      firstReceiverCall(root.id) <= event.at ||
+      (copy?.blockedAt ?? Infinity) <= at ||
+      firstReceiverCall(root.id) <= at ||
       unannotatedLiteral(root, hasDeclaredType)?.parent?.firstChild?.type !== 'const'
     )
       return;
     const edit: PropertyChange | undefined =
-      copy?.retained && retainedChange(copy.retained, from, event.at);
+      copy?.retained && retainedChange(copy.retained, from, at);
     const value = edit ? edit.value : literalCallable(field);
     if (fixedCallback(value, owner)) return value;
   }
@@ -8188,11 +8571,13 @@ export function localCallableAliases<Scope>(
     event: AliasWrite<Scope>,
     pending: ReadonlyMap<number, unknown>,
   ) {
-    const transfer = memberTransfer(event, copy.owner);
+    const transfer = memberTransfer(event, copy.owner, record.alias);
     if (!transfer || !fields.get(copy.literal.id)?.has(transfer.key)) return false;
-    const { key } = transfer;
+    const { key, guarded } = transfer;
+    if (guarded && guarded.parent?.id !== record.alias.parent?.parent?.id) return false;
     const value = savedMemberValue(copy.owner, event, transfer, pending);
-    if (value) {
+    if (!value && transfer.local) return false;
+    if (value && !guarded) {
       addRetainedWrite(record, { key, value, at: event.at, write: event.write }, true);
       return true;
     }
@@ -8201,10 +8586,20 @@ export function localCallableAliases<Scope>(
     record.activatedKeys ??= new Set();
     record.activatedKeys.add(key);
     record.uncertain ??= new Map();
-    const at = event.activated ? event.at : firstClosureRead(event, copy.owner);
+    const at = event.activated || guarded ? event.at : firstClosureRead(event, copy.owner);
     const prior = record.mutations?.get(key)?.at(-1);
+    const alternative = value && guarded && prior && fixedCallback(prior.value, copy.owner);
+    const selected = alternative && fixedCallback(value, copy.owner);
     if (prior) prior.invalidatedAt ??= at;
-    noteMemberWrite(record.uncertain, key, at);
+    if (alternative && selected && inertCallback(alternative) && inertCallback(selected)) {
+      noteMemberWrite(record.uncertain, key, {
+        at,
+        from: at,
+        until: Infinity,
+        inline: false,
+        alternatives: [alternative, selected],
+      });
+    } else noteMemberWrite(record.uncertain, key, at);
     return true;
   }
 
@@ -8232,6 +8627,21 @@ export function localCallableAliases<Scope>(
     );
   }
 
+  function copiesOwnField(copy: LiteralCopy<Scope>, event: AliasWrite<Scope>) {
+    const { write, scope } = event;
+    if (scope !== copy.owner || write?.type !== 'assignment_expression' || copy.retained?.reset)
+      return false;
+    const right = write.childForFieldName('right');
+    const read = right && callableSource(right, false);
+    if (!read?.key || objects.get(read.receiver)?.get(scope)?.id !== copy.literal.id) return false;
+    const left = write.childForFieldName('left');
+    return (
+      !!left &&
+      retainedWriteKey(left, event) === read.key &&
+      namedDataField(fields.get(copy.literal.id)?.get(read.key))
+    );
+  }
+
   function updateRetainedWrites(
     copy: LiteralCopy<Scope>,
     record: RetainedLiteral<Scope>,
@@ -8241,6 +8651,7 @@ export function localCallableAliases<Scope>(
     const setter = captured?.get(copy.literal.id);
     for (const event of copy.writes) {
       if (event.read?.id === setter?.node.id) continue;
+      if (record.activatedKeys && copiesOwnField(copy, event)) continue;
       if (pending && saveTransferredField(copy, record, event, pending)) continue;
       record.patternWrite ||= assignmentPattern(event.write?.childForFieldName('left'));
       const local = event.scope === copy.owner;
@@ -8432,8 +8843,9 @@ export function localCallableAliases<Scope>(
         fields.set(copy.literal.id, data);
       retainWrittenData(copy, data);
       copy.writes?.sort((a, b) => a.at - b.at);
-      if (copy.retained && copy.writes?.some((event) => memberTransfer(event, copy.owner))) {
-        delayed.set(copy.literal.id, { copy, record: copy.retained });
+      const record = copy.retained;
+      if (record && copy.writes?.some((event) => memberTransfer(event, copy.owner, record.alias))) {
+        delayed.set(copy.literal.id, { copy, record });
       } else if (copy.retained) updateRetainedWrites(copy, copy.retained);
       else if (literals?.returned && copy.read && !copy.writes)
         passedLiteral(literals.returned, copy.read, copy.literal);
@@ -8900,6 +9312,8 @@ export function localCallableAliases<Scope>(
     }
   }
   type Store = NonNullable<ReturnType<typeof methodStore>>;
+  let methodResults: Map<number, MethodResult> | undefined;
+  let savedCallbacks: Map<number, SyntaxNode | null> | undefined;
   type MethodCalls = {
     root: SyntaxNode;
     name: string;
@@ -8912,19 +9326,25 @@ export function localCallableAliases<Scope>(
     blockedAt: number;
   };
 
+  // A passive method can replace a writer. On its own, returning the
+  // receiver has no effect on the callback history of the returned object.
+  function needsMethodReplay(store: Store) {
+    return !!store.from || (store.self && !!store.key);
+  }
+
   function methodStores(root: SyntaxNode, entries: Map<string, SyntaxNode>) {
     const methods = new Map<string, Store>();
-    let installs = false;
+    let ordered = false;
     for (const [key, field] of entries) {
       if (namedDataField(field)) continue;
       if (field.type !== 'method_definition' || field.parent?.id !== root.id) return;
       const store = methodStore(field);
       if (!store) return;
-      if (store.from) installs = true;
-      else if (!namedDataField(entries.get(store.key))) return;
+      if (!store.from && store.key && !namedDataField(entries.get(store.key))) return;
+      ordered ||= needsMethodReplay(store);
       methods.set(key, store);
     }
-    if (!methods.size || (!installs && !snapshots?.has(root.id))) return;
+    if (!methods.size || (!ordered && !snapshots?.has(root.id))) return;
     return methods;
   }
 
@@ -8969,11 +9389,13 @@ export function localCallableAliases<Scope>(
     const store = group.methods.get(key);
     group.selected.set(receiver.id, store?.method ?? field);
     if (!store) return true;
+    if (store.self && !discardsResult(call)) return false;
     if (
       call.childForFieldName('arguments')?.namedChildCount !== 0 ||
       invocationStatement(invocationSite(call))?.parent?.id !== group.block.id
     )
       return false;
+    if (!store.key) return true;
     if (store.from) {
       const next = group.methods.get(store.from);
       if (!next || !group.methods.has(store.key)) return false;
@@ -9073,7 +9495,7 @@ export function localCallableAliases<Scope>(
     if (!literals?.uses || literals.returned?.moduleWrites === 'dynamic') return;
     const steps = new Map<Scope, ReceiverStep[]>();
     for (const group of groups.values()) {
-      if (!group || ![...group.methods.values()].some((store) => store.from)) continue;
+      if (!group || ![...group.methods.values()].some(needsMethodReplay)) continue;
       steps.set(group.owner, []);
     }
     if (!steps.size) return;
@@ -9103,7 +9525,7 @@ export function localCallableAliases<Scope>(
       const name = canonicalTypeScriptName(use.node.text);
       observe(use.scope, { at: call.startIndex, name, receiver: use.node, call });
     }
-    const selected = new Map<number, SyntaxNode | null>();
+    const selected = new Map<number, MethodSelection>();
     for (const [scope, body] of steps) {
       body.sort((a, b) => a.at - b.at);
       replayMethodCopies(scope, body, groups, capturedNames.get(scope), selected);
@@ -9116,14 +9538,15 @@ export function localCallableAliases<Scope>(
     steps: ReceiverStep[],
     groups: Map<number, MethodCalls | undefined>,
     capturedNames: Set<string> | undefined,
-    selected: Map<number, SyntaxNode | null>,
+    selected: Map<number, MethodSelection>,
   ) {
     type Receiver = {
       root: SyntaxNode;
       declaration: SyntaxNode;
       values: Map<string, SyntaxNode | null>;
       possibleWrites?: Map<string, string>;
-      calls: Map<number, SyntaxNode | null>;
+      choices?: Map<string, MethodChoices>;
+      calls: Map<number, MethodSelection>;
       writer: boolean;
       invoked: boolean;
       transferred: boolean;
@@ -9183,6 +9606,29 @@ export function localCallableAliases<Scope>(
         return args.lastNamedChild;
     }
 
+    function saveFieldRead(node: SyntaxNode, key: string, value: SyntaxNode) {
+      const field = readField(value);
+      if (field !== undefined) saved.set(key, field);
+      const source = receiverOf(value.childForFieldName('object'));
+      if (!source?.writer || !source.transferred || !source.invoked || source.opaque) return;
+      // A known write with an uncertain result invalidates the initializer.
+      // Keep that distinct from a read the replay did not cover.
+      if (field !== null && (field?.type !== 'identifier' || !fixedCallback(field, scope))) return;
+      savedCallbacks ??= new Map();
+      savedCallbacks.set(node.id, field);
+    }
+
+    function copyWriter(target: Receiver, source: Receiver, read: SyntaxNode) {
+      initializers.add(read.id);
+      target.writer = true;
+      target.opaque ||= source.opaque;
+      target.values = new Map(source.values);
+      if (source.choices) target.choices = new Map(source.choices);
+      if (source.possibleWrites) target.possibleWrites = new Map(source.possibleWrites);
+      target.transferred = true;
+      source.transferred = true;
+    }
+
     function declare(node: SyntaxNode) {
       const name = node.childForFieldName('name');
       const value = node.childForFieldName('value');
@@ -9195,11 +9641,7 @@ export function localCallableAliases<Scope>(
       )
         return;
       const key = canonicalTypeScriptName(name.text);
-      if (value.type === 'member_expression') {
-        const field = readField(value);
-        if (field !== undefined) saved.set(key, field);
-        return;
-      }
+      if (value.type === 'member_expression') return saveFieldRead(node, key, value);
       const alias = receiverOf(value);
       if (alias) {
         initializers.add(value.id);
@@ -9221,12 +9663,7 @@ export function localCallableAliases<Scope>(
         opaque: !!capturedNames?.has(key),
       };
       if (read && source?.writer) {
-        initializers.add(read.id);
-        receiver.writer = true;
-        receiver.opaque ||= source.opaque;
-        receiver.values = new Map(source.values);
-        receiver.transferred = true;
-        source.transferred = true;
+        copyWriter(receiver, source, read);
         if (value.type === 'call_expression') rememberAssignedObject(scope, name, value);
       } else {
         if (value.type !== 'object') return;
@@ -9250,6 +9687,7 @@ export function localCallableAliases<Scope>(
       conditional = false,
     ) {
       const previous = receiver.values.get(key);
+      receiver.choices?.delete(key);
       // Ordered resolution stops at a conditional installation. Keep the
       // replay when a definite write restores a known method in that slot.
       if (!conditional && previous === null && value?.type === 'method_definition')
@@ -9292,14 +9730,65 @@ export function localCallableAliases<Scope>(
       writeReceiverField(receiver, key, value);
     }
 
+    function followWriter(receiver: Receiver, call: SyntaxNode, store: Store) {
+      const access = outerReference(call).parent;
+      const next = literalInvocation(access);
+      const key = access && literalMemberName(access);
+      if (!next || !key || !receiver.values.has(key)) return false;
+      const value =
+        store.key === key ? store.write?.childForFieldName('right') : receiver.values.get(key);
+      const callback = value && fixedCallback(value, scope) ? value : null;
+      methodResults ??= new Map();
+      methodResults.set(call.id, { root: receiver.root, method: store.method, callback });
+      return true;
+    }
+
+    function replayChoice(
+      receiver: Receiver,
+      node: SyntaxNode,
+      call: SyntaxNode,
+      key: string,
+      choices: MethodChoices,
+    ) {
+      const effect = receiver.possibleWrites?.get(key);
+      if (!effect) {
+        receiver.calls.set(node.id, choices);
+        if (!choices.every(inertCallback)) receiver.opaque = true;
+        return true;
+      }
+      const direct = invocationStatement(invocationSite(call));
+      if (
+        direct?.parent?.id !== receiver.declaration.parent?.parent?.id ||
+        call.childForFieldName('arguments')?.namedChildCount !== 0
+      )
+        return;
+      const [a, b] = choices.map((method) => {
+        const store = methodStore(method);
+        const input = store?.write?.childForFieldName('right');
+        return fixedCallback(input, scope);
+      });
+      if (!a || !b) return;
+      receiver.calls.set(node.id, choices);
+      writeReceiverField(receiver, effect, null);
+      receiver.choices?.set(effect, [a, b]);
+      return true;
+    }
+
     function invoke(receiver: Receiver, node: SyntaxNode, call: SyntaxNode) {
       const member = outerParenthesizedExpression(node).parent;
       const key = member && literalMemberName(member);
-      const field = !receiver.opaque && key ? receiver.values.get(key) : null;
+      if (receiver.opaque || !key) {
+        receiver.calls.set(node.id, null);
+        receiver.opaque = true;
+        return;
+      }
+      const field = receiver.values.get(key);
       const method = field?.type === 'method_definition';
       const callback = fixedCallback(field, scope);
       receiver.calls.set(node.id, method || callback ? field : null);
-      const effect = !receiver.opaque && key && receiver.possibleWrites?.get(key);
+      const choices = receiver.transferred && receiver.choices?.get(key);
+      if (choices && replayChoice(receiver, node, call, key, choices)) return;
+      const effect = receiver.possibleWrites?.get(key);
       if (effect) {
         receiver.transferred = true;
         writeReceiverField(receiver, effect, null);
@@ -9308,18 +9797,50 @@ export function localCallableAliases<Scope>(
       if (callback && inertCallback(callback)) return;
       const store = method && methodStore(field);
       receiver.invoked ||= !!store;
-      if (!store || !receiver.values.has(store.key)) {
+      if (!store || (store.key && !receiver.values.has(store.key))) {
         receiver.opaque = true;
         return;
       }
-      const direct =
-        call.childForFieldName('arguments')?.namedChildCount === 0 &&
-        invocationStatement(invocationSite(call))?.parent?.id ===
-          receiver.declaration.parent?.parent?.id;
+      if (store.self && receiver.writer && returnedWriter(receiver, call, store)) return;
+      replayStore(receiver, call, store, key);
+    }
+
+    function returnedWriter(receiver: Receiver, call: SyntaxNode, store: Store) {
+      receiver.transferred = true;
+      if (discardsResult(call)) return false;
+      if (call.childForFieldName('arguments')?.namedChildCount === 0)
+        followWriter(receiver, call, store);
+      // The returned object can escape, or a second call can mutate it.
+      receiver.opaque = true;
+      return true;
+    }
+
+    function replayStore(receiver: Receiver, call: SyntaxNode, store: Store, key?: string) {
+      if (!store.key) return;
+      const block = receiver.declaration.parent?.parent;
+      const simple = call.childForFieldName('arguments')?.namedChildCount === 0;
+      const direct = simple && invocationStatement(invocationSite(call))?.parent?.id === block?.id;
       const next = store.from
         ? receiver.values.get(store.from)
         : store.write.childForFieldName('right');
-      writeReceiverField(receiver, store.key, next, !direct);
+      const path =
+        !direct && simple && block && store.from && store.key !== key
+          ? guardedWriterCall(call, block.id)
+          : undefined;
+      const active = path?.guard ? literalCondition(path.guard) : path?.taken;
+      if (active === false) return;
+      const previous = receiver.values.get(store.key);
+      writeReceiverField(receiver, store.key, next, !direct && active !== true);
+      if (
+        previous &&
+        next &&
+        path?.guard &&
+        receiver.possibleWrites?.has(store.key) &&
+        literals?.stableParameterGuard?.(scope, path.guard)
+      ) {
+        receiver.choices ??= new Map();
+        receiver.choices.set(store.key, [previous, next]);
+      }
     }
 
     for (const step of steps) {
@@ -9390,6 +9911,7 @@ export function localCallableAliases<Scope>(
             spreadCopies,
             selectedMethods,
             copiedMethods,
+            methodResults,
             snapshots: snapshots && { observe: noteSnapshotCall, finish: finishSnapshots },
           },
           receiverFacts,
@@ -9474,7 +9996,10 @@ export function localCallableAliases<Scope>(
       target = source;
       qualified = key;
     }
-    if (target && !qualified) target = capturedValue(target, origin, lookup, changed, bound);
+    if (target && !qualified)
+      target =
+        literals?.storedCallback?.(target, origin) ??
+        capturedValue(target, origin, lookup, changed, bound);
     return target && aliasCopy(node, name, target, receiver, qualified);
   }
   // A bound callable keeps the function or receiver selected when the alias was made.
@@ -9675,6 +10200,14 @@ export function localCallableAliases<Scope>(
   function recordCopy(entry: Alias) {
     const { scope, alias } = entry;
     const { receiver, bound } = alias;
+    const selected = savedCallbacks?.get(entry.node.id);
+    if (selected !== undefined && !bound && entry.wrapper === undefined) {
+      copies.set(
+        sourceRangeKey(nodeToCapture('@callable-flow.destination', entry.name).range),
+        selected && aliasCopy(entry.node, entry.name, selected),
+      );
+      return;
+    }
     if (nested?.receiverReads) {
       const method = entry.node.parent?.parent?.parent;
       const saved = method && nested.receiverReads.get(method.id);

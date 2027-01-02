@@ -1099,6 +1099,54 @@ export function decoy(){return 4}`;
     },
   );
 
+  test(
+    'checks the lexical initializer of a local class before a logical write in ' + file,
+    async () => {
+      const source = `function initial() {}
+function next() {}
+export function direct() {
+  class Local { save = initial }
+  const item = new Local();
+  item.save &&= next;
+  return item.save();
+}
+export function copied() {
+  const saved = initial;
+  class Base { save = saved }
+  class Child extends Base {}
+  const item = new Child();
+  item.save &&= next;
+  item.save ||= initial;
+  return item.save();
+}
+export function hidden(initial = undefined) {
+  class Hidden { save = initial }
+  const item = new Hidden();
+  item.save &&= next;
+  return item.save();
+}`;
+      const fn = 'Function:' + file + ':';
+      const cls = 'Class:' + file + ':';
+      await assertCachedCalls(
+        { [file]: source },
+        [
+          fn + 'direct -> ' + cls + 'Local',
+          fn + 'direct -> ' + fn + 'next',
+          fn + 'copied -> ' + cls + 'Child',
+          fn + 'copied -> ' + fn + 'next',
+          fn + 'hidden -> ' + cls + 'Hidden',
+          fn + 'hidden -> Property:' + file + ':Hidden.save',
+        ],
+        ({ graph }) => {
+          assert.ok(
+            graph.getNode(fn + 'initial'),
+            'the shadowed module function must still be indexed',
+          );
+        },
+      );
+    },
+  );
+
   test('checks the initialized field before a logical write in ' + file, async () => {
     const lib = file === 'app.js' ? 'user.js' : 'user.ts';
     const library = `export function initial(){return 1}

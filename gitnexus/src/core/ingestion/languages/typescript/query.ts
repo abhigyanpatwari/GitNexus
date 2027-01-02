@@ -96,11 +96,12 @@ const namedTypeReference = `[
   (nested_type_identifier name: (type_identifier) @reference.name) @reference.qualified-name
 ] @reference.type_reference`;
 
-// Keep the full import for the projection. Its terminal name is a type,
-// while the dotted expression would be interpreted as a receiver chain.
-const projectedImportType = `(member_expression
-  object: [(call_expression function: (import)) (member_expression)]
-  property: (property_identifier) @type-binding.type) @type.projection`;
+// The qualifier names the imported type. Keep the full node for its
+// module specifier, resolution mode and any type arguments.
+const projectedImportType = `(import_type qualifier: [
+  (type_identifier) @type-binding.type
+  (nested_type_identifier name: (type_identifier) @type-binding.type)
+]) @type.projection`;
 
 const inlineObject = `(object_type [
   (method_signature)
@@ -119,20 +120,15 @@ const inlineParameterType = inlineObjectType(
 const inlineObjectBinding =
   '(object (method_definition)) @type-binding.alias @type-binding.value-owner';
 
-// An import type restored under a type_query has a zero-width marker.
-// A written typeof describes the constructor value instead.
+// A module query describes the whole namespace. A qualified query
+// describes a value and has separate constructor and binding rules.
 const projectedAnnotation = `[
   (generic_type) @type-binding.type
   (lookup_type) @type-binding.type
   (intersection_type) @type-binding.type
   ${projectedImportType}
-  ((type_query "typeof" @_module.marker
-    (call_expression function: (import))) @type-binding.type @type.projection
-    (#eq? @_module.marker "typeof"))
-  ((type_query
-    "typeof" @_import.marker
-    (instantiation_expression function: ${projectedImportType}))
-    (#eq? @_import.marker ""))
+  (import_type !qualifier) @type-binding.type @type.projection
+  (type_query (import_type !qualifier)) @type-binding.type @type.projection
 ]`;
 
 // A required inline property belongs to the variable or parameter declaring
@@ -788,9 +784,12 @@ ${callableFieldQuery('public_field_definition', 'scope')}
 ${parameterProperties}
 
 ;; Declarations — variables (let / const / var)
-(lexical_declaration
+[(lexical_declaration
   (variable_declarator
-    name: (identifier) @declaration.name)) @declaration.variable
+    name: (identifier) @declaration.name))
+(using_declaration
+  (variable_declarator
+    name: (identifier) @declaration.name))] @declaration.variable
 
 (variable_declaration
   (variable_declarator
@@ -798,7 +797,8 @@ ${parameterProperties}
 
 ;; Imports — single anchor per statement; decomposer emits per-specifier markers.
 (import_statement) @import.statement
-
+(import_type) @import.statement
+(import_type qualifier: (_)) @reference.type_reference
 
 ;; Re-exports: \`export { X } from './y'\` / \`export * from './y'\` /
 ;; \`export * as ns from './y'\` / \`export type { X } from './y'\`.
@@ -812,7 +812,7 @@ ${parameterProperties}
 ;; typescript represents \`import\` as a named leaf node; the call_expression's
 ;; function field points at it.
 (call_expression
-  function: (import)) @import.dynamic
+  function: [(import) (meta_property "import" "defer")]) @import.dynamic
 
 ;; Use the type's own span. The parameter or variable can contain another
 ;; object in its initializer, which must not supply the declared field.
@@ -850,7 +850,11 @@ ${['required_parameter', 'optional_parameter']
 (required_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
-    (type_query [(identifier) (member_expression) @type.projection] @type.constructor-value) @type-binding.type)) @type-binding.parameter
+    (type_query [
+      (identifier)
+      (member_expression) @type.projection
+      (import_type qualifier: (_)) @type.projection
+    ] @type.constructor-value) @type-binding.type)) @type-binding.parameter
 
 [(required_parameter
    pattern: (identifier) @type-binding.name
@@ -875,7 +879,7 @@ ${['required_parameter', 'optional_parameter']
 (required_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
-    [(union_type) (conditional_type)] @type-binding.type)) @type-binding.parameter
+    [(union_type) (conditional_type) (constructor_type)] @type-binding.type)) @type-binding.parameter
 
 (required_parameter
   pattern: (identifier) @type-binding.name
@@ -932,14 +936,12 @@ ${['required_parameter', 'optional_parameter']
 ;; object initializers, a written query names the same type as a literal key.
 ${['!value', 'value: (object)']
   .map(
-    (value) => `((variable_declarator
+    (value) => `(variable_declarator
   name: (identifier) @type-binding.name
   type: (type_annotation
-    (type_query "typeof" @_value.marker
-      (member_expression object: (call_expression function: (import))
-        property: (property_identifier) @type-binding.type) @type.projection))
-  ${value}) @type-binding.annotation
-  (#eq? @_value.marker "typeof"))`,
+    (type_query
+      (import_type qualifier: (type_identifier) @type-binding.type) @type.projection))
+  ${value}) @type-binding.annotation`,
   )
   .join('\n')}
 
@@ -1021,7 +1023,7 @@ ${['!value', 'value: (object)']
 (variable_declarator
   name: (identifier) @type-binding.name
   value: (new_expression
-    constructor: [(member_expression) (parenthesized_expression) (subscript_expression)] @type-binding.type)) @type-binding.constructor
+    constructor: [(member_expression) (parenthesized_expression) (subscript_expression) (non_null_expression)] @type-binding.type)) @type-binding.constructor
 
 ;; Cast-wrapped constructor: \`const u = new User() as any\` /
 ;; \`const u = new User()!\`. The \`as T\` pattern also captures T itself
@@ -1411,7 +1413,7 @@ ${forOfQuery}
   function: (super) @reference.receiver) @reference.call.member
 
 (new_expression
-  constructor: [(identifier) (undefined) (parenthesized_expression) (subscript_expression)] @reference.name) @reference.call.constructor
+  constructor: [(identifier) (undefined) (parenthesized_expression) (subscript_expression) (non_null_expression)] @reference.name) @reference.call.constructor
 
 (new_expression
   constructor: (member_expression

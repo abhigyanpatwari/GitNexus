@@ -56,6 +56,16 @@ for (const [ext, provider] of [
           );
         }
       }
+      const text = 'function read(){return value /* inline */ /*\n*/new Item()}';
+      const raw = parser.parse(text);
+      const root = (provider.recoverParseTree?.(raw, text) ?? raw).rootNode;
+      const [statement] = root.descendantsOfType('return_statement');
+      assert.equal(statement?.firstNamedChild?.text, 'value');
+      assert.equal(root.descendantsOfType('new_expression')[0]?.startIndex, text.indexOf('new'));
+      assert.deepEqual(
+        root.descendantsOfType('comment').map((node) => node.text),
+        ['/* inline */', '/*\n*/'],
+      );
     },
   );
 

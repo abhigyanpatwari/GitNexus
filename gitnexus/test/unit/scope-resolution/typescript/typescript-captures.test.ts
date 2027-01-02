@@ -331,6 +331,42 @@ describe('emitTsScopeCaptures — imports (decomposed)', () => {
     expect(count).toBe(0);
   });
 
+  it.each(['test.ts', 'test.tsx'])(
+    'keeps inline import types separate from values in %s',
+    (file) => {
+      const type = 'import("./api", { with: { "resolution-mode": "require" } }).A.B.Item<T>';
+      const source = `let x: ${type}; let y: typeof import("./api").Item; const z = import("./api");`;
+      const matches = emitTsScopeCaptures(source, file);
+      const imports = matches.filter((m) => m['@import.statement']);
+      expect(imports.map((m) => [m['@import.kind'].text, !!m['@import.type-only']])).toEqual([
+        ['side-effect', true],
+        ['side-effect', true],
+        ['dynamic', false],
+      ]);
+      expect(imports[0]['@import.loader'].text).toBe('require');
+      const refs = matches.filter((m) => m['@reference.lookup-purpose']?.text === 'type');
+      expect(refs).toHaveLength(1);
+      expect(refs[0]['@reference.name'].text).toBe('Item');
+      expect(refs[0]['@reference.qualified-name'].text).toBe('A.B.Item');
+      expect(refs[0]['@reference.type_reference'].text).toBe(type);
+      const request = imports[0]['@import.statement'];
+      expect(request.text).toBe(type.slice(0, type.indexOf('.A.B')));
+      expect(request.range.startCol).toBe(source.indexOf('import('));
+      expect(request.range.endCol).toBe(source.indexOf('.A.B'));
+      expect(refs[0]['@reference.type_reference'].range.endCol).toBe(source.indexOf(';'));
+      expect(matches.some((m) => m['@reference.read.member'])).toBe(false);
+    },
+  );
+
+  it('captures deferred imports with comments and leaves import.meta alone', () => {
+    const source =
+      'import /* module */ . /* phase */ defer("./api"); import.meta.resolve("./other");';
+    const imports = emitTsScopeCaptures(source, 'test.ts').filter((m) => m['@import.statement']);
+    expect(imports.map((m) => [m['@import.kind'].text, m['@import.source'].text])).toEqual([
+      ['dynamic', './api'],
+    ]);
+  });
+
   it('decomposes dynamic `import()` calls into @import.statement + kind=dynamic', () => {
     const src = "const m = import('./m');";
     const m = findMatch(src, (t) => t.includes('@import.statement'));
@@ -359,6 +395,14 @@ describe('emitTsScopeCaptures — imports (decomposed)', () => {
     expect(m).toBeDefined();
     expect(m!['@declaration.name'].text).toBe('Models');
   });
+});
+
+it('captures resource bindings while preserving an ordinary use of the name using', () => {
+  const source = 'async function f() { using a = open(); await using b = open(); using[0] = a; }';
+  const matches = emitTsScopeCaptures(source, 'test.ts');
+  expect(
+    matches.filter((m) => m['@declaration.variable']).map((m) => m['@declaration.name'].text),
+  ).toEqual(['a', 'b']);
 });
 
 describe('emitTsScopeCaptures — type bindings', () => {
@@ -1131,6 +1175,11 @@ it.each([
   ['(Foo[] | (null | undefined))', 'if (xs === null) return;', '[0]', 'index-loose'],
   ['(/* list */ Foo[] | null)', 'if (xs === null) return;', '[0]', 'index'],
   ['(Foo[] | undefined)', 'if (!xs) return;', '?.[0]', 'index-access'],
+  ['Foo[] | undefined', 'if (xs) {} else return;', '[0]', 'index'],
+  ['Foo[] | null', 'if (xs !== null) { /* present */ } else { throw 1; }', '?.[0]', 'index-access'],
+  ['Foo[] | undefined', 'if (xs) { xs = undefined; } else return;', '[0]', 'index-loose'],
+  ['Foo[] | null', 'if (xs) {} else {}', '[0]', 'index-loose'],
+  ['Foo[] | null | undefined', 'if (xs !== null) {} else return;', '[0]', 'index-loose'],
   ['(Foo | undefined)[]', '', '[0]', 'index'],
 ])('classifies a saved read on %s after "%s" via %s as %s', (type, guard, access, route) => {
   const source = `function read(xs: ${type}) { ${guard} const item = xs.slice()${access}; }`;

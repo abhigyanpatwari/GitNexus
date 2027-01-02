@@ -175,6 +175,7 @@ import {
 import { registerInstanceWrite } from './union-receiver.js';
 import { isChangedModuleValue, wrappedCallTargets } from './module-exports.js';
 import {
+  bindSavedArrayElement,
   destructuredArgument,
   generatorElement,
   mapLookupResult,
@@ -708,10 +709,18 @@ function initializedFunction(
   indexes: ScopeResolutionIndexes,
 ) {
   const scope = classScope(indexes, owner.nodeId)?.parent;
-  if (!scope || !owner.declarationRange || scope !== indexes.moduleScopes.get(owner.filePath))
-    return false;
+  if (!scope || !owner.declarationRange) return false;
   const def = assignedFunctionBinding(scope, value, owner.declarationRange, indexes);
   if (!def) return false;
+  // A local class can capture a module function through a const copy. The
+  // module write summary only covers that exact binding, never a local
+  // function or parameter with the same spelling.
+  const moduleId = indexes.moduleScopes.get(owner.filePath);
+  if (scope !== moduleId) {
+    const bindings =
+      moduleId && indexes.scopeTree.getScope(moduleId)?.bindings.get(def.qualifiedName);
+    if (!bindings || !bindings.some((binding) => binding.def.nodeId === def.nodeId)) return false;
+  }
   const writes = projectionDeclarations(indexes)?.get(def.filePath)?.returnedCallables
     ?.moduleWrites;
   return writes !== 'dynamic' && !writes?.includes(def.qualifiedName);
@@ -3531,7 +3540,12 @@ function bindMemberResults(
     }
     if (split.staticResults.size && split.self.has(site.name) && bindStaticResult(site, key, uses))
       return;
-    if (!uses || bindMapLookup(site, uses, indexes)) return;
+    if (
+      !uses ||
+      bindMapLookup(site, uses, indexes) ||
+      bindSavedArrayElement(site, uses, indexes, facts)
+    )
+      return;
     const overloaded = namespaceResult?.(site, indexes);
     if (overloaded) return bindCallableUses(uses, site, overloaded, indexes);
     const inner = constructed(site);

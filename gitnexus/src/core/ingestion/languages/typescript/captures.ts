@@ -111,15 +111,12 @@ import {
   namespacePublications,
 } from './namespace-exports.js';
 import { addEsmExportMarkerCaptures, recordEsmDefault } from '../../ts-js-export-marker.js';
-import {
-  importTypeMember,
-  splitImportStatement,
-  validImportTypeArguments,
-} from './import-decomposer.js';
+import { splitImportStatement, validImportTypeArguments } from './import-decomposer.js';
 import { getTsParser, getTsScopeQueryForTree, tsCachedTreeMatchesGrammar } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { literalAccessKey, synthesizeTsReceiverBinding } from './receiver-binding.js';
 import { recoverJsTsSyntax } from './syntax-recovery.js';
+import { validResourceDeclaration } from './resource-declarations.js';
 import { inferenceBranch } from './conditional-inference.js';
 import {
   arrayBindings,
@@ -499,6 +496,8 @@ function constructorBranch(node: SyntaxNode) {
 }
 
 function constructorNamespace(node: SyntaxNode) {
+  if (node.type === 'member_expression' && !node.hasError && node.text.includes('!'))
+    return constructorNamespaceChain(node);
   const identifier = constructorIdentifier(node);
   if (identifier) return identifier;
   if (node.type === 'ternary_expression' || node.type === 'binary_expression')
@@ -510,6 +509,22 @@ function constructorNamespace(node: SyntaxNode) {
   if (query?.type !== 'type_query') return;
   const name = constructorIdentifier(propertyValueNode(operand));
   return name && name === constructorIdentifier(codeChildren(query)[0]) ? name : undefined;
+}
+
+// Non-null assertions can occur between any two namespace components.
+// Require an identifier root, so a cast to any cannot supply a binding.
+function constructorNamespaceChain(node: SyntaxNode) {
+  const path: string[] = [];
+  let current = node;
+  while (current.type === 'member_expression') {
+    const object = current.childForFieldName('object');
+    const member = constructorMember(current);
+    if (!object || !member || current.childForFieldName('optional_chain')) return;
+    path.push(member.name);
+    current = unwrapTransparentReceiver(object);
+  }
+  const root = constructorIdentifier(current);
+  if (root) return [root, ...path.reverse()].join('.');
 }
 
 function constructorMember(target: SyntaxNode) {
@@ -549,14 +564,15 @@ function constructorPath(node: SyntaxNode) {
   if (namespace) return { target, path: namespace + '.' + name };
 }
 
-/** Parentheses around the constructor are not part of its lookup name. */
+/** Parentheses and non-null assertions are not part of the constructor's lookup name. */
 function groupedConstructionReceiver(operand: SyntaxNode): string | undefined {
   const target = operand.childForFieldName('constructor');
   if (
     !target ||
     (target.type !== 'parenthesized_expression' &&
+      target.type !== 'non_null_expression' &&
       target.type !== 'subscript_expression' &&
-      !(target.type === 'member_expression' && target.text.includes('(')))
+      !(target.type === 'member_expression' && /[(!]/.test(target.text)))
   )
     return;
   const name = constructorPath(target);
@@ -572,12 +588,12 @@ export function tsJsScopeCapture(tag: string, node: SyntaxNode): Capture {
   const capture = nodeToCapture(tag, node);
   if (node.type === 'type_parameters' && capture.text.includes('\\'))
     return { ...capture, text: canonicalTypeSpelling(capture.text) };
-  // A new-expression can contain trivia between namespace components.
+  // A new-expression can contain trivia or assertions between namespace components.
   // Keep the written range and use the same path for the call and its result.
   if (
     (tag === '@reference.qualified-name' || tag === '@type-binding.type') &&
     node.type === 'member_expression' &&
-    /[(\s/\\]/.test(capture.text) &&
+    /[(!\s/\\]/.test(capture.text) &&
     node.parent?.type === 'new_expression'
   ) {
     const path = constructorPath(node)?.path;
@@ -651,6 +667,7 @@ const blockDeclaresBinding = (block: SyntaxNode): boolean => {
   for (let i = 0; i < block.namedChildCount; i++) {
     const child = block.namedChild(i);
     if (child !== null && BLOCK_BINDING_CHILD_TYPES.has(child.type)) return true;
+    if (child?.type === 'using_declaration' && validResourceDeclaration(child)) return true;
   }
   return false;
 };
@@ -1147,7 +1164,11 @@ function captureGroupedConstructor(
   // opaque qualifier would turn (api as any).Group into the local Group.
   if (tag === '@type-binding.type' && operand?.type === 'member_expression')
     return isNamedType(grouped[tag].text);
-  if (operand?.type !== 'parenthesized_expression' && operand?.type !== 'subscript_expression')
+  if (
+    operand?.type !== 'parenthesized_expression' &&
+    operand?.type !== 'non_null_expression' &&
+    operand?.type !== 'subscript_expression'
+  )
     return true;
   const value =
     operand.parent?.type === 'variable_declarator' ? unwrapTransparentReceiver(operand) : undefined;
@@ -1190,20 +1211,12 @@ function captureImportType(
   grouped: Record<string, Capture>,
   nodes: Record<string, SyntaxNode>,
 ) {
-  const parent = member.parent;
-  if (parent?.type === 'member_expression' || parent?.type === 'arguments' || member.hasError)
-    return false;
-  const anchor = parent?.type === 'instantiation_expression' ? parent : member;
-  // Recovered generic imports have an empty marker. A written typeof
-  // queries a value, so it cannot name the instance type.
-  if (anchor.parent?.type === 'type_query' && anchor.parent.firstChild?.text !== '') return false;
+  // A written typeof queries a value, not its instance type.
+  if (member.parent?.type === 'type_query') return false;
   const target = importTypePath(member);
-  const terminal = member.lastNamedChild;
+  const qualifier = member.childForFieldName('qualifier');
+  const terminal = qualifier?.childForFieldName('name') ?? qualifier;
   if (!target || !terminal || !validImportTypeArguments(target.call)) return false;
-  delete grouped['@reference.read.member'];
-  delete grouped['@reference.receiver'];
-  delete nodes['@reference.read.member'];
-  delete nodes['@reference.receiver'];
   grouped['@reference.name'] = tsJsScopeCapture('@reference.name', terminal);
   nodes['@reference.name'] = terminal;
   grouped['@reference.qualified-name'] = syntheticCapture(
@@ -1216,8 +1229,6 @@ function captureImportType(
     member,
     'type',
   );
-  grouped['@reference.type_reference'] = nodeToCapture('@reference.type_reference', anchor);
-  nodes['@reference.type_reference'] = anchor;
   return true;
 }
 
@@ -1252,6 +1263,8 @@ export function classifyMemberAccess(
   groupedChoices?: Map<Capture, SyntaxNode>,
   superCallBoundaries: readonly string[] = FUNCTION_NODE_TYPES,
 ): boolean {
+  const imported = nodes['@reference.type_reference'];
+  if (imported?.type === 'import_type') return captureImportType(imported, grouped, nodes);
   // super() invokes the inherited constructor. Keep the keyword's original
   // range and reuse the extends-only dispatch used for super.method().
   const receiver = nodes['@reference.receiver'];
@@ -1284,14 +1297,6 @@ export function classifyMemberAccess(
     (member.grammarType === 'nested_identifier' && member.closest('nested_type_identifier'))
   )
     return false;
-  // The qualifier in import('m').Box.Item is erased. A value read could
-  // otherwise fall back to an unrelated local Box or Item.
-  if (
-    grouped['@reference.receiver']?.text.startsWith('import') &&
-    member.descendantForIndex(member.startIndex).type === 'import' &&
-    importTypeMember(member)
-  )
-    return captureImportType(member, grouped, nodes);
   return classifyMemberOperation(member, grouped, nodes);
 }
 
@@ -2421,7 +2426,8 @@ function annotationProjection(nodes: Record<string, SyntaxNode>) {
   }
   if (
     arm?.type === 'type_query' &&
-    arm.lastNamedChild?.type === 'call_expression' &&
+    arm.lastNamedChild?.type === 'import_type' &&
+    !arm.lastNamedChild.childForFieldName('qualifier') &&
     stripNullableUnion(type.text) === arm.text
   )
     return arm;
@@ -2541,6 +2547,7 @@ export function emitTsScopeCaptures(
   let defaultDeclaration: Record<string, Capture> | undefined;
   let typeBodies: Set<number> | undefined;
   let awaitedCalls: Map<string, Capture> | undefined;
+  let lastResource: { id: number; valid: boolean } | undefined;
   let enumValues: EnumValues | undefined;
   let indexSignatures: IndexSignatures | undefined;
   let projections: TypeProjections | undefined;
@@ -2585,6 +2592,12 @@ export function emitTsScopeCaptures(
       !classifyMemberAccess(grouped, groupedNodes, groupedChoices)
     )
       continue;
+    const resource = groupedNodes['@declaration.variable'];
+    if (resource?.type === 'using_declaration') {
+      if (lastResource?.id !== resource.id)
+        lastResource = { id: resource.id, valid: validResourceDeclaration(resource) };
+      if (!lastResource.valid) continue;
+    }
     indexSignatures = recordIndexSignature(groupedNodes, indexSignatures);
     const literal = groupedNodes['@scope.object'];
     if (literal?.type === 'object_type') projections = recordObjectConstraint(literal, projections);
@@ -2603,6 +2616,7 @@ export function emitTsScopeCaptures(
       type &&
       (type.type === 'lookup_type' ||
         projected?.type === 'type_query' ||
+        type.type === 'import_type' ||
         type.type === 'member_expression' ||
         type.type === 'intersection_type' ||
         (type.type === 'generic_type' && type.childForFieldName('name')?.text === 'Pick'))
@@ -2701,6 +2715,7 @@ export function emitTsScopeCaptures(
       const stmtCapture = grouped['@import.statement'];
       const stmtNode =
         findSelfOrAncestorOfTypes(groupedNodes['@import.statement'], [
+          'import_type',
           'import_statement',
           'export_statement',
         ]) ??
@@ -2841,6 +2856,10 @@ export function emitTsScopeCaptures(
     ) {
       continue;
     }
+
+    const bound =
+      groupedNodes['@type-binding.assertion'] ?? groupedNodes['@type-binding.constructor'];
+    if (bound?.hasError && brokenImportCast(bound.childForFieldName('value'))) continue;
 
     // Read generic arguments on the existing match. An optional capture
     // defers the whole pattern past the constructor reference for plain new.
@@ -3750,18 +3769,21 @@ function captureConstructorCast(
   if (!written) return false;
   const target = assertionTarget(written);
   const declared = node.childForFieldName('type');
-  if (!declared && target?.type === 'member_expression' && target.lastNamedChild) {
+  const imported = target?.type === 'import_type';
+  if (!declared && imported) {
     // The terminal name needs the import's module and exact source range.
     // A missing export must never fall back to a same-named local class.
+    const qualifier = target.childForFieldName('qualifier');
+    const terminal = qualifier?.childForFieldName('name') ?? qualifier ?? target;
     facts.projections = recordProjection(node, target, facts.projections);
     additions.push({
-      ...typeBindingMatch(node, name, target.lastNamedChild, '@type-binding.assertion'),
+      ...typeBindingMatch(node, name, terminal, '@type-binding.assertion'),
       '@type.projection': syntheticCapture('@type.projection', target, ''),
     });
     return false;
   }
   const queried = wrapped.stack[0] === 'as_expression' && ASSERTION_TARGET_TYPES.has(written.type);
-  if (target && !queried && target.type !== 'member_expression')
+  if (target && !queried && !imported)
     additions.push(typeBindingMatch(node, name, target, '@type-binding.assertion'));
   if (!declared) return target?.type === 'generic_type' || target?.type === 'array_type';
   const annotation = declared.lastNamedChild;
@@ -3806,6 +3828,16 @@ interface WrappedConstructor {
   readonly outermostAs: SyntaxNode | null;
 }
 
+// An invalid import(path).T can parse as an ERROR followed by an ordinary
+// type identifier. Neither the local T nor the constructor proves its type.
+function brokenImportCast(value: SyntaxNode | null): boolean {
+  return (
+    value?.type === 'as_expression' &&
+    value.hasError &&
+    value.namedChildren.some((part) => part.isError && part.firstNamedChild?.type === 'import')
+  );
+}
+
 /** Peel the declarator's value down to a wrapped `new X()`; null otherwise. */
 function peelConstructorWrappers(declarator: SyntaxNode): WrappedConstructor | null {
   let value = declarator.childForFieldName('value');
@@ -3819,7 +3851,8 @@ function peelConstructorWrappers(declarator: SyntaxNode): WrappedConstructor | n
         ? (castOperand(value) ?? null)
         : (value.namedChildren.find((child) => !child.isExtra) ?? null);
   }
-  if (stack.length === 0 || value?.type !== 'new_expression') return null;
+  if (stack.length === 0 || value?.type !== 'new_expression' || brokenImportCast(outermostAs))
+    return null;
   const constructorNode = value.childForFieldName('constructor');
   if (!constructorNode) return null;
   const typeName = constructorPath(constructorNode)?.path;
@@ -3840,14 +3873,7 @@ function assertionTarget(written: SyntaxNode): SyntaxNode | null {
     target = unwrappedType(arms[0]);
   }
   if (!target) return null;
-  // A recovered import type has a zero-width typeof marker.
-  if (target.type === 'type_query' && target.firstChild?.text === '') {
-    const imported = target.firstNamedChild;
-    return imported?.type === 'member_expression'
-      ? imported
-      : (imported?.childForFieldName('function') ?? null);
-  }
-  if (target.type === 'member_expression' && importTypeMember(target)) return target;
+  if (target.type === 'import_type') return target;
   return target.type === 'array_type' || ASSERTION_TARGET_TYPES.has(target.type) ? target : null;
 }
 

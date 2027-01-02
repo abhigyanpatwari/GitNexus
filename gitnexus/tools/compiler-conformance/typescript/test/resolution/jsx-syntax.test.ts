@@ -81,7 +81,13 @@ function render(){return <Card title="&#128007;">&#x0001F415;&#128017;{"&#128008
     ]) {
       assert.throws(() => parse(source, { sourceType: 'module', plugins: ['jsx'] }));
       const raw = parser.parse(source);
-      assert.equal(raw.rootNode.hasError, true, source);
+      // TSX preserves mismatched tag names in the tree. Babel rejects the
+      // pair and recovery must leave both original names intact.
+      if (provider === typescriptProvider && source.endsWith('</Other>')) {
+        const [element] = raw.rootNode.descendantsOfType('jsx_element');
+        assert.equal(element.childForFieldName('open_tag')?.text, '<Card>');
+        assert.equal(element.childForFieldName('close_tag')?.text, '</Other>');
+      } else assert.equal(raw.rootNode.hasError, true, source);
       assert.equal(provider.recoverParseTree?.(raw, source), raw, source);
     }
     // Babel preserves an out-of-range numeric sequence as ordinary JSX text.

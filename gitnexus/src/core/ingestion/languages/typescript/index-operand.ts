@@ -21,6 +21,7 @@ import { MAX_CHAIN_DEPTH, unwrapTransparentReceiver } from '../../utils/call-ana
 import { indexBindingDigest } from '../../utils/receiver-chain-codec.js';
 import {
   clearsIndexedRead,
+  emptyIndexBranch,
   recordClearedField,
   guardedExpression,
   leadingStatement,
@@ -762,12 +763,13 @@ function priorIndexGuard(
   statement: SyntaxNode | undefined,
   prior = statement?.previousNamedSibling,
 ) {
-  if (
-    prior?.type === 'if_statement' &&
-    !prior.childForFieldName('alternative') &&
-    terminatesBranch(prior.childForFieldName('consequence'))
-  )
-    return { test: prior, positive: false };
+  if (prior?.type === 'if_statement') {
+    const yes = prior.childForFieldName('consequence');
+    const no = prior.childForFieldName('alternative')?.lastNamedChild ?? null;
+    // The surviving branch must not change the receiver after the test.
+    if (emptyIndexBranch(no) && terminatesBranch(yes)) return { test: prior, positive: false };
+    if (emptyIndexBranch(yes) && terminatesBranch(no)) return { test: prior, positive: true };
+  }
   const block = statement?.parent;
   if (prior || block?.type !== 'statement_block') return;
   const branch = block.parent;

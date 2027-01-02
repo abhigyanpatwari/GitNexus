@@ -326,67 +326,6 @@
         "maxGLIBCXX": "3.4.21",
         "maxCXXABI": "1.3.9"
       }
-    },
-    {
-      "name": "tree-sitter-typescript",
-      "version": "0.23.2",
-      "tuple": "linux-arm64",
-      "file": "tree-sitter-typescript@0.23.2/linux-arm64/tree-sitter-typescript.node",
-      "sha256": "d1a7c91ce8346de4aa4828649762625a0e8d51625472b33949932483d70e872e",
-      "source": {
-        "url": "https://registry.npmjs.org/tree-sitter-typescript/-/tree-sitter-typescript-0.23.2.tgz",
-        "integrity": "sha512-e04JUUKxTT53/x3Uq1zIL45DoYKVfHH4CZqwgZhPg5qYROl5nQjV+85ruFzFGZxu+QeFVbRTPDRnqL9UbU4VeA==",
-        "gitHead": "f975a621f4e7f532fe322e13c4f79495e0a7b2e7",
-        "sha256": "0fdf63c35930a75885145d75ee63cb879da2d49db9bfe454bd8e60b08ba778a1",
-        "files": {
-          "binding.gyp": "5451214724030d5150581c5af614d2d37c10379d9801c1170035f9777058b9e1",
-          "bindings/node/binding.cc": "4cd4aa17fc240701572efe79b016aae0f2fa067f28a551de3cdba0e98537bc00",
-          "common/scanner.h": "da66ef2bd14a3f7ea743e25ba068c6c9aae2c3509db200ff80c4a0e6116e564c",
-          "package.json": "26892ef49837678a747f81e344ed26938ec5804e29e003ad34fd5a3c87c68baf",
-          "tsx/package.json": "d91e8e983679ba8bb4736e0680dc895513f2f10a7e7ff833bcc5f9e92ef0dfeb",
-          "tsx/src/grammar.json": "f98a7830b67be266c9e9effb673a5fc154ad6aa26f87f7c6d4a9191e09d8b357",
-          "tsx/src/node-types.json": "78b5789145286799a27a0a7ecc36cc1bcb151f94ec7fa631b248459867010c8c",
-          "tsx/src/parser.c": "1902cb53fa7ff5179df89b2eea863165e84c8cc866226419dc26921d8c055885",
-          "tsx/src/scanner.c": "d563cd30b2f39718c9ae4292795c5ce03a2ad01954ba3a86ef84c2781a736673",
-          "tsx/src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
-          "tsx/src/tree_sitter/array.h": "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1",
-          "tsx/src/tree_sitter/parser.h": "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a",
-          "typescript/package.json": "fcbd2e0fb7e7eed1af20cfd562cd3c3b22c839cb95b9d18df5793b850bd601dd",
-          "typescript/src/grammar.json": "99dc4b95424dff47c89acb50d5d3f25b081b07eaff43994b7881dccd4186b214",
-          "typescript/src/node-types.json": "c790a733fc756b54d4e54dceeb7d2d51e40d8b57136e70277753a75804cce3e3",
-          "typescript/src/parser.c": "74fe453edd70f4eae9af0a1050cbd7943d8971d59165b6aaebbaa0a0b716d1aa",
-          "typescript/src/scanner.c": "9125013b42cb888379d9be909f1d73dfb75a37626c2cdbf4122718a2b431a6d3",
-          "typescript/src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
-          "typescript/src/tree_sitter/array.h": "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1",
-          "typescript/src/tree_sitter/parser.h": "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a"
-        },
-        "generatedSourcesUnchanged": true
-      },
-      "toolchain": {
-        "compiler": "aarch64-linux-gnu-gcc/g++ 13.3.0 (Ubuntu 13.3.0-6ubuntu2~24.04.1)",
-        "linker": "GNU ld 2.42 (Ubuntu 2.42-4ubuntu2.10)",
-        "sysroot": "Ubuntu arm64 cross glibc 2.39-0ubuntu8cross1",
-        "hostArchitecture": "x64",
-        "hostNode": "24.19.0",
-        "compilerFlags": ["--sysroot=<ARM64 glibc sysroot>"],
-        "validation": "qemu-aarch64 8.2.2 user emulation"
-      },
-      "elf": {
-        "architecture": "AArch64",
-        "gnuStack": "RW",
-        "needed": ["libstdc++.so.6", "libgcc_s.so.1", "libc.so.6", "ld-linux-aarch64.so.1"],
-        "requiredSymbolVersions": [
-          "CXXABI_1.3",
-          "CXXABI_1.3.9",
-          "GCC_3.0",
-          "GLIBCXX_3.4",
-          "GLIBCXX_3.4.21",
-          "GLIBC_2.17"
-        ],
-        "maxGLIBC": "2.17",
-        "maxGLIBCXX": "3.4.21",
-        "maxCXXABI": "1.3.9"
-      }
     }
   ]
 }

@@ -17,10 +17,6 @@ const samples = {
   'tree-sitter-java': [[null, 'class Box { int value; }']],
   'tree-sitter-ruby': [[null, 'class Box\n def value\n  1\n end\nend']],
   'tree-sitter-javascript': [[null, 'export function value() { return 1; }']],
-  'tree-sitter-typescript': [
-    ['typescript', 'const value: number = 1;'],
-    ['tsx', 'const value = <div>hello</div>;'],
-  ],
 };
 
 function buildEnvironment(env = process.env) {

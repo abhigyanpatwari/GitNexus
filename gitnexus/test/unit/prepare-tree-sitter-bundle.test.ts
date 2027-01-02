@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import {
+  cpSync,
   existsSync,
+  linkSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -25,7 +27,6 @@ const repairs = [
   ['tree-sitter-java', '0.23.5', 'linux-arm64'],
   ['tree-sitter-ruby', '0.23.1', 'linux-arm64'],
   ['tree-sitter-javascript', '0.23.1', 'linux-arm64'],
-  ['tree-sitter-typescript', '0.23.2', 'linux-arm64'],
 ];
 const machines: Record<string, number> = { 'linux-arm64': 183, 'linux-x64': 62 };
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -61,7 +62,7 @@ const directVersions: Record<string, string> = {
   'tree-sitter-python': '0.25.0',
   'tree-sitter-ruby': '0.23.1',
   'tree-sitter-rust': '0.24.0',
-  'tree-sitter-typescript': '0.23.2',
+  'tree-sitter-typescript': 'npm:tree-sitter-typescript-next@0.25.7',
 };
 const peers: Record<string, string> = {
   '@eagleoutice/tree-sitter-r': '^0.21.0',
@@ -70,7 +71,7 @@ const peers: Record<string, string> = {
   'tree-sitter-php': '^0.22.4',
   'tree-sitter-ruby': '^0.21.1',
   'tree-sitter-rust': '^0.22.1',
-  'tree-sitter-typescript': '^0.21.0',
+  'tree-sitter-typescript': '^0.25.0',
 };
 const read = (file: string) => JSON.parse(readFileSync(file, 'utf8'));
 const write = (file: string, value: unknown) => {
@@ -96,8 +97,9 @@ function fixture() {
   });
   for (const [name, version] of Object.entries(directVersions)) {
     write(path.join(root, 'node_modules', name, 'package.json'), {
-      name,
-      version,
+      ...(name === 'tree-sitter-typescript'
+        ? { name: 'tree-sitter-typescript-next', version: '0.25.7' }
+        : { name, version }),
       peerDependencies: { 'tree-sitter': peers[name] ?? '^0.25.0' },
     });
   }
@@ -123,6 +125,17 @@ function fixture() {
       mkdirSync(dir, { recursive: true });
       writeFileSync(path.join(dir, `${name}.node`), `original ${name} ${tuple}`);
     }
+  }
+  const direct = 'tree-sitter-javascript@0.25.0';
+  cpSync(
+    path.join(import.meta.dirname, '../../prebuilds/bundled', direct),
+    path.join(repairRoot(root), direct),
+    { recursive: true },
+  );
+  for (const tuple of tuples) {
+    const dir = path.join(root, 'node_modules/tree-sitter-javascript/prebuilds', tuple);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'tree-sitter-javascript.node'), 'original direct JavaScript');
   }
   const overlays = repairs.map(([name, version, tuple]) =>
     writeOverlay(root, name, version, tuple),
@@ -317,6 +330,13 @@ describe('native parser bundle preparation', () => {
     expect(() => prepareTreeSitterBundle(root)).toThrow('only validated for runtime 0.25.1');
   });
 
+  it('rejects a different TypeScript package at the same version', () => {
+    const root = fixture();
+    const file = path.join(root, 'node_modules/tree-sitter-typescript/package.json');
+    write(file, { ...read(file), name: 'tree-sitter-typescript' });
+    expect(() => prepareTreeSitterBundle(root)).toThrow('installed version differs');
+  });
+
   it('rejects installed versions that differ from the exact package pins', () => {
     const root = fixture();
     const file = path.join(root, 'node_modules/tree-sitter-go/package.json');
@@ -327,15 +347,9 @@ describe('native parser bundle preparation', () => {
   });
 });
 
-describe('audited Linux bundle repairs', () => {
-  it('repairs every listed binary and preserves all others and the direct JavaScript dependency', () => {
+describe('audited bundle repairs', () => {
+  it('keeps the direct JavaScript grammar separate from the nested Linux repair', () => {
     const root = fixture();
-    const direct = path.join(
-      root,
-      'node_modules/tree-sitter-javascript/prebuilds/linux-arm64/tree-sitter-javascript.node',
-    );
-    mkdirSync(path.dirname(direct), { recursive: true });
-    writeFileSync(direct, 'direct JavaScript 0.25.0');
     prepareTreeSitterBundle(root);
     const changed = [...new Set(repairs.map(([name]) => name))].flatMap((name) =>
       tuples
@@ -354,8 +368,49 @@ describe('audited Linux bundle repairs', () => {
         readFileSync(path.join(grammarRoot(root, name), 'prebuilds', tuple, `${name}.node`)),
       ).toEqual(replacement(tuple));
     }
-    expect(readFileSync(direct, 'utf8')).toBe('direct JavaScript 0.25.0');
+    for (const tuple of tuples) {
+      const file = path.join(tuple, 'tree-sitter-javascript.node');
+      const direct = path.join(root, 'node_modules/tree-sitter-javascript/prebuilds', file);
+      const bundled = path.join(repairRoot(root), 'tree-sitter-javascript@0.25.0', file);
+      expect(readFileSync(direct).equals(readFileSync(bundled))).toBe(true);
+    }
     expect(prepareTreeSitterBundle(root)).toHaveLength(9);
+  });
+
+  it('rejects a changed JavaScript binary before preparing any dependencies', () => {
+    const root = fixture();
+    const peer = path.join(root, 'node_modules/tree-sitter-c/package.json');
+    const before = readFileSync(peer);
+    writeFileSync(
+      path.join(
+        repairRoot(root),
+        'tree-sitter-javascript@0.25.0/win32-arm64/tree-sitter-javascript.node',
+      ),
+      'changed',
+    );
+    expect(() => prepareTreeSitterBundle(root)).toThrow('checksum mismatch');
+    expect(readFileSync(peer)).toEqual(before);
+    const direct = path.join(root, 'node_modules/tree-sitter-javascript/prebuilds');
+    expect(readFileSync(path.join(direct, 'linux-arm64/tree-sitter-javascript.node'), 'utf8')).toBe(
+      'original direct JavaScript',
+    );
+  });
+
+  it('does not overwrite hard-linked package store files when installing the grammar', () => {
+    const root = fixture();
+    const direct = path.join(root, 'node_modules/tree-sitter-javascript/prebuilds');
+    const binary = path.join(direct, 'linux-arm64/tree-sitter-javascript.node');
+    const peer = path.join(root, 'node_modules/tree-sitter-typescript/package.json');
+    const original = readFileSync(peer);
+    linkSync(binary, path.join(root, 'store.node'));
+    linkSync(peer, path.join(root, 'store.json'));
+    prepareTreeSitterBundle(root);
+    expect(
+      readFileSync(path.join(root, 'store.node')).equals(Buffer.from('original direct JavaScript')),
+    ).toBe(true);
+    expect(readFileSync(path.join(root, 'store.json'))).toEqual(original);
+    expect(read(peer).peerDependencies['tree-sitter']).toBe('0.25.1');
+    expect(readFileSync(binary).includes('napi_register_module_v1')).toBe(true);
   });
 
   it.each(['missing', 'corrupt', 'architecture', 'version', 'tuple', 'duplicate'])(
@@ -384,7 +439,7 @@ describe('audited Linux bundle repairs', () => {
       const before = readFileSync(peer);
       const expectedError =
         failure === 'tuple'
-          ? 'Unexpected bundled prebuild: tree-sitter-typescript@0.23.2/linux-x64'
+          ? 'Unexpected bundled prebuild: tree-sitter-javascript@0.23.1/linux-x64'
           : undefined;
       expect(() => prepareTreeSitterBundle(root)).toThrow(expectedError);
       expect(readFileSync(peer)).toEqual(before);
@@ -414,9 +469,12 @@ describe('audited Linux bundle repairs', () => {
 
   it('removes shadowing local builds only for publication, preserving consumer source-build fallbacks', () => {
     const root = fixture();
-    const shadows = repairs.flatMap(([name]) =>
+    const directories = repairs.map(([name]) => grammarRoot(root, name));
+    directories.push(path.join(root, 'node_modules/tree-sitter-javascript'));
+    directories.push(path.join(root, 'node_modules/tree-sitter-typescript'));
+    const shadows = directories.flatMap((dir) =>
       ['Release', 'Debug'].map((mode) => {
-        const file = path.join(grammarRoot(root, name), 'build', mode, 'binding.node');
+        const file = path.join(dir, 'build', mode, 'binding.node');
         mkdirSync(path.dirname(file), { recursive: true });
         writeFileSync(file, 'source-built fallback');
         return file;

@@ -228,6 +228,8 @@
             "retains indirect assignments to the same receiver in callbacks.js",
             "shares an alias write from source.click without changing earlier reads in callbacks.js",
             "shares an alias write from saved without changing earlier reads in callbacks.js",
+            "copies an initialized callback through an alias before its source changes in callbacks.js",
+            "withholds an alias copy after a computed write may replace its source in callbacks.js",
             "keeps a computed alias write through a later self-assignment in callbacks.js",
             "orders a direct alias write after an indirect assignment in callbacks.js",
             "isolates a spread receiver from an indirect write in callbacks.js",
@@ -271,6 +273,8 @@
             "retains indirect assignments to the same receiver in callbacks.ts",
             "shares an alias write from source.click without changing earlier reads in callbacks.ts",
             "shares an alias write from saved without changing earlier reads in callbacks.ts",
+            "copies an initialized callback through an alias before its source changes in callbacks.ts",
+            "withholds an alias copy after a computed write may replace its source in callbacks.ts",
             "keeps a computed alias write through a later self-assignment in callbacks.ts",
             "orders a direct alias write after an indirect assignment in callbacks.ts",
             "isolates a spread receiver from an indirect write in callbacks.ts",
@@ -283,7 +287,53 @@
             "detects a write through another name for Object in callbacks.ts",
             "withholds an earlier callback after an uncertain invocation in callbacks.ts",
             "checks the current callback before copying from its receiver in callbacks.ts",
-            "keeps the explicit property and the method result it copied in callbacks.ts"
+            "keeps the explicit property and the method result it copied in callbacks.ts",
+            "keeps numeric and named methods across sibling alias writes in callbacks.js",
+            "keeps a method alongside calls to an inert callback in callbacks.js",
+            "withholds a sibling method after a callback can redefine it in callbacks.js",
+            "keeps a quoted callback when a different field changes in callbacks.js",
+            "stores the value observed by a saved local in callbacks.js",
+            "keeps callbacks installed from an object in callbacks.js",
+            "keeps callbacks installed from an array in callbacks.js",
+            "keeps callbacks installed from a helper in callbacks.js",
+            "uses the selected writer when returning the same receiver (direct) in callbacks.js",
+            "uses the selected writer when returning the same receiver (saved) in callbacks.js",
+            "uses the selected writer when returning the same receiver (chained) in callbacks.js",
+            "orders a full receiver copy after if (flag) old.install(); in callbacks.js",
+            "orders a full receiver copy after for (let i=0; i<2; i++) old.install(); in callbacks.js",
+            "orders a full receiver copy after for (let i=0; i<0; i++) old.install(); in callbacks.js",
+            "orders counted alias writes without changing earlier reads in callbacks.js",
+            "separates a skipped loop store from a deferred helper in callbacks.js",
+            "correlates the saved branch with an alias write under flag in callbacks.js",
+            "correlates the saved branch with an alias write under !flag in callbacks.js",
+            "correlates a chained store through other.click = button.click in callbacks.js",
+            "correlates a chained store through alias.click = other.click in callbacks.js",
+            "correlates a chained store through other.click = alias.click in callbacks.js",
+            "keeps a local assign result separate from an unused argument in callbacks.js",
+            "does not recover the initializer for an uncertain saved callback in callbacks.js",
+            "keeps numeric and named methods across sibling alias writes in callbacks.ts",
+            "keeps a method alongside calls to an inert callback in callbacks.ts",
+            "withholds a sibling method after a callback can redefine it in callbacks.ts",
+            "keeps a quoted callback when a different field changes in callbacks.ts",
+            "stores the value observed by a saved local in callbacks.ts",
+            "keeps callbacks installed from an object in callbacks.ts",
+            "keeps callbacks installed from an array in callbacks.ts",
+            "keeps callbacks installed from a helper in callbacks.ts",
+            "uses the selected writer when returning the same receiver (direct) in callbacks.ts",
+            "uses the selected writer when returning the same receiver (saved) in callbacks.ts",
+            "uses the selected writer when returning the same receiver (chained) in callbacks.ts",
+            "orders a full receiver copy after if (flag) old.install(); in callbacks.ts",
+            "orders a full receiver copy after for (let i=0; i<2; i++) old.install(); in callbacks.ts",
+            "orders a full receiver copy after for (let i=0; i<0; i++) old.install(); in callbacks.ts",
+            "orders counted alias writes without changing earlier reads in callbacks.ts",
+            "separates a skipped loop store from a deferred helper in callbacks.ts",
+            "correlates the saved branch with an alias write under flag in callbacks.ts",
+            "correlates the saved branch with an alias write under !flag in callbacks.ts",
+            "correlates a chained store through other.click = button.click in callbacks.ts",
+            "correlates a chained store through alias.click = other.click in callbacks.ts",
+            "correlates a chained store through other.click = alias.click in callbacks.ts",
+            "keeps a local assign result separate from an unused argument in callbacks.ts",
+            "does not recover the initializer for an uncertain saved callback in callbacks.ts"
           ]
         },
         "typescript/test/resolution/typescript-hoc-wrapped.test.ts",
@@ -957,7 +1007,9 @@
             "keeps distinct member writes and local aliases at each setter invocation in app.js",
             "keeps distinct member writes and local aliases at each setter invocation in app.ts",
             "keeps only unique method targets across loop iterations and computed writes in app.js",
-            "keeps only unique method targets across loop iterations and computed writes in app.ts"
+            "keeps only unique method targets across loop iterations and computed writes in app.ts",
+            "checks the lexical initializer of a local class before a logical write in app.js",
+            "checks the lexical initializer of a local class before a logical write in app.ts"
           ]
         },
         {
@@ -1153,7 +1205,9 @@
             "keeps only callback stores that can reach a call after a branch",
             "uses the active ternary arm after an earlier assignment under the same guard",
             "uses an always-taken property write without changing an earlier read",
-            "preserves the stored callback across an unreachable member assignment"
+            "preserves the stored callback across an unreachable member assignment",
+            "distinguishes a returned callback from the getter, its setter and inherited data",
+            "follows the getter on the object returned by a setup method"
           ]
         },
         {
@@ -1317,7 +1371,12 @@
           ]
         },
         "typescript/test/resolution/tuple-binding-cost.test.ts",
-        "typescript/test/resolution/ts-js-param-destructuring.test.ts",
+        {
+          "test": "typescript/test/resolution/ts-js-param-destructuring.test.ts",
+          "cases": [
+            "projects JSDoc tuple parameters by position and keeps unrelated methods separate"
+          ]
+        },
         "javascript/test/resolution/javascript-param-destructuring.test.ts"
       ]
     },
@@ -1393,7 +1452,10 @@
             "copies a constructor at its initializer, before a later write or a local shadow"
           ]
         },
-        "typescript/test/resolution/nested-literal-calls.test.ts",
+        {
+          "test": "typescript/test/resolution/nested-literal-calls.test.ts",
+          "cases": ["retains the initial method when a later call uses a data callback"]
+        },
         "typescript/test/resolution/literal-class-bindings.test.ts"
       ]
     },
@@ -1773,7 +1835,9 @@
             "preserves type arguments and nullable generic fields at the call site",
             "projects nested generic field arguments to the declared method owner",
             "selects generic method returns after optional receiver checks",
-            "tracks optional calls from saved fields independently of the returned member"
+            "tracks optional calls from saved fields independently of the returned member",
+            "selects the guarded array element at the saved read and on replay",
+            "withholds the element when the native method is replaced or its argument is invalid"
           ]
         },
         {

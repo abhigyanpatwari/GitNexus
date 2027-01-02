@@ -150,9 +150,10 @@ for (const file of ['client.ts', 'client.tsx']) {
       const tree = typescriptProvider.recoverParseTree?.(raw, source) ?? raw;
       const root = tree.rootNode;
       assert.equal(root.hasError, false, source);
-      const [call] = root.descendantsOfType('import').map((node) => node.parent);
-      assert.equal(call?.text, "import('./model')", source);
-      assert.equal(call?.startIndex, source.indexOf('import('));
+      const [call] = root.descendantsOfType('import_type');
+      assert.equal(call.childForFieldName('source')?.text, "'./model'", source);
+      assert.equal(call.startIndex, source.indexOf('import('));
+      assert.equal(call.childForFieldName('qualifier'), null, source);
       if (source.includes('<Item>')) {
         const arg = root.descendantsOfType('type_identifier').find((node) => node.text === 'Item');
         assert.equal(arg?.parent?.type, 'type_arguments', source);
@@ -163,8 +164,10 @@ for (const file of ['client.ts', 'client.tsx']) {
       const groups = typescriptProvider.emitScopeCaptures?.(source, file, tree) ?? [];
       typescriptProvider.collectCaptureSideChannel?.(file);
       assert.deepEqual(
-        groups.filter((g) => g['@import.statement']).map((g) => !!g['@import.type-only']),
-        [true],
+        groups
+          .filter((g) => g['@import.statement'])
+          .map((g) => [g['@import.statement'].text, !!g['@import.type-only']]),
+        [["import('./model')", true]],
         source,
       );
     }

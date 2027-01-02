@@ -43,6 +43,19 @@ function constructorStatement(plan: Grouping, start: number) {
   }
 }
 
+// In new F! < other > x the grammar may complete the type arguments
+// and put x in an error node or after a missing optional chain.
+function incompleteSpecialization(owner: Node) {
+  if (owner.type !== 'type_arguments') return false;
+  if (owner.lastChild?.isMissing) return true;
+  const construction = owner.parent;
+  const chain = construction?.parent?.childForFieldName('optional_chain');
+  const tail = construction?.nextSibling;
+  return (
+    chain?.firstChild?.isMissing || (tail?.isError && tail.firstNamedChild?.type === 'identifier')
+  );
+}
+
 // In `new Clock < limit()` the typed grammars can treat '< limit' as
 // unfinished type arguments, consuming the call as constructor arguments.
 function constructorComparison(plan: Grouping, keyword: Node) {
@@ -62,11 +75,8 @@ function constructorComparison(plan: Grouping, keyword: Node) {
   }
   const operator = plan.root.descendantForIndex(at);
   const owner = operator.parent;
-  if (
-    operator.type !== '<' ||
-    !(owner?.isError || (owner?.type === 'type_arguments' && owner.lastChild?.isMissing))
-  )
-    return false;
+  if (operator.type !== '<' || !owner) return false;
+  if (!owner.isError && !incompleteSpecialization(owner)) return false;
   constructorBoundary(plan, keyword.startIndex, name.endIndex, 'outer', at);
   return true;
 }

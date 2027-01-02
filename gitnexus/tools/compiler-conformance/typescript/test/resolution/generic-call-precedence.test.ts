@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { assertCachedCalls } from '../../../support/cached-calls.js';
 import { compilerReport } from '../../compiler-report.mjs';
+import { assertTypeScriptRejections } from './invalid-syntax.js';
 import { createParserForLanguage } from '../../../../../dist/core/tree-sitter/parser-loader.js';
 import {
   javascriptProvider,
@@ -248,7 +249,17 @@ export function single(g: number, A: number) { return select(g < A).read(); }`,
       "n < typeof import('./api.js') && n > (other)",
     ]) {
       const raw = parser.parse(comparison);
-      assert.equal(typescriptProvider.recoverParseTree?.(raw, comparison), raw, comparison);
+      const checked = typescriptProvider.recoverParseTree?.(raw, comparison) ?? raw;
+      if (comparison.includes(',')) {
+        // The grammar reads both operands as a single type argument list.
+        assert.equal(checked.rootNode.hasError, false);
+        assert.deepEqual(
+          checked.rootNode.descendantsOfType('binary_expression').map((node) => node.text),
+          ["n < typeof import('./api.js')", 'n > +other'],
+        );
+        assert.equal(checked.rootNode.descendantsOfType('type_arguments').length, 0);
+        assert.equal(typescriptProvider.recoverParseTree?.(checked, comparison), checked);
+      } else assert.equal(checked, raw, comparison);
       const valid = "load<typeof import('./real.js')>()";
       const source = comparison + '; ' + valid + ';';
       const mixed = parser.parse(source);
@@ -481,16 +492,12 @@ export function choose(other:Time) {
     const recovered = typescriptProvider.recoverParseTree?.(parsed, separate) ?? parsed;
     assert.equal(recovered.rootNode.namedChildCount, 2);
     assert.equal(recovered.rootNode.descendantsOfType('call_expression').length, 0);
-    for (const expression of [
-      'new new F(',
-      'new new Foo?.()',
-      'new new F(..)()',
-      'new F!() + new new Missing(,)',
-    ]) {
-      const raw = parser.parse(expression);
-      assert.ok(raw.rootNode.hasError, expression);
-      assert.equal(typescriptProvider.recoverParseTree?.(raw, expression), raw, expression);
-    }
+    assertTypeScriptRejections(parser, file, [
+      ['new new F(', 1005, true],
+      ['new new Foo?.()', 1209, false],
+      ['new new F(..)()', 1135, true],
+      ['new F!() + new new Missing(,)', 1135, false],
+    ]);
   });
 
   test(

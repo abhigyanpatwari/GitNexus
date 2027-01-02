@@ -507,6 +507,174 @@ function localCounter(node: SyntaxNode) {
   if (bound) return { name: canonicalTypeScriptName(name.text), start, op, bound };
 }
 
+function entersCounter(
+  counter: NonNullable<ReturnType<typeof localCounter>>,
+  bound: SyntaxNode | null,
+) {
+  const limit = counterValue(bound);
+  if (limit === undefined) return;
+  const { start, op } = counter;
+  if (op === '<') return start < limit;
+  if (op === '<=') return start <= limit;
+  if (op === '>') return start > limit;
+  return start >= limit;
+}
+
+function fixedOperand(node: SyntaxNode, counter: string, singleIndex?: SyntaxNode) {
+  if (node.type === 'identifier') return canonicalTypeScriptName(node.text) !== counter;
+  if (node.type !== 'member_expression' && node.type !== 'subscript_expression') return false;
+  const base = node.childForFieldName('object');
+  if (base?.type !== 'identifier' || canonicalTypeScriptName(base.text) === counter) return false;
+  const key = node.childForFieldName('index');
+  return (
+    !key ||
+    key.type === 'string' ||
+    (key.type === 'identifier' &&
+      (key.id === singleIndex?.id || canonicalTypeScriptName(key.text) !== counter))
+  );
+}
+
+/** A counter used as a key hides an outer constant with the same name.
+ * Only the first trip has a known key when the next test fails. */
+function singleCounterKey(counter: NonNullable<ReturnType<typeof localCounter>>, left: SyntaxNode) {
+  const key = left.childForFieldName('index');
+  if (key?.type !== 'identifier' || canonicalTypeScriptName(key.text) !== counter.name) return;
+  const start = counter.start + (counter.op.startsWith('<') ? 1 : -1);
+  if (entersCounter({ ...counter, start }, counter.bound) === false) return key;
+}
+
+function conditionalStep(node: SyntaxNode) {
+  if (node.type !== 'if_statement') return { action: node };
+  if (node.childForFieldName('alternative')) return;
+  const guard = unwrapWriteTarget(node.childForFieldName('condition'));
+  const branch = node.childForFieldName('consequence');
+  const action = branch && singleBranch(branch);
+  if (guard && action) return { guard, action };
+}
+
+function transfers(step: ReturnType<typeof conditionalStep>) {
+  const action = step?.action;
+  return (
+    action &&
+    (action.type === 'break_statement' || action.type === 'continue_statement') &&
+    !action.childForFieldName('label')
+  );
+}
+
+function singleLoopStore(body: SyntaxNode) {
+  const steps =
+    body.type === 'statement_block' ? body.namedChildren.filter((s) => !s.isExtra) : [body];
+  if (!steps.length || steps.length > 2) return;
+  const first = conditionalStep(steps[0]);
+  const second = steps[1] && conditionalStep(steps[1]);
+  if (!first || (steps.length === 2 && !second)) return;
+  const skip = transfers(first);
+  if (second && !skip && !transfers(second)) return;
+  const store = skip ? second : first;
+  if (store?.action.type !== 'expression_statement' || (skip && store.guard)) return;
+  // A test after the store cannot skip it. Evaluating arbitrary expressions
+  // there could still mutate the receiver.
+  if (!skip && second?.guard && !conditionName(second.guard)) return;
+  return loopAction(store.action, skip ? first.guard : store.guard, !!skip);
+}
+
+function loopAction(statement: SyntaxNode, guard: SyntaxNode | undefined, skip: boolean) {
+  if (guard && guard.type !== 'true' && guard.type !== 'false') {
+    if (conditionName(guard)) return { statement, guard, taken: true };
+    return;
+  }
+  return { statement, taken: skip ? guard?.type === 'false' : guard?.type !== 'false' };
+}
+
+function countedAction(loop: SyntaxNode) {
+  const counter = localCounter(loop);
+  const body = loop.childForFieldName('body');
+  if (!counter || !body) return;
+  const step = singleLoopStore(body);
+  if (!step) return;
+  const { bound } = counter;
+  const test = bound.childForFieldName('condition');
+  const yes = entersCounter(counter, test ? bound.childForFieldName('consequence') : bound);
+  const no = test ? entersCounter(counter, bound.childForFieldName('alternative')) : yes;
+  if (yes === undefined || no === undefined || (test && !conditionName(test))) return;
+  if (test && (step.guard || conditionName(test)?.name === counter.name)) return;
+  if (step.guard && conditionName(step.guard)?.name === counter.name) return;
+  const taken = step.taken && (yes || no);
+  const guard = taken && yes !== no ? test : step.guard;
+  return { statement: step.statement, counter, taken, guard: taken ? guard : undefined };
+}
+
+/** Repeating one data store leaves its value in place. A fresh counter
+ * cannot double as its receiver, key, source or controlling parameter. */
+export function countedMemberStore(loop: SyntaxNode) {
+  const action = countedAction(loop);
+  if (!action) return;
+  const { counter, statement, taken, guard } = action;
+  const write = statement.firstNamedChild;
+  if (write?.type !== 'assignment_expression') return;
+  const left = write.childForFieldName('left');
+  const right = write.childForFieldName('right');
+  if (!left || left.type === 'identifier' || !right) return;
+  const index = singleCounterKey(counter, left);
+  if (!fixedOperand(left, counter.name, index) || !fixedOperand(right, counter.name)) return;
+  const key = index && taken && !guard ? { id: index.id, name: String(counter.start) } : undefined;
+  return { statement, taken, guard, key };
+}
+
+// A caller may replay only idempotent stores with stable receiver and
+// operands. This identifies the path, without assuming anything about
+// the method body or the truth of a parameter test.
+export function guardedWriterCall(call: SyntaxNode, block: number) {
+  const parent = call.parent;
+  if (
+    parent?.type === 'binary_expression' &&
+    parent.childForFieldName('right')?.id === call.id &&
+    parent.childForFieldName('operator')?.type === '&&' &&
+    parent.parent?.type === 'expression_statement' &&
+    parent.parent.parent?.id === block
+  ) {
+    const guard = parent.childForFieldName('left');
+    if (guard) return { taken: true, guard };
+  }
+  if (parent?.type !== 'expression_statement') return;
+  const branch = expressionBranch(call);
+  if (branch && (branch.opposite || singleBranch(branch.branch)?.id !== parent.id)) return;
+  const step = branch?.statement ?? parent;
+  if (branch && step.parent?.id === block) {
+    const guard = unwrapWriteTarget(step.childForFieldName('condition'));
+    if (guard) return { taken: true, guard };
+  }
+  const loop = step.parent?.type === 'statement_block' ? step.parent.parent : step.parent;
+  if (loop?.type !== 'for_statement' || loop.parent?.id !== block) return;
+  const action = countedAction(loop);
+  const target = call.childForFieldName('function');
+  if (action?.statement.id === parent.id && target && fixedOperand(target, action.counter.name))
+    return { taken: action.taken, guard: action.guard };
+}
+
+/** Only the single guarded store executes conditionally. Neither sibling
+ * statements nor a second guard may change the incoming field. */
+export function conditionalMemberStore(write: SyntaxNode) {
+  const statement = write.parent;
+  if (statement?.type !== 'expression_statement') return;
+  const branch = expressionBranch(write);
+  if (branch && (branch.opposite || singleBranch(branch.branch)?.id !== statement.id)) return;
+  const outer = branch?.statement ?? statement;
+  const step = outer.parent?.type === 'statement_block' ? outer.parent : outer;
+  const loop = step.parent;
+  if (loop?.type !== 'for_statement') {
+    const guard = branch?.statement.childForFieldName('condition');
+    if (guard) return { guard, parent: outer.parent, loop: false };
+    return;
+  }
+  const store = countedMemberStore(loop);
+  if (!store?.taken || store.statement.id !== statement.id) return;
+  if (store.guard) return { guard: store.guard, parent: loop.parent, loop: true };
+  if (loop.parent?.type !== 'if_statement' || loop.parent.childForFieldName('alternative')) return;
+  const guard = loop.parent.childForFieldName('condition');
+  if (guard) return { guard, parent: loop.parent.parent, loop: true };
+}
+
 // A fresh loop counter shadows an outer parameter even in the first test.
 // Later trips can see a different counter, so keep it out of body guards.
 function counterTest(guard: SyntaxNode | null, name: string, start: number) {
@@ -526,18 +694,10 @@ function countedEntry(
   const counter = localCounter(node);
   const body = node.childForFieldName('body');
   if (!counter || !body || owners.has(counter.name) || counter.name === constant) return;
-  const { bound, start, op } = counter;
-  const enters = (value: SyntaxNode | null) => {
-    const limit = counterValue(value);
-    if (limit === undefined) return;
-    if (op === '<') return start < limit;
-    if (op === '<=') return start <= limit;
-    if (op === '>') return start > limit;
-    return start >= limit;
-  };
+  const { bound, start } = counter;
   const guard = bound.childForFieldName('condition');
-  const yes = enters(guard ? bound.childForFieldName('consequence') : bound);
-  const no = guard ? enters(bound.childForFieldName('alternative')) : yes;
+  const yes = entersCounter(counter, guard ? bound.childForFieldName('consequence') : bound);
+  const no = guard ? entersCounter(counter, bound.childForFieldName('alternative')) : yes;
   if (yes === undefined || no === undefined) return;
   const selected = counterTest(guard, counter.name, start);
   if (typeof selected === 'boolean') {

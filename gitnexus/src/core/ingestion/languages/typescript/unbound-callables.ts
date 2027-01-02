@@ -159,6 +159,7 @@ export function groupedCallableOwner(node: SyntaxNode) {
     return;
   const group = outerParenthesizedExpression(node);
   const owner = group.parent;
+  if (owner?.type === 'decorator') return owner;
   // A recovered @(expression) wraps its value in a call with no written callee.
   if (owner?.type === 'arguments') {
     const call = owner.parent;

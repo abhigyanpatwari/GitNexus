@@ -783,6 +783,39 @@ it('checks the enclosing JSDoc type before visiting an inline import', () => {
   }
 });
 
+it('records parameter and result imports of a final standalone callback in source order', () => {
+  const matches = matchesFor(
+    [
+      '/** @callback Handler',
+      " * @param {import('./user.js').User} user",
+      " * @returns {Promise<import('./result.js').Result>}",
+      ' */',
+    ].join('\n'),
+  );
+  expect(declarationScope(collectCommonJsModuleKind('test.js'))?.programImports).toEqual([
+    { specifier: './user.js', at: { startLine: 2, startCol: 11 } },
+    { specifier: './result.js', at: { startLine: 3, startCol: 21 } },
+  ]);
+  expect(matches.filter((match) => match['@import.statement'])).toEqual([]);
+});
+
+it('visits a standalone callback only at a leading top-level comment', () => {
+  const doc = "/**@callback Handler @param {import('./model').Item} item */";
+  for (const prefix of ['let value; ', 'function skip() {\n']) {
+    matchesFor(prefix + doc + (prefix.endsWith('\n') ? '\n}' : ''));
+    expect(declarationScope(collectCommonJsModuleKind('test.js'))?.programImports).toBeUndefined();
+  }
+  matchesFor('let value;\n' + doc + '\n// end');
+  expect(declarationScope(collectCommonJsModuleKind('test.js'))?.programImports).toEqual([
+    { specifier: './model', at: { startLine: 2, startCol: doc.indexOf('import') } },
+  ]);
+});
+
+it.each(['callback', 'typedef'])('ignores a quoted @%s inside an unattached type', (tag) => {
+  matchesFor(`/** @type {' @${tag} Fake ' | import('./unused').Item} */`);
+  expect(declarationScope(collectCommonJsModuleKind('test.js'))?.programImports).toBeUndefined();
+});
+
 it('anchors repeated import types on each attached comment', () => {
   const doc = "/** @type {Array<import('./a').A>} */";
   matchesFor([doc, 'let a; ' + doc, 'let b;', '  ' + doc, 'let c;'].join('\n'));

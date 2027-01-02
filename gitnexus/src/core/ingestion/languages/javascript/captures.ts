@@ -84,6 +84,8 @@ import {
   collectObjectPatternFields,
   createParamFieldEmitter,
   emitDestructuredParams,
+  arrayParameterPattern,
+  emitJsDocTupleParams,
   captureDestructuredParamNames,
   recordParamAccessGuards,
   providesObjectDefault,
@@ -995,14 +997,18 @@ function emitPatternSlotFromTag(
   slot: JsParamSlot,
   documented: Set<number>,
   emit: EmitParamField,
+  out: CaptureMatch[],
 ): void {
-  if (!group?.[0].type || !slot.fields.length) return;
+  if (!group?.[0].type) return;
+  const array = arrayParameterPattern(slot.node.childForFieldName('left') ?? slot.node);
+  if (!array && !slot.fields.length) return;
   // A documented parameter takes no default as evidence for ANY of its fields, tagged or not. tsc
   // types the pattern from the tag only (`{ address: Second }` for `@param {Object} opts` plus
   // `opts.address`), reports TS2339 "Property 'other' does not exist on type '{ address: Second; }'"
   // for the sibling `other = new Other()`, and leaves it `any`; an undocumented one is `Other`.
   documented.add(slot.node.id);
   if (group[0].optional && !slot.defaultValue) return;
+  if (array) return emitJsDocTupleParams(array, documentedValueType(group[0].type, 'param'), out);
   const members = documentedPaths(group);
   for (const field of slot.fields) bindJsDocField(field, members, slot, emit);
 }
@@ -1184,7 +1190,7 @@ function emitJsDocParamsForFunction(
     captureSignatureTypes(signature, fn, [types[0]], false);
   for (const [index, slot] of slots.entries()) {
     if (slot.plainName === undefined) {
-      emitPatternSlotFromTag(tagAtFormalIndex[index], slot, documented, emit);
+      emitPatternSlotFromTag(tagAtFormalIndex[index], slot, documented, emit, out);
       continue;
     }
     const type = types[index];

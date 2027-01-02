@@ -315,7 +315,8 @@ export function constructedOperand(operand: SyntaxNode) {
  * Accept only a direct nested expression or an immediate immutable copy. */
 function constructionSource(call: SyntaxNode) {
   const target = call.childForFieldName('constructor');
-  if (target?.type === 'parenthesized_expression') return constructedOperand(target);
+  if (target?.type === 'parenthesized_expression' || target?.type === 'non_null_expression')
+    return constructedOperand(target);
   if (target?.type !== 'identifier') return;
   const parent = call.parent;
   const statement = parent?.type === 'member_expression' ? parent.parent?.parent : parent;
