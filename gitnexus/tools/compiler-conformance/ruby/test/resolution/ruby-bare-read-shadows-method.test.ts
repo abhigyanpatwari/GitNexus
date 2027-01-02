@@ -93,10 +93,10 @@ const SHADOWED_INSIDE_BLOCK = [
 ] as const;
 
 // Parameters bind LEFT-TO-RIGHT: a read inside parameter k's default sees only
-// the names declared before it. The statement pattern reaches a default only
-// through a `do` block (or lambda `do` body) nested in it, so that is the
-// shape used here. Ruby 2.6 verified: the "later" forms return the method's
-// value, the "earlier" forms the parameter's, and the self-named default
+// the names declared before it. The statement patterns reach a default only
+// through a body nested in it, here a `do` block or `begin … end`. Ruby 2.6
+// verified for the `do` forms: the "later" ones return the method's value, the
+// "earlier" ones the parameter's, and the self-named default
 // (`target = … target …`) reads the (nil) local — a circular reference.
 const DEFAULT_READS_LATER_PARAM_KEPT = [
   'default_reads_later_param',
