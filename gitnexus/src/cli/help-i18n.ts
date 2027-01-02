@@ -97,6 +97,7 @@ const OPTION_DESCRIPTION_KEYS = {
   'mcp|--auth-token <token>': 'help.option.mcp.authToken',
   'serve|-p, --port <port>': 'help.option.port',
   'serve|--host <host>': 'help.option.serve.host',
+  'list|--json': 'help.option.json',
   'status|--json': 'help.option.status.json',
   'status|--compact': 'help.option.status.compact',
   'uninstall|-f, --force': 'help.option.uninstall.force',
