@@ -94,6 +94,7 @@ let dimsEnvCaptured = false;
 program
   .command('analyze [path]')
   .description('Index a repository (full analysis)')
+  .option('--all', 'Re-index every repository in the registry')
   .option('--watch', 'Keep the index current with serialized incremental refreshes')
   .option('--debounce <ms>', 'Watch quiet period before refreshing (default: 300 milliseconds)')
   .option('-f, --force', 'Force graph and FTS rebuild; unchanged parser output may be reused')
@@ -327,6 +328,13 @@ program
   })
   .action(async (inputPath, options) => {
     await enableAnalyzeCompileCache();
+    if (options.all) {
+      await createLazyAction(() => import('./analyze-all.js'), 'analyzeAllCommand')(
+        inputPath,
+        options,
+      );
+      return;
+    }
     // The connected continuation only publishes the writer's prepared graph
     // and embeds it. Its analyzer receipt is never used: the graph writer has
     // already finalized provenance. Keep the native check, without repeating
