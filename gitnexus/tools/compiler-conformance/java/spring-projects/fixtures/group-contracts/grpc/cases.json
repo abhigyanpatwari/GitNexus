@@ -92,6 +92,11 @@
     ]
   },
   {
+    "name": "test_ignore_java_stub_lookalikes",
+    "project": "ignore-stub-lookalikes",
+    "expected": []
+  },
+  {
     "name": "test_extract_java_async_stub_returns_consumer",
     "project": "java-async-stub-returns-consumer",
     "expected": [

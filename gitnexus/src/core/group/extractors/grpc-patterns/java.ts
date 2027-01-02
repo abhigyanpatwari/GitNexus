@@ -73,7 +73,8 @@ const STUB_PATTERNS = compilePatterns({
       query: `
         (method_invocation
           object: (identifier) @grpc_cls
-          name: (identifier) @method (#match? @method "^new(Blocking|BlockingV2|Future)?Stub$"))
+          name: (identifier) @method (#match? @method "^new(Blocking|BlockingV2|Future)?Stub$")
+          arguments: (argument_list) @arguments)
       `,
     },
   ],
@@ -228,6 +229,9 @@ export const JAVA_GRPC_PLUGIN: GrpcLanguagePlugin = {
       if (!grpcClsNode) continue;
       const grpcMatch = GRPC_SUFFIX_RE.exec(grpcClsNode.text);
       if (!grpcMatch) continue;
+      // All generated factories take a single Channel. Ignore comments around it.
+      const args = match.captures.arguments.namedChildren.filter((node) => !node.isExtra);
+      if (args.length !== 1) continue;
       const serviceName = grpcMatch[1];
       const protoPackage = protoPackageFor(serviceName);
       out.push({

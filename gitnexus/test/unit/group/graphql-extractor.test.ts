@@ -643,6 +643,30 @@ class HealthResolver {
     ]);
   });
 
+  it.each([
+    [
+      'get_user',
+      'Get_UserDocument',
+      `export const Get_UserDocument = 42;
+       function shadow() { const Get_UserDocument = 'query get_user { getWidget }'; }`,
+    ],
+    [
+      'GetUserByID',
+      'GetUserByIdDocument',
+      "export const GetUserByIdDocument = 'query GetUserById { getWidget }';",
+    ],
+  ])('rejects an unrelated generated binding for %s', async (operation, name, source) => {
+    const { root, repo } = await makeRepo({
+      'src/query.graphql': `query ${operation} { getWidget }`,
+      'src/generated.ts': source,
+    });
+    const run = executor({
+      [name]: [{ uid: 'const:other', name, filePath: 'src/generated.ts' }],
+    });
+
+    expect(await new GraphqlExtractor().extract(run, root, repo)).toEqual([]);
+  });
+
   // The output of @graphql-codegen/typed-document-node with its default naming
   it.each([
     ['GetUserByID', 'GetUserByIdDocument'],

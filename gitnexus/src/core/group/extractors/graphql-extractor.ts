@@ -167,7 +167,7 @@ function codegenGraphqlName(name: string): string {
   return name
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
-    .split(/( |_)/)
+    .split(/([ _])/)
     .map((word) => word.slice(0, 1).toUpperCase() + word.slice(1).toLowerCase())
     .join('')
     .replaceAll(' ', '');
@@ -613,15 +613,21 @@ async function generatedDocumentMatches(
   }
   const index = await pendingIndex;
   const values = index?.get(symbol.name) ?? [];
-  return values.some((value) =>
-    hasGeneratedDocumentProof(
+  return values.some((value) => {
+    // A local with the same name may be absent from the graph. Only a module
+    // declaration can prove a generated document, even when the UID is unique.
+    const declaration = value.parent?.parent;
+    const owner = declaration?.parent;
+    const scope = owner?.type === 'export_statement' ? owner.parent : owner;
+    if (scope?.type !== 'program') return false;
+    return hasGeneratedDocumentProof(
       value,
       operationKind,
       operationName,
       requiredFields,
       index ?? undefined,
-    ),
-  );
+    );
+  });
 }
 
 async function buildGeneratedSymbolIndex(
