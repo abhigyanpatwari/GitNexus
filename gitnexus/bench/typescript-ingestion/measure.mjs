@@ -7,9 +7,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { inSeries } from '../../src/lib/utils.ts';
-import { runBenchmarkTool } from '../lib/benchmark-tools.mjs';
 import { compareCodeUnits, fingerprintIds, rotatingSamples } from '../lib/identity-guard.mjs';
 import { addModuleFixtures, barrelEdit } from './module-fixtures.mjs';
+import { revParse } from './revision.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const { values } = parseArgs({
@@ -429,7 +429,12 @@ try {
       ],
     ),
   );
+  const revision = revParse(runtime, 'HEAD');
   if (values.check) {
+    assert.equal(revParse(runtime, revision), revision);
+    for (const ref of ['-draft', 'two words', 'HEAD~1']) {
+      assert.throws(() => revParse(runtime, ref), /--ref must be a commit SHA or a simple Git ref/);
+    }
     const baseline = JSON.parse(fs.readFileSync(path.join(directory, 'baseline.json'), 'utf8'));
     assert.equal(baseline.version, 3);
     if (!isDeepStrictEqual(contract, baseline.shapes))
@@ -446,9 +451,7 @@ try {
       JSON.stringify({
         node: process.version,
         platform: `${process.platform}-${process.arch}`,
-        revision: runBenchmarkTool('git', ['-C', runtime, 'rev-parse', 'HEAD'], {
-          encoding: 'utf8',
-        }).trim(),
+        revision,
         parseIdentity: identity.identity.base,
         peakRssKiB: process.resourceUsage().maxRSS,
         results: Object.fromEntries(results.map((result, i) => [shapes[i].name, result])),
