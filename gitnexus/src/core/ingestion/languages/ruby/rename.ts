@@ -4,7 +4,9 @@ import type { RenameOccurrence, RenameProvider, RenameSource } from '../../renam
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { graphRenameFamily } from '../rename-family.js';
+import { rubyHeredocBodies } from './captures.js';
 import { isRubySingleton } from './member-dispatch.js';
+import { rubySuperCalls } from './super-calls.js';
 import {
   createTreeSitterRenameSource,
   innermostRenameScope,
@@ -66,6 +68,11 @@ function reference(node: Parser.SyntaxNode, source: RenameSource): ReferenceSite
   };
 }
 
+/** A call that the `super` keyword makes, not a call on its result. */
+function isSuperSite(site: ReferenceSite | undefined): boolean {
+  return site?.explicitReceiver?.name === 'super';
+}
+
 const parseSource = createTreeSitterRenameSource({
   isName: (node) =>
     node.type === 'setter' ||
@@ -111,6 +118,27 @@ export const rubyRenameProvider: RenameProvider = {
         },
       ];
     });
+    const superTokens = new Map(
+      source.tree
+        ? rubySuperCalls(source.tree.rootNode, rubyHeredocBodies(source.tree.rootNode)).map(
+            ({ node }) => [rangeKey(nodeRange(node)), node],
+          )
+        : [],
+    );
+    // `super` does not spell the method's name, but the method it reaches must
+    // stay the same. Each one gets an occurrence, and `rewrite` leaves it alone.
+    const superOccurrences = referenceSites.flatMap((site): RenameOccurrence[] => {
+      const node = isSuperSite(site) ? superTokens.get(rangeKey(site.atRange)) : undefined;
+      if (node === undefined) return [];
+      return [
+        {
+          name: site.name,
+          range: site.atRange,
+          spans: [{ start: node.startIndex, length: node.endIndex - node.startIndex }],
+          referenceSite: site,
+        },
+      ];
+    });
     const claims = new Map<string, NameClaim[]>();
     for (const occurrence of source.occurrences) {
       if (occurrence.role !== 'binding' || !occurrence.node) continue;
@@ -129,17 +157,21 @@ export const rubyRenameProvider: RenameProvider = {
     }
     return {
       ...source,
-      occurrences: source.occurrences.map((occurrence) =>
-        setters.has(rangeKey(occurrence.range))
-          ? {
-              ...occurrence,
-              name: `${occurrence.name}=`,
-              referenceSite: referenceSites.find(
-                (site) => site.nameRange && rangeKey(site.nameRange) === rangeKey(occurrence.range),
-              ),
-            }
-          : occurrence,
-      ),
+      occurrences: [
+        ...source.occurrences.map((occurrence) =>
+          setters.has(rangeKey(occurrence.range))
+            ? {
+                ...occurrence,
+                name: `${occurrence.name}=`,
+                referenceSite: referenceSites.find(
+                  (site) =>
+                    site.nameRange && rangeKey(site.nameRange) === rangeKey(occurrence.range),
+                ),
+              }
+            : occurrence,
+        ),
+        ...superOccurrences,
+      ],
       parsed: {
         ...source.parsed,
         referenceSites,
@@ -170,6 +202,19 @@ export const rubyRenameProvider: RenameProvider = {
     if (target.type !== 'Method' && target.type !== 'Function') return;
     for (const source of files.values()) {
       if (!source.tree) continue;
+      // The answer of `defined?(super)` follows the name of the method around it.
+      const asks = rubySuperCalls(source.tree.rootNode, rubyHeredocBodies(source.tree.rootNode));
+      if (
+        asks.some(
+          ({ asked, methodName }) =>
+            asked && (methodName === simpleQualifiedName(target) || methodName === newName),
+        )
+      )
+        return {
+          code: 'unsupported_occurrence',
+          status: 'unsupported',
+          message: '`defined?(super)` may depend on the selected declaration.',
+        };
       for (const node of walkNamedNodes(source.tree.rootNode)) {
         if (
           node.type !== 'call' ||
@@ -220,6 +265,7 @@ export const rubyRenameProvider: RenameProvider = {
     }
   },
   rewrite({ source, occurrence, newName }) {
+    if (isSuperSite(occurrence.referenceSite)) return [];
     const assignment = occurrence.node?.parent?.parent;
     const implicitSetter =
       occurrence.name.endsWith('=') &&

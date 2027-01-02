@@ -1,33 +1,199 @@
-import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { walkNamedTree } from '../../utils/ast-helpers.js';
 import { assertCloneable } from '../../workers/clone-safety.js';
-import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import type {
+  ReceiverMemberResolution,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { SemanticModel } from '../../model/semantic-model.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
 
+interface RubyMethodFact {
+  readonly line: number;
+  readonly column: number;
+  readonly singleton: boolean;
+  /** Set when the definition may not run, as in a branch, a loop or another method. */
+  readonly conditional?: true;
+}
+
 interface RubyDispatchFacts {
   readonly kind: 'ruby';
-  readonly methods: ReadonlyArray<{
-    readonly line: number;
-    readonly column: number;
-    readonly singleton: boolean;
-  }>;
-  readonly properties?: ReadonlyArray<{
-    readonly line: number;
-    readonly column: number;
-    readonly singleton: boolean;
-    readonly readable: boolean;
-  }>;
+  readonly methods: readonly RubyMethodFact[];
+  readonly properties?: ReadonlyArray<RubyMethodFact & { readonly readable: boolean }>;
 }
+
+/** What can stand around a definition that always runs. */
+const UNCONDITIONAL_NODES: ReadonlySet<string> = new Set([
+  'program',
+  'class',
+  'module',
+  'singleton_class',
+  'body_statement',
+  'begin',
+  'ensure',
+  'parenthesized_statements',
+  'call', // `private def go`
+  'argument_list',
+  'assignment',
+]);
+
+const CLASS_BODIES: ReadonlySet<string> = new Set(['class', 'module', 'singleton_class']);
 
 const factsByFile = new Map<string, RubyDispatchFacts>();
 const singletonAncestors = new Map<string, Array<{ ownerId: string; singleton: boolean }>>();
 
+/** One place where a method can be found: an owner's instance or singleton methods. */
+interface RubyMethodTable {
+  readonly ownerId: string;
+  readonly singleton: boolean;
+}
+
+/** Direct relations of a class or module. Modules are listed in the order Ruby adds them. */
+interface RubyHierarchy {
+  /** The defs of a class that is opened several times. The last one has the relations. */
+  readonly parts: (ownerId: string) => readonly string[];
+  /** Every class and module that has one of these relations. */
+  readonly owners: () => Iterable<string>;
+  readonly parentClass: (ownerId: string) => string | undefined;
+  readonly prepended: (ownerId: string) => readonly string[];
+  readonly included: (ownerId: string) => readonly string[];
+  readonly extended: (ownerId: string) => readonly string[];
+}
+
+let hierarchy: RubyHierarchy | undefined;
+const instanceOrders = new Map<string, readonly string[]>();
+const singletonOrders = new Map<string, readonly RubyMethodTable[]>();
+/** Orders of the classes and modules that add a module, by that module. */
+let hostOrders: Map<string, Array<readonly RubyMethodTable[]>> | undefined;
+
 export function clearRubyMemberDispatch(): void {
   factsByFile.clear();
   singletonAncestors.clear();
+  hierarchy = undefined;
+  instanceOrders.clear();
+  singletonOrders.clear();
+  hostOrders = undefined;
+}
+
+export function configureRubySuperAncestors(relations: RubyHierarchy): void {
+  hierarchy = relations;
+  instanceOrders.clear();
+  singletonOrders.clear();
+  hostOrders = undefined;
+}
+
+/**
+ * The modules that stand between a class and its parent, or before the class
+ * when they are prepended. Each new module goes to the front with its own
+ * modules behind it. One that is already here keeps its place, and the rest
+ * goes behind it. One that the parent already has is skipped. This is the
+ * insertion rule of `do_include_modules_at` in Ruby's class.c.
+ */
+function moduleSection(
+  added: readonly string[],
+  inherited: ReadonlySet<string>,
+  relations: RubyHierarchy,
+): string[] {
+  const section: string[] = [];
+  for (const moduleId of added) {
+    let position = 0;
+    for (const id of instanceOrder(moduleId, relations)) {
+      const present = section.indexOf(id);
+      if (present >= position) position = present + 1;
+      if (present !== -1 || inherited.has(id)) continue;
+      section.splice(position++, 0, id);
+    }
+  }
+  return section;
+}
+
+/** Ruby's `ancestors`: prepended modules, the class, included modules, the parent class. */
+function instanceOrder(ownerId: string, relations: RubyHierarchy): readonly string[] {
+  const known = instanceOrders.get(ownerId);
+  if (known !== undefined) return known;
+  instanceOrders.set(ownerId, []); // A cycle adds nothing.
+  const parentId = relations.parentClass(ownerId);
+  const inherited = parentId === undefined ? [] : instanceOrder(parentId, relations);
+  const order = [
+    ...moduleSection(relations.prepended(ownerId), new Set(), relations),
+    ownerId,
+    ...moduleSection(relations.included(ownerId), new Set(inherited), relations),
+    ...inherited,
+  ];
+  instanceOrders.set(ownerId, order);
+  return order;
+}
+
+/** The same order for class-level methods, where `extend` adds the modules. */
+function singletonOrder(classId: string, relations: RubyHierarchy): readonly RubyMethodTable[] {
+  const known = singletonOrders.get(classId);
+  if (known !== undefined) return known;
+  singletonOrders.set(classId, []); // A cycle adds nothing.
+  const parentId = relations.parentClass(classId);
+  const inherited = parentId === undefined ? [] : singletonOrder(parentId, relations);
+  const inheritedModules = new Set(
+    inherited.filter((table) => !table.singleton).map((table) => table.ownerId),
+  );
+  const order = [
+    { ownerId: classId, singleton: true },
+    ...moduleSection(relations.extended(classId), inheritedModules, relations).map((ownerId) => ({
+      ownerId,
+      singleton: false,
+    })),
+    ...inherited,
+  ];
+  singletonOrders.set(classId, order);
+  return order;
+}
+
+/** Where `super` looks, in order, when called from a method of `ownerId`. */
+function rubySuperTables(ownerId: string, singleton: boolean): readonly RubyMethodTable[] {
+  if (hierarchy === undefined) return [];
+  if (singleton) return singletonOrder(ownerId, hierarchy).slice(1);
+  const order = instanceOrder(ownerId, hierarchy);
+  return instanceTables(order.slice(order.indexOf(ownerId) + 1));
+}
+
+const instanceTables = (ownerIds: readonly string[]): RubyMethodTable[] =>
+  ownerIds.map((ownerId) => ({ ownerId, singleton: false }));
+
+/**
+ * Where `super` in a method of a module looks, for each class or module that
+ * adds it. Other modules there can come between the module and its own ones.
+ */
+function rubyHostTables(moduleId: string): ReadonlyArray<readonly RubyMethodTable[]> {
+  if (hierarchy === undefined) return [];
+  if (hostOrders === undefined) {
+    const hosts: typeof hostOrders = (hostOrders = new Map());
+    // The end of an order is the parent's own, which the parent adds itself.
+    const add = (order: readonly RubyMethodTable[], inherited: number): void => {
+      for (const { ownerId, singleton } of order.slice(0, order.length - inherited)) {
+        if (singleton) continue;
+        const orders = hosts.get(ownerId);
+        if (orders === undefined) hosts.set(ownerId, [order]);
+        else orders.push(order);
+      }
+    };
+    for (const ownerId of hierarchy.owners()) {
+      const parentId = hierarchy.parentClass(ownerId);
+      add(
+        instanceTables(instanceOrder(ownerId, hierarchy)),
+        parentId === undefined ? 0 : instanceOrder(parentId, hierarchy).length,
+      );
+      if (hierarchy.extended(ownerId).length > 0)
+        add(
+          singletonOrder(ownerId, hierarchy),
+          parentId === undefined ? 0 : singletonOrder(parentId, hierarchy).length,
+        );
+    }
+  }
+  return (hostOrders.get(moduleId) ?? []).map((order) =>
+    order.slice(order.findIndex((table) => !table.singleton && table.ownerId === moduleId) + 1),
+  );
 }
 
 /** Singleton inheritance uses class ancestors and the instance methods of extended modules. */
@@ -51,7 +217,7 @@ export function configureRubySingletonAncestors(
 
 /** Only plain declaration facts cross the worker boundary. */
 export function recordRubyMemberDispatch(root: SyntaxNode, filePath: string): void {
-  const methods: Array<{ line: number; column: number; singleton: boolean }> = [];
+  const methods: RubyMethodFact[] = [];
   const properties: NonNullable<RubyDispatchFacts['properties']>[number][] = [];
   walkNamedTree(root, (node) => {
     const accessor = node.type === 'call' ? node.childForFieldName('method')?.text : undefined;
@@ -62,26 +228,22 @@ export function recordRubyMemberDispatch(root: SyntaxNode, filePath: string): vo
     )
       return;
     let singleton = node.type === 'singleton_method';
+    let conditional = false;
+    let inClass = false;
     for (let parent = node.parent; parent; parent = parent.parent) {
-      if (
-        parent.type === 'class' ||
-        parent.type === 'module' ||
-        parent.type === 'method' ||
-        parent.type === 'singleton_method'
-      )
-        break;
-      if (parent.type === 'singleton_class') {
-        singleton = true;
-        break;
-      }
+      if (!inClass && parent.type === 'singleton_class') singleton = true;
+      inClass ||= CLASS_BODIES.has(parent.type);
+      conditional ||= !UNCONDITIONAL_NODES.has(parent.type);
+      if (inClass && conditional) break;
     }
+    const shared = { singleton, ...(conditional ? { conditional } : {}) };
     if (accessor) {
       for (const argument of node.childForFieldName('arguments')?.namedChildren ?? []) {
         if (argument.type !== 'simple_symbol') continue;
         properties.push({
           line: argument.startPosition.row + 1,
           column: argument.startPosition.column,
-          singleton,
+          ...shared,
           readable: accessor !== 'attr_writer',
         });
       }
@@ -89,7 +251,7 @@ export function recordRubyMemberDispatch(root: SyntaxNode, filePath: string): vo
       methods.push({
         line: node.startPosition.row + 1,
         column: node.startPosition.column,
-        singleton,
+        ...shared,
       });
     }
   });
@@ -105,13 +267,17 @@ export function applyRubyMemberDispatch(parsed: ParsedFile): void {
   if (facts?.kind === 'ruby') factsByFile.set(parsed.filePath, facts);
 }
 
-export function isRubySingleton(definition: SymbolDefinition): boolean | undefined {
+function rubyMethodFact(definition: SymbolDefinition): RubyMethodFact | undefined {
   const position = definitionIdPosition(definition.nodeId, definition.filePath);
   const facts = factsByFile.get(definition.filePath);
   if (!position || !facts) return undefined;
   const atDefinition = (entry: { line: number; column: number }) =>
     entry.line === position.line && entry.column === position.column;
-  return (facts.methods.find(atDefinition) ?? facts.properties?.find(atDefinition))?.singleton;
+  return facts.methods.find(atDefinition) ?? facts.properties?.find(atDefinition);
+}
+
+export function isRubySingleton(definition: SymbolDefinition): boolean | undefined {
+  return rubyMethodFact(definition)?.singleton;
 }
 
 export const resolveRubyReceiverMember: NonNullable<ScopeResolver['resolveReceiverMember']> = (
@@ -125,23 +291,7 @@ export const resolveRubyReceiverMember: NonNullable<ScopeResolver['resolveReceiv
   const receiver = site.explicitReceiver.name;
   let singleton = false;
   if (receiver === 'self') {
-    for (
-      let scope = indexes.scopeTree.getScope(site.inScope);
-      scope;
-      scope = scope.parent ? indexes.scopeTree.getScope(scope.parent) : undefined
-    ) {
-      const method = scope.ownedDefs.find(
-        (def) => def.type === 'Method' || def.type === 'Function',
-      );
-      if (method) {
-        singleton = isRubySingleton(method) === true;
-        break;
-      }
-      if (scope.kind === 'Class') {
-        singleton = true;
-        break;
-      }
-    }
+    singleton = selfIsRubyClass(site.inScope, indexes);
   } else {
     singleton = lookupNameClaim(site.inScope, receiver, indexes, {
       position: site.atRange,
@@ -155,23 +305,9 @@ export const resolveRubyReceiverMember: NonNullable<ScopeResolver['resolveReceiv
         singleton: false,
       }));
   for (const ancestor of ancestors) {
-    const candidates = model.methods
-      .lookupAllByOwner(ancestor.ownerId, name)
-      .filter((def) => isRubySingleton(def) === ancestor.singleton);
+    const candidates = rubyMethodsIn(ancestor, name, model);
     if (!candidates.length) {
-      // Attribute macros create methods, but ingestion stores their declarations
-      // in the field registry. Check each owner before advancing to its parent.
-      const property = model.fields.lookupAllByOwner(ancestor.ownerId, name).find((def) => {
-        const position = definitionIdPosition(def.nodeId, def.filePath);
-        const facts =
-          position &&
-          factsByFile
-            .get(def.filePath)
-            ?.properties?.find(
-              (entry) => entry.line === position.line && entry.column === position.column,
-            );
-        return facts?.singleton === ancestor.singleton && facts.readable;
-      });
+      const [property] = rubyReadersIn(ancestor, name, model);
       if (property)
         return site.arity === undefined || site.arity === 0
           ? { kind: 'resolved', definition: property }
@@ -193,6 +329,119 @@ export const resolveRubyReceiverMember: NonNullable<ScopeResolver['resolveReceiv
   return only !== undefined && compatible.length === 1
     ? { kind: 'resolved', definition: only }
     : { kind: 'ambiguous', candidateIds: compatible.map((def) => def.nodeId) };
+};
+
+/** Whether `self` is the class itself: in a singleton method or a class body. */
+function selfIsRubyClass(inScope: ScopeId, indexes: ScopeResolutionIndexes): boolean {
+  for (
+    let scope = indexes.scopeTree.getScope(inScope);
+    scope;
+    scope = scope.parent ? indexes.scopeTree.getScope(scope.parent) : undefined
+  ) {
+    const method = scope.ownedDefs.find((def) => def.type === 'Method' || def.type === 'Function');
+    if (method) return isRubySingleton(method) === true;
+    if (scope.kind === 'Class') return true;
+  }
+  return false;
+}
+
+function rubyMethodsIn(
+  table: RubyMethodTable,
+  name: string,
+  model: SemanticModel,
+): SymbolDefinition[] {
+  return model.methods
+    .lookupAllByOwner(table.ownerId, name)
+    .filter((def) => isRubySingleton(def) === table.singleton);
+}
+
+/**
+ * Attribute macros create methods, but ingestion stores their declarations in
+ * the field registry. Check each owner before advancing to its parent.
+ */
+function rubyReadersIn(
+  table: RubyMethodTable,
+  name: string,
+  model: SemanticModel,
+): SymbolDefinition[] {
+  return model.fields.lookupAllByOwner(table.ownerId, name).filter((def) => {
+    const position = definitionIdPosition(def.nodeId, def.filePath);
+    const facts =
+      position &&
+      factsByFile
+        .get(def.filePath)
+        ?.properties?.find(
+          (entry) => entry.line === position.line && entry.column === position.column,
+        );
+    return facts?.singleton === table.singleton && facts.readable;
+  });
+}
+
+/**
+ * Whether `later` stands after `earlier` in one file, so that it replaces it.
+ * Ruby keeps one method per name, whatever its parameters are.
+ */
+function replaces(later: SymbolDefinition, earlier: SymbolDefinition): boolean {
+  if (later.filePath !== earlier.filePath) return false;
+  const a = rubyMethodFact(earlier);
+  const b = rubyMethodFact(later);
+  if (a === undefined || b === undefined || b.conditional) return false;
+  return a.line < b.line || (a.line === b.line && a.column < b.column);
+}
+
+/**
+ * The first method named `name` in `tables`. Ruby takes it before it checks the
+ * arguments, so their number never chooses between definitions. Several are left
+ * when the source does not show which one is the current one. A definition that may
+ * not run leaves the next table possible too.
+ */
+function firstRubyMethod(
+  tables: readonly RubyMethodTable[],
+  name: string,
+  model: SemanticModel,
+): ReceiverMemberResolution {
+  const possible: SymbolDefinition[] = [];
+  for (const table of tables) {
+    const defined = (hierarchy?.parts(table.ownerId) ?? [table.ownerId]).flatMap((ownerId) => {
+      const part = { ownerId, singleton: table.singleton };
+      return [...rubyMethodsIn(part, name, model), ...rubyReadersIn(part, name, model)];
+    });
+    possible.push(...defined.filter((method) => !defined.some((other) => replaces(other, method))));
+    if (defined.some((method) => !rubyMethodFact(method)?.conditional)) break;
+  }
+  const [only, ...others] = possible;
+  if (only === undefined) return { kind: 'unknown', candidateIds: [] };
+  return others.length === 0
+    ? { kind: 'resolved', definition: only }
+    : { kind: 'ambiguous', candidateIds: possible.map((def) => def.nodeId) };
+}
+
+/** The method that `super` continues with. */
+export const resolveRubySuperMember: NonNullable<ScopeResolver['resolveSuperMember']> = (
+  owner,
+  name,
+  site,
+  indexes,
+  model,
+) => {
+  const singleton = selfIsRubyClass(site.callerScope ?? site.inScope, indexes);
+  // Unknown when the next method is outside the project, or only an includer has it.
+  const ownerId = hierarchy?.parts(owner.nodeId).at(-1) ?? owner.nodeId;
+  const next = firstRubyMethod(rubySuperTables(ownerId, singleton), name, model);
+  if (next.kind !== 'resolved' || singleton) return next;
+  const candidateIds = new Set([next.definition.nodeId]);
+  let agreed = true;
+  for (const tables of rubyHostTables(ownerId)) {
+    const inHost = firstRubyMethod(tables, name, model);
+    if (inHost.kind === 'resolved') candidateIds.add(inHost.definition.nodeId);
+    else {
+      agreed = false;
+      for (const id of inHost.candidateIds) candidateIds.add(id);
+    }
+  }
+  return agreed && candidateIds.size === 1
+    ? next
+    : { kind: 'ambiguous', candidateIds: [...candidateIds] };
 };
 
 /** The ownerless methods named `name` that the call's file declares or requires. */

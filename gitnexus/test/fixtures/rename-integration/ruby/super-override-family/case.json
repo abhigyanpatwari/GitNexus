@@ -1,0 +1,33 @@
+{
+  "language": "ruby",
+  "description": "Rename a method and its override, which calls it with super, while keeping each super keyword and an unrelated owner.",
+  "categories": ["polymorphism", "super", "unrelated-owner"],
+  "target": {
+    "name": "speak",
+    "kind": "Method",
+    "file": "model.rb",
+    "startLine": 1
+  },
+  "newName": "talk",
+  "expect": {
+    "status": "success",
+    "edits": 3
+  },
+  "edges": [
+    {
+      "type": "CALLS",
+      "from": {
+        "name": "speak",
+        "kind": "Method",
+        "file": "model.rb",
+        "startLine": 6
+      },
+      "to": {
+        "name": "speak",
+        "kind": "Method",
+        "file": "model.rb",
+        "startLine": 1
+      }
+    }
+  ]
+}

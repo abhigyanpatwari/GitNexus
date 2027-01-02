@@ -2238,6 +2238,23 @@ export interface ScopeResolver {
     excludeMember?: (member: SymbolDefinition) => boolean,
   ) => ReceiverMemberResolution | undefined;
 
+  /**
+   * Optional lookup for a call that `isSuperReceiver` recognized. Runs before
+   * the shared ancestor walk, with the class that encloses the call. When the
+   * site has a `callerScope`, it is the class that encloses that scope. Use it
+   * when the next method depends on more than the ancestor list, such as
+   * mixins that come before the parent class or a separate chain for
+   * class-level methods. A result that is not `resolved` suppresses fallback;
+   * return undefined to retain the shared behavior.
+   */
+  readonly resolveSuperMember?: (
+    enclosingClass: SymbolDefinition,
+    memberName: string,
+    callsite: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+    model: SemanticModel,
+  ) => ReceiverMemberResolution | undefined;
+
   /** A source member added to a receiver type whose declaration lives outside the workspace. */
   readonly resolveExternalReceiverMember?: (
     site: ReferenceSite,

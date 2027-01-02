@@ -445,6 +445,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'selectReceiverTypeOwner'
   | 'resolveDeclaredReceiverMember'
   | 'resolveReceiverMember'
+  | 'resolveSuperMember'
   | 'invocationRejection'
   | 'receiverMemberLookupCoversAllCalls'
   | 'resolveReceiverChainOwner'
@@ -2588,7 +2589,12 @@ function emitReceiverBoundCallsInPass(
           ? provider.isSuperReceiverInContext(receiverName, site.inScope, scopes)
           : provider.isSuperReceiver(receiverName);
       if (isSuper) {
-        const enclosingClass = findEnclosingClassDef(site.inScope, scopes);
+        // The text of a call can stand outside of the class whose method runs it.
+        const superScope =
+          provider.resolveSuperMember === undefined
+            ? site.inScope
+            : (site.callerScope ?? site.inScope);
+        const enclosingClass = findEnclosingClassDef(superScope, scopes);
         if (enclosingClass !== undefined) {
           // For super-receiver dispatch (`parent::`, `base.`, `super()`),
           // walk the inheritance-only ancestor chain when the language
@@ -2602,11 +2608,13 @@ function emitReceiverBoundCallsInPass(
               : scopes.methodDispatch.mroFor(enclosingClass.nodeId);
           const baseDef = ancestors.length > 0 ? scopes.defs.get(ancestors[0]!) : undefined;
           const languageResolution =
-            provider.receiverMemberLookupCoversAllCalls === true &&
-            site.kind === 'call' &&
-            baseDef !== undefined
-              ? provider.resolveReceiverMember?.(baseDef, memberName, site, scopes, model)
-              : undefined;
+            site.kind !== 'call'
+              ? undefined
+              : provider.resolveSuperMember !== undefined
+                ? provider.resolveSuperMember(enclosingClass, memberName, site, scopes, model)
+                : provider.receiverMemberLookupCoversAllCalls === true && baseDef !== undefined
+                  ? provider.resolveReceiverMember?.(baseDef, memberName, site, scopes, model)
+                  : undefined;
           if (suppressProviderResult(languageResolution, site, parsed.filePath)) continue;
           providerSelectedMember = languageResolution?.kind === 'resolved';
           let memberDef =

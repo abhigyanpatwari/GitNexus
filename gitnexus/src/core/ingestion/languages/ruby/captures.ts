@@ -10,6 +10,7 @@ import {
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
 import { getRubyParser, getRubyScopeQuery } from './query.js';
+import { rubySuperCalls } from './super-calls.js';
 import { recordRubyCacheHit, recordRubyCacheMiss } from './cache-stats.js';
 import { synthesizeRubyReceiverBinding, findEnclosingClassOrModule } from './receiver-binding.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -843,6 +844,11 @@ function rubyHeredocOpeners(
   return { bodies, openers };
 }
 
+/** The body of every heredoc whose opener is known, by opener id. */
+export function rubyHeredocBodies(root: SyntaxNode): ReadonlyMap<number, SyntaxNode> {
+  return rubyHeredocOpeners(root, root.descendantsOfType('heredoc_body')).bodies;
+}
+
 interface RubyHeredocLayout {
   /** Opener id → physical body. */
   bodies: ReadonlyMap<number, SyntaxNode>;
@@ -1178,6 +1184,23 @@ export function emitRubyScopeCaptures(
   // Per-scope binding index for the bare-identifier read check (RUBY-04),
   // built lazily and shared across every match of this file.
   const bareReadBindings = new Map<number, RubyScopeBindings>();
+  /** The method that a call in a heredoc body belongs to, when the body's text is outside of it. */
+  const heredocCallerScope = (node: SyntaxNode): CaptureMatch => {
+    rubyBoundReadIds(tree.rootNode, bareReadBindings);
+    const caller = rubyHeredocCallers.get(bareReadBindings)?.get(node.id);
+    if (caller === undefined) return {};
+    return {
+      '@reference.caller-scope': syntheticCapture(
+        '@reference.caller-scope',
+        node,
+        makeScopeId({
+          filePath: _filePath,
+          kind: 'Function',
+          range: nodeToCapture('', caller).range,
+        }),
+      ),
+    };
+  };
   const receiverlessCallSites = new Set<string>();
   // The node behind each scope match that can hold local claims. A position
   // cannot stand for it: `program` and a first-token `def` both start at 1:0.
@@ -1377,7 +1400,8 @@ export function emitRubyScopeCaptures(
           if (ownerName) {
             const argList = callNode.childForFieldName('arguments');
             if (argList !== null) {
-              for (let ai = 0; ai < argList.namedChildCount; ai++) {
+              // Ruby adds the last argument first, so `include A, B` puts A before B.
+              for (let ai = argList.namedChildCount - 1; ai >= 0; ai--) {
                 const arg = argList.namedChild(ai);
                 if (arg !== null && (arg.type === 'constant' || arg.type === 'scope_resolution')) {
                   // Normalize a qualified mixin arg (`Outer::Mixin`) to its dotted
@@ -1467,21 +1491,8 @@ export function emitRubyScopeCaptures(
     // check above. Give both an explicit receiver when a lexical claim would
     // otherwise stop free-call lookup; retain the arity from the call node.
     const nameNode = nodeMap['@reference.name'];
-    if (nameNode !== undefined && callTag !== undefined) {
-      rubyBoundReadIds(tree.rootNode, bareReadBindings);
-      const caller = rubyHeredocCallers.get(bareReadBindings)?.get(nameNode.id);
-      if (caller !== undefined) {
-        grouped['@reference.caller-scope'] = syntheticCapture(
-          '@reference.caller-scope',
-          nameNode,
-          makeScopeId({
-            filePath: _filePath,
-            kind: 'Function',
-            range: nodeToCapture('', caller).range,
-          }),
-        );
-      }
-    }
+    if (nameNode !== undefined && callTag !== undefined)
+      Object.assign(grouped, heredocCallerScope(nameNode));
     if (
       grouped['@reference.call.free'] !== undefined &&
       nameNode !== undefined &&
@@ -1492,6 +1503,17 @@ export function emitRubyScopeCaptures(
       grouped['@reference.receiver'] = syntheticCapture('@reference.receiver', nameNode, 'self');
     }
 
+    // `super.name` calls `name` on what the parent method returned, not the
+    // parent's `name`. Spell it as the call it is, so it is not taken for a
+    // `super` call (those are added below).
+    if (nodeMap['@reference.receiver']?.type === 'super') {
+      grouped['@reference.receiver'] = syntheticCapture(
+        '@reference.receiver',
+        nodeMap['@reference.receiver'],
+        'super()',
+      );
+    }
+
     // Structural receiver chain for a call whose receiver is itself an
     // expression, so resolution can type it by folding over structure
     // instead of re-parsing the receiver's source text. Self-gating: a
@@ -1499,6 +1521,23 @@ export function emitRubyScopeCaptures(
     // all leave `grouped` untouched.
     synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
+  }
+
+  // `super` names no method in the source: it continues the enclosing one.
+  if (sourceText.includes('super')) {
+    const bodies = rubyHeredocLayout(tree.rootNode, bareReadBindings)?.bodies ?? new Map();
+    for (const { node, methodName, arity, asked } of rubySuperCalls(tree.rootNode, bodies)) {
+      if (asked) continue;
+      out.push({
+        ...heredocCallerScope(node),
+        '@reference.call.member': nodeToCapture('@reference.call.member', node),
+        '@reference.receiver': nodeToCapture('@reference.receiver', node),
+        '@reference.name': syntheticCapture('@reference.name', node, methodName),
+        ...(arity !== undefined
+          ? { '@reference.arity': syntheticCapture('@reference.arity', node, String(arity)) }
+          : {}),
+      });
+    }
   }
 
   // Second pass: member-call-return type bindings

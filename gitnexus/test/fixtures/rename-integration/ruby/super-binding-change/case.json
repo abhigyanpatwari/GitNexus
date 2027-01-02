@@ -1,0 +1,17 @@
+{
+  "language": "ruby",
+  "description": "Refuse a new name that makes super reach an attribute of an included module.",
+  "categories": ["polymorphism", "super", "negative", "unchanged-on-error"],
+  "target": {
+    "name": "speak",
+    "kind": "Method",
+    "file": "model.rb",
+    "startLine": 1
+  },
+  "newName": "talk",
+  "expect": {
+    "status": "error",
+    "code": "name_collision",
+    "planningStatus": "blocked"
+  }
+}
