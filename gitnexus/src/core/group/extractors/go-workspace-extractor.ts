@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { CypherExecutor } from '../contract-extractor.js';
 import type { GroupManifestLink, ContractRole } from '../types.js';
 import { shouldIgnorePath, loadIgnoreRules } from '../../../config/ignore-service.js';
+import { inferGoPackageName } from '../../ingestion/languages/go/package-clause.js';
 
 import { logger } from '../../logger.js';
 interface GoModuleMeta {
@@ -71,11 +72,39 @@ async function parseGoMod(
   return { modulePath, requires: [...new Set(requires)] };
 }
 
+/**
+ * The name of the package in a folder. It can differ from the last part of the import path:
+ * `github.com/org/lib/v2` is usually `lib`, and `github.com/org/go-models` can be `models`.
+ */
+async function readPackageName(dir: string): Promise<string | null> {
+  let names: string[];
+  try {
+    names = (await fs.readdir(dir)).sort();
+  } catch {
+    return null;
+  }
+  for (const name of names) {
+    if (!name.endsWith('.go') || name.endsWith('_test.go')) continue;
+    try {
+      const packageName = inferGoPackageName(await fs.readFile(path.join(dir, name), 'utf-8'));
+      // A file that is left out of the build can have another package, mostly `main`
+      if (packageName && packageName !== 'main' && packageName !== 'documentation') {
+        return packageName;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+/** `knownModules` maps the path of each module to the folder of its repository. */
 async function scanGoImports(
   repoPath: string,
   knownModules: Map<string, string>,
 ): Promise<ImportedSymbol[]> {
   const results: ImportedSymbol[] = [];
+  const packageNames = new Map<string, string>();
   const sourceFiles = await findGoFiles(repoPath);
 
   for (const relFile of sourceFiles) {
@@ -92,7 +121,17 @@ async function scanGoImports(
       const matchedModule = findMatchingModule(importPath, knownModules);
       if (!matchedModule) continue;
 
-      const symbols = extractUsedTypes(content, importPath);
+      let packageName = packageNames.get(importPath);
+      if (packageName === undefined) {
+        const packageDir = path.join(
+          knownModules.get(matchedModule) ?? '',
+          importPath.slice(matchedModule.length),
+        );
+        packageName = (await readPackageName(packageDir)) ?? importPath.split('/').pop() ?? '';
+        packageNames.set(importPath, packageName);
+      }
+
+      const symbols = extractUsedTypes(content, packageName);
       for (const sym of symbols) {
         results.push({ modulePath: matchedModule, symbolName: sym, filePath: relFile });
       }
@@ -128,17 +167,17 @@ function extractImportPaths(content: string): string[] {
   return [...new Set(paths)];
 }
 
+/** The module an import belongs to: `org/lib/v2`, not `org/lib`, for `org/lib/v2/types`. */
 function findMatchingModule(importPath: string, knownModules: Map<string, string>): string | null {
-  for (const [modPath] of knownModules) {
-    if (importPath === modPath || importPath.startsWith(modPath + '/')) {
-      return modPath;
-    }
+  let longest: string | null = null;
+  for (const modPath of knownModules.keys()) {
+    if (importPath !== modPath && !importPath.startsWith(modPath + '/')) continue;
+    if (longest === null || modPath.length > longest.length) longest = modPath;
   }
-  return null;
+  return longest;
 }
 
-function extractUsedTypes(content: string, importPath: string): string[] {
-  const pkgName = importPath.split('/').pop() || '';
+function extractUsedTypes(content: string, pkgName: string): string[] {
   if (!pkgName) return [];
 
   // Match pkg.TypeName where TypeName is PascalCase (exported)
@@ -230,7 +269,7 @@ export async function extractGoWorkspaceLinks(
 
     const knownModules = new Map<string, string>();
     for (const dep of groupModDeps) {
-      knownModules.set(dep, dep);
+      knownModules.set(dep, modulesByPath.get(dep)?.repoPath ?? '');
     }
 
     const imports = await scanGoImports(mod.repoPath, knownModules);

@@ -105,6 +105,67 @@ describe('GoWorkspaceExtractor', () => {
     expect(result.links[0].contract).toBe('github.com/org/core::Entity');
   });
 
+  it.each([
+    ['a major version', 'org/lib/v2', '', 'lib', 'package lib'],
+    ['a folder below a major version', 'org/lib/v2', '/types', 'types', 'package types'],
+    [
+      'a repository name that is not the package name',
+      'org/go-models',
+      '',
+      'models',
+      'package models',
+    ],
+    [
+      'a comment before the package name',
+      'org/go-models',
+      '',
+      'models',
+      '/*\npackage old\n*/\npackage models',
+    ],
+    ['a version after a dot', 'gopkg.in/yaml.v3', '', 'yaml', 'package yaml'],
+  ])('finds the types of a module with %s', async (_, modulePath, folder, name, clause) => {
+    await writeFile('lib/go.mod', `module ${modulePath}\n`);
+    await writeFile(`lib${folder}/config.go`, `${clause}\n\ntype Config struct {}\n`);
+    // Neither of these files is a part of the package
+    await writeFile(`lib${folder}/a_test.go`, 'package lib_test\n');
+    await writeFile(`lib${folder}/a_gen.go`, '//go:build ignore\n\npackage main\n');
+    await writeFile('app/go.mod', `module org/app\n\nrequire ${modulePath} v2.0.0\n`);
+    await writeFile(
+      'app/main.go',
+      `package main\n\nimport "${modulePath}${folder}"\n\nvar c ${name}.Config\n`,
+    );
+
+    const result = await extractGoWorkspaceLinks(
+      { lib: 'lib', app: 'app' },
+      new Map(['lib', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
+    );
+
+    expect(result.links.map((link) => link.contract)).toEqual([`${modulePath}::Config`]);
+  });
+
+  it('keeps two major versions of a module apart', async () => {
+    await writeFile('v1/go.mod', 'module org/lib\n');
+    await writeFile('v1/old.go', 'package lib\n\ntype Old struct {}\n');
+    await writeFile('v2/go.mod', 'module org/lib/v2\n');
+    await writeFile('v2/new.go', 'package lib\n\ntype New struct {}\n');
+    await writeFile(
+      'app/go.mod',
+      'module org/app\n\nrequire (\n\torg/lib v1.0.0\n\torg/lib/v2 v2.0.0\n)\n',
+    );
+    await writeFile('app/old.go', 'package main\n\nimport "org/lib"\n\nvar a lib.Old\n');
+    await writeFile('app/new.go', 'package main\n\nimport "org/lib/v2"\n\nvar b lib.New\n');
+
+    const result = await extractGoWorkspaceLinks(
+      { v1: 'v1', v2: 'v2', app: 'app' },
+      new Map(['v1', 'v2', 'app'].map((repo) => [repo, path.join(tmpDir, repo)])),
+    );
+
+    expect(result.links.map((link) => `${link.from} ${link.contract}`).sort()).toEqual([
+      'v1 org/lib::Old',
+      'v2 org/lib/v2::New',
+    ]);
+  });
+
   it('handles replace directive with local paths', async () => {
     await writeFile('lib/go.mod', 'module github.com/org/lib\n\ngo 1.21\n');
     await writeFile('lib/config.go', 'package lib\n\ntype Config struct {}\n');
