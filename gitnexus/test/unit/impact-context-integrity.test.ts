@@ -460,6 +460,30 @@ describe('context detail row integrity', () => {
     rows.typedProperties = [{ uid: 'prop:target', name: 'prop', filePath: BAD, kind: 'Property' }];
     expectIntegrityError(await context());
   });
+  it('validates the 31st typed property before trimming the list to 30', async () => {
+    rows.target = [{ ...TARGET, type: 'Class' }];
+    const property = (i: number) => ({
+      uid: `Property:src/caller.ts:p${i}`,
+      name: `p${i}`,
+      filePath: REF.filePath,
+      kind: 'Property',
+      declaredType: TARGET.name,
+    });
+    const visible = Array.from({ length: 30 }, (_, i) => property(i + 1));
+    rows.typedProperties = [...visible, property(31)];
+    const result = await context();
+    expect(result).toMatchObject({
+      status: 'found',
+      truncated: true,
+      truncated_sections: ['typed_properties'],
+    });
+    expect(result.typed_properties).toEqual(visible);
+
+    for (const filePath of [BAD, 'src/other.ts']) {
+      rows.typedProperties = [...visible, { ...property(31), filePath }];
+      expectIntegrityError(await context());
+    }
+  });
   it('rejects corrupt class refs before deduplication can discard them', async () => {
     rows.target = [{ ...TARGET, type: 'Class' }];
     rows.incoming = [REF];
