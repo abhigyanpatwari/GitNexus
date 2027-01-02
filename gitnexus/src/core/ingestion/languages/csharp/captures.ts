@@ -56,6 +56,7 @@ import {
   inferArgType as literalArgumentType,
   namedTupleConstruction,
 } from './constructor-arguments.js';
+import { bindCsharpCastReceiver } from './cast-receivers.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
 import { captureExplicitInvocation, type ExplicitInvocationFacts } from './explicit-invocations.js';
 import { recoverNativeTypeParameters } from './generic-parameter-recovery.js';
@@ -67,6 +68,7 @@ import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captur
 import { indexBindingDigest } from '../../utils/receiver-chain-codec.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { conditionalBindingReceiver, writtenExpression } from '../../utils/conditional-access.js';
+import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { collectModifierTexts } from '../../field-extractors/configs/helpers.js';
 
 const RESTRICTED_ACCESS = new Set(['private', 'protected', 'internal']);
@@ -502,7 +504,9 @@ function groupCsharpCaptures(
   const callee = nodeMap['@reference.call.member']?.childForFieldName('function');
   const receiver = nodeMap['@reference.receiver'] ?? (callee && conditionalBindingReceiver(callee));
   if (receiver) {
-    const source = declarations.qualifiedReceivers.get(receiver.id) ?? receiver;
+    // `(c).M()` and `c!.M()` are read from `c`: the wrapper's text names no binding.
+    const source =
+      declarations.qualifiedReceivers.get(receiver.id) ?? unwrapTransparentReceiver(receiver);
     grouped['@reference.receiver'] = receiverCapture(source);
     nodeMap['@reference.receiver'] = source;
   }
@@ -650,7 +654,17 @@ function extendFileNamespace(group: CaptureGroup, nodes: CaptureNodes, root: Syn
 }
 
 function appendWithReceiver(out: CaptureMatch[], group: CaptureGroup, nodes: CaptureNodes): void {
-  synthesizeCsharpReceiverChain(group, nodes['@reference.receiver']);
+  const receiver = nodes['@reference.receiver'];
+  const binding = bindCsharpCastReceiver(
+    group,
+    receiver,
+    nodes['@reference.call.member'] ??
+      nodes['@reference.read.member'] ??
+      nodes['@reference.write.member'],
+    csharpIndexOperand,
+  );
+  if (binding) out.push(binding);
+  synthesizeCsharpReceiverChain(group, receiver);
   out.push(group);
 }
 
