@@ -78,6 +78,8 @@ import {
 } from './package-facts.js';
 import type { SpringDynamicLookupFact } from '../../frameworks/spring/dynamic-lookups.js';
 import type { SpringMessageProducerFact } from '../../frameworks/spring/message-producers.js';
+import type { KotlinLambdaReceiver } from './lambda-receivers.js';
+import type { KotlinReceiverFacts } from './implicit-receivers.js';
 import type { KotlinSpringAopFact } from './spring-aop.js';
 import type { KotlinSpringConditionalFact } from './spring-conditionals.js';
 import type { KotlinSpringDiClassFact } from './spring-di.js';
@@ -95,6 +97,11 @@ export const kotlinLoopReturns = new Map<string, readonly KotlinLoopReturn[]>();
 export const kotlinGradleProjects = new Map<string, readonly (string | null)[]>();
 const literalReceivers = new Map<string, Readonly<Record<string, string>>>();
 const safeCalls = new Map<string, ReadonlySet<string>>();
+/** Keys of the statements whose cast types its operand from there on. */
+export const kotlinSmartCasts = new Map<string, readonly string[]>();
+/** Scope functions whose lambda has the receiver as `this`, outer lambdas first. */
+export const kotlinLambdaReceivers = new Map<string, readonly KotlinLambdaReceiver[]>();
+export const kotlinReceiverFacts = new Map<string, KotlinReceiverFacts>();
 type ArgumentCalls = Readonly<Record<string, readonly string[]>>;
 const argumentCalls = new Map<
   string,
@@ -136,6 +143,12 @@ export interface KotlinCaptureSideChannel {
   readonly literalReceivers?: Readonly<Record<string, string>>;
   /** The member sees a non-null receiver through ?. or a local smart cast. */
   readonly safeCalls?: readonly string[];
+  /** Statements such as `x as Dog` that type `x` from there on. */
+  readonly smartCasts?: readonly string[];
+  /** Receivers of `with`, `run` and `apply` lambdas, typed after linking. */
+  readonly lambdaReceivers?: readonly KotlinLambdaReceiver[];
+  /** Declared receivers, protected methods and anonymous objects. */
+  readonly receiverFacts?: KotlinReceiverFacts;
   /** Visibility by name position for methods with a declared extension receiver. */
   readonly memberExtensions?: KotlinMemberExtensions;
   /** Inner call ranges or loop:line:column origins, indexed by outer call and slot. */
@@ -173,6 +186,9 @@ export function clearKotlinClassAnnotationFacts(): void {
   kotlinGradleProjects.clear();
   literalReceivers.clear();
   safeCalls.clear();
+  kotlinSmartCasts.clear();
+  kotlinLambdaReceivers.clear();
+  kotlinReceiverFacts.clear();
   kotlinMemberExtensions.clear();
   argumentCalls.clear();
   clearKotlinIndexDeclarations();
@@ -211,6 +227,25 @@ export function setKotlinSafeCalls(file: string, ranges?: readonly string[]): vo
 
 export function isKotlinSafeCall(file: string, range: Range): boolean {
   return safeCalls.get(file)?.has(literalReceiverKey(range)) === true;
+}
+
+export function setKotlinSmartCasts(file: string, keys?: readonly string[]): void {
+  if (Array.isArray(keys) && keys.length) kotlinSmartCasts.set(file, keys);
+  else kotlinSmartCasts.delete(file);
+}
+
+export function setKotlinLambdaReceivers(
+  file: string,
+  facts?: readonly KotlinLambdaReceiver[],
+): void {
+  if (Array.isArray(facts) && facts.length) kotlinLambdaReceivers.set(file, facts);
+  else kotlinLambdaReceivers.delete(file);
+}
+
+export function setKotlinReceiverFacts(file: string, facts?: KotlinReceiverFacts): void {
+  if (facts && (Object.keys(facts.declarations).length || Object.keys(facts.objects).length))
+    kotlinReceiverFacts.set(file, facts);
+  else kotlinReceiverFacts.delete(file);
 }
 
 export function setKotlinArgumentCalls(
@@ -406,6 +441,9 @@ function kotlinCallableFacts(filePath: string) {
   const extensions = kotlinMemberExtensions.get(filePath);
   const literals = literalReceivers.get(filePath);
   const safe = safeCalls.get(filePath);
+  const smartCasts = kotlinSmartCasts.get(filePath);
+  const lambdaReceivers = kotlinLambdaReceivers.get(filePath);
+  const receiverFacts = kotlinReceiverFacts.get(filePath);
   const calls = argumentCalls.get(filePath);
   const lambdaTypes = kotlinLambdaFacts.get(filePath);
   const classifiers = getKotlinClassifierEntries(filePath);
@@ -414,6 +452,9 @@ function kotlinCallableFacts(filePath: string) {
     !extensions &&
     !literals &&
     !safe &&
+    !smartCasts &&
+    !lambdaReceivers &&
+    !receiverFacts &&
     !calls &&
     !lambdaTypes &&
     !classifiers.length
@@ -424,6 +465,9 @@ function kotlinCallableFacts(filePath: string) {
     ...(extensions && { memberExtensions: extensions }),
     ...(literals && { literalReceivers: literals }),
     ...(safe && { safeCalls: [...safe] }),
+    ...(smartCasts && { smartCasts }),
+    ...(lambdaReceivers && { lambdaReceivers }),
+    ...(receiverFacts && { receiverFacts }),
     ...calls,
     ...(lambdaTypes && { lambdaTypes }),
     ...(classifiers.length ? { classifiers } : {}),
@@ -518,6 +562,9 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
     setKotlinWorkspaceFacts(parsed.filePath);
     setKotlinLiteralReceivers(parsed.filePath);
     setKotlinSafeCalls(parsed.filePath);
+    setKotlinSmartCasts(parsed.filePath);
+    setKotlinLambdaReceivers(parsed.filePath);
+    setKotlinReceiverFacts(parsed.filePath);
     setKotlinArgumentCalls(parsed.filePath);
     setKotlinIndexDeclarations(parsed.filePath);
     classAnnotations.set(parsed.filePath, []);
@@ -548,6 +595,9 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
   );
   setKotlinLiteralReceivers(parsed.filePath, data.literalReceivers);
   setKotlinSafeCalls(parsed.filePath, data.safeCalls);
+  setKotlinSmartCasts(parsed.filePath, data.smartCasts);
+  setKotlinLambdaReceivers(parsed.filePath, data.lambdaReceivers);
+  setKotlinReceiverFacts(parsed.filePath, data.receiverFacts);
   setKotlinArgumentCalls(
     parsed.filePath,
     data.argumentCalls,

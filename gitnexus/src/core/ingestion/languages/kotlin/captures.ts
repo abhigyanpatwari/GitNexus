@@ -23,7 +23,13 @@ import { kotlinClassIdentity } from '../../class-extractors/configs/jvm.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseTypeParameterList } from '../../utils/type-parameters.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
-import { isKotlinCheckedReceiver, isUppercaseName, kotlinArgumentTypes } from './argument-types.js';
+import {
+  isKotlinCheckedReceiver,
+  isUppercaseName,
+  kotlinArgumentTypes,
+  kotlinCastType,
+  kotlinCastValueType,
+} from './argument-types.js';
 import { canonicalName } from './identifiers.js';
 import { kotlinReadProjection } from './nullable-heritage.js';
 import { computeKotlinArityMetadata, type KotlinArityMetadata } from './arity-metadata.js';
@@ -36,6 +42,19 @@ import {
   type KotlinMemberExtensions,
 } from './receiver-binding.js';
 import { getKotlinParser, getKotlinScopeQuery } from './query.js';
+import {
+  bindKotlinCastReceiver,
+  kotlinSmartCastBinding,
+  kotlinSmartCastStatement,
+  smartCastKey,
+} from './casts.js';
+import {
+  captureKotlinLambdaReceiver,
+  kotlinScopeFunctionCalls,
+  type KotlinLambdaReceiver,
+  type KotlinScopeFunctionCall,
+} from './lambda-receivers.js';
+import { captureKotlinReceiverFacts } from './implicit-receivers.js';
 import { collectKotlinNameClaims } from './lexical-bindings.js';
 import { markCompanionScope } from './companion-scopes.js';
 import {
@@ -47,6 +66,9 @@ import {
   literalReceiverKey,
   setKotlinLiteralReceivers,
   setKotlinSafeCalls,
+  setKotlinSmartCasts,
+  setKotlinLambdaReceivers,
+  setKotlinReceiverFacts,
   setKotlinClassAnnotationFacts,
   setKotlinSpringAopFacts,
   setKotlinSpringConditionalFacts,
@@ -75,6 +97,7 @@ import {
   recordKotlinIndexFact,
   type KotlinIndexFacts,
 } from './index-operand.js';
+import type { ElementIndexEvidence } from '../../utils/call-analysis.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { captureKotlinSpringAopFacts, type KotlinSpringAopFact } from './spring-aop.js';
 import {
@@ -237,6 +260,9 @@ export function emitKotlinScopeCaptures(
     lambdas: [],
     typedLoopVariables,
     argumentTypes: new Map(),
+    smartCasts: [],
+    lambdaReceivers: [],
+    indexOperand: indexFacts.evidence,
   };
   const out: CaptureMatch[] = [
     ...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes, scopeNodes, binderTypes),
@@ -477,6 +503,11 @@ export function emitKotlinScopeCaptures(
         if (!suffix) continue;
         const prefix = target.text.slice(0, suffix.startIndex - target.startIndex);
         grouped['@reference.receiver'] = syntheticCapture('@reference.receiver', receiver, prefix);
+        const binding =
+          suffix.id === receiver.nextNamedSibling?.id
+            ? bindKotlinCastReceiver(grouped, receiver, assignment, indexFacts.evidence)
+            : undefined;
+        if (binding) out.push(binding);
         // The original capture names only the base, not this reconstructed
         // prefix. Do not later encode that shorter AST as the full receiver.
         delete groupedNodes['@reference.receiver'];
@@ -524,6 +555,11 @@ export function emitKotlinScopeCaptures(
       if (propNode !== null && propertyDeclHasConstructorValue(propNode)) {
         continue;
       }
+      // The query sees the type of `x as? Dog` but not the null of a failed cast.
+      const type = groupedNodes['@type-binding.type'];
+      const cast = type?.parent && kotlinCastType(type.parent);
+      if (cast)
+        grouped['@type-binding.type'] = syntheticCapture('@type-binding.type', type, cast.text);
     }
 
     if (grouped['@scope.function'] !== undefined) {
@@ -643,6 +679,14 @@ export function emitKotlinScopeCaptures(
       }
     }
 
+    const castBinding = bindKotlinCastReceiver(
+      grouped,
+      groupedNodes['@reference.receiver'],
+      groupedNodes['@reference.call.member'] ?? groupedNodes['@reference.read.member'],
+      indexFacts.evidence,
+    );
+    if (castBinding) out.push(castBinding);
+
     // Structural receiver chain for a call whose receiver is itself an
     // expression, so resolution can type it by folding over structure
     // instead of re-parsing the receiver's source text. Self-gating: a
@@ -683,6 +727,9 @@ export function emitKotlinScopeCaptures(
     gradleProjects(filePath, tree.rootNode),
     memberExtensions,
   );
+  setKotlinSmartCasts(filePath, binderTypes.smartCasts);
+  setKotlinLambdaReceivers(filePath, binderTypes.lambdaReceivers);
+  setKotlinReceiverFacts(filePath, captureKotlinReceiverFacts(tree.rootNode));
   setKotlinLiteralReceivers(filePath, literalReceivers);
   setKotlinSafeCalls(filePath, safeCalls);
   setKotlinArgumentCalls(filePath, argumentCalls, namedArgumentTypes, receiverCalls);
@@ -965,6 +1012,11 @@ interface KotlinBinderTypes {
   readonly lambdas: CaptureMatch[];
   readonly typedLoopVariables: Set<number>;
   readonly argumentTypes: Map<number, string>;
+  /** One fact per scope function, an outer lambda before the ones inside it. */
+  readonly lambdaReceivers: KotlinLambdaReceiver[];
+  readonly indexOperand: ElementIndexEvidence;
+  /** Keys of the smart casts emitted for this file. */
+  readonly smartCasts: string[];
 }
 
 function synthesizeKotlinLoopBindings(
@@ -1360,20 +1412,12 @@ const KOTLIN_ELEMENT_TYPE_LAMBDAS = new Set([
   'distinctBy',
 ]);
 
-/** Stdlib scope functions whose lambda receives the RECEIVER itself as
- *  `it` (or as `this` for `apply`/`run`/`with`). For the binding-
- *  existence guarantee we treat both forms the same way — `it` binds
- *  to the receiver type; `apply`/`run`/`with` callers see free calls
- *  inside the body which fall through to free-call resolution against
- *  the enclosing scope (no `this`-aware dispatch yet — follow-up). */
+/** Stdlib functions whose lambda receives the RECEIVER itself as `it`. */
 const KOTLIN_SCOPE_FUNCTION_LAMBDAS = new Set(['let', 'also', 'takeIf', 'takeUnless', 'use']);
 
-/** `apply`, `run`, `with` expose the receiver as `this` rather than
- *  `it`. We still synthesize an `it` binding because the lambda may
- *  reference the receiver elsewhere — but the more common usage
- *  (`user.apply { save() }`) goes through free-call resolution on the
- *  body, not through `it`. Including these here keeps the binding
- *  scope correct without claiming we resolve `this`-form correctly. */
+/** `apply`, `run`, `with` expose the receiver as `this`, see
+ *  lambda-receivers.ts. Only a project function of that name can have an
+ *  `it`; linking removes the binding when the call is the standard one. */
 const KOTLIN_THIS_RECEIVER_LAMBDAS = new Set(['apply', 'run', 'with']);
 
 /** Walk up from `lambdaNode` to the enclosing `call_expression` and
@@ -1400,8 +1444,7 @@ function inferKotlinLambdaReceiverType(
   if (callee === undefined) return null;
 
   if (callee.type === 'simple_identifier') {
-    // `with(receiver) { ... }` — argument is the receiver. Not yet
-    // wired through; defer to follow-up.
+    // `with(receiver) { ... }` has no `it`; lambda-receivers.ts binds its `this`.
     return null;
   }
 
@@ -1517,6 +1560,7 @@ const KOTLIN_LOCAL_BINDERS = [
   'catch_block',
   'function_declaration',
   'value_argument',
+  'as_expression',
 ];
 
 function kotlinLocalBindings(fnNode: SyntaxNode) {
@@ -1635,6 +1679,35 @@ function captureKotlinParameters(
   }
 }
 
+/** The names that an assignment in `fnNode` gives a new value. */
+function kotlinAssignedNames(fnNode: SyntaxNode): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const assignment of fnNode.descendantsOfType('assignment')) {
+    const target = assignment.firstNamedChild;
+    if (target?.namedChildCount === 1) names.add(target.text);
+  }
+  return names;
+}
+
+function captureKotlinSmartCast(
+  cast: SyntaxNode,
+  { localTypes, unknown }: ReturnType<typeof kotlinLocalBindings>,
+  assigned: () => ReadonlySet<string>,
+  smartCasts: string[],
+  out: CaptureMatch[],
+): void {
+  const found = kotlinSmartCastStatement(cast);
+  if (!found) return;
+  const name = found.name.text;
+  // A property can change between two reads, and so can a local that is assigned again.
+  if ((!localTypes.has(name) && !unknown.has(name)) || assigned().has(name)) return;
+  // `val x = x as Dog` declares another `x`, which its own binding types.
+  if (kotlinDeclaredNames(found.statement).some((declared) => declared.text === name)) return;
+  const binding = kotlinSmartCastBinding(found);
+  smartCasts.push(smartCastKey(name, binding['@type-binding.annotation'].range));
+  out.push(binding);
+}
+
 function unresolvedKotlinProperty(
   prop: SyntaxNode,
   scopeNodes: ReadonlySet<number>,
@@ -1672,6 +1745,16 @@ function unresolvedKotlinProperty(
   }
 }
 
+/**
+ * Keep the arguments of an inferred collection, and the package name that tells two
+ * classes apart. Only a cast as the whole value also keeps its null: for other locals
+ * the joined branches of an `if` can add one that the value does not have.
+ */
+function kotlinLocalSpelling(prop: SyntaxNode, type: string): string {
+  if (type.includes('<') || kotlinCastValueType(prop.namedChildren.at(-1))) return type;
+  return /^[\w.]+\?*$/.test(type) ? stripKotlinNullable(type) : normalizeKotlinType(type);
+}
+
 function captureKotlinLocalProperty(
   prop: SyntaxNode,
   fnNode: SyntaxNode,
@@ -1701,12 +1784,10 @@ function captureKotlinLocalProperty(
         inferred.name,
         inferred.name.text,
       ),
-      // Keep the arguments of an inferred collection. For other locals
-      // preserve the existing normalized classifier for joined branches.
       '@type-binding.type': syntheticCapture(
         '@type-binding.type',
         inferred.source,
-        inferred.rawType.includes('<') ? inferred.rawType : normalizeKotlinType(inferred.rawType),
+        kotlinLocalSpelling(prop, inferred.rawType),
       ),
       // Same extent as the query's match for this declaration (#4483).
       ...(extent === null ? {} : { '@type-binding.extent': extent }),
@@ -1721,6 +1802,16 @@ function synthesizeKotlinLocalAssignmentBindings(
   binderTypes: KotlinBinderTypes,
 ): CaptureMatch[] {
   const out: CaptureMatch[] = [];
+  const scopeCalls = kotlinScopeFunctionCalls(rootNode);
+  const receivers = new Map<number, KotlinLambdaReceiver>();
+  const readReceiver = (call: KotlinScopeFunctionCall, localTypes: KotlinLocals) =>
+    captureKotlinLambdaReceiver(
+      call,
+      (value) =>
+        inferKotlinValueType(value, localTypes, returnTypes, context.classMembers)?.rawType,
+      (callee) => returnTypes.common.get(callee) === null,
+      binderTypes.indexOperand,
+    );
   const context = {
     classMembers: collectKotlinClassMembers(rootNode),
     returnTypes,
@@ -1737,6 +1828,8 @@ function synthesizeKotlinLocalAssignmentBindings(
     const at = (node: SyntaxNode) =>
       node.type === 'property_declaration' ? node.endIndex : node.startIndex;
     const binders = fnNode.descendantsOfType(KOTLIN_LOCAL_BINDERS);
+    let assignedNames: ReadonlySet<string> | undefined;
+    const assigned = () => (assignedNames ??= kotlinAssignedNames(fnNode));
     binders.sort((a, b) => at(a) - at(b));
     for (const node of binders) {
       if (node.id === fnNode.id) continue;
@@ -1745,10 +1838,20 @@ function synthesizeKotlinLocalAssignmentBindings(
         captureKotlinLocalProperty(node, fnNode, bindings, context, out);
       } else {
         bindings.expire(node.startPosition);
-        captureKotlinParameters(node, bindings, context);
+        if (node.type === 'as_expression')
+          captureKotlinSmartCast(node, bindings, assigned, binderTypes.smartCasts, out);
+        else {
+          // Read before the lambda's own parameters hide the names around it.
+          const call = scopeCalls.get(node.id);
+          if (call) receivers.set(node.id, readReceiver(call, bindings.localTypes));
+          captureKotlinParameters(node, bindings, context);
+        }
       }
     }
   }
+  // Property initializers and init blocks are outside every function.
+  for (const [lambda, call] of scopeCalls)
+    binderTypes.lambdaReceivers.push(receivers.get(lambda) ?? readReceiver(call, new Map()));
   return out;
 }
 
@@ -2168,6 +2271,10 @@ function inferKotlinValueType(
     }
     case 'elvis_expression':
       return kotlinElvisType(value, inner);
+    case 'as_expression': {
+      const type = kotlinCastType(value);
+      return type ? { rawType: type.text, source: type.node } : null;
+    }
     case 'if_expression':
     case 'when_expression':
       return inferKotlinBranchesType(value, localTypes, returnTypes, classMembers);

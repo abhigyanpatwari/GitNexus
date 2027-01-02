@@ -181,6 +181,13 @@ const KOTLIN_SCOPE_QUERY = `
   (call_expression
     (simple_identifier) @type-binding.type)) @type-binding.constructor
 
+;; Type bindings — val dog = pet as Dog. A type written on the variable wins.
+(property_declaration
+  (variable_declaration
+    . (simple_identifier) @type-binding.name .)
+  (as_expression
+    [(user_type) (nullable_type)] @type-binding.type)) @type-binding.annotation
+
 ;; Type bindings — return annotations after function parameters
 (function_declaration
   (simple_identifier) @type-binding.name

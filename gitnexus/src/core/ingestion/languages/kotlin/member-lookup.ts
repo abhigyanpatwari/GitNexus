@@ -22,7 +22,13 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
-import { kotlinStarImportedClass } from './classes.js';
+import { kotlinStarImportedClass, onlyNominalBases } from './classes.js';
+import {
+  hiddenKotlinMember,
+  isInnerKotlinExtension,
+  kotlinImplicitReceivers,
+} from './implicit-receivers.js';
+import { kotlinWrittenType } from './interpret.js';
 import {
   BASIC_TYPES,
   EXTENSION_RECEIVERS,
@@ -89,7 +95,7 @@ function select(
 
 // Only an unqualified name can be shadowed by a local class or an import.
 // Preserve unknown qualifications so a foreign String cannot match kotlin.String.
-function extensionOwner(receiver: TypeRef, scopes: ScopeResolutionIndexes) {
+export function kotlinTypeOwner(receiver: TypeRef, scopes: ScopeResolutionIndexes) {
   const name = kotlinQualifiedTypeLookupSpelling(receiver) ?? receiver.rawName;
   const definition = classifier(name, receiver.declaredAtScope, scopes);
   return { definition, key: definition?.nodeId ?? standardName(name) ?? name };
@@ -112,6 +118,20 @@ function importedExtensions(site: ReferenceSite, name: string, scopes: ScopeReso
   const id = file && scopes.moduleScopes.get(file);
   if (!id) return;
   return wildcardExtensions.get(scopes.bindingAugmentations)?.get(id)?.get(name);
+}
+
+/** Every extension the call could mean, whatever its receiver. */
+export function visibleKotlinExtensions(
+  site: ReferenceSite,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition[] {
+  return [
+    ...visibleExtensions(site, name, scopes),
+    ...(importedExtensions(site, name, scopes) ?? []).map(({ def }) => def),
+  ]
+    .filter((def) => extensionReceiver(def, scopes))
+    .concat(memberExtensions(site, name, scopes));
 }
 
 function visibleExtensions(site: ReferenceSite, name: string, scopes: ScopeResolutionIndexes) {
@@ -364,6 +384,56 @@ function matchesCollection(
   return true;
 }
 
+/** Does the receiver or parameter type take every class, as `Any` or a bare `T` does? */
+function isGeneralKotlinType(formal: TypeRef, def: SymbolDefinition): boolean {
+  const parameter = def.typeParameters?.find(({ name }) => name === formal.rawName);
+  return parameter ? !parameter.bound : formal.rawName === 'Any';
+}
+
+/**
+ * Does `def` take a value of type `actual` where it writes `formal`? `undefined` when a
+ * class outside the repository leaves that open.
+ */
+export function kotlinTypeAccepts(
+  formal: TypeRef,
+  def: SymbolDefinition,
+  actual: TypeRef | SymbolDefinition | undefined,
+  scopes: ScopeResolutionIndexes,
+): boolean | undefined {
+  const parameter = def.typeParameters?.find(({ name }) => name === formal.rawName);
+  const nullable = formal.declaredSpelling?.endsWith('?') === true;
+  const value = actual && 'rawName' in actual ? actual : undefined;
+  const mayBeNull = value?.declaredSpelling?.endsWith('?') === true;
+  if (parameter) {
+    const bounds = parameter.bound?.split(' & ') ?? [];
+    const plain = value && nullable ? { ...value, declaredSpelling: undefined } : actual;
+    const verdicts = bounds.map((bound) => {
+      const type = kotlinWrittenType(bound, formal.declaredAtScope, formal.bindingRange);
+      return type.rawName === parameter.name || kotlinTypeAccepts(type, def, plain, scopes);
+    });
+    if (verdicts.includes(false)) return false;
+    return verdicts.includes(undefined) ? undefined : true;
+  }
+  if (mayBeNull && !nullable) return false;
+  const wanted = kotlinTypeOwner(formal, scopes);
+  if (wanted.key === 'Any') return true;
+  if (!actual) return undefined;
+  const given = value
+    ? kotlinTypeOwner(value, scopes)
+    : { definition: actual as SymbolDefinition, key: (actual as SymbolDefinition).nodeId };
+  const collection = value && !given.definition && collectionParents.has(value.rawName);
+  if (given.key === wanted.key)
+    return collection ? matchesCollection(value, formal, def, scopes) : true;
+  if (given.definition) {
+    if (scopes.methodDispatch.mroFor(given.definition.nodeId).includes(wanted.key)) return true;
+    // Its own supertypes may be outside the repository too.
+    return wanted.definition || onlyNominalBases(given.definition, scopes) ? false : undefined;
+  }
+  if (!EXTENSION_RECEIVERS.has(given.key)) return undefined;
+  if (!builtInParents.get(given.key)?.includes(wanted.key)) return false;
+  return collection ? matchesCollection(value, formal, def, scopes) : true;
+}
+
 function acceptsNullReceiver(def: SymbolDefinition, scopes: ScopeResolutionIndexes): boolean {
   return extensionReceiver(def, scopes)?.declaredSpelling?.endsWith('?') === true;
 }
@@ -479,7 +549,7 @@ function groupExtensions(
   for (const def of candidates) {
     const receiver = extensionReceiver(def, scopes);
     if (!receiver) continue;
-    const { key: owner } = extensionOwner(receiver, scopes);
+    const { key: owner } = kotlinTypeOwner(receiver, scopes);
     if (owner === 'Any') {
       general.push(def);
       continue;
@@ -615,7 +685,7 @@ export const resolveKotlinExternalMember: NonNullable<
       });
   const type = literal ?? binding?.rawName;
   if (!type || !EXTENSION_RECEIVERS.has(type)) return;
-  if (binding && extensionOwner(binding, scopes).key !== type) return;
+  if (binding && kotlinTypeOwner(binding, scopes).key !== type) return;
   const nullableOnly =
     binding?.declaredSpelling?.endsWith('?') && !isKotlinSafeCall(file, site.atRange);
   const result = builtInExtension(type, site, scopes, nullableOnly, binding);
@@ -653,7 +723,7 @@ function kotlinIndexArgument(site: ReferenceSite, scopes: ScopeResolutionIndexes
       position: site.atRange,
     });
     if (!binding) return;
-    const { key: type } = extensionOwner(binding, scopes);
+    const { key: type } = kotlinTypeOwner(binding, scopes);
     return type === 'Int' ? 'kotlin.Int' : type;
   }
   if (key?.kind !== 'literal') return;
@@ -887,7 +957,7 @@ function implicitClassMember(
   const lookup: ImplicitLookup = (owner, exclude = isKotlinStaticOnly) =>
     owner &&
     soleCandidate(resolveKotlinMember(owner, site.name, site, scopes, model, exclude), scopes);
-  const { definition: owner } = extensionOwner(receiver, scopes);
+  const { definition: owner } = kotlinTypeOwner(receiver, scopes);
   const member = scope.ownedDefs.some(isKotlinMemberExtension)
     ? memberExtensionCall(owner, parent, receiver, lookup)
     : lookup(owner);
@@ -947,7 +1017,7 @@ export function resolveKotlinExtensionCall(
   if (parent?.kind === 'Class' && !classHasVisibleExtension(site, scopes))
     return implicitClassMember(scope, parent, receiver, site, scopes, model);
   if (parent?.kind !== 'Class' && parent?.kind !== 'Module') return;
-  const { definition: owner, key } = extensionOwner(receiver, scopes);
+  const { definition: owner, key } = kotlinTypeOwner(receiver, scopes);
   const nullableOnly = receiver.declaredSpelling?.endsWith('?') === true;
   if (owner && nullableOnly)
     return selectExtension(owner, site.name, site, scopes, true, isKotlinStaticOnly);
@@ -1007,6 +1077,99 @@ function nestedConstructor(
     return { ...def, namespacePrefix: pkg.packageName };
 }
 
+// After `x as Swimmer` Kotlin sees both the declared type of `x` and `Swimmer`, but a
+// binding holds one type. It holds the first, and the others are found through it.
+export const otherTypes = new WeakMap<TypeRef, readonly TypeRef[]>();
+
+/** One step from a value, `x.swim()` or `x.age`. */
+export interface MemberStep {
+  readonly kind: 'field' | 'call';
+  readonly name: string;
+  /** The call itself. A step inside a longer chain has no arguments to check. */
+  readonly site?: ReferenceSite;
+}
+
+/** The type of a smart-cast value that has the member. A member comes before an extension. */
+export function kotlinTypeWithMember(
+  type: TypeRef,
+  step: MemberStep,
+  from: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): TypeRef {
+  const others = otherTypes.get(type);
+  if (!others) return type;
+  const types = [type, ...others];
+  const { name, site } = step;
+  const hidden = hiddenKotlinMember(from.inScope, scopes);
+  const accepts = (def: SymbolDefinition) =>
+    !hidden(def) && (!site || select([def], site, scopes).kind !== 'inapplicable');
+  const withMember = types.find((candidate) => {
+    const owner = kotlinTypeOwner(candidate, scopes).definition;
+    if (!owner) return false;
+    return [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)].some((id) =>
+      step.kind === 'field'
+        ? model.fields.lookupAllByOwner(id, name).length > 0
+        : model.methods
+            .lookupAllByOwner(id, name)
+            .some((method) => !isKotlinMemberExtension(method) && accepts(method)),
+    );
+  });
+  if (withMember || step.kind === 'field') return withMember ?? type;
+  const extensions = visibleKotlinExtensions(from, name, scopes).filter(accepts);
+  const isTaken = (candidate: TypeRef) =>
+    extensions.some((def) => {
+      const receiver = extensionReceiver(def, scopes);
+      // One that takes every class says nothing about the type.
+      if (!receiver || isGeneralKotlinType(receiver, def)) return false;
+      return kotlinTypeAccepts(receiver, def, candidate, scopes) === true;
+    });
+  return types.find(isTaken) ?? type;
+}
+
+// Inside `with(dog) { bark() }` the lambda's receiver comes before every receiver
+// around the lambda, but after those of a function, class or object inside it. Shared
+// lookup reads one `this`, so the receivers around the lambda are tried here as well.
+function lambdaReceiverCall(
+  claim: ReturnType<typeof lookupNameClaim>,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  const receivers = kotlinImplicitReceivers(site.inScope, scopes);
+  if (!receivers.some(({ lambda }) => lambda)) return;
+  const hidden = hiddenKotlinMember(site.inScope, scopes);
+  for (const { scope, types } of receivers) {
+    // An anonymous object has no class to look in, only the names it declares.
+    const own = scope.kind === 'Class' && claim.scope?.id === scope.id ? claim.bindings : [];
+    if (own.some(({ def }) => kotlinArityCompatibility(def, site) !== 'incompatible')) return;
+    for (const type of types) {
+      const result = implicitReceiverCall(type, site, scopes, model, hidden);
+      if (result && result.kind !== 'inapplicable') return result;
+    }
+  }
+}
+
+function implicitReceiverCall(
+  receiver: TypeRef | SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  hidden: (method: SymbolDefinition) => boolean,
+): ReceiverMemberResolution | undefined {
+  const member = (owner: SymbolDefinition) =>
+    soleCandidate(resolveKotlinMember(owner, site.name, site, scopes, model, hidden), scopes);
+  if (!('rawName' in receiver)) return member(receiver);
+  if (!receiver.rawName) return;
+  const step = { kind: 'call', name: site.name, site } as const;
+  const type = kotlinTypeWithMember(receiver, step, site, scopes, model);
+  const { definition: owner, key } = kotlinTypeOwner(type, scopes);
+  const nullableOnly = type.declaredSpelling?.endsWith('?') === true;
+  if (!owner) return builtInExtension(key, site, scopes, nullableOnly, type);
+  if (nullableOnly) return selectExtension(owner, site.name, site, scopes, true, hidden);
+  return member(owner);
+}
+
 export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifiedCall']> = (
   site,
   scopes,
@@ -1015,6 +1178,16 @@ export const resolveKotlinFreeCall: NonNullable<ScopeResolver['resolveUnqualifie
   const { claim, skippedLocal } = kotlinCallClaim(site, scopes);
   const nested = nestedConstructor(claim, site, scopes);
   if (nested) return { kind: 'resolved', definition: nested };
+  // A local function comes before every receiver, unless it needs a receiver itself.
+  if (
+    !claim.scope ||
+    claim.scope.kind === 'Module' ||
+    claim.scope.kind === 'Class' ||
+    (claim.bindings.length && claim.bindings.every(({ def }) => isInnerKotlinExtension(def)))
+  ) {
+    const received = lambdaReceiverCall(claim, site, scopes, model);
+    if (received) return received;
+  }
   const ownMethod =
     claim.scope?.kind === 'Class' && claim.bindings.every(({ def }) => def.type === 'Method');
   const lexical = !ownMethod && claim.scope && claim.scope.kind !== 'Module';
