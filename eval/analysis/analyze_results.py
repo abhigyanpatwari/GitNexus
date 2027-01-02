@@ -97,6 +97,15 @@ def parse_run_id(run_id: str) -> tuple[str, str]:
     return run_id, "unknown"
 
 
+def _run_identity(run_id: str, run_data: dict) -> tuple[str, str]:
+    """Use the runner's identity; older runs may only have a directory name."""
+    metadata = run_data.get("summary") or {}
+    model, mode = metadata.get("model"), metadata.get("mode")
+    if isinstance(model, str) and model.strip() and isinstance(mode, str) and mode.strip():
+        return model, mode
+    return parse_run_id(run_id)
+
+
 def _instance_metrics(run_data: dict) -> Iterator[tuple[float, int, dict]]:
     """Prefer trajectory measurements and fill gaps from the same instance's summary."""
     trajectories = dict(run_data.get("trajectories", {}))
@@ -230,7 +239,7 @@ def summary(
     # Compute metrics per run
     all_metrics = {}
     for run_id, run_data in runs.items():
-        model, mode = parse_run_id(run_id)
+        model, mode = _run_identity(run_id, run_data)
         metrics = compute_metrics(run_data)
         metrics["model"] = model
         metrics["mode"] = mode
@@ -265,28 +274,21 @@ def compare_modes(
     results_path = Path(results_dir)
     runs = load_run_results(results_path)
 
-    # Filter to the specified model
-    model_runs = {
-        run_id: data for run_id, data in runs.items()
-        if parse_run_id(run_id)[0] == model
-    }
+    metrics = {}
+    for run_id, run_data in runs.items():
+        run_model, mode = _run_identity(run_id, run_data)
+        if run_model == model:
+            metrics[mode] = compute_metrics(run_data)
 
-    if not model_runs:
+    if not metrics:
         console.print(f"[yellow]No results found for model: {model}[/yellow]")
         raise typer.Exit(1)
 
     console.print(f"\n[bold]Mode comparison for {model}[/bold]\n")
 
-    metrics = {}
-    for run_id, run_data in model_runs.items():
-        _, mode = parse_run_id(run_id)
-        metrics[mode] = compute_metrics(run_data)
-
-    mode_order = [
-        mode
-        for mode in ["baseline", "native", "native_augment", "mcp", "augment", "full"]
-        if mode in metrics
-    ] or sorted(metrics.keys())
+    known_modes = ["baseline", "native", "native_augment", "mcp", "augment", "full"]
+    mode_order = [mode for mode in known_modes if mode in metrics]
+    mode_order.extend(sorted(metrics.keys() - known_modes))
 
     # Print comparison table
     table = Table(title=f"Mode Comparison: {model}")
@@ -356,7 +358,7 @@ def gitnexus_usage(
     table.add_column("Augment Hits", justify="right")
 
     for run_id, run_data in sorted(runs.items()):
-        _, mode = parse_run_id(run_id)
+        _, mode = _run_identity(run_id, run_data)
         if mode == "baseline":
             continue
 
