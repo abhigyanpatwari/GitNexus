@@ -227,6 +227,33 @@ describe('pythonDecoratorRouteMethods', () => {
   ])('leaves %s to the decorator name', (decorator) => {
     expect(methodsOf(decorator)).toBeUndefined();
   });
+
+  it.each([
+    [
+      'an api_route method list',
+      '@router.api_route("/x", methods=["POST", "PUT"])',
+      ['POST', 'PUT'],
+    ],
+    ['an api_route without methods', '@router.api_route("/x")', ['GET']],
+    [
+      'api_route literal unpacked methods',
+      '@router.api_route("/x", **{"methods": ["POST"]})',
+      ['POST'],
+    ],
+    ['api_route unknown unpacked options', '@router.api_route("/x", **options)', ['*']],
+    [
+      'api_route prefixed and triple-quoted methods',
+      "@router.api_route('/x', methods=[r'POST', '''PUT'''])",
+      ['POST', 'PUT'],
+    ],
+    [
+      'a normalized api_route attribute',
+      '@router.ａｐｉ_ｒｏｕｔｅ("/x", methods=["DELETE"])',
+      ['DELETE'],
+    ],
+  ])('reads %s', (_name, decorator, expected) => {
+    expect(methodsOf(decorator)).toEqual(expected);
+  });
 });
 
 describe('Python route receivers', () => {
@@ -1926,6 +1953,10 @@ describe('Python route paths from the production decorator query', () => {
     ['@bp.route(*((ROOT + "/update",)))', 'ROOT + "/update"'],
     ['@bp.route(*[], **{"rule": (PATH)})', 'PATH'],
     ['@app.route(**{"rule": "/bulk", "methods": ["POST", "PUT"]})', '/bulk'],
+    ['@router.api_route("/x", methods=["POST", "PUT"])', '/x'],
+    ['@router.api_route(path="/x", methods=["POST"])', '/x'],
+    ['@router.api_route(path=PATH, methods=["POST"])', 'PATH'],
+    ['@router.api_route(**{"path": "/x", "methods": ["POST"]})', '/x'],
     ["@bp.route(**{'methods': verbs, 'rule': (PATH)})", 'PATH'],
     ['@app.route(**{"rule": "/old", "rule": "/new", "endpoint": name})', '/new'],
     [
@@ -1981,6 +2012,7 @@ describe('Python route paths from the production decorator query', () => {
     '@app.route(*["/a"], *("/b",))',
     '@app.route(*())',
     '@router.get(rule="/not-a-path")',
+    '@router.api_route(rule="/x", methods=["POST"])',
     '@app.route(**{"endpoint": "/other", "methods": ["POST"]})',
     '@app.route(**{"rule": "/old", "rule": make_path()})',
     '@app.route(**{"rule": "/old", "methods": verbs, **opts})',

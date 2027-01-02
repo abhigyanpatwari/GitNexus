@@ -1538,6 +1538,7 @@ const ROUTE_DECORATOR_NAMES = new Set([
   'delete',
   'patch',
   'route',
+  'api_route',
   'RequestMapping',
   'GetMapping',
   'PostMapping',
