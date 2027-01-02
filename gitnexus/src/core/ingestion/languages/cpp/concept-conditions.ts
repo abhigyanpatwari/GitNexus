@@ -1,6 +1,6 @@
 import type { ParameterTypeClass } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
+import { BYTE_WIDTHS, integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
 
 /** Conditions with a direct interpretation on one deduced type. More complex
  * definitions, including requires-expressions, remain opaque. */
@@ -122,22 +122,6 @@ export function localConceptCondition(
     if (entry && entry.at <= use.startIndex) return entry.condition;
   }
 }
-
-// Widths common to the provider's LP64 and LLP64 targets. Exclude long,
-// pointers and record layouts. The normalized base alone loses integer width.
-const BYTE_WIDTHS = new Map([
-  ['char', 1],
-  ['signed char', 1],
-  ['unsigned char', 1],
-  ['short', 2],
-  ['unsigned short', 2],
-  ['int', 4],
-  ['unsigned int', 4],
-  ['float', 4],
-  ['long long', 8],
-  ['unsigned long long', 8],
-  ['double', 8],
-]);
 
 export function conceptSizeTest(
   condition: Extract<ConceptCondition, { kind: 'size' }>,

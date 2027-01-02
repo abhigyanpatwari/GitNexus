@@ -504,7 +504,8 @@ function resolveDefGraphIdUncached(
       def.templateConstraints !== undefined
     ) {
       const cHit = lookupTagged(templateConstraintsIdTag(def.templateConstraints));
-      if (cHit !== undefined) return cHit;
+      // AMBIGUOUS_POSITION is empty.
+      if (cHit) return cHit;
     }
     if (isOverloadableCallable(def.type)) {
       const shapeTag = parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses, true);

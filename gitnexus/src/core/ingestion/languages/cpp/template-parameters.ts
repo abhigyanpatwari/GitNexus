@@ -235,30 +235,47 @@ interface ValueType {
   readonly ref: string;
 }
 
-/** The name that a declarator introduces and the pointers or reference in front of it. */
-function declaredName(declarator: SyntaxNode | null) {
+/** The names that a declarator introduces and the pointers or reference in front of them. */
+function declaredNames(declarator: SyntaxNode | null) {
   let node = declarator;
   let pointers = '';
   let ref = '';
-  let isArray = false;
+  // The declared type is not the type of an array or of a part in auto [a, b].
+  let isPart = false;
   while (node && node.type !== 'identifier') {
+    if (node.type === 'structured_binding_declarator')
+      return { names: node.namedChildren.map((name) => name.text), pointers, ref, isPart: true };
     if (node.type.endsWith('pointer_declarator')) pointers += '*';
     else if (node.type.endsWith('reference_declarator')) ref = node.child(0)?.text ?? '';
-    else if (node.type === 'array_declarator') isArray = true;
+    else if (node.type === 'array_declarator') isPart = true;
     node = node.childForFieldName('declarator') ?? node.namedChild(0);
   }
-  return { name: node?.text, pointers, ref, isArray };
+  return { names: node ? [node.text] : [], pointers, ref, isPart };
+}
+
+const LOCAL_DECLARATION = /^(?:(?:optional_)?parameter_)?declaration$/;
+// In "auto& f(T value)" the parameters are inside of two declarators.
+const LOCAL_LIST =
+  /^(?:condition_clause|init_statement|parameter_list|(?:function|pointer|reference)_declarator)$/;
+
+/** The names that a block, loop, condition, catch clause or function introduces. */
+function localDeclarators(scope: SyntaxNode): SyntaxNode[] {
+  const own = scope.type === 'for_range_loop' ? scope.childrenForFieldName('declarator') : [];
+  const nested = scope.namedChildren.flatMap((node) => {
+    if (LOCAL_LIST.test(node.type)) return localDeclarators(node);
+    return LOCAL_DECLARATION.test(node.type) ? node.childrenForFieldName('declarator') : [];
+  });
+  return [...own, ...nested];
 }
 
 /** The nearest declarator of the name that is in scope where it is used. */
 function visibleLocal(use: SyntaxNode): SyntaxNode | undefined {
   for (let scope = use.parent; scope; scope = scope.parent) {
-    if (scope.type === 'function_definition') return;
-    const locals = scope.namedChildren
-      .filter((node) => node.type === 'declaration' && node.startIndex < use.startIndex)
-      .flatMap((node) => node.childrenForFieldName('declarator'))
-      .filter((node) => node.endIndex <= use.startIndex && declaredName(node).name === use.text);
+    const locals = localDeclarators(scope).filter(
+      (node) => node.endIndex <= use.startIndex && declaredNames(node).names.includes(use.text),
+    );
     if (locals.length) return locals.at(-1);
+    if (scope.type === 'function_definition') return;
   }
 }
 
@@ -296,8 +313,8 @@ function declaredType(
   names: readonly string[],
 ): ValueType | undefined {
   const type = declaration.childForFieldName('type');
-  const { pointers, ref, isArray } = declaredName(declarator);
-  if (!type || isArray) return;
+  const { pointers, ref, isPart } = declaredNames(declarator);
+  if (!type || isPart) return;
   let { cv } = cppMethodQualifiers(declaration);
   // A constexpr variable is const, but a constexpr pointer can point to anything.
   const isConstexpr = declaration.namedChildren.some((part) => part.text === 'constexpr');
@@ -330,20 +347,56 @@ function trailingReturnType(fn: SyntaxNode) {
   return trailing?.namedChildren.find((child) => child.type === 'type_descriptor');
 }
 
-/** Read the return type of an auto function template from its first own return. */
+/** The values that a function returns itself. An instantiation keeps only some
+ * of the branches of "if constexpr" and a build only some of those of "#if",
+ * but both keep every other return. */
+function returnedValues(fn: SyntaxNode, body: SyntaxNode): (SyntaxNode | null)[] {
+  const certain: (SyntaxNode | null)[] = [];
+  const possible: (SyntaxNode | null)[] = [];
+  for (const statement of body.descendantsOfType('return_statement')) {
+    let scope = statement.parent;
+    let isOptional = false;
+    while (scope && !/^(?:lambda_expression|function_definition)$/.test(scope.type)) {
+      isOptional ||=
+        scope.type.startsWith('preproc_') ||
+        (scope.type === 'if_statement' && scope.children.some((part) => part.type === 'constexpr'));
+      scope = scope.parent;
+    }
+    if (scope?.id === fn.id) (isOptional ? possible : certain).push(statement.namedChild(0));
+  }
+  // All returns of an instantiation have the same type, so one is enough.
+  return certain.length ? certain.slice(0, 1) : possible;
+}
+
+const TYPE_DECLARATION = ['class', 'struct', 'union', 'enum']
+  .map((key) => key + '_specifier')
+  .concat('alias_declaration', 'type_definition', 'using_declaration');
+
+/** The caller cannot look up a type that the body declares itself. */
+function isLocalType(body: SyntaxNode, type: string): boolean {
+  const words = new Set(type.match(/\w+/g));
+  return body.descendantsOfType(TYPE_DECLARATION).some((node) => {
+    // "struct Item x;" only mentions the type.
+    if (node.type.endsWith('_specifier') && !node.childForFieldName('body')) return false;
+    const names = node.childForFieldName('name') ?? node.childForFieldName('declarator') ?? node;
+    return words.has(names.text.match(/\w+/g)?.at(-1) ?? '');
+  });
+}
+
+/** Read the return type of an auto function template from its own returns. */
 export function cppDeducedReturn(fn: SyntaxNode, names: readonly string[]): string | undefined {
   const body = fn.childForFieldName('body');
   const written = trailingReturnType(fn) ?? fn;
   if (!body || written.childForFieldName('type')?.type !== 'placeholder_type_specifier') return;
-  const own = body.descendantsOfType('return_statement').find((statement) => {
-    let scope = statement.parent;
-    while (scope && !/^(?:lambda_expression|function_definition)$/.test(scope.type))
-      scope = scope.parent;
-    return scope?.id === fn.id;
-  });
   const declarator = written.childForFieldName('declarator');
-  const type = declaredType(written, declarator, own?.namedChild(0), names);
-  return type && (type.cv === 'none' ? '' : type.cv + ' ') + type.name + type.pointers + type.ref;
+  const types = returnedValues(fn, body).map((value) => {
+    const type = declaredType(written, declarator, value, names);
+    return type && (type.cv === 'none' ? '' : type.cv + ' ') + type.name + type.pointers + type.ref;
+  });
+  const [type] = types;
+  return type && types.every((other) => other === type) && !isLocalType(body, type)
+    ? type
+    : undefined;
 }
 
 // Whitespace removal can turn a qualifier and a name into one identifier.

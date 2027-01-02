@@ -34,6 +34,8 @@ export type ConstraintExpr =
       readonly name: string;
       readonly args: readonly string[];
       readonly condition?: ConceptCondition;
+      /** Written without std:: in a return type. */
+      readonly isUnqualified?: true;
     }
   | { readonly kind: 'and'; readonly children: readonly ConstraintExpr[] }
   | { readonly kind: 'or'; readonly children: readonly ConstraintExpr[] }
@@ -493,51 +495,55 @@ function parseAtomicOrBoolean(node: SyntaxNode, readsValue = false): ConstraintE
     node.type === 'constraint_conjunction' ||
     node.type === 'constraint_disjunction'
   ) {
-    // In a conjunction/disjunction the grammar assigns parentheses to
-    // the same field as their contents. Only recurse into the expression.
-    const operand = (side: string, index: number) =>
-      node.childrenForFieldName(side).find((child) => child.isNamed && !child.isExtra) ??
-      node.namedChildren.filter((child) => !child.isExtra)[index] ??
-      null;
-    const left = operand('left', 0);
-    const right = operand('right', 1);
-    const opText =
-      node.childForFieldName('operator')?.text ?? findBinaryOperatorToken(node, left, right);
-    if (left !== null && right !== null && opText !== null) {
-      const l = parse(left);
-      const r = parse(right);
-      if (opText === '&&') return { kind: 'and', children: [l, r] };
-      if (opText === '||') return { kind: 'or', children: [l, r] };
-    }
-    return { kind: 'unknown' };
+    return parseConnective(node, parse);
   }
-  if (node.type === 'unary_expression') {
-    const opNode = node.childForFieldName('operator') ?? node.namedChild(0);
-    const arg = node.childForFieldName('argument') ?? node.namedChild(1) ?? node.namedChild(0);
-    if (opNode !== null && opNode.text === '!' && arg !== null && arg !== opNode) {
-      return { kind: 'not', child: parse(arg) };
-    }
-    return { kind: 'unknown' };
-  }
+  if (node.type === 'unary_expression') return parseNegation(node, parse);
   // Atomic predicate — `template_type` is the typical shape for variable
   // templates like `is_integral_v<T>`. Some grammar variants surface it as
   // `template_function` or via a `qualified_identifier` wrapper.
   if (node.type === 'template_type' || node.type === 'template_function') {
-    return parseAtomicTemplate(node);
+    return parseUnqualifiedTrait(node, readsValue);
   }
-  if (node.type === 'qualified_identifier') {
-    // `std::is_integral_v<T>` shape (without template_type wrapping).
-    const inner = node.childForFieldName('name');
-    if (inner !== null && (inner.type === 'template_type' || inner.type === 'template_function')) {
-      const scope = node.childForFieldName('scope')?.text;
-      const atom = parseAtomicTemplate(inner);
-      if (atom.kind !== 'atomic' || (scope === 'std' && atom.name.endsWith('_v'))) return atom;
-      return { ...atom, name: `${scope ?? ''}::${atom.name}` };
-    }
-    return (readsValue && traitValue(node)) || { kind: 'unknown' };
-  }
+  if (node.type === 'qualified_identifier') return parseQualifiedTrait(node, readsValue);
   if (node.type === 'requires_expression') return requirementIdentity(node);
   return { kind: 'unknown' };
+}
+
+type ParseOperand = (node: SyntaxNode) => ConstraintExpr;
+
+function parseConnective(node: SyntaxNode, parse: ParseOperand): ConstraintExpr {
+  // In a conjunction/disjunction the grammar assigns parentheses to
+  // the same field as their contents. Only recurse into the expression.
+  const operand = (side: string, index: number) =>
+    node.childrenForFieldName(side).find((child) => child.isNamed && !child.isExtra) ??
+    node.namedChildren.filter((child) => !child.isExtra)[index] ??
+    null;
+  const left = operand('left', 0);
+  const right = operand('right', 1);
+  const opText =
+    node.childForFieldName('operator')?.text ?? findBinaryOperatorToken(node, left, right);
+  if (left === null || right === null) return { kind: 'unknown' };
+  if (opText === '&&') return { kind: 'and', children: [parse(left), parse(right)] };
+  if (opText === '||') return { kind: 'or', children: [parse(left), parse(right)] };
+  return { kind: 'unknown' };
+}
+
+function parseNegation(node: SyntaxNode, parse: ParseOperand): ConstraintExpr {
+  const opNode = node.childForFieldName('operator') ?? node.namedChild(0);
+  const arg = node.childForFieldName('argument') ?? node.namedChild(1) ?? node.namedChild(0);
+  if (opNode?.text !== '!' || arg === null || arg === opNode) return { kind: 'unknown' };
+  return { kind: 'not', child: parse(arg) };
+}
+
+/** `std::is_integral_v<T>` shape (without template_type wrapping). */
+function parseQualifiedTrait(node: SyntaxNode, readsValue: boolean): ConstraintExpr {
+  const inner = node.childForFieldName('name');
+  if (inner?.type !== 'template_type' && inner?.type !== 'template_function')
+    return (readsValue && traitValue(node)) || { kind: 'unknown' };
+  const scope = node.childForFieldName('scope')?.text;
+  const atom = parseAtomicTemplate(inner);
+  if (atom.kind !== 'atomic' || (scope === 'std' && atom.name.endsWith('_v'))) return atom;
+  return { ...atom, name: `${scope ?? ''}::${atom.name}` };
 }
 
 /** The part of a qualified name after std::. Other scopes are kept. */
@@ -547,6 +553,13 @@ function withoutStd(node: SyntaxNode | null | undefined) {
   return isStd ? node.childForFieldName('name') : node;
 }
 
+/** The name can come from std or from the project. Only the whole workspace
+ * shows which. The constraint payload names the graph node, so it has no mark. */
+function parseUnqualifiedTrait(node: SyntaxNode, readsValue: boolean): ConstraintExpr {
+  const atom = parseAtomicTemplate(node);
+  return readsValue && atom.kind === 'atomic' ? { ...atom, isUnqualified: true } : atom;
+}
+
 /** is_integral<T>::value has the same meaning as is_integral_v<T>. */
 function traitValue(node: SyntaxNode): ConstraintExpr | undefined {
   const member = withoutStd(node);
@@ -554,7 +567,9 @@ function traitValue(node: SyntaxNode): ConstraintExpr | undefined {
   if (trait?.type !== 'template_type' || member?.childForFieldName('name')?.text !== 'value')
     return;
   const atom = parseAtomicTemplate(trait);
-  return atom.kind === 'atomic' ? { ...atom, name: atom.name + '_v' } : atom;
+  if (atom.kind !== 'atomic') return;
+  const isUnqualified = member === node && { isUnqualified: true as const };
+  return { ...atom, name: atom.name + '_v', ...isUnqualified };
 }
 
 /** P in a return type such as enable_if_t<P, R>. A false P removes the

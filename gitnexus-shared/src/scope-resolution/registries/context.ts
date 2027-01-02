@@ -73,6 +73,9 @@ export interface ConstraintContext {
    * monotonic fallback and return 'unknown' instead of guessing.
    */
   readonly argumentTypeClasses?: readonly ParameterTypeClass[];
+  /** The type arguments that the call writes out, in the order of the callee's
+   * type parameters. They are fixed and not deduced from any argument. */
+  readonly explicitTypeArguments?: readonly string[];
 }
 
 // ─── Owner-scoped contributor (concrete shape for `RegistryContributor`) ────

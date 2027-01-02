@@ -51,6 +51,8 @@ import {
 import { markCppInlineNamespaceRange, splitCppQualifiedCallee } from './inline-namespaces.js';
 import { extractCppTemplateConstraints } from './constraint-extractor.js';
 import { captureCppMemberLookupFacts } from './member-lookup.js';
+import { captureCppArrowOperators } from './arrow-operators.js';
+import { captureCppUnreadPrototypes } from './unread-prototypes.js';
 import {
   combineCppCv,
   cppMethodQualifiers,
@@ -456,6 +458,8 @@ function captureCppQualifiedDeclaration(
 function cppScopeMatches(root: SyntaxNode, filePath: string) {
   const matches = getCppScopeQuery().matches(root);
   const completed = captureCppMemberLookupFacts(root, filePath);
+  captureCppUnreadPrototypes(root, filePath);
+  captureCppArrowOperators(root, filePath);
   if (!completed.size) return matches;
   return matches.filter(
     ({ captures }) =>
@@ -1127,7 +1131,10 @@ function typedefSuffix(declarator: SyntaxNode): string {
     return declarator.firstChild?.type === '&&' ? '&&' : '&';
   }
   const cv = cppMethodQualifiers(declarator).cv;
-  return cv === 'none' ? '*' : `* ${cv}`;
+  // The grammar does not know "typedef int S::*P" and leaves "S::" before the declarator.
+  const before = declarator.previousSibling;
+  const owner = before?.type === 'ERROR' && before.text.endsWith('::') ? ` ${before.text}` : '';
+  return cv === 'none' ? `${owner}*` : `${owner}* ${cv}`;
 }
 
 function unnamedTypedefTarget(
@@ -1315,6 +1322,14 @@ function captureCppAutoBinding(grouped: Record<string, Capture>, init: SyntaxNod
       receiver,
     );
     grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', field);
+  } else if (call && globalTemplateArgument(rhs)) {
+    // ::make<User>() has no namespace to look in. Like make<User>(), it starts
+    // from the argument.
+    grouped['@type-binding.constructor'] = nodeToCapture('@type-binding.constructor', init);
+    grouped['@type-binding.type'] = nodeToCapture(
+      '@type-binding.type',
+      globalTemplateArgument(rhs)!,
+    );
   } else if (call && isCppQualifiedCallee(rhs)) {
     // Keep the whole qualified callee for lookup by call site. A user
     // factory can return a type unrelated to its template arguments.
@@ -1349,6 +1364,18 @@ function captureIndexedFactory(grouped: Record<string, Capture>, receiver: Synta
       receiver,
       chain,
     );
+}
+
+/** User in ::make<User>. With a second argument, as in ::convert<From, To>, the
+ * result can be either one. */
+function globalTemplateArgument(callee: SyntaxNode): SyntaxNode | undefined {
+  if (callee.type !== 'qualified_identifier' || callee.childForFieldName('scope')) return;
+  const template = callee.childForFieldName('name');
+  if (template?.type !== 'template_function') return;
+  const args = template.childForFieldName('arguments')?.namedChildren;
+  const only = args?.length === 1 ? args[0] : undefined;
+  const type = only?.type === 'type_descriptor' ? only.childForFieldName('type') : null;
+  return type?.type === 'type_identifier' && only?.namedChildCount === 1 ? type : undefined;
 }
 
 /** A qualified function, function template or class used in an initializer. */

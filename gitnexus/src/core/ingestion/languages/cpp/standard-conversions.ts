@@ -4,7 +4,9 @@ import {
   cppMayDeriveFrom,
   cppNestedConversionType,
   isOpenCppConversion,
+  isOpenCppSpelling,
   sameCppConversionClass,
+  sameCppTemplateInstance,
 } from './member-lookup.js';
 import { cvConversionCost, isCppPointerTypeClass, typeSpelling } from './arity-metadata.js';
 import { canonicalArrayExtent } from './integer-literal.js';
@@ -332,8 +334,26 @@ function conversionType(type: string, shape?: Shape): string {
 
 /** Whether the rank assumes that two template instances are equal without proof. */
 export function isOpenStandardConversion(arg: Shape, param: Shape): boolean {
+  if (sameCppTemplateInstance(arg, param) === undefined) return true;
   const target = conversionType(param.base, param);
-  return target.includes('>::') && isOpenCppConversion(conversionType(arg.base, arg), target);
+  const from = conversionType(arg.base, arg);
+  return target.includes('>::')
+    ? isOpenCppConversion(from, target)
+    : isOpenCppSpelling(from, target);
+}
+
+/** std::string has one conversion function, and it returns std::string_view. */
+export function standardStringViewRank(
+  argType: string,
+  paramType: string,
+  arg?: Shape,
+  param?: Shape,
+): number {
+  if (isCppPointerTypeClass(arg) || isCppPointerTypeClass(param)) return Infinity;
+  const from = conversionType(argType, arg);
+  const isString = from === 'std::string' || from === 'std::wstring';
+  const isView = conversionType(paramType, param) === from + '_view';
+  return isString && isView && acceptsTemporary(param) ? 4 : Infinity;
 }
 
 /** Only conversions established by the argument and parameter sidecars participate. */
@@ -349,7 +369,12 @@ export function cppStandardConversionRank(
   arg = decayFunctionLvalue(arg, param);
   const from = conversionType(argType, arg);
   const target = conversionType(paramType, param);
-  const to = sameCppConversionClass(from, target) ? from : target;
+  const isInstance = arg?.templateArguments && param?.templateArguments && !from.includes('>::');
+  const sameInstance = isInstance && sameCppTemplateInstance(arg, param);
+  // The bare names of Box<int> and Box<char> are equal.
+  if (isInstance && from === target && sameInstance === false) return Infinity;
+  const isSame = isInstance && sameInstance !== false;
+  const to = isSame || sameCppConversionClass(from, target) ? from : target;
   if (isCppPointerTypeClass(arg) || isCppPointerTypeClass(param)) {
     return pointerConversionRank(argType, from, to, arg, param);
   }

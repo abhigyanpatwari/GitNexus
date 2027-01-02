@@ -419,6 +419,179 @@ void noArrow() { auto p = api::value<Widget>(); p->run(); }`,
   });
 });
 
+describe('C++ factories returning a project class with its own arrow', () => {
+  const result = useFixture('cpp-own-arrow-result', {
+    'main.cpp': `struct Node { void run(); void run() const; };
+struct Other { void run(); };
+namespace p {
+template<class T> struct Ptr { T* operator->() const; void reset(); };
+template<class T> struct Lock { Other* operator->(); };
+template<class T> struct Both { T* operator->(); const T* operator->() const; };
+template<class T> struct Alias { using pointer = T*; pointer operator->(); };
+struct Plain { Node* operator->(); };
+template<class T> Ptr<T> make(int);
+template<class T> Lock<T> lock();
+template<class T> Both<T> both();
+template<class T> Alias<T> alias();
+Plain plain();
+struct Factory { static Node* create(); };
+Node* pointer();
+}
+template<class T> p::Ptr<T> global();
+void own() { auto q = p::make<Node>(1); q->run(); }
+void wrapper() { auto q = p::make<Node>(1); q.reset(); }
+void fixed() { auto q = p::lock<Node>(); q->run(); }
+void mutableValue() { auto q = p::both<Node>(); q->run(); }
+void constValue() { const auto q = p::both<Node>(); q->run(); }
+void alias() { auto q = p::alias<Node>(); q->run(); }
+void plain() { auto q = p::plain(); q->run(); }
+void absolute() { auto q = ::p::make<Node>(1); q->run(); }
+void absoluteTemplate() { auto q = ::global<Other>(); q->run(); }
+void absolutePointer() { auto q = ::p::pointer(); q->run(); }
+void absoluteStatic() { auto q = ::p::Factory::create(); q->run(); }`,
+  });
+
+  it('follows the declared return type of the operator', () => {
+    const run = 'Method:main.cpp:Node.run#0';
+    const other = 'Method:main.cpp:Other.run#0';
+    const members = memberCalls(result()).filter(([, target]) => /\.run|reset/.test(target));
+    expect(members.map(([caller, target]) => [caller, target.replace(/~.*/, '')])).toEqual([
+      ['absolute', run],
+      ['absolutePointer', run],
+      ['absoluteStatic', run],
+      ['absoluteTemplate', other],
+      ['alias', run],
+      ['constValue', run + '$const'],
+      ['fixed', other],
+      ['mutableValue', run],
+      ['own', run],
+      ['plain', run],
+      ['wrapper', 'Method:main.cpp:p.Ptr.reset#0'],
+    ]);
+  });
+});
+
+describe('C++ arrows that do not return the first template argument', () => {
+  const result = useFixture('cpp-other-arrow-result', {
+    'main.cpp': `#include <memory>
+struct Node { void run(); };
+struct Other { void run(); void run() const; };
+struct Proxy { Other* operator->() const; };
+struct Base { Other* operator->() const; };
+template<class T> struct Tree { void run(); };
+namespace p {
+template<class T> struct Chained { Proxy operator->() const; };
+template<class T> struct Inherited : Base { T* get() const; };
+template<class T> struct Renamed { using pointer = Other*; pointer operator->() const; };
+template<class T> struct Element { using type = T; const type* operator->() const; };
+template<class Tag, class T = Other> struct Tagged { T* operator->() const; };
+template<class T> struct Derived : Tagged<int, const T> {};
+template<class T> struct Shared { std::shared_ptr<T> operator->() const; };
+template<class T, class Tag> using Swapped = Tagged<Tag, T>;
+using Fixed = Tagged<Node, Other>;
+template<class T> using Nested = std::shared_ptr<Tree<T>>;
+template<class T> using Constant = std::shared_ptr<const T>;
+template<class T> using Plain = std::unique_ptr<T>;
+template<class T> Chained<T> chained();
+template<class T> Inherited<T> inherited();
+template<class T> Renamed<T> renamed();
+template<class T> Element<T> element();
+template<class T> Tagged<T> tagged();
+template<class T> Derived<T> derived();
+template<class T> Shared<T> shared();
+template<class T> Swapped<T, Node> swapped();
+Fixed fixed();
+template<class T> Nested<T> nested();
+template<class T> Constant<T> constant();
+template<class T> Plain<T> plain();
+}
+template<class From, class To> To convert(const From&);
+void chained() { auto q = p::chained<Node>(); q->run(); }
+void inherited() { auto q = p::inherited<Node>(); q->run(); }
+void renamed() { auto q = p::renamed<Node>(); q->run(); }
+void element() { auto q = p::element<Other>(); q->run(); }
+void tagged() { auto q = p::tagged<Node>(); q->run(); }
+void derived() { auto q = p::derived<Other>(); q->run(); }
+void shared() { auto q = p::shared<Node>(); q->run(); }
+void swapped() { auto q = p::swapped<Other>(); q->run(); }
+void fixed() { auto q = p::fixed(); q->run(); }
+void nested() { auto q = p::nested<Node>(); q->run(); }
+void constant() { auto q = p::constant<Other>(); q->run(); }
+void plain() { auto q = p::plain<Node>(); q->run(); }
+void twoArguments(Node& n) { auto q = ::convert<Node, Other>(n); q.run(); }`,
+  });
+
+  // tagged and nested have no call: a default argument and an argument that is a template.
+  it('follows bases, aliases and other objects to the pointer', () => {
+    expect(memberCalls(result())).toEqual([
+      ['chained', 'Method:main.cpp:Other.run#0'],
+      ['constant', 'Method:main.cpp:Other.run#0$const'],
+      ['derived', 'Method:main.cpp:Other.run#0$const'],
+      ['element', 'Method:main.cpp:Other.run#0$const'],
+      ['fixed', 'Method:main.cpp:Other.run#0'],
+      ['inherited', 'Method:main.cpp:Other.run#0'],
+      ['plain', 'Method:main.cpp:Node.run#0'],
+      ['renamed', 'Method:main.cpp:Other.run#0'],
+      ['shared', 'Method:main.cpp:Node.run#0'],
+      ['swapped', 'Method:main.cpp:Other.run#0'],
+    ]);
+  });
+});
+
+describe('C++ locals copied from a deduced return', () => {
+  const result = useFixture('cpp-deduced-copies', {
+    'main.cpp': `struct Item { void pick(); void pick() const; };
+struct Pair { int first; Item second; };
+namespace api {
+template<class T> const T constant();
+template<class T> const T& reference();
+template<class T> auto branch() {
+  if constexpr (sizeof(T) > 4) { return Item{}; } else { return 1; }
+}
+template<class T> auto same() {
+  if constexpr (sizeof(T) > 4) { return Item{}; } else { return Item{}; }
+}
+template<class T> auto bound() { auto [first, second] = Pair{}; return first; }
+template<class T> auto localAlias(T x) { using Item = T; Item item = x; return item; }
+template<class T> auto localClass(T x) { struct Item { void pick() {} }; Item item; return item; }
+template<class T> auto platform() {
+#ifdef _WIN32
+  return Item{};
+#else
+  return T{};
+#endif
+}
+template<class T> auto pass(T x) { return x; }
+template<class T> decltype(auto) exact() { return T{}; }
+}
+void copy() { auto x = api::constant<Item>(); x.pick(); }
+void copyOfReference() { auto x = api::reference<Item>(); x.pick(); }
+void kept() { const auto x = api::constant<Item>(); x.pick(); }
+void direct() { api::reference<Item>().pick(); }
+void different() { api::branch<int>().pick(); }
+void agreed() { api::same<int>().pick(); }
+void part() { api::bound<Item>().pick(); }
+void ownAlias(Pair p) { api::localAlias(p).pick(); }
+void ownClass(Pair p) { api::localClass(p).pick(); }
+void otherPlatform() { api::platform<Pair>().pick(); }
+void passed(const Item& i) { api::pass<const Item&>(i).pick(); }
+void exact() { api::exact<const Item>().pick(); }`,
+  });
+
+  it('drops const from a copy and does not guess between two returned types', () => {
+    const pick = 'Method:main.cpp:Item.pick#0';
+    expect(memberCalls(result())).toEqual([
+      ['agreed', pick],
+      ['copy', pick],
+      ['copyOfReference', pick],
+      ['direct', pick + '$const'],
+      ['exact', pick + '$const'],
+      ['kept', pick + '$const'],
+      ['passed', pick],
+    ]);
+  });
+});
+
 describe('C++ value categories of a deduced return', () => {
   const result = useFixture('cpp-deduced-value-categories', {
     'main.cpp': `struct Item { void pick() &; void pick() &&; void pick() const &; };
@@ -526,5 +699,47 @@ void smart() { auto p = std::unique_ptr<Dog>(new Dog); p.reset(); }`;
         ['wrapper', 'std.h:std.optional.reset'],
       ].sort(),
     );
+  });
+});
+
+describe('C++ factories that return a parameter', () => {
+  const result = useFixture('cpp-returned-parameter', {
+    'main.cpp': `struct Widget { void run(); };
+struct Gadget { void run(); Widget* begin(); Widget* end(); };
+namespace api {
+template<class T> auto same(T value) { return value; }
+template<class T> auto& reference(T& value) { return value; }
+template<class T> decltype(auto) exact(T&& value) { return value; }
+template<class T> auto second(T, Gadget value) { return value; }
+template<class T> auto local(T value) { { Gadget value; return value; } }
+template<class T> auto loop(Gadget value, T) { for (T value : value) { return value; } }
+template<class T> auto hidden(T value, Gadget all) { for (auto& value : all) return value; }
+template<class T> auto caught(T value) { try {} catch (Gadget& value) { return value; } }
+}
+void same(Widget w) { api::same<Widget>(w).run(); }
+void deduced(Widget w) { api::same(w).run(); }
+void reference(Widget w) { api::reference<Widget>(w).run(); }
+void exact(Widget w) { api::exact<Widget&>(w).run(); }
+void second(Widget w) { api::second<Widget>(w, Gadget{}).run(); }
+void local(Widget w) { api::local<Widget>(w).run(); }
+void loop(Widget w) { api::loop<Widget>(Gadget{}, w).run(); }
+void hidden(Widget w) { api::hidden<Widget>(w, Gadget{}).run(); }
+void caught(Widget w) { api::caught<Widget>(w).run(); }`,
+  });
+
+  it('uses the nearest declaration of the returned name', () => {
+    const widget = 'Method:main.cpp:Widget.run#0';
+    const gadget = 'Method:main.cpp:Gadget.run#0';
+    const runs = memberCalls(result()).filter(([, target]) => target.endsWith('.run#0'));
+    expect(runs).toEqual([
+      ['caught', gadget],
+      ['deduced', widget],
+      ['exact', widget],
+      ['local', gadget],
+      ['loop', widget],
+      ['reference', widget],
+      ['same', widget],
+      ['second', gadget],
+    ]);
   });
 });

@@ -32,6 +32,7 @@ import {
   isArithmeticType,
   isOpenStandardConversion,
   isSameConversionType,
+  standardStringViewRank,
 } from './standard-conversions.js';
 import {
   cppUserDefinedConversionOrder,
@@ -41,6 +42,7 @@ import {
   isOpenUserDefinedConversion,
   mayHaveOtherCppConversion,
 } from './user-defined-conversions.js';
+import { isCppTemplateParameterName } from './workspace-types.js';
 
 export const CPP_BRACED_INIT_TYPE_PREFIX = 'braced-init:';
 export const CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES = [CPP_BRACED_INIT_TYPE_PREFIX] as const;
@@ -72,8 +74,14 @@ interface BracedInitArgType {
  *          integral promotion, 2 (+cv) for standard conversion,
  *          4 for user-defined conversion, 5 for ellipsis, Infinity for mismatch.
  */
-export const cppConversionRank: ConversionRankFn & { compare: typeof compareCppConversions } =
-  Object.assign(rankConversion, { compare: compareConversions, rejects: knownMismatch });
+export const cppConversionRank: ConversionRankFn & {
+  compare: typeof compareCppConversions;
+  mayConvert: typeof mayConvertClass;
+} = Object.assign(rankConversion, {
+  compare: compareConversions,
+  rejects: knownMismatch,
+  mayConvert: mayConvertClass,
+});
 
 function knownConversionType(type: ParameterTypeClass): boolean {
   if (type.indirection === 'unknown') return false;
@@ -101,6 +109,16 @@ function knownMismatch(argument: ParameterTypeClass, parameter: ParameterTypeCla
   return fails && !mayHaveOtherCppConversion(argument.base, parameter.base, knownConversionType);
 }
 
+/** Ptr<Derived> can convert to Ptr<Base> through a template constructor, and a
+ * class outside the index can have any constructor. */
+function mayConvertClass(argument: ParameterTypeClass, parameter: ParameterTypeClass): boolean {
+  return (
+    !knownConversionType(argument) ||
+    !knownConversionType(parameter) ||
+    mayHaveOtherCppConversion(argument.base, parameter.base, knownConversionType)
+  );
+}
+
 /** Rank 4 is a user-defined conversion; ranks from 5 up are the ellipsis. */
 function isUserDefinedRank(rank: number): boolean {
   return rank >= 4 && rank < 5;
@@ -115,8 +133,24 @@ function isOpenConversion(
   return isUserDefinedRank(rank) && isOpenUserDefinedConversion(argument, param);
 }
 
-/** A conversion that assumes equal template instances is either better than it looks
- * or not viable at all. It can lose against a proven one, but never win. */
+/** Box<T> takes the type of the argument if T can be deduced. */
+function deducesArguments({ templateArguments }: ParameterTypeClass): boolean {
+  const names = templateArguments?.flatMap(
+    (argument) => argument.match(/[\p{XID_Continue}]+/gu) ?? [],
+  );
+  return !!names?.some(isCppTemplateParameterName);
+}
+
+/** The order of an open conversion relative to a proven one. Positive if it is worse. */
+function openOrder(order: number, provenRank: number, open: ParameterTypeClass): number {
+  if (order > 0) return 1;
+  if (order === 0 && provenRank < 1) return deducesArguments(open) ? 0 : 1;
+  return Number.NaN;
+}
+
+/** A conversion that assumes the same class is either as good as it looks or not
+ * viable at all. It loses against a better proven one, and against an identity,
+ * because two overloads cannot both take the type of the argument. */
 function compareConversions(
   leftRank: number,
   rightRank: number,
@@ -129,8 +163,8 @@ function compareConversions(
   const openLeft = isOpenConversion(leftRank, argument, left);
   const openRight = isOpenConversion(rightRank, argument, right);
   if (openLeft && openRight) return isSameConversionType(left, right) ? order : Number.NaN;
-  if (openLeft) return order >= 0 ? 1 : Number.NaN;
-  if (openRight) return order <= 0 ? -1 : Number.NaN;
+  if (openLeft) return openOrder(order, rightRank, left);
+  if (openRight) return 0 - openOrder(0 - order, leftRank, right);
   return order;
 }
 
@@ -188,7 +222,10 @@ function rankConversion(
   const to = qualifiedConversionName(paramType, paramTypeClass);
   const standard = cppStandardConversionRank(from, to, argTypeClass, paramTypeClass);
   if (standard !== Infinity) return standard;
-  return cppUserDefinedConversionRank(from, to, argTypeClass, paramTypeClass);
+  return Math.min(
+    standardStringViewRank(from, to, argTypeClass, paramTypeClass),
+    cppUserDefinedConversionRank(from, to, argTypeClass, paramTypeClass),
+  );
 }
 
 function forwardingReferenceRank(

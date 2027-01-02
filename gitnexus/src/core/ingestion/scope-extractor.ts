@@ -1375,6 +1375,13 @@ function pass3CollectImports(
  *  makes an index step decline — the safe direction. */
 const MAX_DECLARED_SPELLING_LENGTH = 256;
 
+type Callee = Pick<TypeRef, 'spellsCallee'>;
+
+/** Marks a spelling that only names the called function. */
+function calleeMarker({ spellsCallee }: Callee): Callee {
+  return spellsCallee ? { spellsCallee } : {};
+}
+
 function pass4CollectTypeBindings(
   matches: readonly CaptureMatch[],
   drafts: readonly ScopeDraft[],
@@ -1480,6 +1487,7 @@ function pass4CollectTypeBindings(
             declaredSpelling,
             ...(awaited ? { awaited: true as const } : {}),
             ...(receiverRelative ? { receiverRelative: true as const } : {}),
+            ...calleeMarker(parsed),
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
             ...lookupPosition,

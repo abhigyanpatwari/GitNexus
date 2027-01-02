@@ -52,7 +52,8 @@ function convertedValue(value: string, kind: string): string | undefined {
   const widths = SIGNED_BITS[kind] ?? UNSIGNED_BITS[kind];
   if (widths) {
     const [first, ...others] = widths.map((bits) => wrap(bits, BigInt(value)));
-    return others.every((other) => other === first) ? String(first) : value;
+    // The value of a long that needs more than 32 bits depends on the target.
+    return others.every((other) => other === first) ? String(first) : undefined;
   }
   // The target decides the sign of char and the size of wchar_t.
   const portable = kind !== 'char' && kind !== 'wchar_t';

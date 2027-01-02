@@ -500,6 +500,8 @@ export interface ParsedTypeBinding {
   readonly source: TypeRef['source'];
   /** The namespace in which the source expression identifies its inferred type. */
   readonly lookupPurpose?: LookupPurpose;
+  /** See `TypeRef.spellsCallee`. */
+  readonly spellsCallee?: true;
 }
 
 /**
@@ -729,6 +731,13 @@ export interface TypeRef {
    * `@type-binding.receiver-relative` capture. Absent (never `false`) otherwise.
    */
   readonly receiverRelative?: true;
+  /**
+   * `declaredSpelling` names the function in an initializer, as in
+   * `auto x = ::app::make()`, or a class constructed there. The chain follow
+   * replaces it by the spelling of the return type. Absent (never `false`)
+   * otherwise.
+   */
+  readonly spellsCallee?: true;
   /** Anchor for resolving `rawName` — the scope where the annotation/inference was written. */
   readonly declaredAtScope: ScopeId;
   readonly source:

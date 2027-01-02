@@ -282,6 +282,7 @@ void memberExplicit(Member m) { m.pick<int>(1.5); }`;
     expect(selected(result()).filter(([caller]) => !`${caller}`.startsWith('member'))).toEqual([
       ['alias', integral],
       ['classAlias', other],
+      ['conflicting', integral],
       ['conjunction', line('is_integral<T>::value &&')],
       ['conjunctionElse', line('std::is_floating_point<T>::value')],
       ['explicitAlias', plain],
@@ -303,5 +304,112 @@ void memberExplicit(Member m) { m.pick<int>(1.5); }`;
   it('links a member template, whose overloads still share one node', () => {
     const members = selected(result()).filter(([caller]) => `${caller}`.startsWith('member'));
     expect(members.map(([caller]) => caller)).toEqual(['member', 'memberExplicit']);
+  });
+});
+
+describe('C++ constraints on explicit template arguments', () => {
+  const source = `#include <type_traits>
+using Int = int;
+using Reference = int&;
+struct Item {};
+template<class T> requires std::is_integral_v<T> void only(int);
+template<class T> requires std::is_floating_point_v<T> void only(int);
+template<class, class T> requires std::is_integral_v<T> void second(int);
+template<class, class T> requires std::is_floating_point_v<T> void second(int);
+template<class T> requires std::is_reference_v<T> void kind(T);
+template<class T> requires std::is_pointer_v<T> void kind(T);
+namespace api {
+template<class T> requires std::is_integral_v<T> void none();
+template<class T> requires (!std::is_integral_v<T>) void none();
+template<class T> requires std::is_reference_v<T> void kind(T);
+template<class T> requires std::is_pointer_v<T> void kind(T);
+}
+struct Member {
+  template<class T> requires std::is_integral_v<T> void only(int);
+  template<class T> requires std::is_floating_point_v<T> void only(int);
+};
+void floating() { only<double>(1); }
+void alias() { only<Int>(1); }
+void unnamed() { second<int, double>(1); }
+void reference(int* p) { kind<int*&>(p); }
+void pointer(int* p) { kind<int*>(p); }
+void referenceAlias(int x) { kind<Reference>(x); }
+void noArguments() { api::none<int>(); }
+void noArgumentsClass() { api::none<Item>(); }
+void qualifiedReference(int* p) { api::kind<int*&>(p); }
+void qualifiedPointer(int* p) { api::kind<int*>(p); }
+void member(Member m) { m.only<double>(1); }`;
+  const result = useFixture('cpp-explicit-constraint-arguments', { 'main.cpp': source });
+  const lines = (text: string) =>
+    source.split('\n').flatMap((row, i) => (row.includes(text) ? [i] : []));
+
+  it('checks the written type, also if only the constraint mentions it', () => {
+    const [free, method] = lines('is_floating_point_v<T> void only');
+    const [reference, qualifiedReference] = lines('is_reference_v<T> void kind');
+    const [pointer, qualifiedPointer] = lines('is_pointer_v<T> void kind');
+    expect(selected(result())).toEqual([
+      ['alias', lines('is_integral_v<T> void only')[0]],
+      ['floating', free],
+      ['member', method],
+      ['noArguments', lines('requires std::is_integral_v<T> void none')[0]],
+      ['noArgumentsClass', lines('!std::is_integral_v<T>')[0]],
+      ['pointer', pointer],
+      ['qualifiedPointer', qualifiedPointer],
+      ['qualifiedReference', qualifiedReference],
+      ['reference', reference],
+      ['referenceAlias', reference],
+      ['unnamed', lines('is_floating_point_v<T> void second')[0]],
+    ]);
+  });
+});
+
+describe('C++ traits named without std', () => {
+  const own = useFixture('cpp-own-trait', {
+    'main.cpp': `#include <type_traits>
+namespace own {
+template<class T> struct is_integral { static constexpr bool value = true; };
+template<class T> std::enable_if_t<is_integral<T>::value, int> pick(T);
+void ownTrait() { pick(1.5); }
+}`,
+  });
+  const result = useFixture('cpp-unqualified-traits', {
+    'common.h': `#include <type_traits>
+using namespace std;`,
+    'shared.cpp': `#include "common.h"
+namespace shared {
+template<class T> enable_if_t<is_integral<T>::value, int> pick(T);
+template<class T> enable_if_t<!is_integral<T>::value, int> pick(T);
+void fromHeader() { pick(1.5); }
+}`,
+    'main.cpp': `#include <type_traits>
+namespace directive {
+using namespace std;
+template<class T> enable_if_t<is_integral<T>::value, int> pick(T);
+template<class T> enable_if_t<!is_integral<T>::value, int> pick(T);
+void wholeNamespace() { pick(1.5); }
+}
+namespace declaration {
+using std::is_integral_v;
+template<class T> std::enable_if_t<is_integral_v<T>, int> pick(T);
+template<class T> std::enable_if_t<!is_integral_v<T>, int> pick(T);
+void oneName() { pick(1); }
+}`,
+  });
+
+  const negated = (run: Parameters<typeof getRelationships>[0]) =>
+    getRelationships(run, 'CALLS')
+      .map(({ source, rel }) => [source, rel.targetId.includes('!')])
+      .sort();
+
+  it('evaluates a trait that a using-directive or declaration brings in', () => {
+    expect(negated(result())).toEqual([
+      ['fromHeader', true],
+      ['oneName', false],
+      ['wholeNamespace', true],
+    ]);
+  });
+
+  it('keeps a call whose trait the project declares itself', () => {
+    expect(negated(own())).toEqual([['ownTrait', false]]);
   });
 });

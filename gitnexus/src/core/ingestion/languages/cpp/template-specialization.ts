@@ -977,7 +977,7 @@ export function matchCppTemplateSpecializations(
   wantedArgs: readonly string[],
   context: { readonly scopeId: ScopeId; readonly scopes: ScopeResolutionIndexes },
   kinds?: ParameterKinds,
-  bind?: (args: readonly CppTypeTerm[]) => readonly SymbolDefinition[] | 'ambiguous',
+  bind?: (args: readonly CppTypeTerm[]) => readonly SymbolDefinition[] | 'ambiguous' | undefined,
   facts?: (def: SymbolDefinition) => CppTemplateFacts | undefined,
 ): readonly SymbolDefinition[] | 'ambiguous' {
   if (candidates.length === 0 || wantedArgs.length === 0) return [];
@@ -995,7 +995,8 @@ export function matchCppTemplateSpecializations(
     parsedWanted.push(parsed);
   }
 
-  if (bind) return bind(parsedWanted);
+  const bound = bind?.(parsedWanted);
+  if (bound) return bound;
   return matchCppSpecializationTerms(candidates, parsedWanted, (def, params) => {
     // Prefer the source spelling. Guessing where to split a legacy key like
     // `unsignedint` would also change a user-defined identifier with that spelling.

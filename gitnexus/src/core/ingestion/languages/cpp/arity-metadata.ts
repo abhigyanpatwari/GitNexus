@@ -352,6 +352,16 @@ function declaredCv(node: SyntaxNode): CvLevel {
   return qualifiers === '' ? 'none' : cvLevelOf(qualifiers);
 }
 
+/** [dcl.constexpr] A constexpr variable is const. For a pointer that is the const of
+ * the pointer itself, and a constexpr function says nothing about its result. */
+function objectCv(declaration: SyntaxNode, layers: readonly DeclaratorLayer[]): CvLevel {
+  const cv = declaredCv(declaration);
+  const isConstexpr = declaration.namedChildren.some(
+    (child) => child?.type === 'type_qualifier' && child.text === 'constexpr',
+  );
+  return isConstexpr && !layers.length ? cvLevelOf(`const ${cv}`) : cv;
+}
+
 export function typeSpelling(rawType: string): string {
   const spelling = rawType.trim().replace(/\s+/g, ' ');
   if (!/^(?:(?:long|short|unsigned|signed|int)(?: |$))+$/.test(spelling)) return spelling;
@@ -659,8 +669,8 @@ export function classifyCppDeclaredType(
   if (type === null) return unknownTypeClass('unknown');
   const rawType = type.text;
   const base = normalizeCppParamType(rawType);
-  const baseCv = declaredCv(declaration);
   const layers = declaratorLayers(declarator);
+  const baseCv = objectCv(declaration, layers);
   const sourceArrayType = sourceArrayTypeOf(declaration, rawType, baseCv, layers);
   const { pointeeKind, typeIdentity, levels, referenceKind } = summarizeLayers(
     rawType,

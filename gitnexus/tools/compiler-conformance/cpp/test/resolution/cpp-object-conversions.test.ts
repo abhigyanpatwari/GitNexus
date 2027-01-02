@@ -311,3 +311,219 @@ void conditionalConstructor() { api::target(1); }`,
     ]);
   });
 });
+
+describe('C++ conversions to a base with unknown arguments', () => {
+  const result = useFixture('cpp-unknown-base-tie', {
+    'main.cpp': `#include "external.h"
+template<class T> struct Outer { struct Inner {}; };
+struct Base {};
+struct Derived : Outer<external::X>::Inner, Base {};
+void tie(Outer<external::Y>::Inner*);
+void tie(Base*);
+void exact(Outer<external::Y>::Inner*);
+void exact(Derived*);
+void unknown(Derived* d) { tie(d); }
+void better(Derived* d) { exact(d); }`,
+  });
+
+  it('leaves two conversions of the same rank open', () => {
+    const calls = getRelationships(result(), 'CALLS').map(({ source, target }) => [source, target]);
+    expect(calls).toEqual([['better', 'exact']]);
+  });
+});
+
+describe('C++ overloads of a class template called through a derived class', () => {
+  const result = useFixture('cpp-bound-base-overloads', {
+    'main.cpp': `#include <string>
+template<class T> struct Box { T value; };
+template<class D> struct Equal { void same(const D&) {} void same(int) {} };
+struct Value : Equal<Value> {};
+template<class T> struct List {
+  void add(const T&) {}
+  void add(const List<T>&) {}
+  void add(const char*) {}
+};
+struct Numbers : List<int> {};
+template<class T> struct Sink { void put(Box<T>) {} void put(int) {} };
+struct Chars : Sink<char> {};
+struct Derived : Box<char> {};
+struct A {};
+struct B {};
+template<class T> struct Handler { void on(const T&) {} };
+struct All : Handler<A>, Handler<B> {
+  using Handler<A>::on;
+  using Handler<B>::on;
+  void on(int) {}
+};
+void ownType(Value v) { v.same(v); }
+void ownNumber(Value v) { v.same(1); }
+void text(Numbers n) { n.add("x"); }
+void list(Numbers n) { n.add(n); }
+void temporary(Chars c) { c.put(Box<char>()); }
+void derived(Chars c, Derived d) { c.put(d); }
+void number(Chars c) { c.put(1); }
+void twoInstances(All a) { a.on(1); }`,
+  });
+
+  it('binds the parameters and keeps the overloads it cannot bind', () => {
+    const targets = getRelationships(result(), 'CALLS').map(({ source, rel }) => [
+      source,
+      rel.targetId.replace(/^.*?:.*?:|~(?:shape|c):.*$/g, ''),
+    ]);
+    expect(targets.sort()).toEqual([
+      ['derived', 'Sink.put#1~Box<T>'],
+      ['list', 'List.add#1~List<T>'],
+      ['number', 'Sink.put#1~int'],
+      ['ownNumber', 'Equal.same#1~int'],
+      ['ownType', 'Equal.same#1~D'],
+      ['temporary', 'Sink.put#1~Box<T>'],
+      ['text', 'List.add#1~char'],
+      ['twoInstances', 'All.on#1'],
+    ]);
+  });
+});
+
+describe('C++ classes with several names', () => {
+  const result = useFixture('cpp-renamed-argument-classes', {
+    'main.cpp': `#include <string>
+#include <filesystem>
+namespace base { struct Text {}; }
+namespace lib {
+using base::Text;
+void any(const Text&) {}
+void any(...) {}
+void pointer(const Text&) {}
+void pointer(const char*) {}
+}
+using std::string;
+namespace fs = std::filesystem;
+struct View { View(const std::string&) {} };
+template<class T> struct Log { void log(const T&) {} void log(const string&) {} };
+struct ViewLog : Log<View> {};
+namespace io { void open(const fs::path&) {} void open(...) {} }
+void usingClass(lib::Text t) { lib::any(t); lib::pointer(t); }
+void usingString(ViewLog l, std::string s) { l.log(s); }
+void unknownAlias(std::filesystem::path p) { io::open(p); }`,
+  });
+
+  it('matches both names and does not select the ellipsis instead', () => {
+    const targets = getRelationships(result(), 'CALLS').map(({ source, rel }) => [
+      source,
+      rel.targetId.replace(/^.*?:.*?:|~(?:shape|c):.*$/g, ''),
+    ]);
+    expect(targets.sort()).toEqual([
+      ['usingClass', 'any#1~Text'],
+      ['usingClass', 'pointer#1~Text'],
+      ['usingString', 'Log.log#1~string'],
+    ]);
+  });
+});
+
+describe('C++ constexpr arguments', () => {
+  const result = useFixture('cpp-constexpr-arguments', {
+    'main.cpp': `struct Item { int go(); int go() const; };
+constexpr int number = 4;
+constexpr Item item{};
+constexpr int compute() { return 1; }
+int take(int&);
+int take(const int&);
+void constant() { take(number); }
+void object() { item.go(); }
+void computed() { int value = compute(); take(value); }`,
+  });
+
+  it('treats a constexpr variable as const', () => {
+    const targets = getRelationships(result(), 'CALLS').map(({ source, rel }) => [
+      source,
+      rel.targetId.replace(/^.*?:.*?:/, ''),
+    ]);
+    expect(targets.sort()).toEqual([
+      ['computed', 'compute#0'],
+      ['computed', 'take#1~int~shape:int:none:lvalue-ref:0'],
+      ['constant', 'take#1~int~shape:int:const:lvalue-ref:0'],
+      ['object', 'Item.go#0$const'],
+    ]);
+  });
+});
+
+describe('C++ overloads on instances of a class template', () => {
+  const result = useFixture('cpp-template-instance-overloads', {
+    'main.cpp': `#include <memory>
+#include <string>
+#include <string_view>
+using std::shared_ptr;
+template<class T> struct Box {};
+struct Item {};
+struct Other {};
+using Alias = Item;
+struct FromBox { FromBox(Box<Item> b) {} };
+struct FromShared { FromShared(std::shared_ptr<Item> p) {} };
+void exact(const Box<Item>& b) {}
+void exact(const FromBox& b) {}
+void exact(...) {}
+void pointee(const std::shared_ptr<Item>& p) {}
+void pointee(const std::shared_ptr<Other>& p) {}
+void spelled(std::shared_ptr<Item> p) {}
+void spelled(FromShared p) {}
+void deduced(FromBox b) {}
+template<class T> void deduced(const Box<T>& b) {}
+void view(int n) {}
+void view(std::string_view s) {}
+namespace app {
+struct Part {};
+void pointer(Box<Part>* b) {}
+void pointer(void* b) {}
+}
+void sameInstance(Box<Item> b) { exact(b); }
+void otherInstance(Box<Other> b) { exact(b); }
+void aliasedInstance(Box<Alias> b) { exact(b); }
+void sharedItem(std::shared_ptr<Item> p) { pointee(p); }
+void sharedOther(std::shared_ptr<Other> p) { pointee(p); }
+void shortName(shared_ptr<Item> p) { spelled(p); }
+void openArgument(Box<Item> b) { deduced(b); }
+void text(const std::string& s) { view(s); }
+void qualified(Box<app::Part>* b) { app::pointer(b); }`,
+  });
+
+  // openArgument has no call: T is deduced, which the comparison does not do.
+  it('compares the template arguments before any conversion', () => {
+    const targets = getRelationships(result(), 'CALLS').map(({ source, rel }) => [
+      source,
+      rel.targetId.replace(/^.*?:.*?:|~(?:shape|c):.*$/g, ''),
+    ]);
+    expect(targets.sort()).toEqual([
+      ['aliasedInstance', 'exact#1~Box'],
+      ['otherInstance', 'exact'],
+      ['qualified', 'pointer#1~Box'],
+      ['sameInstance', 'exact#1~Box'],
+      ['sharedItem', 'pointee#1~std::shared_ptr<Item>'],
+      ['sharedOther', 'pointee#1~std::shared_ptr<Other>'],
+      ['shortName', 'spelled#1~std::shared_ptr<Item>'],
+      ['text', 'view#1~string_view'],
+    ]);
+  });
+});
+
+describe('C++ base overloads on the template itself', () => {
+  const result = useFixture('cpp-own-instance-overloads', {
+    'main.cpp': `template<class T, int N> struct Array {
+  void add(T value) {}
+  void add(const Array<T, N>& other) {}
+};
+constexpr int size = 3;
+struct Three : Array<int, size> {};
+void own(Three a, Three b) { a.add(b); }
+void element(Three a) { a.add(1); }`,
+  });
+
+  it('converts a derived object although the size is not known', () => {
+    const targets = getRelationships(result(), 'CALLS').map(({ source, rel }) => [
+      source,
+      rel.targetId.replace(/^.*?:.*?:|~(?:shape|c):.*$/g, ''),
+    ]);
+    expect(targets.sort()).toEqual([
+      ['element', 'Array.add#1~T'],
+      ['own', 'Array.add#1~Array<T, N>'],
+    ]);
+  });
+});

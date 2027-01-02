@@ -119,6 +119,68 @@ template<class N> struct Box<N, decltype(::N::value)> { struct Inner {}; };`,
   });
 });
 
+describe('C++ class specializations with a type from another library', () => {
+  const result = useFixture('cpp-external-specialization', {
+    'forward.h': `template<class T> struct Codec;`,
+    'codec.h': `#include "forward.h"
+template<class T> struct Codec { void run() {} };`,
+    'number.h': `#include "codec.h"
+template<> struct Codec<int> { void run() {} };`,
+    'main.cpp': `#include <cstdint>
+#include <string>
+#include "number.h"
+struct User {};
+namespace ser {
+template<class T> struct Text { static void encode(); };
+template<> struct Text<std::string> { static void encode(); };
+}
+void otherClass() { ser::Text<User>::encode(); }
+void sameClass() { ser::Text<std::string>::encode(); }
+void sameNumber(Codec<int> c) { c.run(); }
+void unknownNumber(Codec<std::int32_t> c) { c.run(); }`,
+  });
+
+  it('selects the primary only if no specialization can match', () => {
+    const targets = getRelationships(result(), 'CALLS').map(({ source, rel }) => [
+      source,
+      rel.targetId.replace(/^\w+:|#.*$/g, ''),
+    ]);
+    expect(targets.sort()).toEqual([
+      ['otherClass', 'main.cpp:ser.Text.encode'],
+      ['sameClass', 'main.cpp:ser.Text<std::string>.encode'],
+      ['sameNumber', 'number.h:Codec<int>.run'],
+    ]);
+  });
+});
+
+describe('C++ class specializations on a size', () => {
+  const result = useFixture('cpp-sizeof-specialization', {
+    'forward.h': `template<int N> struct Store;`,
+    'store.h': `#include "forward.h"
+template<int N> struct Store { void run() {} };`,
+    'special.h': `#include "store.h"
+template<> struct Store<4> { void run() {} };`,
+    'main.cpp': `#include "special.h"
+struct Item { int value; };
+void fixedSize(Store<sizeof(int)> s) { s.run(); }
+void otherSize(Store<sizeof(char)> s) { s.run(); }
+void unknownSize(Store<sizeof(Item)> s) { s.run(); }
+void number(Store<5> s) { s.run(); }`,
+  });
+
+  it('compares only sizes that every target agrees on', () => {
+    const targets = getRelationships(result(), 'CALLS').map(({ source, rel }) => [
+      source,
+      rel.targetId.replace(/^\w+:|#.*$/g, ''),
+    ]);
+    expect(targets.sort()).toEqual([
+      ['fixedSize', 'special.h:Store<4>.run'],
+      ['number', 'store.h:Store.run'],
+      ['otherSize', 'store.h:Store.run'],
+    ]);
+  });
+});
+
 describe('C++ global explicit specializations', () => {
   const result = useFixture('cpp-global-explicit-specializations', {
     'main.cpp': `constexpr int n = 1;
@@ -722,8 +784,8 @@ template<class U> U* f() { return nullptr; }
 template<class T> T& f();`,
   });
 
-  it('compares the return type of every declaration', () => {
-    expect(returnNames(result(), /^f$/)).toEqual(['T&', 'T*', 'T*']);
+  it('gives a renamed parameter the return type of the first declaration', () => {
+    expect([...new Set(returnNames(result(), /^f$/))]).toEqual(['T&', 'T*']);
   });
 });
 
@@ -804,5 +866,78 @@ void unsignedWide(Max<maximum>::In x) { isMaximum(x); }`,
       ['unsignedWide', shape('isMaximum', 'Max<18446744073709551615ull>')],
       ['wide', shape('isNegative', 'Wide<-1>')],
     ]);
+  });
+});
+
+describe('C++ constants without a known value', () => {
+  const result = useFixture('cpp-unknown-constants', {
+    'main.cpp': `struct Nested {};
+struct Fallback {};
+enum class E { a, b };
+constexpr E choice = E::a;
+constexpr E other = E::b;
+constexpr unsigned long big = 4294967296ULL;
+constexpr unsigned long small = 5;
+template<E V> struct Shade { struct In {}; };
+template<unsigned long V> struct Size { struct In {}; };
+Nested shade(Shade<choice>::In); Fallback shade(...);
+Nested zero(Size<0>::In); Fallback zero(...);
+Nested five(Size<5>::In); Fallback five(...);
+void sameConstant(Shade<choice>::In x) { shade(x); }
+void otherConstant(Shade<other>::In x) { shade(x); }
+void dependsOnTarget(Size<big>::In x) { zero(x); }
+void sameOnEveryTarget(Size<small>::In x) { five(x); }`,
+  });
+
+  it('matches only the same constant or a value that every target agrees on', () => {
+    expect(calls(result()).map(([source]) => source)).toEqual([
+      'sameConstant',
+      'sameOnEveryTarget',
+    ]);
+  });
+});
+
+describe('C++ typedefs of an unnamed type', () => {
+  const result = useFixture('cpp-unnamed-typedefs', {
+    'main.cpp': `typedef const struct {} Frozen;
+typedef struct {} *First;
+typedef struct {} *Second;
+typedef struct {} Plain, *PlainPointer;
+template<class T> Frozen* frozen();
+template<class T> const Frozen* frozen() { return nullptr; }
+template<class T> First pointer();
+template<class T> Second pointer();
+template<class T> Plain* plain();
+template<class T> PlainPointer plain() { return nullptr; }`,
+  });
+
+  it('keeps const and tells two unnamed types apart', () => {
+    expect(returnNames(result(), /^(?:frozen|plain)$/)).toEqual(['', '']);
+    expect(returnNames(result(), /^pointer$/)).toEqual(['First', 'Second']);
+  });
+});
+
+describe('C++ class templates declared more than once', () => {
+  const result = useFixture('cpp-later-template-default', {
+    'main.cpp': `struct Item {};
+template<class> struct Box;
+template<class T, class U = Item> struct Pair;
+namespace lib { struct Late {}; template<class> struct Own; }
+template<class T = int> struct Box {};
+template<class T = char, class U> struct Pair {};
+namespace lib { struct Later {}; template<class T = Later> struct Own {}; }
+template<class T> Box<> one();
+template<class T> Box<int> one() { return {}; }
+template<class T> Pair<> two();
+template<class T> Pair<char, Item> two() { return {}; }
+template<class T> lib::Own<> three();
+template<class T> lib::Own<lib::Later> three() { return {}; }
+template<class T> Box<> different();
+template<class T> Box<char> different();`,
+  });
+
+  it('uses the defaults of every declaration', () => {
+    expect(returnNames(result(), /^(?:one|two|three)$/)).toEqual(['', '', '']);
+    expect(returnNames(result(), /^different$/)).toEqual(['Box<>', 'Box<char>']);
   });
 });

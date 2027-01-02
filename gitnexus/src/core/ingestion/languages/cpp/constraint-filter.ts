@@ -43,6 +43,12 @@ import {
 } from './template-specialization.js';
 import { extractTemplateArguments } from '../../utils/template-arguments.js';
 import { classifyType, type TypeClass } from './type-classifier.js';
+import {
+  cppDeclaresTrait,
+  isCppNormalizedType,
+  writtenCppShape,
+  type CppKnownType,
+} from './workspace-types.js';
 import { conceptSizeTest, type ConceptCondition } from './concept-conditions.js';
 import type {
   ConstraintExpr,
@@ -55,6 +61,10 @@ interface ConstraintArgClass {
   readonly shape?: ParameterTypeClass;
   /** A deduced template argument retains the full type even when its class is shared. */
   readonly templateArgument?: string;
+  /** The call writes this type, with its references and qualifiers. */
+  readonly isWritten?: boolean;
+  /** A written type after its aliases. Another spelling is another type. */
+  readonly exactType?: string;
 }
 
 type AtomicEvaluator = (args: readonly ConstraintArgClass[]) => ArityVerdict;
@@ -177,7 +187,9 @@ const REGISTRY = new Map<string, AtomicEvaluator>([
     'is_same_v',
     (args) => {
       if (args.length < 2) return 'unknown';
-      const [{ templateArgument: left }, { templateArgument: right }] = args;
+      const [{ templateArgument: left, exactType: a }, { templateArgument: right, exactType: b }] =
+        args;
+      if (a !== undefined && b !== undefined) return a === b ? 'compatible' : 'incompatible';
       if (left !== undefined && right !== undefined) return templateArgumentEquality(left, right);
       if (left !== undefined || right !== undefined) return 'unknown';
       if (args[0].typeClass === 'unknown' || args[1].typeClass === 'unknown') return 'unknown';
@@ -206,6 +218,9 @@ function unaryShapeVerdict(
   if (shape === undefined || shape.indirection === 'unknown') {
     return 'unknown';
   }
+  // const int& is not const, whereas a const int is.
+  if (options.requireTopLevelCv && arg.isWritten && shape.indirection.endsWith('-ref'))
+    return 'incompatible';
   if (
     options.requireTopLevelCv === true &&
     (shape.cv === 'unknown' || shape.indirection === 'pointer')
@@ -253,6 +268,9 @@ function shapeForTemplateParam(
   const paramShape = def?.parameterTypeClasses?.[argIdx];
   if (paramShape === undefined) return argShape;
   if (paramShape.base !== paramName || paramShape.indirection !== 'value') return;
+  // The argument int*& is written for T, so T keeps the reference.
+  if (ctx.explicitTypeArguments && argShape.referenceKind)
+    return { ...argShape, indirection: argShape.referenceKind };
   // The declared type of x in f(x) may be const U&. When the call proves
   // deduction for a by-value parameter, T is U. Preserve pointee qualifiers.
   if (!argShape.singleArgumentDeduction || argShape.indirection === 'unknown') return argShape;
@@ -260,72 +278,116 @@ function shapeForTemplateParam(
   return { ...argShape, indirection: 'value', cv: 'none' };
 }
 
-/** The requirement in enable_if_t<P, R>, and what the workspace knows about names. */
-export interface CppReturnGuard {
-  readonly expr: ConstraintExpr;
-  readonly isClass: (name: string) => boolean;
-  readonly aliasedType: (name: string) => string | undefined;
-}
+/** What the workspace knows about a written type. The type of a deduced argument
+ * is written where the argument is declared, any other type at the call. */
+export type CppTypeLookup = (
+  shape: ParameterTypeClass,
+  argument?: number,
+) => CppKnownType | undefined;
 
-// These aliases are integers on every platform.
-const STANDARD_INTEGER = /^(?:std::)?(?:s?size|ptrdiff|u?int(?:(?:_fast|_least)?\d+|ptr|max))_t$/;
-
-function certainTypeClass(
-  { base, templateArguments }: ParameterTypeClass,
-  isClass: CppReturnGuard['isClass'],
-): TypeClass {
-  if (base.startsWith('enum:')) return 'enum';
-  if (base === 'string' || templateArguments?.length || isClass(base)) return 'class';
-  if (STANDARD_INTEGER.test(base)) return 'integral';
-  if (base !== 'null' && !CPP_FUNDAMENTAL_POINTEE.test(base)) return 'unknown';
-  if (/float|double/.test(base)) return 'floating';
-  const named = classifyType(base);
-  return named === 'class' ? 'integral' : named;
+interface CppConstraintContext extends ConstraintContext {
+  readonly knownType?: CppTypeLookup;
 }
 
 /** Constraints that differ give their overloads different graph nodes, and
  * an unknown name then counts as a class. A guard picks one of two overloads
  * that are otherwise equal. A name that may be an alias must not decide it. */
-function certainArgument(arg: ConstraintArgClass, guard: CppReturnGuard): ConstraintArgClass {
+function certainArgument(
+  arg: ConstraintArgClass,
+  name: string,
+  { paramArgIndex, paramUnwraps }: CppConstraintPayload,
+  knownType: CppTypeLookup,
+): ConstraintArgClass {
   const written = arg.shape;
   if (written?.indirection === 'pointer') return arg;
-  const type = written && written.indirection !== 'unknown' && guard.aliasedType(written.base);
-  if (!type) return { typeClass: 'unknown' };
-  const shape = type === written.base ? written : classifyCppParameterType(type, undefined, type);
+  const known =
+    written && written.indirection !== 'unknown'
+      ? knownType(written, paramArgIndex[name])
+      : undefined;
+  if (!known) return { typeClass: 'unknown' };
+  const { shape, typeClass } = known;
   // Deduction drops the reference of an argument. A fixed T may be a reference.
-  if (shape.indirection.endsWith('ref') && !written.valueCategory) return { typeClass: 'unknown' };
+  if (shape.indirection.endsWith('ref') && !written?.valueCategory) return { typeClass: 'unknown' };
   const indirection = shape.pointerDepth ? 'pointer' : 'value';
-  // The argument's own cv does not show whether T keeps it.
-  return {
-    ...arg,
-    typeClass: certainTypeClass(shape, guard.isClass),
-    shape: { ...shape, indirection, cv: 'unknown' },
-  };
+  // A parameter of type T drops the argument's own cv, and T& keeps it. For const T&
+  // the const is not part of T, also if it comes from an alias.
+  const unwrap = Object.hasOwn(paramUnwraps ?? {}, name) ? paramUnwraps?.[name] : undefined;
+  const provided = unwrap && 'qualifiers' in unwrap ? unwrap.qualifiers : undefined;
+  const cv = unwrap ? qualifierAfterDeduction(shape.cv, provided) : 'unknown';
+  const deduced: ParameterTypeClass = { ...shape, indirection, cv };
+  // Without a template argument is_same has no answer. std::size_t has the shape
+  // of int but is another type.
+  return known.isNormalized ? { typeClass, shape: deduced } : { ...arg, typeClass, shape: deduced };
+}
+
+const REFERENCE_SUFFIX: Partial<Record<ParameterTypeClass['indirection'], string>> = {
+  'lvalue-ref': '&',
+  'rvalue-ref': '&&',
+};
+
+/** One spelling for all the ways to write a type, with its reference and cv. */
+function shapeIdentity(shape: ParameterTypeClass): string | undefined {
+  const cv = shape.pointerDepth ? (shape.pointerCv ?? 'none') : shape.cv;
+  const type = templateParamIdentity(shape, shape.pointerDepth, cv);
+  return type && type + (REFERENCE_SUFFIX[shape.indirection] ?? '');
+}
+
+/** An argument that the call writes out. It keeps its reference and cv. The name
+ * can be an alias, and one that the workspace does not know proves nothing. */
+function fixedArgument(written: string, knownType?: CppTypeLookup): ConstraintArgClass {
+  const arg = classifyTemplateArgument(written);
+  if (!knownType || !arg.shape) return arg;
+  // The shape of a pointer has no place for its own const.
+  const hasPointerCv = /\*\s*(?:const|volatile)/.test(written);
+  // "char const*" and "long int" are the deduced const char* and long.
+  const isNormalized = isCppNormalizedType(written);
+  const spelling = hasPointerCv || isNormalized ? undefined : shapeIdentity(arg.shape);
+  // void(int) and int S::* are neither values nor object pointers.
+  const isFunction = arg.shape.pointeeKind === 'function' && !/\(\s*[*&]/.test(written);
+  if (isFunction || /::\s*\*/.test(written)) return { typeClass: 'unknown' };
+  const known = knownType(arg.shape);
+  const isPlain = arg.shape.indirection === 'value';
+  const templateArgument = spelling ?? written;
+  if (!known)
+    return isPlain ? { typeClass: 'unknown' } : { ...arg, templateArgument, isWritten: true };
+  const { shape } = known;
+  const result = { ...arg, templateArgument, shape, isWritten: true };
+  // The category of a pointer or a reference does not depend on its target.
+  if (shape.indirection === 'value') result.typeClass = known.typeClass;
+  const isExact = known.isExact && !isNormalized && !hasPointerCv;
+  return isExact ? { ...result, exactType: shapeIdentity(shape) } : result;
 }
 
 function guardFails(
-  guard: CppReturnGuard,
+  guard: ConstraintExpr,
   argument: (name: string) => ConstraintArgClass,
 ): boolean {
   const verdict = (expr: ConstraintExpr): ArityVerdict => {
     if (expr.kind === 'unknown') return 'unknown';
     if (expr.kind !== 'atomic') return evaluateLogical(expr, verdict);
-    const args = expr.args.map((name) => certainArgument(argument(name), guard));
-    return REGISTRY.get(expr.name)?.(args) ?? 'unknown';
+    if (expr.isUnqualified && cppDeclaresTrait(expr.name)) return 'unknown';
+    return REGISTRY.get(expr.name)?.(expr.args.map(argument)) ?? 'unknown';
   };
-  return verdict(guard.expr) === 'incompatible';
+  return verdict(guard) === 'incompatible';
 }
 
 /** Public surface — registered as `ScopeResolver.constraintCompatibility`. */
 export function cppConstraintCompatibility(
   _callsite: Callsite,
   def: SymbolDefinition,
-  ctx: ConstraintContext,
-  returnGuard?: CppReturnGuard,
+  context: ConstraintContext,
+  knownType?: CppTypeLookup,
+  returnGuard?: ConstraintExpr,
 ): ArityVerdict {
   const payload = def.templateConstraints as CppConstraintPayload | undefined;
   if (payload === undefined) return 'unknown';
-  const argument = (name: string) => resolveTemplateParamConstraintArg(name, payload, ctx, def);
+  const ctx: CppConstraintContext = { ...context, knownType };
+  const argument = (name: string) => {
+    const arg = resolveTemplateParamConstraintArg(name, payload, ctx, def);
+    return knownType && !explicitTypeArgument(name, ctx, def)
+      ? certainArgument(arg, name, payload, knownType)
+      : arg;
+  };
   if (returnGuard && guardFails(returnGuard, argument)) return 'incompatible';
   // A false local concept rejects a candidate even when a non-type
   // parameter prevents ordering. Raw trailing trait names lose their
@@ -431,22 +493,40 @@ function evaluate(
   }
 }
 
-/** What an unqualified call such as f<int>(1.5) writes for a parameter. */
+/** What a call such as f<int>(1.5) writes for a parameter. */
 function explicitTypeArgument(name: string, ctx: ConstraintContext, def?: SymbolDefinition) {
   const list = ctx.argumentTypeClasses?.[0]?.explicitTypeArguments;
-  const index = list ? (def?.typeParameters?.findIndex((param) => param.name === name) ?? -1) : -1;
-  return list && index >= 0 ? extractTemplateArguments(list)?.[index] : undefined;
+  const args = list ? extractTemplateArguments(list) : ctx.explicitTypeArguments;
+  const index = args ? (def?.typeParameters?.findIndex((param) => param.name === name) ?? -1) : -1;
+  return index < 0 ? undefined : args?.[index];
 }
 
 function resolveTemplateParamConstraintArg(
   paramName: string,
   payload: CppConstraintPayload,
-  ctx: ConstraintContext,
+  ctx: CppConstraintContext,
   def?: SymbolDefinition,
   sameType?: CppSameType,
 ): ConstraintArgClass {
   const fixed = explicitTypeArgument(paramName, ctx, def);
-  if (fixed) return classifyTemplateArgument(fixed);
+  if (fixed) return fixedArgument(fixed, ctx.knownType);
+  const arg = deducedConstraintArg(paramName, payload, ctx, def, sameType);
+  if (!arg.shape || arg.shape.indirection === 'unknown') return arg;
+  const known = ctx.knownType?.(arg.shape, payload.paramArgIndex[paramName]);
+  if (!known) return arg;
+  // The parameter of f<Color>(c) spells the enum Color like a class.
+  const isEnum = arg.typeClass === 'class' && known.typeClass === 'enum';
+  const typeClass = isEnum ? 'enum' : arg.typeClass;
+  return known.isNormalized ? { typeClass, shape: arg.shape } : { ...arg, typeClass };
+}
+
+function deducedConstraintArg(
+  paramName: string,
+  payload: CppConstraintPayload,
+  ctx: CppConstraintContext,
+  def?: SymbolDefinition,
+  sameType?: CppSameType,
+): ConstraintArgClass {
   // JSON parsing restores Object.prototype on both deduction maps.
   if (!Object.hasOwn(payload.paramArgIndex, paramName)) return { typeClass: 'unknown' };
   const argIdx = payload.paramArgIndex[paramName];
@@ -770,7 +850,9 @@ function unwrapConstraintArg(
       if (
         argShape === undefined ||
         argShape.indirection !== 'pointer' ||
-        argShape.pointerDepth < unwrap.depth
+        argShape.pointerDepth < unwrap.depth ||
+        // The T of a pointer to a function or an array has no shape of its own.
+        argShape.pointeeKind
       ) {
         return { typeClass: 'unknown' };
       }
@@ -858,7 +940,8 @@ function classifyTemplateArgument(rawElem: string | undefined): ConstraintArgCla
       shape: { base: rawElem, cv: 'none', indirection: 'value', pointerDepth: 0 },
     };
   }
-  const elemShape = classifyCppParameterType(rawElem, undefined, rawElem);
+  // int*& is a reference. Conversion ranking looks through it to the pointer.
+  const elemShape = writtenCppShape(rawElem);
   return { ...classifyConstraintArg(elemShape.base, elemShape), templateArgument: rawElem };
 }
 

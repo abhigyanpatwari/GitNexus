@@ -217,9 +217,16 @@ export function interpretCppTypeBinding(captures: CaptureMatch): ParsedTypeBindi
     cppPointerSpelling(captures, effectiveType, name) ??
     cppFieldSpelling(type, effectiveType);
   const rawTypeName = cppBindingTypeName(effectiveType, source);
-  return declaredSpelling === undefined
-    ? { boundName: name, rawTypeName, source }
-    : { boundName: name, rawTypeName, declaredSpelling, source };
+  const spelling =
+    declaredSpelling === undefined ? calleeSpelling(effectiveType, source) : { declaredSpelling };
+  return { boundName: name, rawTypeName, source, ...spelling };
+}
+
+/** The extractor keeps "::app::make" for a lookup from the global namespace.
+ * A standard factory keeps its spelling, which names the wrapper. */
+function calleeSpelling(type: string, source: TypeRef['source']) {
+  if (source !== 'constructor-inferred' || cppStandardFactory(type)) return;
+  return { spellsCallee: true as const };
 }
 
 /**

@@ -67,6 +67,9 @@ export type ArgumentShapes = Map<string, { name: string; args: ArgumentList; mem
 type Term = CppTypeTerm | { readonly kind: 'constant'; readonly text: string };
 /** Starts the identity of a constant whose value is not known. No name of a type does. */
 export const CPP_UNKNOWN_VALUE = '?=';
+const isUnknownValue = (id: string) => id.startsWith(CPP_UNKNOWN_VALUE);
+/** Ends the identity of a number converted to a type that is not known. */
+export const CPP_UNKNOWN_KIND = '\0?';
 const VALUE_ARGUMENT = /^(?:[+-]?\d|(?:u8|[LUu])?'|(?:true|false|nullptr)$|sizeof\(|\?=)/;
 // One lookup can alternate between defaults and aliases in incomplete code.
 const MAX_DECLARATION_EXPANSIONS = 128;
@@ -163,6 +166,13 @@ function validAliasArguments(owner: SymbolDefinition, args: ArgumentList, info?:
 /** How the value of an enumerator names its enum. */
 function enumIdentity({ filePath, declarationRange: at }: SymbolDefinition) {
   return `enum:${filePath}:${at?.startLine}:${at?.startCol}`;
+}
+
+/** An enumerator converts only to a parameter of its own enum. A constant such
+ * as "constexpr E choice = E::a" has no known enum or value, so it is kept. */
+function enumArgument(arg: Argument, target: SymbolDefinition) {
+  if (isUnknownValue(arg.id) && !arg.id.includes('\0enum:')) return arg;
+  return arg.id.endsWith('\0' + enumIdentity(target)) ? arg : undefined;
 }
 
 /** Compare only explicit template qualifiers. Intern compound arguments for
@@ -324,21 +334,38 @@ export function templateArgumentKeys(
     // A null pointer constant retains its identity for pointer,
     // member-pointer and decltype(nullptr) parameters.
     if (!arg?.isValue || arg.id === 'nullptr') return arg;
-    if (typeof kind === 'object') {
-      // A typedef or earlier type parameter is bound where the template
-      // was declared. A missing type cannot justify an int conversion.
-      const type = substitute('<' + kind.typeName + '>', owner, args)?.[0];
-      // Only an enumerator converts to an enum parameter, and only to its own enum.
-      const target = type && scopes.defs.get(type.id);
-      if (target?.type === 'Enum')
-        return arg.id.endsWith('\0' + enumIdentity(target)) ? arg : undefined;
-      if (arg.id.startsWith(CPP_UNKNOWN_VALUE)) return arg;
-      if (!type || !CPP_FUNDAMENTAL_POINTEE.test(type.id)) return;
-      kind = valueParameterKind(type.id);
-      if (typeof kind === 'object') return;
-    }
+    if (kind === 'auto' && arg.id.endsWith(CPP_UNKNOWN_KIND)) return;
+    if (typeof kind === 'object') return bindNamedKind(owner, kind.typeName, arg, args);
+    return convertValue(arg, kind);
+  }
+
+  function convertValue(arg: Argument, kind: (CppParameterKind & string) | undefined) {
     const id = boundIntegerId(arg.id, kind);
     return id === arg.id ? arg : { ...arg, id };
+  }
+
+  /** The parameter type is a name, such as a typedef or an earlier parameter. */
+  function bindNamedKind(
+    owner: SymbolDefinition,
+    typeName: string,
+    arg: Argument,
+    args: ArgumentList,
+  ) {
+    // The name is bound where the template was declared. A missing type cannot
+    // justify an int conversion.
+    const type = substitute('<' + typeName + '>', owner, args)?.[0];
+    const target = type && scopes.defs.get(type.id);
+    if (target?.type === 'Enum') return enumArgument(arg, target);
+    if (isUnknownValue(arg.id)) return arg;
+    // [temp.arg.nontype] An integer keeps its value in a type from outside the
+    // index, such as std::size_t. Only a deduced parameter needs that type.
+    // A constant of such a type keeps a value that fits in every integer type.
+    const [number, constant] = arg.id.split(CPP_UNKNOWN_KIND);
+    const isKept = /^\d+$/.test(number) && (constant === undefined || Number(number) <= 127);
+    if (!type && isKept) return { ...arg, id: number + CPP_UNKNOWN_KIND };
+    if (!type || !CPP_FUNDAMENTAL_POINTEE.test(type.id)) return;
+    const kind = valueParameterKind(type.id);
+    return typeof kind === 'object' ? undefined : convertValue(arg, kind);
   }
 
   // Expand defaults at every template-id, including nested ones. A default
@@ -581,6 +608,32 @@ export function baseParameterBindings(
   return argumentsOf(undefined, terms, undefined, undefined, (id) => id);
 }
 
+/** Specializations with an argument that has no definition here, such as
+ * Codec<std::string>. They cannot match an argument that has one. */
+export function unreadSpecializations(
+  primary: SymbolDefinition,
+  candidates: readonly SymbolDefinition[],
+  { argumentsOf, shapes }: BoundTemplate,
+  facts: (owner: SymbolDefinition) => CppTemplateFacts | undefined,
+) {
+  return candidates.filter((def) => {
+    const names = def.typeParameters?.length
+      ? new Set(def.typeParameters.map(({ name }) => name))
+      : undefined;
+    return !specializationTerms(def, names, primary, argumentsOf, shapes, facts);
+  });
+}
+
+/** A size that is not known can equal every number except zero, and every other size. */
+function mayEqualSize(left: CppTypeTerm, right: CppTypeTerm): boolean {
+  if (left.kind !== 'named' || right.kind !== 'named' || left.name === right.name) return false;
+  const names = [left.name, right.name];
+  return (
+    names.some((name) => name.startsWith('sizeof(')) &&
+    names.every((name) => /^(?:sizeof\(|[1-9])/.test(name))
+  );
+}
+
 export function specializedBase(
   primary: SymbolDefinition,
   candidates: readonly SymbolDefinition[],
@@ -590,13 +643,17 @@ export function specializedBase(
   const terms = argumentTerms(wanted, shapes);
   if (!terms) return;
   let incomplete = false;
+  let openSize = false;
   const match = matchCppSpecializationTerms(candidates, terms, (def, paramNames) => {
     const patterns = specializationTerms(def, paramNames, primary, argumentsOf, shapes, facts);
     if (!patterns) incomplete = true;
+    openSize ||= !!patterns?.some((term, i) => mayEqualSize(term, terms[i]));
     return patterns;
   });
   // The matcher returns an exact specialization before visiting partials.
   // Only an unparsed pattern in a tier we actually searched can block it.
   if (incomplete || match === 'ambiguous') return;
+  // Another specialization with that value would be a better match than these.
+  if (openSize && (!match[0] || match[0].typeParameters?.length)) return;
   return match[0] ?? primary;
 }

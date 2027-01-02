@@ -34,6 +34,7 @@ export interface AwaitedFollow {
  * binding — `member models.User`, normalized to `User`, can land on a sibling
  * field named `User` whose spelling is `api.User`, and a consumer reading the
  * spelling (a qualified lookup, an index step) must still see `models.User`.
+ * The name of a called function (`TypeRef.spellsCallee`) is no such evidence.
  *
  * An AWAITED binding (`TypeRef.awaited`, `final x = await fetch()`) takes what
  * the reached type yields under `await` instead, when the caller hands in the
@@ -62,7 +63,7 @@ export interface AwaitedFollow {
  */
 export function followedStep(start: TypeRef, next: TypeRef, awaited?: AwaitedFollow): TypeRef {
   const plain: TypeRef =
-    start.declaredSpelling === undefined
+    start.declaredSpelling === undefined || start.spellsCallee
       ? { ...next, bindingRange: start.bindingRange }
       : { ...next, bindingRange: start.bindingRange, declaredSpelling: start.declaredSpelling };
   if (start.awaited !== true) return plain;

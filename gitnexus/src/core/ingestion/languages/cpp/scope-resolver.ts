@@ -69,6 +69,7 @@ import {
   cppAliasFieldOwner,
   cppAliasReceiverOwner,
   cppAliasSpecializationMatcher,
+  cppCompletedTemplate,
   cppArgumentCategory,
   cppNamespaceAliasCall,
   cppReturnTypeAlias,
@@ -114,7 +115,10 @@ import {
   cppQualifiedTypeLookupSpelling,
 } from './using-bindings.js';
 import { clearCppCtadState, cppFactoryTypeArgument, populateCppCtadBindings } from './ctad.js';
+import { clearCppArrowOperators } from './arrow-operators.js';
+import { clearCppUnreadPrototypes } from './unread-prototypes.js';
 import { matchCppTemplateSpecializations } from './template-specialization.js';
+import { isCppTemplateParameterName } from './workspace-types.js';
 
 /** A pointee worth binding: a bare identifier, not `T**`, `T[]`, `A::B` or a
  *  template spelling. Hoisted — a literal here would mint a fresh RegExp on
@@ -220,6 +224,8 @@ export const cppScopeResolver: ScopeResolver = {
     clearCppMemberLookupState();
     clearCppUsingDeclarations();
     clearCppCtadState();
+    clearCppUnreadPrototypes();
+    clearCppArrowOperators();
     return loadCFamilyResolutionConfig(repoPath, CPP_HEADER_EXTENSIONS);
   },
 
@@ -260,7 +266,7 @@ export const cppScopeResolver: ScopeResolver = {
       ? cppTypeNameAt(primary.filePath, primary.declarationRange)?.parameterKinds
       : undefined;
     const bind = primary && cppAliasSpecializationMatcher(primary, candidates, wanted, context);
-    return matchCppTemplateSpecializations(
+    const matched = matchCppTemplateSpecializations(
       candidates,
       wanted,
       context,
@@ -268,6 +274,14 @@ export const cppScopeResolver: ScopeResolver = {
       bind,
       cppTemplateFacts,
     );
+    if (matched === 'ambiguous' || matched.length) return matched;
+    // An argument such as std::int32_t can still mean a visible specialization.
+    const isSpecialized = candidates.some((def) => def.templateArguments);
+    if (isSpecialized && !wanted.some(isCppTemplateParameterName)) return matched;
+    // Result<T> with a dependent T names the primary, which can have a separate
+    // forward declaration. Only its body has the members.
+    const body = cppCompletedTemplate(candidates, context.scopes);
+    return body ? [body] : matched;
   },
 
   buildMro: buildCppMemberLookupMro,

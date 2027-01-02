@@ -383,9 +383,29 @@ void call() { api::work(); }`;
   const standard = useFixture('cpp-global-std-header', {
     'main.cpp': '#include <vector>\n' + source,
   });
+  const sameName = useFixture('cpp-global-std-same-name', {
+    'other/api.h': 'void unrelated();',
+    'main.cpp': '#include <sdk/api.h>\n' + source,
+  });
+  const project = useFixture('cpp-global-std-project-header', {
+    'main.cpp': '#include "config.h"\n' + source,
+  });
+  const later = useFixture('cpp-global-std-later-header', {
+    'main.cpp': source.replace('void call()', '#include <vector>\nvoid call()'),
+  });
 
-  it('expects a hidden global std only in a file that includes an unknown header', () => {
-    expect(getRelationships(own(), 'CALLS').map(({ target }) => target)).toEqual(['work']);
-    expect(getRelationships(standard(), 'CALLS')).toEqual([]);
+  it.each([
+    ['no header', own],
+    ['a missing project header', project],
+    ['a library header after the alias', later],
+  ] as const)('finds the nominated std with %s', (_, result) => {
+    expect(getRelationships(result(), 'CALLS').map(({ target }) => target)).toEqual(['work']);
+  });
+
+  it.each([
+    ['is not indexed', standard],
+    ['only shares its name with an indexed file', sameName],
+  ] as const)('expects a hidden global std if a library header %s', (_, result) => {
+    expect(getRelationships(result(), 'CALLS')).toEqual([]);
   });
 });

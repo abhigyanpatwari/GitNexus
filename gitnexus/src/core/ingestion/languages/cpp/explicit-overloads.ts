@@ -17,18 +17,24 @@ export function rejectsArguments(
   });
 }
 
+/** The template arguments that a call writes out, and the overloads with them. */
+export interface CppExplicitCall {
+  readonly supplied: readonly string[];
+  readonly signatures: readonly SymbolDefinition[];
+}
+
 /**
  * Narrow a template overload set once f<int>(...) has fixed some arguments.
  * Each signature is its declaration with those arguments substituted.
  *
- * The constraints see the fixed types and the conversions are ranked with
- * them. The declarations as written then settle a tie, because f(int) is
+ * The constraints see the fixed types, also of a parameter that only they
+ * mention, and the conversions are ranked with them. The declarations as written then settle a tie, because f(int) is
  * more specialized than f(T). They also keep a call whose conversion is
  * unresolved, just like one with a deduced parameter.
  */
 export function narrowExplicitOverloads(
   declarations: readonly SymbolDefinition[],
-  signatures: readonly SymbolDefinition[],
+  { signatures, supplied }: CppExplicitCall,
   site: Callsite & Pick<ConstraintContext, 'argumentTypes'>,
   { constraintCompatibility, ...hooks }: OverloadNarrowingHookCtx,
 ) {
@@ -38,7 +44,7 @@ export function narrowExplicitOverloads(
   const original = (signature: SymbolDefinition) => written.get(signature) ?? signature;
   const viable = signatures.filter((signature) => {
     const { parameterTypes: argumentTypes, parameterTypeClasses: argumentTypeClasses } = signature;
-    const fixed = { argumentTypes, argumentTypeClasses };
+    const fixed = { argumentTypes, argumentTypeClasses, explicitTypeArguments: supplied };
     if (constraintCompatibility?.(site, original(signature), fixed) === 'incompatible')
       return false;
     // A known mismatch rules out this overload, even if the others fail too.

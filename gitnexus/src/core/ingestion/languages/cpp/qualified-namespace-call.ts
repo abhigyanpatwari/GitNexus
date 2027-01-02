@@ -29,7 +29,11 @@ import {
 import { CPP_NARROWING_HOOKS } from './overload-hooks.js';
 import { conflictingTemplateArguments, type CppSameType } from './constraint-filter.js';
 import { preferCppConstraint } from './constraint-order.js';
-import { narrowExplicitOverloads, rejectsArguments } from './explicit-overloads.js';
+import {
+  narrowExplicitOverloads,
+  rejectsArguments,
+  type CppExplicitCall,
+} from './explicit-overloads.js';
 import {
   comparePositions,
   collapseCppRedeclarations,
@@ -39,7 +43,8 @@ import {
 } from './callable-bindings.js';
 import { cppArityCompatibility } from './arity.js';
 import { normalizeCppTemplateArgType } from './arity-metadata.js';
-import { cppHeaderVisibleBefore } from './include-closure.js';
+import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
+import { declaredByUnreadPrototype } from './unread-prototypes.js';
 import {
   CPP_INVENTED_SLOT,
   baseArguments,
@@ -208,8 +213,23 @@ function declarationVisible(
 ) {
   const at = def.declarationRange;
   if (!caller || !site?.atRange || !at) return true;
-  if (caller.filePath === def.filePath) return comparePositions(at, site.atRange) <= 0;
-  return cppHeaderVisibleBefore(scopes, caller.filePath, site.atRange.startLine, def.filePath);
+  const { filePath } = caller;
+  const { startLine } = site.atRange;
+  if (filePath === def.filePath) return comparePositions(at, site.atRange) <= 0;
+  return cppHeaderVisibleBefore(scopes, filePath, startLine, def.filePath);
+}
+
+/** The code compiles, so some declaration precedes the call even if none is
+ * visible here. An include may not resolve, or the file that includes this one
+ * supplies it. A later declaration in the files we know is not that one. */
+function declaredElsewhere(
+  members: readonly SymbolDefinition[],
+  caller: Scope | undefined,
+  scopes: ScopeResolutionIndexes,
+) {
+  if (!caller) return [];
+  const included = cppIncludeClosure(scopes)(caller.filePath);
+  return members.filter((def) => !included.has(def.filePath));
 }
 
 function signedInt(text: string) {
@@ -591,10 +611,23 @@ function classFactoryResult(
   );
   const viable = deductionCandidates(declarations, site, explicit, lookup, scopes);
   if (!viable.length) return;
-  const signatures = explicitSignatures(viable, site, explicit, lookup, scopes);
-  const selected = narrowQualifiedCall(viable, site, signatures);
+  const call = explicitCall(viable, site, explicit, lookup, scopes);
+  const selected = narrowQualifiedCall(viable, site, call);
   if (!selected || selected === 'ambiguous') return;
   return factoryResult(selected, named.owner, explicit, site, lookup, scopes);
+}
+
+/** An auto function returns a copy. Like a parameter of type T, it drops a
+ * reference first and then the const of the object, even if T is const User&. */
+function copiedResult(type: TypeRef): TypeRef {
+  const object = type.declaredSpelling?.replace(/&{1,2}\s*$/, '').trim();
+  if (!object) return type;
+  const words = object.split(/\s+/);
+  const isCv = (word?: string) => word === 'const' || word === 'volatile';
+  while (isCv(words.at(-1))) words.pop();
+  // The const in "const T*" belongs to the pointee.
+  if (!words.at(-1)?.endsWith('*')) while (isCv(words[0])) words.shift();
+  return { ...type, declaredSpelling: words.join(' ') };
 }
 
 // A name-keyed type binding cannot hold two return types for make.
@@ -608,9 +641,8 @@ function factoryResult(
   scopes: ScopeResolutionIndexes,
 ): QualifiedCallee | undefined {
   const facts = templateFacts(producer, lookup);
-  const returnType = CPP_PLACEHOLDER_TYPES.has(producer.returnType ?? '')
-    ? facts?.deducedReturn
-    : producer.returnType;
+  const isDeduced = CPP_PLACEHOLDER_TYPES.has(producer.returnType ?? '');
+  const returnType = isDeduced ? facts?.deducedReturn : producer.returnType;
   if (!returnType) return producer;
   const declared: TypeRef = {
     rawName: normalizeCppTypeName(returnType, { preserveGlobal: true }),
@@ -621,7 +653,7 @@ function factoryResult(
     lookupPurpose: 'type',
     source: 'return-annotation',
   };
-  const returnAnnotation = lookup.factoryTypeArgument(
+  const result = lookup.factoryTypeArgument(
     producer,
     cppSlotArguments(facts, explicit ?? []),
     declared,
@@ -629,7 +661,13 @@ function factoryResult(
     (a, b) => lookup.sameFactoryArgument(a, b, site, scopes),
     scopes,
   );
-  if (!returnAnnotation) return;
+  if (!result) return;
+  // decltype(auto) keeps the exact type, and auto& or const auto add their own.
+  const isCopy =
+    isDeduced &&
+    producer.returnType !== 'decltype(auto)' &&
+    !/[*&]$|\b(?:const|volatile)\b/.test(returnType);
+  const returnAnnotation = isCopy ? copiedResult(result) : result;
   qualifiedProducers.get(scopes)?.factoryCalls.set(returnAnnotation, site);
   return { ...producer, returnAnnotation };
 }
@@ -655,15 +693,26 @@ function eligibleMemberDeclarations(
   caller: Scope | undefined,
   scopes: ScopeResolutionIndexes,
   lookup?: QualifiedLookup,
-  visible?: (def: SymbolDefinition) => boolean,
+  visible?: (def: SymbolDefinition) => boolean | undefined,
 ) {
   const members =
     candidates.length > 1 && candidates.some((def) => def.templateConstraints)
       ? candidates.map((def) => namedTemplateSlots(def, lookup))
       : candidates;
-  const available = members.filter(
-    (def) => visible?.(def) ?? declarationVisible(def, callsite, caller, scopes),
+  const { startLine } = callsite?.atRange ?? {};
+  const unread = declaredByUnreadPrototype(
+    members,
+    (file) =>
+      !caller ||
+      startLine === undefined ||
+      file === caller.filePath ||
+      cppHeaderVisibleBefore(scopes, caller.filePath, startLine, file),
   );
+  const seen = members.filter(
+    (def) =>
+      visible?.(def) ?? (unread.has(def) || declarationVisible(def, callsite, caller, scopes)),
+  );
+  const available = seen.length ? seen : declaredElsewhere(members, caller, scopes);
   const declarations = inheritedTemplateDefaults(available, explicit?.length ?? 0, scopes).filter(
     (def) => acceptsExplicitArguments(def, explicit, callsite, scopes, lookup),
   );
@@ -768,8 +817,8 @@ export function resolveCppQualifiedNamespaceMember(
   );
   const viable = deductionCandidates(allHits, callsite, explicit, lookup, scopes);
   if (!viable.length) return 'ambiguous';
-  const signatures = explicitSignatures(viable, callsite, explicit, lookup, scopes);
-  const selected = narrowQualifiedCall(viable, callsite, signatures, !!alias);
+  const call = explicitCall(viable, callsite, explicit, lookup, scopes);
+  const selected = narrowQualifiedCall(viable, callsite, call, !!alias);
   if (callsite && !producer) return declarationAnchor(selected, members, scopes);
   if (!selected || selected === 'ambiguous') return 'ambiguous';
   return visibleReturnDeclaration(declarations, selected, scopes);
@@ -849,22 +898,23 @@ function deductionCandidates(
   });
 }
 
-function explicitSignatures(
+function explicitCall(
   candidates: readonly SymbolDefinition[],
   site: QualifiedCallsite | undefined,
   explicit: readonly string[] | undefined,
   lookup: QualifiedLookup | undefined,
   scopes: ScopeResolutionIndexes,
-) {
+): CppExplicitCall | undefined {
   if (!explicit?.length || !site?.inScope || !site.atRange) return;
-  const { inScope, atRange } = site;
-  return lookup?.explicitSignatures(candidates, explicit, { ...site, inScope, atRange }, scopes);
+  const call = { ...site, inScope: site.inScope, atRange: site.atRange };
+  const signatures = lookup?.explicitSignatures(candidates, explicit, call, scopes);
+  return signatures && { signatures, supplied: explicit };
 }
 
 function narrowQualifiedCall(
   allHits: SymbolDefinition[],
   callsite: QualifiedCallsite | undefined,
-  signatures?: readonly SymbolDefinition[],
+  explicit?: CppExplicitCall,
   viaAlias = false,
 ): QualifiedTarget {
   if (!callsite) return allHits.length === 1 ? allHits[0] : 'ambiguous';
@@ -876,8 +926,8 @@ function narrowQualifiedCall(
   const hooks = callsite.argumentTypeClasses
     ? { ...CPP_NARROWING_HOOKS, argumentTypeClasses: callsite.argumentTypeClasses }
     : CPP_NARROWING_HOOKS;
-  const { candidates: narrowed, unresolved } = signatures
-    ? narrowExplicitOverloads(allHits, signatures, callsite, hooks)
+  const { candidates: narrowed, unresolved } = explicit
+    ? narrowExplicitOverloads(allHits, explicit, callsite, hooks)
     : narrowOverloads(allHits, callsite.arity, callsite.argumentTypes, hooks);
   if (unresolved) {
     // Unknown types and access do not rule out the only function. A call
